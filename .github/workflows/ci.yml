@@ -64,6 +64,8 @@ jobs:
         with:
           node-version: 22
       - name: Tests d'intégration
+        env:
+          SYNALYSE_TEST_CLI: ./target/debug/synalyse
         run: node --test tests/*.test.mjs
       - name: Journal du serveur
         if: failure()

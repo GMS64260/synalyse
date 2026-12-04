@@ -17,7 +17,8 @@ use crate::ingest::{self, RawEvent, VisitorContext, writer::Msg};
 use crate::recording::{RecordingPatch, RecordingSettings};
 use crate::ua;
 
-const PROJECT_COLUMNS: &str = "id, org_id, name, public_key, timezone, domains, created_at, settings";
+const PROJECT_COLUMNS: &str =
+    "id, org_id, name, public_key, timezone, domains, created_at, settings, matomo_site_id, audience_retention_days";
 
 fn project_json(row: &Row) -> Value {
     json!({
@@ -29,6 +30,8 @@ fn project_json(row: &Row) -> Value {
         "domains": row.get::<_, Vec<String>>(5),
         "created_at": row.get::<_, DateTime<Utc>>(6),
         "recording": RecordingSettings::from_settings(&row.get::<_, Value>(7)),
+        "matomo_site_id": row.get::<_, Option<i32>>(8),
+        "audience_retention_days": row.get::<_, i32>(9),
     })
 }
 
@@ -134,6 +137,14 @@ pub struct ProjectPatch {
     domains: Option<Vec<String>>,
     #[serde(default)]
     recording: Option<RecordingPatch>,
+    #[serde(default, deserialize_with = "matomo_site_id_patch")]
+    matomo_site_id: Option<Option<i32>>,
+    #[serde(default)]
+    audience_retention_days: Option<i32>,
+}
+
+fn matomo_site_id_patch<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Option<i32>>, D::Error> {
+    Option::deserialize(input).map(Some)
 }
 
 pub async fn update(
@@ -147,6 +158,13 @@ pub async fn update(
     let name = body.name.as_deref().map(clean_name).transpose()?;
     let timezone = body.timezone.as_deref().map(clean_timezone).transpose()?;
     let domains = body.domains.as_deref().map(clean_domains).transpose()?;
+    let matomo_site_id = body.matomo_site_id.flatten();
+    if matomo_site_id.is_some_and(|id| id <= 0) {
+        return Err(AppError::bad("L’identifiant Matomo doit être un entier positif."));
+    }
+    if body.audience_retention_days.is_some_and(|days| !(1..=800).contains(&days)) {
+        return Err(AppError::bad("La conservation des visites détaillées doit aller de 1 à 800 jours."));
+    }
     // Un réglage absent de la requête garde sa valeur : on part de ce qui est en base.
     let recording = match &body.recording {
         Some(patch) => {
@@ -163,12 +181,30 @@ pub async fn update(
                 "UPDATE projects SET name = COALESCE($2, name), timezone = COALESCE($3, timezone),
                         domains = COALESCE($4, domains),
                         settings = CASE WHEN $5::jsonb IS NULL THEN settings
-                                        ELSE jsonb_set(settings, '{{recording}}', $5::jsonb) END
+                                        ELSE jsonb_set(settings, '{{recording}}', $5::jsonb) END,
+                        matomo_site_id = CASE WHEN $6 THEN $7 ELSE matomo_site_id END,
+                        audience_retention_days = COALESCE($8, audience_retention_days)
                   WHERE id = $1 RETURNING {PROJECT_COLUMNS}"
             ),
-            &[&project_id, &name, &timezone, &domains, &recording],
+            &[
+                &project_id,
+                &name,
+                &timezone,
+                &domains,
+                &recording,
+                &body.matomo_site_id.is_some(),
+                &matomo_site_id,
+                &body.audience_retention_days,
+            ],
         )
-        .await?;
+        .await
+        .map_err(|error| {
+            if error.as_db_error().and_then(|e| e.constraint()) == Some("projects_matomo_site_id_key") {
+                AppError::Conflict("Cet identifiant Matomo est déjà associé à un projet.".into())
+            } else {
+                error.into()
+            }
+        })?;
     state.projects.invalidate();
     Ok(Json(project_json(&row)))
 }
@@ -197,6 +233,8 @@ pub async fn list_tokens(
 pub struct NewToken {
     name: String,
     scope: String,
+    #[serde(default)]
+    matomo_compatible: bool,
 }
 
 /// Crée un jeton. Sa valeur n'est renvoyée qu'ici : seule son empreinte est conservée.
@@ -209,8 +247,13 @@ pub async fn create_token(
     let client = state.pool.get().await?;
     auth::authorize_project(&client, &principal, project_id, Need::Admin).await?;
     let name = clean_name(&body.name)?;
-    Scope::parse(&body.scope).ok_or_else(|| AppError::bad("Portée inconnue : read, ingest ou admin."))?;
-    let token = format!("syn_{}", ids::random_token());
+    let scope = Scope::parse(&body.scope).ok_or_else(|| AppError::bad("Portée inconnue : read, ingest ou admin."))?;
+    if body.matomo_compatible && scope != Scope::Read {
+        return Err(AppError::bad("Un jeton compatible Matomo doit être en lecture seule."));
+    }
+    // Certains clients hérités n’acceptent que les chiffres et les lettres.
+    let prefix = if body.matomo_compatible { "synm" } else { "syn_" };
+    let token = format!("{prefix}{}", ids::random_token());
     let created_by = principal.user_id().ok();
     let row = client
         .query_one(
@@ -289,7 +332,7 @@ pub async fn import(
         recording: RecordingSettings::default(),
     });
 
-    let (mut accepted, mut rejected) = (0usize, 0usize);
+    let mut events = Vec::with_capacity(body.events.len());
     for item in &body.events {
         let agent = ua::parse(item.ua.as_deref().unwrap_or(""));
         let built = DateTime::<Utc>::from_timestamp_millis(item.ts).and_then(|ts| {
@@ -310,21 +353,20 @@ pub async fn import(
             };
             ingest::build_event(&ctx, ts, &item.event)
         });
-        match built {
-            Some(event) => {
-                state
-                    .writer
-                    .send(Msg::Event(Box::new(event)))
-                    .await
-                    .map_err(|_| AppError::Internal("rédacteur arrêté".into()))?;
-                accepted += 1;
-            }
-            None => rejected += 1,
+        if let Some(event) = built {
+            events.push(event);
         }
     }
     let (reply, done) = oneshot::channel();
-    state.writer.send(Msg::Flush(reply)).await.map_err(|_| AppError::Internal("rédacteur arrêté".into()))?;
-    done.await.map_err(|_| AppError::Internal("rédacteur arrêté".into()))?;
+    let slot =
+        state.imports.clone().acquire_owned().await.map_err(|_| AppError::Internal("rédacteur arrêté".into()))?;
+    state
+        .writer
+        .send(Msg::Import { project: project_id, events, reply, _slot: slot })
+        .await
+        .map_err(|_| AppError::Internal("rédacteur arrêté".into()))?;
+    let accepted = done.await.map_err(|_| AppError::Internal("rédacteur arrêté".into()))??;
+    let rejected = body.events.len() - accepted;
     Ok(Json(json!({ "accepted": accepted, "rejected": rejected })))
 }
 

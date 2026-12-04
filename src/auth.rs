@@ -129,6 +129,21 @@ pub fn token_hash(token: &str) -> [u8; 32] {
     ids::sha256(&[token.as_bytes()])
 }
 
+pub async fn authenticate_token(client: &tokio_postgres::Client, token: &str) -> Result<(i64, Scope), AppError> {
+    let hash = token_hash(token);
+    let row = client
+        .query_opt(
+            "UPDATE api_tokens SET last_used_at = now()
+              WHERE token_hash = $1 AND revoked_at IS NULL
+          RETURNING project_id, scope",
+            &[&hash.as_slice()],
+        )
+        .await?
+        .ok_or(AppError::Unauthorized)?;
+    let scope: String = row.get(1);
+    Ok((row.get(0), Scope::parse(&scope).ok_or(AppError::Unauthorized)?))
+}
+
 impl FromRequestParts<AppState> for Principal {
     type Rejection = AppError;
 
@@ -142,21 +157,8 @@ impl FromRequestParts<AppState> for Principal {
         let client = state.pool.get().await?;
 
         if let Some(token) = bearer {
-            let hash = token_hash(token);
-            let row = client
-                .query_opt(
-                    "UPDATE api_tokens SET last_used_at = now()
-                      WHERE token_hash = $1 AND revoked_at IS NULL
-                  RETURNING project_id, scope",
-                    &[&hash.as_slice()],
-                )
-                .await?
-                .ok_or(AppError::Unauthorized)?;
-            let scope: String = row.get(1);
-            return Ok(Principal::Token {
-                project_id: row.get(0),
-                scope: Scope::parse(&scope).ok_or(AppError::Unauthorized)?,
-            });
+            let (project_id, scope) = authenticate_token(&client, token).await?;
+            return Ok(Principal::Token { project_id, scope });
         }
 
         let token = cookie_value(&parts.headers, SESSION_COOKIE).ok_or(AppError::Unauthorized)?;

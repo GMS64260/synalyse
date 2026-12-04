@@ -1,6 +1,8 @@
 //! API JSON de l'interface et des intégrations.
 
 mod account;
+mod goals;
+pub mod matomo;
 mod people;
 mod product;
 mod projects;
@@ -26,6 +28,9 @@ pub fn router() -> Router<AppState> {
         .route("/projects/{project_id}/stats/summary", get(stats::summary))
         .route("/projects/{project_id}/stats/breakdown", get(stats::breakdown))
         .route("/projects/{project_id}/stats/realtime", get(stats::realtime))
+        .route("/projects/{project_id}/goals", get(goals::list).post(goals::create))
+        .route("/projects/{project_id}/goals/report", get(goals::report))
+        .route("/projects/{project_id}/goals/{goal_id}", put(goals::update).delete(goals::delete))
         .route("/projects/{project_id}/funnels", get(product::list_funnels).post(product::create_funnel))
         .route("/projects/{project_id}/funnels/preview", post(product::preview_funnel))
         .route("/projects/{project_id}/funnels/{funnel_id}", put(product::update_funnel).delete(product::delete_funnel))

@@ -22,7 +22,7 @@ PostHog répond au besoin, mais son auto-hébergement demande 16 Go de RAM, Clic
 |---|---|---|
 | 0 | Socle : schéma, organisations et projets, comptes, ingestion, traceur | Fait |
 | 1 | Mesure d'audience et interface web | Fait |
-| 1 bis | Compatibilité avec le traceur Matomo, import de l'historique, objectifs | À venir |
+| 1 bis | Collecte et rapports compatibles Matomo, import des visites brutes et objectifs | Implémenté en développement. Pilote et copie de l’historique réel à valider |
 | 2 | Entonnoirs et parcours des visiteurs | Fait |
 | 3 | Utilisateurs identifiés, fiches, rétention | Fait (cohortes enregistrées à venir) |
 | 4 | Enregistrements de session : consentement, masquage, lecteur | Fait |
@@ -49,6 +49,39 @@ Sur vos pages, une seule ligne :
 ```
 
 Configuration par variables d'environnement : `SYNALYSE_DATABASE_URL` (obligatoire), `SYNALYSE_LISTEN`, `SYNALYSE_BASE_URL`, `SYNALYSE_TRUSTED_PROXIES`, `SYNALYSE_DATA_DIR` (dossier des enregistrements, à placer sur un volume persistant).
+
+## Reprendre un site Matomo
+
+Dans les réglages du projet, ouvrez **Compatibilité Matomo**, puis renseignez l’identifiant numérique Matomo et les domaines autorisés. Cette opération demande un droit d’administration du projet. L’API accepte aussi `PATCH /api/projects/<id>` avec `{"matomo_site_id": 3}`. Utilisez `null` pour retirer l’association.
+
+Le pont accepte `GET` et `POST` de formulaire sur `/matomo.php`. Le script `/matomo.js` traite la file `_paq` des traceurs existants. Il mesure les pages, événements, liens sortants, téléchargements et objectifs explicites, sans identifiant persistant. L’URL `index.php?module=CoreAdminHome&action=optOutJS` sert le formulaire d’opposition et reprend le choix Matomo déjà enregistré par le navigateur.
+
+Les intégrations existantes peuvent lire les visites, les pages, les sources, les appareils et les événements avec l’API de rapports compatible. Envoyez un formulaire `POST /index.php` avec `module=API`, `format=JSON` et `token_auth` dans le corps. Le jeton de lecture n’a accès qu’au site Matomo associé à son projet. Si le formulaire de l’intégration exige un jeton alphanumérique, créez-le avec `POST /api/projects/<id>/tokens` et `{"name":"Rapports Matomo","scope":"read","matomo_compatible":true}`.
+
+Pour importer des visites closes, exécutez `bin/export-matomo.sql` sur une copie de la base MariaDB de Matomo. Le fichier attend le préfixe `matomo_` et les variables `@site_id`, `@from` et `@to`. Les dates sont en UTC et portent sur la fin de la visite, avec `@from` incluse et `@to` exclue.
+
+```bash
+{
+  printf '%s\n' "SET @site_id = 3, @from = '2026-01-01', @to = '2026-02-01';"
+  cat bin/export-matomo.sql
+} | mariadb --batch --raw --skip-column-names matomo > visites.ndjson
+
+synalyse matomo import 12 < visites.ndjson  # 12 est l’identifiant du projet Synalyse
+```
+
+En développement, utilisez `bin/dev cli matomo import 12` à la place. Chaque visite est importée avec ses dates et ses actions dans une transaction. Une relance ignore les visites déjà importées. Les rapports historiques agrégés pour lesquels Matomo a déjà supprimé les visites brutes restent dans Matomo. L’export contient les identifiants historiques de visiteurs et les URL avant nettoyage. Conservez-le au même niveau d’accès que la sauvegarde MariaDB.
+
+Dans **Objectifs**, choisissez une page exacte, un préfixe de chemin, un nom d’événement ou un identifiant d’objectif Matomo. Le rapport montre les déclenchements, les visites converties et le taux de conversion par objectif, pour la période et les filtres sélectionnés.
+
+### Comparer les deux collectes
+
+Associez le même identifiant de site et le même fuseau horaire sur les deux services. Une fois la collecte parallèle active, choisissez des jours complets reçus par les deux services. Renseignez `MATOMO_URL`, `MATOMO_TOKEN`, `SYNALYSE_URL` et `SYNALYSE_TOKEN` dans l’environnement, puis lancez `node bin/compare-matomo.mjs 3 2026-11-01 2026-11-07`. Les bornes sont incluses. Le rapport compare les totaux, la série quotidienne et jusqu’à 200 actions suivies de chaque côté. Les jetons sont envoyés uniquement dans le corps des requêtes de rapports.
+
+## Conservation des données d’audience
+
+Les visites détaillées sont conservées 395 jours par défaut. Un administrateur peut modifier le délai dans **Réglages → Conservation des données d’audience**, entre 1 et 800 jours. Le serveur agrège les journées arrivées à échéance, puis supprime leurs visites et événements bruts dans la même transaction. Il conserve les totaux et les répartitions par jour, et supprime les profils restés inactifs au-delà du délai. La commande `synalyse audience archive` déclenche un passage immédiat sur un maximum de 7 jours par projet. Le serveur effectue aussi ce passage chaque heure.
+
+Les archives alimentent les rapports d’audience non filtrés et les rapports compatibles Matomo. Les visiteurs uniques sur plusieurs jours sont estimés dès que des archives doivent être combinées. Le détail horaire, les filtres et les analyses de parcours, d’objectifs et de rétention utilisent les visites détaillées encore disponibles. Un jour archivé ne peut plus recevoir d’import détaillé. Si l’historique à reprendre est plus ancien que la durée choisie, prolongez cette durée avant de lancer l’import complet.
 
 ## Utilisateurs et rétention
 

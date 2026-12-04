@@ -11,6 +11,10 @@ const MIGRATIONS: &[(i32, &str, &str)] = &[
     (2, "funnels", include_str!("../migrations/0002_funnels.sql")),
     (3, "recordings", include_str!("../migrations/0003_recordings.sql")),
     (4, "visitors", include_str!("../migrations/0004_visitors.sql")),
+    (5, "matomo", include_str!("../migrations/0005_matomo.sql")),
+    (6, "matomo_import", include_str!("../migrations/0006_matomo_import.sql")),
+    (7, "goals", include_str!("../migrations/0007_goals.sql")),
+    (8, "audience_archive", include_str!("../migrations/0008_audience_archive.sql")),
 ];
 
 /// Verrou consultatif : un seul serveur migre à la fois quand plusieurs démarrent ensemble.
@@ -76,9 +80,12 @@ fn next_month(month: NaiveDate) -> NaiveDate {
 }
 
 /// Crée, si elles manquent, les partitions `events` et `sessions` du mois donné (bornes en UTC).
-pub async fn ensure_partitions(client: &tokio_postgres::Client, month: NaiveDate) -> Result<(), AppError> {
+pub async fn ensure_partitions(client: &mut deadpool_postgres::Client, month: NaiveDate) -> Result<(), AppError> {
     let month = month_of(month);
     let end = next_month(month);
+    let tx = client.transaction().await?;
+    // Une nouvelle partition peut être demandée par le serveur et l’import en même temps.
+    tx.query_one("SELECT pg_advisory_xact_lock($1, $2)", &[&0x5359_4E50_i32, &month.num_days_from_ce()]).await?;
     for table in ["events", "sessions"] {
         // Les noms et les bornes sont construits à partir de dates, jamais d'une saisie.
         let sql = format!(
@@ -87,8 +94,9 @@ pub async fn ensure_partitions(client: &tokio_postgres::Client, month: NaiveDate
             y = month.year(),
             m = month.month(),
         );
-        client.batch_execute(&sql).await?;
+        tx.batch_execute(&sql).await?;
     }
+    tx.commit().await?;
     Ok(())
 }
 

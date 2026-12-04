@@ -157,6 +157,7 @@ function render() {
   if (!me.projects.length) return renderNewProject(true);
   if (!project) return go(`p/${me.projects[0].id}`);
   if (route.sub === 'installation') return renderInstall(project);
+  if (route.sub === 'objectifs') return renderGoals(project, route.params);
   if (route.sub === 'entonnoirs') return renderFunnels(project, route.params);
   if (route.sub === 'parcours') return renderPaths(project, route.params);
   if (route.sub === 'enregistrements') return renderRecordings(project, route.params);
@@ -246,6 +247,7 @@ async function renderInstall(summary) {
   const copy = h('button', { class: 'btn quiet', type: 'button', text: 'Copier le code', onclick: async () => {
     try { await navigator.clipboard.writeText(code); copy.textContent = 'Code copié'; } catch { copy.textContent = 'Sélectionnez le code pour le copier'; }
   } });
+  const canAdmin = me.organizations.some((org) => org.id === project.org_id && ['owner', 'admin'].includes(org.role));
   mount(h('div', { class: 'screen wide' }, brand(),
     h('h1', { text: `Installer Synalyse sur ${project.name}` }),
     h('p', { class: 'lead', text: 'Collez cette ligne dans le <head> de toutes les pages à mesurer.' }),
@@ -254,12 +256,72 @@ async function renderInstall(summary) {
     h('ol', { class: 'steps' },
       h('li', {}, h('strong', { text: 'Aucun bandeau de cookies à ajouter. ' }), "Par défaut, Synalyse ne dépose rien dans le navigateur et ne reconnaît pas un visiteur d'un jour à l'autre."),
       h('li', {}, h('strong', { text: 'Mesurer une action. ' }), "Appelez synalyse('event', 'Inscription') au moment où elle se produit."),
-      h('li', {}, h('strong', { text: "Permettre l'opposition. " }), "Reliez un bouton de votre politique de confidentialité à synalyse('optout')."))));
+      h('li', {}, h('strong', { text: "Permettre l'opposition. " }), "Reliez un bouton de votre politique de confidentialité à synalyse('optout').")),
+    canAdmin ? matomoSettings(project) : null,
+    canAdmin ? audienceSettings(project) : null));
+}
+
+function audienceSettings(project) {
+  let current = project.audience_retention_days;
+  const days = h('input', { class: 'field', name: 'audience_retention_days', type: 'number', min: 1, max: 800,
+    step: 1, inputmode: 'numeric', autocomplete: 'off', required: true, value: current });
+  const result = h('p', { class: 'hint', role: 'status' });
+  const save = h('button', { class: 'btn', type: 'submit', text: 'Enregistrer la durée de conservation' });
+  return h('details', { class: 'slab settings' },
+    h('summary', { text: 'Conservation des données d’audience' }),
+    h('form', { class: 'form', onsubmit: async (event) => {
+      event.preventDefault();
+      const next = days.valueAsNumber;
+      if (next < current && !confirm('Réduire la durée de conservation ? Les visites concernées seront agrégées, puis leurs détails seront supprimés.')) return;
+      save.disabled = true;
+      result.textContent = '';
+      try {
+        const saved = await api(`/api/projects/${project.id}`, { method: 'PATCH', body: { audience_retention_days: next } });
+        current = saved.audience_retention_days;
+        days.value = current;
+        result.textContent = 'Durée de conservation enregistrée.';
+      } catch (error) { result.textContent = error.message; }
+      finally { save.disabled = false; }
+    } },
+    h('label', {}, 'Visites détaillées (jours)', days),
+    h('p', { class: 'hint', text: 'Une fois le délai écoulé, Synalyse conserve les totaux et répartitions par jour. Les analyses qui nécessitent le détail utilisent les visites encore conservées.' }),
+    result, save));
+}
+
+function matomoSettings(project) {
+  const site = h('input', { class: 'field', name: 'matomo_site_id', type: 'number', min: 1, max: 2147483647, step: 1,
+    inputmode: 'numeric', autocomplete: 'off', value: project.matomo_site_id });
+  const domains = h('input', { class: 'field', name: 'domains', value: project.domains.join(', '), autocomplete: 'off', spellcheck: 'false' });
+  const result = h('p', { class: 'hint', role: 'status' });
+  const save = h('button', { class: 'btn', type: 'submit', text: 'Enregistrer la compatibilité Matomo' });
+  return h('details', { class: 'slab settings', open: project.matomo_site_id !== null },
+    h('summary', { text: 'Compatibilité Matomo' }),
+    h('form', { class: 'form', onsubmit: async (event) => {
+      event.preventDefault();
+      const matomoSiteId = site.value === '' ? null : site.valueAsNumber;
+      const allowed = domains.value.split(',').map((domain) => domain.trim()).filter(Boolean);
+      if (matomoSiteId && !allowed.length) {
+        result.textContent = 'Indiquez au moins un domaine autorisé pour recevoir les visites Matomo.';
+        domains.focus();
+        return;
+      }
+      save.disabled = true;
+      result.textContent = '';
+      try {
+        const saved = await api(`/api/projects/${project.id}`, { method: 'PATCH', body: { matomo_site_id: matomoSiteId, domains: allowed } });
+        site.value = saved.matomo_site_id ?? '';
+        domains.value = saved.domains.join(', ');
+        result.textContent = saved.matomo_site_id ? 'Site Matomo associé.' : 'Association Matomo retirée.';
+      } catch (error) { result.textContent = error.message; }
+      finally { save.disabled = false; }
+    } },
+    h('label', {}, 'Identifiant du site Matomo', site, h('small', { text: 'Laissez vide pour désactiver la collecte Matomo sur ce projet.' })),
+    h('label', {}, 'Domaines autorisés', domains, h('small', { text: 'Séparez les domaines par une virgule.' })), result, save));
 }
 
 // ——— Cadre commun aux écrans d'un site : barre du haut, sections, période, filtres ———
 
-const SECTIONS = [['', 'Audience'], ['entonnoirs', 'Entonnoirs'], ['parcours', 'Parcours'], ['retention', 'Rétention'], ['utilisateurs', 'Utilisateurs'], ['enregistrements', 'Enregistrements']];
+const SECTIONS = [['', 'Audience'], ['objectifs', 'Objectifs'], ['entonnoirs', 'Entonnoirs'], ['parcours', 'Parcours'], ['retention', 'Rétention'], ['utilisateurs', 'Utilisateurs'], ['enregistrements', 'Enregistrements']];
 const SHARED_PARAMS = ['period', 'from', 'to', ...Object.keys(FILTER_NAMES)];
 
 function shell(project, params, section, { dated = true, filtered = dated } = {}) {
@@ -359,6 +421,7 @@ function renderDashboard(project, params) {
     return { ...m, el, value, delta };
   });
   const chart = h('div', { class: 'chart' });
+  const archiveNotice = h('p', { class: 'hint archive-notice', role: 'status', hidden: true });
   const slab = h('section', { class: 'slab', 'aria-label': 'Chiffres clés' }, h('div', { class: 'metrics' }, metricEls.map((m) => m.el)), chart);
 
   // Panneaux
@@ -371,16 +434,22 @@ function renderDashboard(project, params) {
     return { dim: active[0], body, el: h('section', { class: 'slab panel' }, h('header', {}, h('h2', { text: panel.title }), tabs), body) };
   });
 
-  ctx.show(slab, h('div', { class: 'panels' }, panels.map((p) => p.el)));
+  ctx.show(archiveNotice, slab, h('div', { class: 'panels' }, panels.map((p) => p.el)));
 
   // Chiffres clés : période demandée et période précédente de même longueur.
   const interval = period.hourly ? '&interval=hour' : '';
   Promise.all([api(`${base}/summary?${range(period.from, period.to)}${interval}`), api(`${base}/summary?${range(period.prevFrom, period.prevTo)}${interval}`)])
     .then(([current, previous]) => {
       if (stale()) return;
+      if (current.archived_days || previous.archived_days) {
+        archiveNotice.hidden = false;
+        archiveNotice.textContent = current.archive_excluded || previous.archive_excluded
+          ? 'Les résultats filtrés et horaires portent sur les visites détaillées encore conservées.'
+          : `${current.archived_days ? 'Cette période' : 'La période précédente'} contient des jours archivés. Les visiteurs uniques sur plusieurs jours sont estimés.`;
+      }
       for (const m of metricEls) {
         const format = m.format || ((v) => nf.format(v));
-        m.value.textContent = format(current[m.key]);
+        m.value.textContent = (m.key === 'visitors' && current.visitors_estimated ? '≈ ' : '') + format(current[m.key]);
         const before = previous[m.key];
         if (before > 0 && current.sessions > 0) {
           const change = (current[m.key] - before) / before;
@@ -508,6 +577,91 @@ function drawChart(container, points, previous, metricLabel, empty) {
   const legend = h('div', { class: 'legend' }, h('span', {}, h('i'), 'Période affichée'),
     previous.some((p) => p.value > 0) ? h('span', {}, h('i', { class: 'dashed' }), 'Période précédente') : null);
   container.replaceChildren(legend, root, tip);
+}
+
+// ——— Objectifs ———
+
+const GOAL_RULES = {
+  page: ['Page exacte', 'Chemin de la page', '/commande/merci'],
+  page_prefix: ['Préfixe de page', 'Début du chemin', '/commande/'],
+  event: ['Événement', 'Nom de l’événement', 'Acheter'],
+  matomo: ['Objectif Matomo', 'Identifiant Matomo', '42'],
+};
+
+async function renderGoals(project, params) {
+  const ctx = shell(project, params, 'objectifs');
+  const canWrite = me.organizations.some((org) => org.id === project.org_id && ['owner', 'admin', 'member'].includes(org.role));
+  const body = h('div', {}, h('p', { class: 'empty', role: 'status', text: 'Calcul des objectifs…' }));
+  ctx.show(body);
+  try {
+    const edit = canWrite && params.get('edit');
+    if (edit) {
+      const existing = edit === 'new' ? null : (await api(`${ctx.root}/goals`)).goals.find((goal) => String(goal.id) === edit);
+      if (ctx.stale()) return;
+      if (edit === 'new' || existing) return body.replaceChildren(goalEditor(ctx, existing));
+      return body.replaceChildren(h('p', { class: 'empty', text: 'Cet objectif est introuvable.' }),
+        h('a', { class: 'btn quiet', href: ctx.href({ edit: null }), text: 'Retour aux objectifs' }));
+    }
+    const { goals } = await api(`${ctx.root}/goals/report?${ctx.range()}`);
+    if (ctx.stale()) return;
+    const add = canWrite ? h('a', { class: 'btn', href: ctx.href({ edit: 'new' }), text: 'Nouvel objectif' }) : null;
+    if (!goals.length) return body.replaceChildren(h('section', { class: 'slab blank' },
+      h('h2', { class: 'blank-title', text: 'Aucun objectif' }),
+      h('p', { text: 'Comptez les visites qui atteignent une page, déclenchent un événement ou réalisent un objectif Matomo.' }), add));
+    const metric = (label, value) => h('div', {}, h('dt', { text: label }), h('dd', { text: value }));
+    body.replaceChildren(...(add ? [h('div', { class: 'toolbar' }, add)] : []),
+      h('ul', { class: 'slab goal-list' }, goals.map((goal) => h('li', {},
+        h('div', { class: 'goal-rule' },
+          canWrite ? h('a', { href: ctx.href({ edit: String(goal.id) }), text: goal.name }) : h('strong', { text: goal.name }),
+          h('p', { text: `${GOAL_RULES[goal.kind][0]} · ${goal.value}` })),
+        h('dl', { class: 'goal-numbers' }, metric('Déclenchements', nf.format(goal.hits)),
+          metric('Visites converties', `${nf.format(goal.converted_sessions)} / ${nf.format(goal.sessions)}`),
+          metric('Taux', goal.sessions ? pf.format(goal.rate) : '—'))))));
+  } catch (error) { ctx.fail(body)(error); }
+}
+
+function goalEditor(ctx, existing) {
+  const name = h('input', { class: 'field', name: 'name', required: true, maxlength: 100, autocomplete: 'off', value: existing?.name });
+  const kind = h('select', { class: 'field', name: 'kind' }, Object.entries(GOAL_RULES).map(([key, [label]]) =>
+    h('option', { value: key, text: label, selected: key === existing?.kind })));
+  const value = h('input', { class: 'field', name: 'value', required: true, maxlength: 1024, autocomplete: 'off', value: existing?.value });
+  const valueLabel = h('span');
+  const updateField = () => {
+    const [, label, example] = GOAL_RULES[kind.value];
+    valueLabel.textContent = label;
+    value.placeholder = `Ex. ${example}`;
+    value.inputMode = kind.value === 'matomo' ? 'numeric' : 'text';
+  };
+  kind.addEventListener('change', updateField);
+  updateField();
+  const notice = h('p', { class: 'error', role: 'alert' });
+  const save = h('button', { class: 'btn', type: 'submit', text: 'Enregistrer l’objectif' });
+  const path = `${ctx.root}/goals${existing ? '/' + existing.id : ''}`;
+  const close = () => { if (!ctx.stale()) ctx.update({ edit: null }); };
+  const remove = existing ? h('button', { class: 'btn quiet danger', type: 'button', text: 'Supprimer', onclick: async () => {
+    if (!confirm(`Supprimer l’objectif « ${existing.name} » ?`)) return;
+    await run('DELETE');
+  } }) : null;
+  async function run(method, body) {
+    notice.textContent = '';
+    save.disabled = true;
+    if (remove) remove.disabled = true;
+    try { await api(path, { method, body }); close(); }
+    catch (error) {
+      notice.textContent = error.message;
+      save.disabled = false;
+      if (remove) remove.disabled = false;
+    }
+  }
+  return h('form', { class: 'slab editor goal-editor', onsubmit: (event) => {
+    event.preventDefault();
+    run(existing ? 'PUT' : 'POST', { name: name.value, kind: kind.value, value: value.value });
+  } },
+  h('h2', { text: existing ? 'Modifier l’objectif' : 'Nouvel objectif' }),
+  h('label', { class: 'editor-name' }, 'Nom de l’objectif', name),
+  h('label', { class: 'editor-name' }, 'Déclencheur', kind),
+  h('label', { class: 'editor-name' }, valueLabel, value), notice,
+  h('div', { class: 'row-actions' }, save, h('a', { class: 'btn quiet', href: ctx.href({ edit: null }), text: 'Annuler' }), remove));
 }
 
 // ——— Entonnoirs ———

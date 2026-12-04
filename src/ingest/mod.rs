@@ -1,6 +1,8 @@
 //! Réception des événements : validation, enrichissement, puis remise au rédacteur
 //! (`writer`) qui les écrit par lots.
 
+pub mod matomo;
+pub mod matomo_import;
 pub mod writer;
 
 use std::collections::HashMap;
@@ -229,6 +231,12 @@ pub struct RawEvent {
 #[derive(Debug, Deserialize)]
 struct Payload {
     k: String,
+    #[serde(flatten)]
+    hit: LiveHit,
+}
+
+#[derive(Debug, Deserialize)]
+struct LiveHit {
     #[serde(default)]
     d: Option<String>,
     #[serde(default)]
@@ -344,28 +352,50 @@ pub async fn collect(
 
 async fn collect_inner(state: &AppState, peer: SocketAddr, headers: &HeaderMap, body: &[u8]) -> Result<(), AppError> {
     let payload: Payload = serde_json::from_slice(body).map_err(|_| AppError::bad("Corps de requête illisible."))?;
-    if payload.e.is_empty() || payload.e.len() > MAX_EVENTS_PER_REQUEST {
+    if payload.hit.e.is_empty() || payload.hit.e.len() > MAX_EVENTS_PER_REQUEST {
         return Err(AppError::bad("Nombre d'événements invalide."));
     }
-    let user_agent = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
-    let agent = ua::parse(user_agent);
-    if agent.bot {
+    let Some(browser) = Browser::from_request(state, peer, headers) else {
         return Ok(());
-    }
+    };
     let Some(project) = state.projects.by_key(&state.pool, &payload.k).await? else {
         return Ok(());
     };
+    write_live(state, project, browser, payload.hit).await
+}
 
+struct Browser<'a> {
+    ip: IpAddr,
+    user_agent: &'a str,
+    agent: Agent,
+}
+
+impl<'a> Browser<'a> {
+    fn from_request(state: &AppState, peer: SocketAddr, headers: &'a HeaderMap) -> Option<Self> {
+        let user_agent = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
+        let agent = ua::parse(user_agent);
+        if agent.bot {
+            return None;
+        }
+        Some(Self { ip: client_ip(headers, peer, state.config.trusted_proxies), user_agent, agent })
+    }
+}
+
+async fn write_live(
+    state: &AppState,
+    project: Arc<Project>,
+    browser: Browser<'_>,
+    hit: LiveHit,
+) -> Result<(), AppError> {
     let now = Utc::now();
-    let distinct = stable_id(payload.d.as_deref());
+    let distinct = stable_id(hit.d.as_deref());
     // L'empreinte anonyme est calculée dans tous les cas : pour un visiteur identifié, elle
     // sert à retrouver la visite qu'il avait commencée avant de l'être.
-    let ip = client_ip(headers, peer, state.config.trusted_proxies);
     let today = now.date_naive();
     let salt = state.salts.get(&state.pool, today).await?;
     let previous = state.salts.get(&state.pool, today.pred_opt().expect("veille")).await?;
-    let anonymous = fingerprint(&salt, project.id, ip, user_agent);
-    let anonymous_prev = fingerprint(&previous, project.id, ip, user_agent);
+    let anonymous = fingerprint(&salt, project.id, browser.ip, browser.user_agent);
+    let anonymous_prev = fingerprint(&previous, project.id, browser.ip, browser.user_agent);
     let (visitor, fallbacks) = match &distinct {
         Some(d) => (stable_visitor(project.id, d), [Some(anonymous), Some(anonymous_prev)]),
         None => (anonymous, [Some(anonymous_prev), None]),
@@ -375,13 +405,13 @@ async fn collect_inner(state: &AppState, peer: SocketAddr, headers: &HeaderMap, 
         visitor,
         fallbacks,
         identified: distinct.is_some(),
-        traits: distinct.as_ref().and(clean_traits(payload.tr)),
+        traits: distinct.as_ref().and(clean_traits(hit.tr)),
         distinct,
-        agent,
-        lang: clip_opt(payload.l.as_deref(), 16),
-        screen_w: payload.sw.filter(|w| (1..=20_000).contains(w)),
+        agent: browser.agent,
+        lang: clip_opt(hit.l.as_deref(), 16),
+        screen_w: hit.sw.filter(|w| (1..=20_000).contains(w)),
     };
-    for raw in &payload.e {
+    for raw in &hit.e {
         let delay = raw.o.unwrap_or(0).min(MAX_CLIENT_DELAY_MS);
         let ts = now - chrono::Duration::milliseconds(delay as i64);
         if let Some(event) = build_event(&ctx, ts, raw) {

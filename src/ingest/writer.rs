@@ -11,17 +11,21 @@ use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use deadpool_postgres::{Pool, Transaction};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 
 use super::{IngestEvent, KIND_PAGEVIEW};
-use crate::db;
 use crate::error::AppError;
 use crate::ids;
+use crate::{archive, db};
 
 pub enum Msg {
     Event(Box<IngestEvent>),
-    /// Répond une fois que tout ce qui précède dans le canal est écrit.
-    Flush(oneshot::Sender<()>),
+    Import {
+        project: i64,
+        events: Vec<IngestEvent>,
+        reply: oneshot::Sender<Result<usize, AppError>>,
+        _slot: OwnedSemaphorePermit,
+    },
 }
 
 const BATCH_MAX: usize = 500;
@@ -74,50 +78,62 @@ struct State {
 
 pub async fn run(pool: Pool, mut rx: mpsc::Receiver<Msg>) {
     let mut state = State::default();
-    while let Some(first) = rx.recv().await {
-        let mut batch = Vec::new();
-        let mut flushes = Vec::new();
-        let mut flush_now = false;
-        let mut take = |msg: Msg, batch: &mut Vec<IngestEvent>, flush_now: &mut bool| match msg {
-            Msg::Event(event) => batch.push(*event),
-            Msg::Flush(reply) => {
-                flushes.push(reply);
-                *flush_now = true;
+    let mut pending = None;
+    loop {
+        let first = match pending.take() {
+            Some(msg) => Some(msg),
+            None => rx.recv().await,
+        };
+        let mut batch = match first {
+            None => break,
+            Some(Msg::Event(event)) => vec![*event],
+            Some(Msg::Import { project, mut events, reply, _slot }) => {
+                // Une session détaillée peut avoir été purgée depuis le dernier import.
+                // On relit la base pour les imports, sans réutiliser le cache du direct.
+                let mut imported = State { months: std::mem::take(&mut state.months), ..State::default() };
+                let result = write_batch(&pool, &mut imported, &mut events, Some(project)).await;
+                state.months = imported.months;
+                state.sessions.retain(|(id, _), _| *id != project);
+                let _ = reply.send(result);
+                continue;
             }
         };
-        take(first, &mut batch, &mut flush_now);
         let deadline = tokio::time::sleep(BATCH_WAIT);
         tokio::pin!(deadline);
-        while !flush_now && batch.len() < BATCH_MAX {
+        while batch.len() < BATCH_MAX {
             tokio::select! {
                 msg = rx.recv() => match msg {
-                    Some(msg) => take(msg, &mut batch, &mut flush_now),
+                    Some(Msg::Event(event)) => batch.push(*event),
+                    Some(import) => { pending = Some(import); break; },
                     None => break,
                 },
                 _ = &mut deadline => break,
             }
         }
-        if !batch.is_empty()
-            && let Err(error) = write_batch(&pool, &mut state, &mut batch).await
-        {
+        if let Err(error) = write_batch(&pool, &mut state, &mut batch, None).await {
             // Le cache peut contenir des sessions qui n'ont pas été validées : on repart de la base.
             state.sessions.clear();
             tracing::error!(%error, events = batch.len(), "lot d'événements non écrit");
         }
-        for reply in flushes {
-            let _ = reply.send(());
-        }
     }
 }
 
-async fn write_batch(pool: &Pool, state: &mut State, batch: &mut [IngestEvent]) -> Result<(), AppError> {
+async fn write_batch(
+    pool: &Pool,
+    state: &mut State,
+    batch: &mut [IngestEvent],
+    imported_project: Option<i64>,
+) -> Result<usize, AppError> {
+    if batch.is_empty() {
+        return Ok(0);
+    }
     batch.sort_by_key(|e| e.ts);
     let mut client = pool.get().await?;
 
     for event in batch.iter() {
         let month = db::month_of(event.ts.date_naive());
         if !state.months.contains(&month) {
-            db::ensure_partitions(&client, month).await?;
+            db::ensure_partitions(&mut client, month).await?;
             state.months.insert(month);
         }
     }
@@ -126,11 +142,21 @@ async fn write_batch(pool: &Pool, state: &mut State, batch: &mut [IngestEvent]) 
     }
 
     let tx = client.transaction().await?;
+    let sealed = if let Some(project) = imported_project {
+        let days: HashSet<_> = batch.iter().map(|e| e.ts.with_timezone(&e.tz).date_naive()).collect();
+        archive::sealed_days(&tx, project, days.into_iter().collect()).await?
+    } else {
+        HashSet::new()
+    };
     let mut deltas: HashMap<(i64, DateTime<Utc>, i64), Delta> = HashMap::new();
     let mut seen: HashMap<(i64, i64), Seen> = HashMap::new();
+    let mut written = 0;
     for event in batch.iter() {
-        let (session, opened) = resolve_session(&tx, state, event).await?;
         let day = event.ts.with_timezone(&event.tz).date_naive();
+        if sealed.contains(&day) {
+            continue;
+        }
+        let (session, opened) = resolve_session(&tx, state, event).await?;
         if let Some(distinct) = &event.distinct {
             let entry = seen.entry((event.project_id, event.visitor)).or_insert_with(|| Seen {
                 distinct: distinct.clone(),
@@ -169,6 +195,7 @@ async fn write_batch(pool: &Pool, state: &mut State, batch: &mut [IngestEvent]) 
             ],
         )
         .await?;
+        written += 1;
 
         let delta = deltas.entry((event.project_id, session.started_at, session.id)).or_default();
         delta.last_at = Some(delta.last_at.map_or(event.ts, |t| t.max(event.ts)));
@@ -214,7 +241,7 @@ async fn write_batch(pool: &Pool, state: &mut State, batch: &mut [IngestEvent]) 
         .await?;
     }
     tx.commit().await?;
-    Ok(())
+    Ok(written)
 }
 
 /// Session de l'événement, et vrai si elle compte comme une nouvelle visite du visiteur

@@ -2,6 +2,7 @@
 
 mod analysis;
 mod api;
+mod archive;
 mod auth;
 mod config;
 mod db;
@@ -33,6 +34,7 @@ pub struct AppState {
     pub pool: Pool,
     pub config: Arc<Config>,
     pub writer: mpsc::Sender<ingest::writer::Msg>,
+    pub imports: Arc<tokio::sync::Semaphore>,
     pub projects: Arc<ingest::ProjectCache>,
     pub salts: Arc<ingest::SaltStore>,
     pub logins: Arc<auth::LoginLimiter>,
@@ -42,6 +44,8 @@ pub struct AppState {
 const USAGE: &str = "Usage :
   synalyse serve                         démarre le serveur (applique les migrations)
   synalyse migrate                       applique les migrations puis s'arrête
+  synalyse matomo import <projet>        importe un export Matomo NDJSON depuis l’entrée standard
+  synalyse audience archive             archive les visites expirées et purge leurs détails
   synalyse admin create --email <e-mail> [--org <nom>] [--name <nom>]
                                         crée un compte propriétaire et son organisation ;
                                         le mot de passe vient de SYNALYSE_ADMIN_PASSWORD ou est généré
@@ -61,6 +65,8 @@ async fn main() {
     let result = match args.as_slice() {
         ["serve"] => serve().await,
         ["migrate"] => migrate_only().await,
+        ["matomo", "import", project] => matomo_import(project).await,
+        ["audience", "archive"] => archive_audience().await,
         ["admin", "create", rest @ ..] => admin_create(rest).await,
         _ => {
             eprintln!("{USAGE}");
@@ -85,6 +91,19 @@ async fn open() -> Result<(Config, Pool), String> {
 
 async fn migrate_only() -> Result<(), String> {
     open().await.map(|_| ())
+}
+
+async fn matomo_import(project: &str) -> Result<(), String> {
+    let project = project.parse::<i64>().ok().filter(|id| *id > 0).ok_or("identifiant de projet invalide")?;
+    let (_, pool) = open().await?;
+    ingest::matomo_import::run(&pool, project).await
+}
+
+async fn archive_audience() -> Result<(), String> {
+    let (_, pool) = open().await?;
+    let total = archive::run(&pool, chrono::Utc::now()).await.map_err(|error| error.to_string())?;
+    println!("Journées archivées : {total}");
+    Ok(())
 }
 
 fn option<'a>(args: &[&'a str], name: &str) -> Option<&'a str> {
@@ -181,6 +200,12 @@ fn app(state: AppState) -> Router {
         .route("/healthz", get(health))
         .route("/c.js", get(tracker))
         .route("/i", post(ingest::collect).options(ingest::preflight))
+        .route("/matomo.js", get(ingest::matomo::tracker))
+        .route(
+            "/matomo.php",
+            get(ingest::matomo::collect).post(ingest::matomo::collect).options(ingest::matomo::preflight),
+        )
+        .route("/index.php", get(ingest::matomo::opt_out).post(api::matomo::report))
         .nest("/api", api::router())
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(64 * 1024))
@@ -218,10 +243,12 @@ async fn serve() -> Result<(), String> {
     let writer_task = tokio::spawn(ingest::writer::run(pool.clone(), inbox));
     let listen = config.listen;
     tokio::spawn(recording::purge_loop(pool.clone(), config.data_dir.clone()));
+    tokio::spawn(archive::run_periodically(pool.clone()));
     let state = AppState {
         pool,
         config: Arc::new(config),
         writer,
+        imports: Arc::new(tokio::sync::Semaphore::new(2)),
         projects: Arc::default(),
         salts: Arc::default(),
         logins: Arc::default(),

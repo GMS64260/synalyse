@@ -11,8 +11,26 @@ NAME=synalyse_dev
 DB=synalyse_dev_db
 NET=synalyse_dev
 DBURL="postgres://synalyse:synalyse-dev@$DB/synalyse"
+# Réglages locaux non versionnés (verrou partagé des travaux lourds de la machine, réserve mémoire).
+[ -f "$ROOT/.dev.env" ] && . "$ROOT/.dev.env"
+
+# Avec SYNALYSE_DEV_LOCK, une compilation attend ce verrou (flock), puis que la mémoire disponible
+# atteigne SYNALYSE_DEV_MIN_MEM_MB : deux compilations ne tournent jamais en même temps sur la machine.
+heavy() {
+  [ -n "${SYNALYSE_DEV_LOCK:-}" ] && [ -z "${SYNALYSE_DEV_LOCKED:-}" ] || return 0
+  [ -e "$SYNALYSE_DEV_LOCK" ] || : > "$SYNALYSE_DEV_LOCK"
+  exec 9<"$SYNALYSE_DEV_LOCK"
+  flock -w "${SYNALYSE_DEV_LOCK_WAIT:-3600}" 9 || { echo "bin/dev : verrou $SYNALYSE_DEV_LOCK toujours pris" >&2; exit 75; }
+  export SYNALYSE_DEV_LOCKED=1
+  local min="${SYNALYSE_DEV_MIN_MEM_MB:-0}" waited=0 avail
+  while avail=$(awk '/^MemAvailable:/ {print int($2/1024)}' /proc/meminfo); [ "$avail" -lt "$min" ]; do
+    [ "$waited" -ge 600 ] && { echo "bin/dev : ${avail} Mo disponibles, ${min} demandés" >&2; exit 75; }
+    sleep 10; waited=$((waited + 10))
+  done
+}
 
 toolchain() {
+  heavy
   sudo -n docker image inspect "$IMAGE" >/dev/null 2>&1 || sudo -n docker build -q -t "$IMAGE" -f "$ROOT/dev/Dockerfile.build" "$ROOT/dev" >/dev/null
   sudo -n docker volume inspect "$CACHE" >/dev/null 2>&1 || {
     sudo -n docker volume create "$CACHE" >/dev/null
@@ -55,7 +73,7 @@ case "$cmd" in
     echo "http://127.0.0.1:$PORT" ;;
   cli)
     # Lance une commande du binaire (ex. bin/dev cli admin create --email a@b.c) contre la base de dev.
-    sudo -n docker run --rm --network "$NET" -e SYNALYSE_DATABASE_URL="$DBURL" ${SYNALYSE_ADMIN_PASSWORD:+-e SYNALYSE_ADMIN_PASSWORD="$SYNALYSE_ADMIN_PASSWORD"} \
+    sudo -n docker run --rm -i --network "$NET" -e SYNALYSE_DATABASE_URL="$DBURL" ${SYNALYSE_ADMIN_PASSWORD:+-e SYNALYSE_ADMIN_PASSWORD="$SYNALYSE_ADMIN_PASSWORD"} \
       -v "$CACHE":/cache:ro "$IMAGE" /cache/target/debug/synalyse "$@" ;;
   psql)  sudo -n docker exec -i "$DB" psql -U synalyse -d synalyse "$@" ;;
   stop)  sudo -n docker rm -f "$NAME" "$DB" >/dev/null 2>&1 || true ;;
@@ -65,6 +83,6 @@ case "$cmd" in
     for account in "dev@synalyse.test:Démo" "autre@synalyse.test:Autre organisation"; do
       SYNALYSE_ADMIN_PASSWORD="dev-password-local-1234" "$0" cli admin create --email "${account%%:*}" --org "${account#*:}" >/dev/null 2>&1 || true
     done
-    cd "$ROOT" && node --test "$@" tests/*.test.mjs ;;
+    cd "$ROOT" && SYNALYSE_TEST_CLI="$ROOT/bin/dev" SYNALYSE_TEST_CLI_PREFIX=cli node --test "$@" tests/*.test.mjs ;;
   *) sed -n 2,4p "$0"; exit 1 ;;
 esac

@@ -209,8 +209,18 @@ pub async fn forget_requests(
 }
 
 /// Plus longue conservation des projets de l'instance, en jours ; None sans projet.
+/// Conservation par défaut d'un projet (colonne `projects.audience_retention_days`, migration 8).
+pub const DEFAULT_RETENTION_DAYS: i64 = 395;
+
+/// Plus longue conservation de l'instance : celle des projets, et au moins la valeur par défaut,
+/// pour qu'un projet créé après le passage de la tâche trouve déjà ses mois.
 pub async fn max_retention_days(client: &impl GenericClient) -> Result<Option<i64>, AppError> {
-    let row = client.query_one("SELECT max(audience_retention_days)::bigint FROM projects", &[]).await?;
+    let row = client
+        .query_one(
+            "SELECT GREATEST(COALESCE(max(audience_retention_days), 0)::bigint, $1::bigint) FROM projects",
+            &[&DEFAULT_RETENTION_DAYS],
+        )
+        .await?;
     Ok(row.get(0))
 }
 

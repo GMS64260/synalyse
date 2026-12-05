@@ -17,7 +17,10 @@ pub const SESSION_DAYS: i64 = 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
+    /// Lecture des analyses.
     Read,
+    /// Lecture des analyses, des personnes et des enregistrements.
+    ReadPersonal,
     Ingest,
     Admin,
 }
@@ -26,6 +29,7 @@ impl Scope {
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "read" => Some(Self::Read),
+            "read_personal" => Some(Self::ReadPersonal),
             "ingest" => Some(Self::Ingest),
             "admin" => Some(Self::Admin),
             _ => None,
@@ -33,86 +37,13 @@ impl Scope {
     }
 }
 
-/// Qui appelle l'API.
+/// Qui appelle l'API. Les droits se décident dans `authz::check`.
 #[derive(Debug, Clone)]
 pub enum Principal {
-    User { id: i64 },
-    Token { project_id: i64, scope: Scope },
-}
-
-/// Ce qu'une route demande sur un projet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Need {
-    Read,
-    /// Créer ou modifier des objets d'analyse (entonnoirs…) : à partir du rôle member.
-    Write,
-    Ingest,
-    Admin,
-}
-
-impl Principal {
-    pub fn user_id(&self) -> Result<i64, AppError> {
-        match self {
-            Self::User { id } => Ok(*id),
-            Self::Token { .. } => Err(AppError::Forbidden),
-        }
-    }
-}
-
-fn role_allows(role: &str, need: Need) -> bool {
-    match need {
-        Need::Read => matches!(role, "owner" | "admin" | "member" | "viewer"),
-        Need::Write => matches!(role, "owner" | "admin" | "member"),
-        Need::Ingest | Need::Admin => matches!(role, "owner" | "admin"),
-    }
-}
-
-fn scope_allows(scope: Scope, need: Need) -> bool {
-    matches!((scope, need), (Scope::Admin, _) | (Scope::Read, Need::Read) | (Scope::Ingest, Need::Ingest))
-}
-
-/// Vérifie le droit sur un projet. Un projet inconnu et un projet d'une autre
-/// organisation donnent la même réponse : son existence ne fuit pas.
-pub async fn authorize_project(
-    client: &tokio_postgres::Client,
-    principal: &Principal,
-    project_id: i64,
-    need: Need,
-) -> Result<(), AppError> {
-    match principal {
-        Principal::Token { project_id: own, scope } => {
-            if *own != project_id {
-                return Err(AppError::NotFound);
-            }
-            if scope_allows(*scope, need) { Ok(()) } else { Err(AppError::Forbidden) }
-        }
-        Principal::User { id } => {
-            let row = client
-                .query_opt(
-                    "SELECT m.role FROM projects p JOIN memberships m ON m.org_id = p.org_id
-                      WHERE p.id = $1 AND m.user_id = $2 AND p.archived_at IS NULL",
-                    &[&project_id, id],
-                )
-                .await?;
-            let role: String = row.ok_or(AppError::NotFound)?.get(0);
-            if role_allows(&role, need) { Ok(()) } else { Err(AppError::Forbidden) }
-        }
-    }
-}
-
-/// Vérifie l'appartenance à une organisation ; `admin` exige le rôle owner ou admin.
-pub async fn authorize_org(
-    client: &tokio_postgres::Client,
-    principal: &Principal,
-    org_id: i64,
-    admin: bool,
-) -> Result<(), AppError> {
-    let user_id = principal.user_id()?;
-    let row = client
-        .query_opt("SELECT role FROM memberships WHERE org_id = $1 AND user_id = $2", &[&org_id, &user_id])
-        .await?;
-    let role: String = row.ok_or(AppError::NotFound)?.get(0);
-    if !admin || matches!(role.as_str(), "owner" | "admin") { Ok(()) } else { Err(AppError::Forbidden) }
+    /// Utilisateur de l'interface ; `staff` : compte du support (`users.support_staff`).
+    User { id: i64, staff: bool },
+    /// Jeton d'API, limité à son projet.
+    Token { id: i64, project_id: i64, scope: Scope },
 }
 
 pub fn cookie_value<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&'a str> {
@@ -129,19 +60,24 @@ pub fn token_hash(token: &str) -> [u8; 32] {
     ids::sha256(&[token.as_bytes()])
 }
 
-pub async fn authenticate_token(client: &tokio_postgres::Client, token: &str) -> Result<(i64, Scope), AppError> {
+/// Jeton d'API valide : le principal qu'il représente.
+pub async fn authenticate_token(client: &tokio_postgres::Client, token: &str) -> Result<Principal, AppError> {
     let hash = token_hash(token);
     let row = client
         .query_opt(
             "UPDATE api_tokens SET last_used_at = now()
               WHERE token_hash = $1 AND revoked_at IS NULL
-          RETURNING project_id, scope",
+          RETURNING id, project_id, scope",
             &[&hash.as_slice()],
         )
         .await?
         .ok_or(AppError::Unauthorized)?;
-    let scope: String = row.get(1);
-    Ok((row.get(0), Scope::parse(&scope).ok_or(AppError::Unauthorized)?))
+    let scope: String = row.get(2);
+    Ok(Principal::Token {
+        id: row.get(0),
+        project_id: row.get(1),
+        scope: Scope::parse(&scope).ok_or(AppError::Unauthorized)?,
+    })
 }
 
 impl FromRequestParts<AppState> for Principal {
@@ -157,8 +93,7 @@ impl FromRequestParts<AppState> for Principal {
         let client = state.pool.get().await?;
 
         if let Some(token) = bearer {
-            let (project_id, scope) = authenticate_token(&client, token).await?;
-            return Ok(Principal::Token { project_id, scope });
+            return authenticate_token(&client, token).await;
         }
 
         let token = cookie_value(&parts.headers, SESSION_COOKIE).ok_or(AppError::Unauthorized)?;
@@ -168,19 +103,20 @@ impl FromRequestParts<AppState> for Principal {
                 "UPDATE user_sessions s SET last_seen_at = now()
                    FROM users u
                   WHERE s.token_hash = $1 AND s.expires_at > now() AND u.id = s.user_id AND u.disabled_at IS NULL
-              RETURNING s.user_id",
+              RETURNING s.user_id, u.support_staff",
                 &[&hash.as_slice()],
             )
             .await?
             .ok_or(AppError::Unauthorized)?;
-        Ok(Principal::User { id: row.get(0) })
+        Ok(Principal::User { id: row.get(0), staff: row.get(1) })
     }
 }
 
 /// Limite les essais de connexion par adresse e-mail : huit échecs par quart d'heure.
 #[derive(Default)]
 pub struct LoginLimiter {
-    failures: Mutex<HashMap<String, (u32, Instant)>>,
+    /// Adresse → (échecs, début de la fenêtre, blocage déjà journalisé).
+    failures: Mutex<HashMap<String, (u32, Instant, bool)>>,
 }
 
 const LOGIN_WINDOW: Duration = Duration::from_secs(900);
@@ -189,17 +125,32 @@ const LOGIN_MAX_FAILURES: u32 = 8;
 impl LoginLimiter {
     pub fn blocked(&self, key: &str) -> bool {
         let failures = self.failures.lock().expect("verrou du limiteur");
-        failures.get(key).is_some_and(|(count, since)| *count >= LOGIN_MAX_FAILURES && since.elapsed() < LOGIN_WINDOW)
+        failures
+            .get(key)
+            .is_some_and(|(count, since, _)| *count >= LOGIN_MAX_FAILURES && since.elapsed() < LOGIN_WINDOW)
+    }
+
+    /// Vrai au premier essai refusé d'une fenêtre de blocage, faux ensuite : de quoi journaliser
+    /// le blocage une fois.
+    pub fn first_block(&self, key: &str) -> bool {
+        let mut failures = self.failures.lock().expect("verrou du limiteur");
+        match failures.get_mut(key) {
+            Some((_, _, logged)) if !*logged => {
+                *logged = true;
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn record_failure(&self, key: &str) {
         let mut failures = self.failures.lock().expect("verrou du limiteur");
         if failures.len() > 100_000 {
-            failures.retain(|_, (_, since)| since.elapsed() < LOGIN_WINDOW);
+            failures.retain(|_, (_, since, _)| since.elapsed() < LOGIN_WINDOW);
         }
-        let entry = failures.entry(key.to_string()).or_insert((0, Instant::now()));
+        let entry = failures.entry(key.to_string()).or_insert((0, Instant::now(), false));
         if entry.1.elapsed() >= LOGIN_WINDOW {
-            *entry = (0, Instant::now());
+            *entry = (0, Instant::now(), false);
         }
         entry.0 += 1;
     }
@@ -213,22 +164,6 @@ impl LoginLimiter {
 mod tests {
     use super::*;
     use axum::http::{HeaderMap, HeaderValue};
-
-    #[test]
-    fn rights_matrix() {
-        assert!(role_allows("viewer", Need::Read));
-        assert!(!role_allows("viewer", Need::Write));
-        assert!(role_allows("member", Need::Write));
-        assert!(!scope_allows(Scope::Read, Need::Write), "un jeton de lecture ne modifie rien");
-        assert!(!role_allows("viewer", Need::Admin));
-        assert!(!role_allows("member", Need::Ingest));
-        assert!(role_allows("admin", Need::Admin));
-        assert!(!role_allows("inconnu", Need::Read));
-        assert!(scope_allows(Scope::Read, Need::Read));
-        assert!(!scope_allows(Scope::Read, Need::Ingest));
-        assert!(!scope_allows(Scope::Ingest, Need::Read), "un jeton d'import ne lit pas les statistiques");
-        assert!(scope_allows(Scope::Admin, Need::Ingest));
-    }
 
     #[test]
     fn reads_cookies() {
@@ -247,6 +182,8 @@ mod tests {
         assert!(!limiter.blocked("a@b.c"));
         limiter.record_failure("a@b.c");
         assert!(limiter.blocked("a@b.c"));
+        assert!(limiter.first_block("a@b.c"), "le premier refus est journalisé");
+        assert!(!limiter.first_block("a@b.c"), "les suivants non");
         assert!(!limiter.blocked("autre@b.c"));
         limiter.reset("a@b.c");
         assert!(!limiter.blocked("a@b.c"));

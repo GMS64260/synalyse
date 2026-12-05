@@ -13,7 +13,8 @@ use serde_json::{Value, json};
 
 use super::stats::{parse_period, project_scope};
 use crate::AppState;
-use crate::auth::{self, Need, Principal};
+use crate::auth::Principal;
+use crate::authz::{self, On, Permission, Resource};
 use crate::error::AppError;
 use crate::meta::persons::{self, Person};
 use crate::store::pg::people;
@@ -70,7 +71,7 @@ pub async fn list(
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, AppError> {
     let client = state.pool.get().await?;
-    auth::authorize_project(&client, &principal, project_id, Need::Read).await?;
+    authz::check(&**client, &principal, On::Project(project_id), Permission::ViewPeople, Resource::None).await?;
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let search = query.q.as_deref().map(str::trim).filter(|q| !q.is_empty()).map(like_pattern);
     let users_only = query.kind.as_deref() == Some("users") || search.is_some();
@@ -96,8 +97,9 @@ pub async fn get(
     Path((project_id, visitor)): Path<(i64, String)>,
 ) -> Result<Json<Value>, AppError> {
     let client = state.pool.get().await?;
-    auth::authorize_project(&client, &principal, project_id, Need::Read).await?;
     let visitor = parse_visitor(&visitor)?;
+    authz::check(&**client, &principal, On::Project(project_id), Permission::ViewPeople, Resource::Visitor(visitor))
+        .await?;
     let person = persons::get(&**client, project_id, visitor).await?.ok_or(AppError::NotFound)?;
     let counts = people::session_counts(&**client, project_id, &[visitor]).await?;
     let sessions = people::recent_sessions(&**client, project_id, visitor, 50).await?;
@@ -149,8 +151,9 @@ pub async fn events(
     Query(query): Query<EventsQuery>,
 ) -> Result<Json<Value>, AppError> {
     let client = state.pool.get().await?;
-    auth::authorize_project(&client, &principal, project_id, Need::Read).await?;
     let visitor = parse_visitor(&visitor)?;
+    authz::check(&**client, &principal, On::Project(project_id), Permission::ViewPeople, Resource::Visitor(visitor))
+        .await?;
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
     // Pas de fiche, pas de fil : un anonyme n'en a pas, un identifiant d'un autre projet non plus.
     if persons::get(&**client, project_id, visitor).await?.is_none() {
@@ -293,7 +296,7 @@ pub async fn retention(
     let period = parse_period(&query)?;
     let unit = Unit::parse(query.get("unit").map(String::as_str))?;
     let client = state.pool.get().await?;
-    auth::authorize_project(&client, &principal, project_id, Need::Read).await?;
+    authz::check(&**client, &principal, On::Project(project_id), Permission::ReadAnalytics, Resource::None).await?;
     let scope = project_scope(&**client, project_id).await?;
     let range = period.range(&scope)?;
     let today = Utc::now().with_timezone(&scope.tz).date_naive();

@@ -72,6 +72,47 @@ pub struct ProjectScope {
     pub tz: Tz,
 }
 
+/// Contexte d'une requête d'analyse (architecture § 4.3) : le projet et ce qui encadre ce que la
+/// requête peut rendre. Toutes les fonctions de lecture de `store::pg` (audience, objectifs,
+/// événements des entonnoirs et parcours, rétention) le reçoivent, et lisent le projet par lui
+/// (`Deref`).
+///
+/// `exempt_mode` et `min_count` sont réservés au mode exempté de consentement : lus et portés
+/// dès maintenant, ils n'ont encore aucun effet. Le seuil d'effectif s'applique dans le stockage
+/// (`hides`, dans `audience::breakdown` aujourd'hui), sans changer la signature des lectures.
+#[derive(Debug, Clone, Copy)]
+pub struct QueryContext {
+    pub scope: ProjectScope,
+    /// Drapeau du projet (`projects.exempt_mode`) : réservé, sans effet.
+    #[allow(dead_code, reason = "réservé au mode exempté (architecture § 4.3), lu par un lot à venir")]
+    pub exempt_mode: bool,
+    /// Effectif minimal d'une ligne de résultat : réservé, toujours absent.
+    pub min_count: Option<u32>,
+}
+
+impl QueryContext {
+    pub fn new(scope: ProjectScope, exempt_mode: bool) -> Self {
+        // Le seuil du mode exempté n'est pas encore défini : aucun, quel que soit le drapeau.
+        Self { scope, exempt_mode, min_count: None }
+    }
+}
+
+impl QueryContext {
+    /// Une ligne d'effectif `count` est-elle masquée ? Jamais tant que `min_count` est absent :
+    /// c'est ici que le seuil s'appliquera.
+    pub fn hides(&self, count: i64) -> bool {
+        self.min_count.is_some_and(|min| count < i64::from(min))
+    }
+}
+
+impl std::ops::Deref for QueryContext {
+    type Target = ProjectScope;
+
+    fn deref(&self) -> &ProjectScope {
+        &self.scope
+    }
+}
+
 /// Période en jours locaux, bornes comprises, et ses bornes en UTC dans le fuseau du projet.
 #[derive(Debug, Clone, Copy)]
 pub struct DayRange {
@@ -344,6 +385,18 @@ impl EventStore {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_query_context_reserves_a_threshold_without_effect() {
+        let scope = ProjectScope { id: 7, tz: chrono_tz::Europe::Paris };
+        let exempt = QueryContext::new(scope, true);
+        assert!(exempt.exempt_mode);
+        assert_eq!(exempt.min_count, None, "aucun seuil tant que le mode exempté n'est pas défini");
+        assert!(!exempt.hides(0) && !exempt.hides(1));
+        assert_eq!(exempt.id, 7, "le projet se lit à travers le contexte");
+        let future = QueryContext { min_count: Some(5), ..exempt };
+        assert!(future.hides(4) && !future.hides(5));
+    }
 
     #[test]
     fn actions_and_system_names() {

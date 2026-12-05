@@ -29,7 +29,7 @@ PostHog répond au besoin, mais son auto-hébergement demande 16 Go de RAM, Clic
 | 5 | Heatmaps | À venir |
 | 6 | Capture automatique des clics, erreurs JavaScript | À venir |
 | 7 | Feature flags, tests A/B, sondages | À venir |
-| 8 | Entreprise : SSO, journal d'audit, rôles fins, stockage en colonnes | À venir |
+| 8 | Entreprise : SSO, stockage en colonnes (journal d'audit, rôles par projet et accès du support : faits) | À venir |
 
 ## Essayer
 
@@ -48,7 +48,7 @@ Sur vos pages, une seule ligne :
 <script async src="https://votre-synalyse.exemple/c.js" data-key="CLÉ_DU_SITE"></script>
 ```
 
-Configuration par variables d'environnement : `SYNALYSE_DATABASE_URL` (obligatoire), `SYNALYSE_DATABASE_OWNER_URL`, `SYNALYSE_ROLES`, `SYNALYSE_LISTEN`, `SYNALYSE_BASE_URL`, `SYNALYSE_TRUSTED_PROXIES`, `SYNALYSE_DATA_DIR` (dossier des enregistrements, à placer sur un volume persistant).
+Configuration par variables d'environnement : `SYNALYSE_DATABASE_URL` (obligatoire), `SYNALYSE_DATABASE_OWNER_URL`, `SYNALYSE_DATABASE_CA_FILE`, `SYNALYSE_ROLES`, `SYNALYSE_LISTEN`, `SYNALYSE_METRICS_LISTEN`, `SYNALYSE_BASE_URL`, `SYNALYSE_TRUSTED_PROXIES`, `SYNALYSE_DATA_DIR` (dossier des enregistrements, à placer sur un volume persistant), `SYNALYSE_LOG_FORMAT`. Les adresses de la base et le mot de passe de `admin create` peuvent venir d'un fichier (voir « Secrets et connexion chiffrée à PostgreSQL »).
 
 ## Base de données et migrations
 
@@ -81,6 +81,8 @@ En développement, `bin/dev reprise` rejoue ce parcours sur une base d'essai au 
 
 La migration 10 est légère : elle crée l'état des tâches de fond et rend la table des sels non journalisée. Elle efface au passage les sels en cours, qui ont pu entrer dans une sauvegarde : le jour de la migration, un visiteur anonyme peut être compté deux fois.
 
+La migration 11 est légère aussi : rôles par projet, accès du support, journal d'audit, réglages du journal par organisation, battements des serveurs et compteurs de pertes. Elle modifie quelques tables lues à chaque requête (`projects`, `job_state`, `api_tokens`, `organizations`, `users`, dans cet ordre) : chaque essai attend un verrou cinq secondes au plus, et les requêtes qui lisent la table attendue patientent derrière lui pendant ce temps. Après cinq essais espacés de trois secondes, la migration s'arrête sans rien changer ; relancez-la un peu plus tard, en dehors d'un long rattrapage de la conservation. Les jetons `read` créés avant elle ne lisent plus les personnes ni les enregistrements (voir « Accès, journal d'audit et support »). Avec deux rôles, `synalyse migrate` retire au rôle application le droit de modifier ou d'effacer le journal d'audit (`UPDATE`, `DELETE`, `TRUNCATE`) et vérifie ce retrait à chaque passage. Avec un seul rôle, ce retrait est impossible : le journal reste modifiable par le serveur, une alerte le dit sur la page État et au démarrage.
+
 ## Rôles et tâches de fond
 
 `synalyse serve` porte quatre rôles, tous par défaut : `web`, `ingest` et `query` répondent en HTTP, `worker` lance les tâches de fond. Une installation à un seul processus n'a rien à régler. Pour répartir la charge, lancez plusieurs serveurs avec `SYNALYSE_ROLES=web,ingest,query` derrière un répartiteur, sans `SYNALYSE_DATABASE_OWNER_URL`, et un ou deux serveurs avec `SYNALYSE_ROLES=worker` et l'adresse du propriétaire. Un serveur de rôle `worker` seul ne répond qu'à `/healthz`, mais il écoute quand même sur `SYNALYSE_LISTEN` : sur la même machine qu'un serveur HTTP, donnez-lui un autre port. Il refuse de démarrer si la connexion propriétaire ne peut pas créer les partitions. Plusieurs serveurs `worker` peuvent tourner ensemble : l'état des tâches vit dans la table `job_state`, et une tâche n'est jamais lancée deux fois en même temps. Chaque tâche tourne dans sa propre boucle : un long rattrapage de la conservation ne retarde ni la purge du sel ni la création d'un mois. Les enregistrements de session sont effacés par le serveur `worker` : il doit voir le même `SYNALYSE_DATA_DIR` que les serveurs qui les reçoivent, donc tourner sur la même machine qu'eux tant que les enregistrements restent sur disque.
@@ -91,6 +93,7 @@ La migration 10 est légère : elle crée l'état des tâches de fond et rend la
 | `salts_purge` | chaque jour à 2 h UTC | efface le sel de l'empreinte de la veille |
 | `retention` | chaque heure, projet par projet | archive les journées expirées, purge leur détail, y compris les événements hors visite, puis les personnes inactives |
 | `recordings_purge` | chaque heure | efface les enregistrements de session expirés et leurs fichiers |
+| `audit_purge` | toutes les six heures | applique les durées de garde du journal d'audit et de ses adresses IP, organisation par organisation, et inscrit chaque purge au journal. Elle passe par la connexion propriétaire, seule à pouvoir effacer dans le journal |
 
 Toutes ces tâches dépendent du serveur `worker`. Sans lui, la conservation n'est plus tenue, les mois à venir ne sont pas créés (deux mois plus tard, les événements reçus sont perdus) et les enregistrements expirés restent. Sur une installation sans serveur `worker`, planifiez `synalyse jobs run` (cron, minuterie systemd) toutes les heures au moins, avec `SYNALYSE_DATABASE_OWNER_URL` et le même `SYNALYSE_DATA_DIR` que les serveurs. Avant d'effacer des enregistrements, la tâche vérifie qu'elle voit leur dossier : sinon elle s'arrête sans rien supprimer.
 
@@ -101,6 +104,49 @@ Les partitions ne sont créées et supprimées que par la tâche `partitions`, j
 L'import par l'API est rejouable à partir de cette version. Chaque événement reçoit un identifiant déterministe, calculé à partir du visiteur, de l'utilisateur, de l'instant, du nom et de l'adresse, ou fourni par le champ `uuid`. Un événement déjà présent n'est pas réécrit : la réponse le compte dans `duplicates`, à côté d'`accepted` et de `rejected`. Une journée déjà archivée reste fermée aux imports. Les événements importés par l'API avant la migration 9 n'ont pas cet identifiant : rejouer un tel import sur des journées encore détaillées les écrirait une seconde fois. `synalyse matomo import`, lui, reconnaît toujours les visites déjà importées.
 
 **Sauvegardes.** Le sel de l'empreinte des visiteurs anonymes vit dans une table non journalisée (`UNLOGGED`). Il n'entre ni dans le journal, ni dans les réplicas, ni dans une sauvegarde physique. Pour une sauvegarde logique, passez `--no-unlogged-table-data` à `pg_dump`. Le sel de la veille est effacé à 2 h UTC par le serveur `worker`, et au plus tard au premier événement que reçoit chaque serveur après 2 h UTC. Après cela, une empreinte ne permet plus de retrouver l'adresse IP. Après un arrêt brutal de PostgreSQL, la table est vidée : un nouveau sel est tiré, et les visiteurs anonymes de ce jour-là sont comptés deux fois au plus.
+
+## Accès, journal d'audit et support
+
+Chaque route de l'API passe par un point d'autorisation unique, qui décide d'après le rôle de l'appelant et la permission demandée ; un test vérifie qu'aucune route n'y échappe. Les rôles d'une organisation sont, du plus puissant au moins puissant, propriétaire, administrateur, membre et lecteur. Un membre ou un lecteur peut recevoir sur un projet un autre rôle que celui de l'organisation (`PUT /api/projects/<id>/members/<utilisateur>` avec `{"role":"viewer"}`, ou `none` pour lui fermer le projet ; `null` rend le rôle de l'organisation). Les propriétaires et administrateurs de l'organisation gardent le leur sur tous ses projets. Un projet fermé ou inconnu répond `404`, un droit manquant sur un projet visible `403`.
+
+Un jeton d'API (`POST /api/projects/<id>/tokens`) vaut pour un seul projet et une seule portée : `read` lit les analyses, `read_personal` y ajoute les personnes et les enregistrements de session, `ingest` importe des événements, `admin` règle le projet et ses jetons. Les jetons `read` créés avant la migration 11 n'ouvrent plus les personnes ni les enregistrements : créez un jeton `read_personal` pour une intégration qui en a besoin, puis révoquez l'ancien. La liste des jetons montre qui a créé chacun. Un jeton n'a pas de terme et survit à la rétrogradation de son auteur : à la baisse d'un rôle, revoyez les jetons qu'il a créés.
+
+Le journal d'audit de l'organisation se lit dans l'interface (section **Journal**, réservée à ses propriétaires et administrateurs) ou par `GET /api/orgs/<id>/audit` (pages de 50 entrées, `before` pour la suivante, `action=auth.` pour filtrer). Il note l'auteur, l'action, sa cible, l'avant et l'après d'une modification (jamais un secret ni un jeton), l'identifiant de la requête et l'heure : connexions réussies, refusées ou bloquées, déconnexions, jetons créés ou révoqués, sites, objectifs, entonnoirs et enregistrements créés, modifiés ou supprimés, rôles, réglages, accès du support et chacune de ses consultations. Chaque entrée s'écrit dans la transaction de la modification qu'elle décrit. Avec deux rôles de base, le rôle application ne peut ni la modifier ni l'effacer ; avec un seul, il le peut (voir « Base de données et migrations »). Une connexion refusée n'a pas d'auteur : l'entrée nomme le compte visé, sans le présenter comme l'auteur. L'adresse IP de l'utilisateur n'est notée que pour les connexions, les refus et les déconnexions : complète, tronquée au réseau (/24, /48) ou pas du tout, gardée de 1 à 183 jours (183 par défaut). Le journal se garde de 365 à 3 650 jours (365 par défaut). Ces gardes se règlent par organisation (`PATCH /api/orgs/<id>`) ; la purge les borne de nouveau de son côté. Passer à « aucune adresse » efface aussi, au passage suivant de la purge, les adresses déjà notées. Celle d'un visiteur de vos sites n'est jamais enregistrée.
+
+Les entrées sans organisation ne se lisent qu'en base : connexions refusées d'un compte inconnu, comptes du support, commandes d'administration. Elles se gardent 365 jours, leurs adresses 183. Pour les lire, par le rôle propriétaire :
+
+```sql
+SELECT at, action, actor_type, actor_label, target_type, target_id, host(ip) AS ip, after
+  FROM audit_log WHERE org_id IS NULL ORDER BY at DESC LIMIT 100;
+```
+
+Un compte du support (`synalyse admin create --support`, ou `synalyse admin support --email … [--off]` pour un compte existant) n'a aucun droit sur une organisation dont il n'est pas membre. Un administrateur de l'organisation ouvre un accès dans **Journal → Accès du support** : un site ou tous, pour une durée d'une heure à trente jours, en lecture seule par défaut, avec ou sans les personnes et les enregistrements. Il peut le fermer avant son terme. L'accès vaut pour tous les comptes du support de l'instance, pas pour une personne : réservez ces comptes à l'équipe de l'exploitant. Faire d'un compte existant un compte du support lui ouvre tous les accès en cours, en plus de ses rôles ; aucune organisation ne voit ce changement, inscrit au seul journal de l'instance. La case « modifications » permet de créer et modifier les objectifs et les entonnoirs, jamais les réglages d'un site. Le support ne touche jamais aux jetons, aux rôles, au journal ni à l'accès lui-même, et chaque page qu'il consulte est inscrite au journal de l'organisation.
+
+## Santé du service
+
+- **Identifiant de requête** : chaque réponse porte `x-request-id`, repris de la requête s'il vient d'un mandataire de confiance (`SYNALYSE_TRUSTED_PROXIES`) et bien formé, tiré sinon. Il figure dans les journaux du serveur et dans le journal d'audit. nginx et Caddy transmettent par défaut l'en-tête du client, qui choisirait alors l'identifiant de ses requêtes : faites-le écrire par le mandataire, `proxy_set_header X-Request-Id $request_id;` pour nginx, `header_up X-Request-Id {http.request.uuid}` dans le bloc `reverse_proxy` de Caddy.
+- **Journaux** : `SYNALYSE_LOG_FORMAT=json` écrit une ligne JSON par événement, avec l'identifiant de la requête en cours. Ni adresse IP de visiteur ni donnée personnelle n'y entrent.
+- **Sondes** : `/healthz` répond `200` quand le processus vit et que la base répond à un `SELECT 1`. `/readyz` répond `200` quand la base répond, que le schéma est à jour et que la partition du mois en cours existe, `503` sinon ; la partition du mois suivant absente n'est qu'un avertissement, la tâche `partitions` a jusqu'à la fin du mois pour la créer. Son résultat est gardé deux secondes et calculé une fois à la fois : une rafale de sondes ne coûte qu'une lecture de la base. Sur l'écoute publique, `/readyz` ne rend que `{"ready": …}` ; le détail des problèmes et des avertissements est sur l'écoute interne.
+- **Métriques** : `SYNALYSE_METRICS_LISTEN=127.0.0.1:9292` sert `/metrics` au format Prometheus sur une écoute interne, à part de l'écoute publique (avec `/readyz` et `/healthz`). Aucune étiquette par projet ni par visiteur : file d'écriture, octets en transit, événements écrits, perdus (`synalyse_ingest_lost_total`, par cause) et refusés (`synalyse_ingest_rejected_total`, par motif), réponses HTTP par classe, état des tâches de fond, sites en retard de conservation, partitions, taille de la base, dernière sauvegarde, place sur le disque des données et alertes.
+- **Page État et `synalyse status`** : la section **État** de l'interface, réservée aux administrateurs, et la commande `synalyse status` (`--json` pour une machine) montrent les serveurs et leur dernier signal, la file d'écriture, les pertes des dernières 24 heures et des 7 derniers jours et les refus (comptés en base, serveurs arrêtés compris), l'âge du dernier succès et de la dernière erreur de chaque tâche, les sites en retard ou en erreur de conservation (tous sur demande : `?retention=all`), les partitions, la dernière sauvegarde, la place libre du dossier de données de chaque serveur et la taille de la base, avec les alertes qui en découlent. Sur une instance qui porte plusieurs organisations, la page d'une organisation est réduite : ses seuls sites, des serveurs anonymes, ni refus, ni chemins, ni taille de la base, ni détail des erreurs de l'instance ; `synalyse status` reste la vue complète de l'exploitant. La commande sort en erreur si une alerte de niveau erreur est levée. Chaque serveur journalise aussi l'apparition et la fin d'une alerte.
+- **Dernière sauvegarde** : Synalyse ne sauvegarde pas lui-même. Après chaque sauvegarde réussie, écrivez l'heure dans `last-backup` à la racine de `SYNALYSE_DATA_DIR` (`date -u +%FT%TZ > $SYNALYSE_DATA_DIR/last-backup`, ou simplement `touch`) : une alerte se lève quand elle date de plus de 48 heures.
+
+## Secrets et connexion chiffrée à PostgreSQL
+
+Aucune variable obligatoire n'a besoin de porter un secret en clair. `SYNALYSE_DATABASE_URL`, `SYNALYSE_DATABASE_OWNER_URL` et `SYNALYSE_ADMIN_PASSWORD` peuvent être remplacées par `SYNALYSE_DATABASE_URL_FILE`, `SYNALYSE_DATABASE_OWNER_URL_FILE` et `SYNALYSE_ADMIN_PASSWORD_FILE`, qui nomment un fichier (secret Docker ou systemd, par exemple) ; un saut de ligne final est ignoré. Donner une variable et son pendant `_FILE` à la fois est refusé, et les messages d'erreur ne montrent jamais le contenu.
+
+La connexion à PostgreSQL se chiffre avec rustls, selon le `sslmode` de l'adresse, comme pour libpq :
+
+| `sslmode` | Comportement |
+|---|---|
+| `disable` | jamais de TLS |
+| `prefer` (défaut) | TLS si le serveur le propose, certificat non vérifié |
+| `require` | TLS obligatoire, certificat non vérifié : chiffrement seul, jamais de repli en clair |
+| `verify-full` | TLS obligatoire, certificat vérifié contre l'autorité de `SYNALYSE_DATABASE_CA_FILE` (ou `sslrootcert=` dans l'adresse) et nom du serveur vérifié |
+
+`verify-ca` est refusé : `verify-full` vérifie aussi le nom du serveur. Hors d'un réseau privé, utilisez `verify-full`. `sslrootcert=system` est refusé aussi : nommez le fichier des autorités du système (`/etc/ssl/certs/ca-certificates.crt` sur Debian). La liaison de canal (`channel_binding`) n'est pas prise en charge.
+
+Un socket Unix (`host=/run/postgresql`) ne passe jamais par TLS, comme avec libpq : la connexion locale est en clair, et `require` ou `verify-full` n'y changent rien (un avertissement le dit au démarrage). Une adresse donnée par `hostaddr` seul, sans `host`, n'a pas de nom à vérifier : `prefer` s'y connecte en clair, `require` et `verify-full` sont refusés ; ajoutez `host=` avec le nom du certificat.
 
 ## Reprendre un site Matomo
 

@@ -13,6 +13,7 @@ use chrono_tz::Tz;
 use serde_json::json;
 
 use super::{Browser, LiveHit, Project, RawEvent, clip, write_live};
+use crate::metrics::{self, Rejection};
 use crate::{AppState, error::AppError, referrer};
 
 pub(super) type Fields<'a> = HashMap<Cow<'a, str>, Cow<'a, str>>;
@@ -57,16 +58,28 @@ pub(super) fn event(fields: &Fields<'_>) -> Option<RawEvent> {
 }
 
 async fn receive(state: &AppState, peer: SocketAddr, headers: &HeaderMap, fields: &Fields<'_>) -> Result<(), AppError> {
-    if field(fields, "rec") != Some("1")
-        || field(fields, "bots") == Some("1")
-        || ["dnt", "sec-gpc"].iter().any(|key| headers.get(*key).is_some_and(|value| value == "1"))
-    {
+    if field(fields, "rec") != Some("1") {
+        metrics::reject(Rejection::Payload, 1);
+        return Ok(());
+    }
+    if field(fields, "bots") == Some("1") {
+        metrics::reject(Rejection::Robot, 1);
+        return Ok(());
+    }
+    if ["dnt", "sec-gpc"].iter().any(|key| headers.get(*key).is_some_and(|value| value == "1")) {
+        metrics::reject(Rejection::DoNotTrack, 1);
         return Ok(());
     }
     let Some(site_id) = field(fields, "idsite").and_then(|v| v.parse::<i32>().ok()).filter(|id| *id > 0) else {
+        metrics::reject(Rejection::UnknownProject, 1);
         return Ok(());
     };
-    let Some((browser, raw)) = Browser::from_request(state, peer, headers).zip(event(fields)) else {
+    let Some(browser) = Browser::from_request(state, peer, headers) else {
+        metrics::reject(Rejection::Robot, 1);
+        return Ok(());
+    };
+    let Some(raw) = event(fields) else {
+        metrics::reject(Rejection::InvalidEvent, 1);
         return Ok(());
     };
     let client = state.pool.get().await?;
@@ -78,6 +91,7 @@ async fn receive(state: &AppState, peer: SocketAddr, headers: &HeaderMap, fields
         )
         .await?
     else {
+        metrics::reject(Rejection::UnknownProject, 1);
         return Ok(());
     };
     drop(client);
@@ -106,6 +120,7 @@ pub async fn collect(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let _held = metrics::InFlight::new(body.len() + query.as_ref().map_or(0, String::len));
     let mut fields: Fields<'_> = form_urlencoded::parse(query.as_deref().unwrap_or("").as_bytes()).collect();
     fields.extend(form_urlencoded::parse(&body));
     let result = if method == Method::HEAD { Ok(()) } else { receive(&state, peer, &headers, &fields).await };

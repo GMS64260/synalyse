@@ -7,7 +7,7 @@ use serde_json::Value;
 use tokio_postgres::GenericClient;
 
 use crate::error::AppError;
-use crate::store::{DayRange, ProjectScope};
+use crate::store::{DayRange, QueryContext};
 
 /// Nombre de visites détaillées de chaque acteur demandé. Une visite archivée n'est plus comptée.
 pub async fn session_counts(
@@ -145,7 +145,7 @@ pub async fn feed(
 /// Jours d'activité (jour local de chaque visite identifiée) des personnes arrivées pendant la période.
 pub async fn retention_activity(
     client: &impl GenericClient,
-    scope: &ProjectScope,
+    scope: &QueryContext,
     range: &DayRange,
 ) -> Result<Vec<(i64, NaiveDate)>, AppError> {
     Ok(client

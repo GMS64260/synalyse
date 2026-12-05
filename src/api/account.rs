@@ -1,16 +1,25 @@
 //! Connexion, déconnexion et profil de l'utilisateur courant.
+//!
+//! Chaque connexion réussie, refusée ou bloquée et chaque déconnexion est écrite au journal
+//! d'audit de chaque organisation du compte, avec l'adresse IP de l'utilisateur selon le réglage
+//! de l'organisation (décision 7). L'adresse saisie d'un compte inconnu n'est pas gardée : ce
+//! pourrait être un mot de passe tapé dans le mauvais champ.
+
+use std::net::SocketAddr;
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::AppState;
+use crate::audit;
 use crate::auth::{self, Principal, SESSION_COOKIE, SESSION_DAYS};
+use crate::authz::{self, On, Permission, Resource};
 use crate::error::AppError;
-use crate::ids;
+use crate::{ids, ingest};
 
 #[derive(Deserialize)]
 pub struct Login {
@@ -26,15 +35,30 @@ fn session_cookie(state: &AppState, value: &str, max_age: i64) -> HeaderValue {
     .expect("cookie ASCII")
 }
 
-pub async fn login(State(state): State<AppState>, Json(body): Json<Login>) -> Result<Response, AppError> {
+pub async fn login(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Login>,
+) -> Result<Response, AppError> {
+    authz::public();
     let email = body.email.trim().to_lowercase();
     if email.is_empty() || body.password.is_empty() {
         return Err(AppError::bad("Adresse e-mail et mot de passe requis."));
     }
+    let ip = ingest::client_ip(&headers, peer, state.config.trusted_proxies);
+    let mut client = state.pool.get().await?;
     if state.logins.blocked(&email) {
+        // Une entrée par fenêtre de blocage : les essais suivants ne remplissent pas le journal.
+        if state.logins.first_block(&email) {
+            let user = client
+                .query_opt("SELECT id FROM users WHERE lower(email) = $1", &[&email])
+                .await?
+                .map(|r| r.get::<_, i64>(0));
+            audit::record_auth(&**client, "auth.login_blocked", user, ip, None).await?;
+        }
         return Err(AppError::TooManyRequests);
     }
-    let client = state.pool.get().await?;
     let row = client
         .query_opt("SELECT id, password_hash FROM users WHERE lower(email) = $1 AND disabled_at IS NULL", &[&email])
         .await?;
@@ -56,18 +80,22 @@ pub async fn login(State(state): State<AppState>, Json(body): Json<Login>) -> Re
     .map_err(|e| AppError::Internal(e.to_string()))?;
     let Some(user_id) = user_id.filter(|_| valid) else {
         state.logins.record_failure(&email);
+        let reason = if user_id.is_some() { "password" } else { "unknown_account" };
+        audit::record_auth(&**client, "auth.login_failed", user_id, ip, Some(json!({ "reason": reason }))).await?;
         return Err(AppError::bad("Adresse e-mail ou mot de passe incorrect."));
     };
     state.logins.reset(&email);
 
     let token = ids::random_token();
     let hash = auth::token_hash(&token);
-    client
-        .execute(
-            "INSERT INTO user_sessions (token_hash, user_id, expires_at) VALUES ($1, $2, now() + make_interval(days => $3))",
-            &[&hash.as_slice(), &user_id, &(SESSION_DAYS as i32)],
-        )
-        .await?;
+    let tx = client.transaction().await?;
+    tx.execute(
+        "INSERT INTO user_sessions (token_hash, user_id, expires_at) VALUES ($1, $2, now() + make_interval(days => $3))",
+        &[&hash.as_slice(), &user_id, &(SESSION_DAYS as i32)],
+    )
+    .await?;
+    audit::record_auth(&*tx, "auth.login", Some(user_id), ip, None).await?;
+    tx.commit().await?;
     client.execute("DELETE FROM user_sessions WHERE expires_at < now()", &[]).await?;
 
     let mut response = Json(json!({ "ok": true })).into_response();
@@ -75,19 +103,38 @@ pub async fn login(State(state): State<AppState>, Json(body): Json<Login>) -> Re
     Ok(response)
 }
 
-pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, AppError> {
+/// Déconnexion : la session est révoquée, et la révocation journalisée.
+pub async fn logout(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    authz::public();
     if let Some(token) = auth::cookie_value(&headers, SESSION_COOKIE) {
         let hash = auth::token_hash(token);
-        state.pool.get().await?.execute("DELETE FROM user_sessions WHERE token_hash = $1", &[&hash.as_slice()]).await?;
+        let mut client = state.pool.get().await?;
+        let tx = client.transaction().await?;
+        let ended = tx
+            .query_opt("DELETE FROM user_sessions WHERE token_hash = $1 RETURNING user_id", &[&hash.as_slice()])
+            .await?;
+        if let Some(row) = ended {
+            let ip = ingest::client_ip(&headers, peer, state.config.trusted_proxies);
+            audit::record_auth(&*tx, "auth.logout", Some(row.get(0)), ip, None).await?;
+        }
+        tx.commit().await?;
     }
     let mut response = Json(json!({ "ok": true })).into_response();
     response.headers_mut().insert(header::SET_COOKIE, session_cookie(&state, "", 0));
     Ok(response)
 }
 
+/// Compte, organisations et projets ouverts à l'utilisateur : son rôle effectif sur chacun, ou
+/// l'accès du support qui le lui ouvre.
 pub async fn me(State(state): State<AppState>, principal: Principal) -> Result<Json<serde_json::Value>, AppError> {
-    let user_id = principal.user_id()?;
     let client = state.pool.get().await?;
+    let access = authz::check(&**client, &principal, On::Account, Permission::ReadAccount, Resource::None).await?;
+    let user_id = access.user_id().ok_or(AppError::Forbidden)?;
+    let staff = matches!(principal, Principal::User { staff: true, .. });
     let user = client.query_one("SELECT id, email, name FROM users WHERE id = $1", &[&user_id]).await?;
     let orgs = client
         .query(
@@ -96,20 +143,17 @@ pub async fn me(State(state): State<AppState>, principal: Principal) -> Result<J
             &[&user_id],
         )
         .await?;
-    let projects = client
-        .query(
-            "SELECT p.id, p.org_id, p.name, p.timezone FROM projects p JOIN memberships m ON m.org_id = p.org_id
-              WHERE m.user_id = $1 AND p.archived_at IS NULL ORDER BY p.name, p.id",
-            &[&user_id],
-        )
-        .await?;
+    let projects = authz::visible_projects(&**client, user_id, staff).await?;
     Ok(Json(json!({
-        "user": { "id": user.get::<_, i64>(0), "email": user.get::<_, String>(1), "name": user.get::<_, String>(2) },
+        "user": {
+            "id": user.get::<_, i64>(0),
+            "email": user.get::<_, String>(1),
+            "name": user.get::<_, String>(2),
+            "support_staff": staff,
+        },
         "organizations": orgs.iter().map(|r| json!({
             "id": r.get::<_, i64>(0), "name": r.get::<_, String>(1), "role": r.get::<_, String>(2),
         })).collect::<Vec<_>>(),
-        "projects": projects.iter().map(|r| json!({
-            "id": r.get::<_, i64>(0), "org_id": r.get::<_, i64>(1), "name": r.get::<_, String>(2), "timezone": r.get::<_, String>(3),
-        })).collect::<Vec<_>>(),
+        "projects": projects,
     })))
 }

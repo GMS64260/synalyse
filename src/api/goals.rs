@@ -10,8 +10,9 @@ use tokio_postgres::Row;
 
 use super::stats::{parse_period, project_scope};
 use crate::{
-    AppState,
-    auth::{self, Need, Principal},
+    AppState, audit,
+    auth::Principal,
+    authz::{self, On, Permission, Resource},
     error::AppError,
     ingest::clip,
     store::{Filters, pg::goals},
@@ -78,7 +79,7 @@ pub async fn list(
     Path(project): Path<i64>,
 ) -> Result<Json<Value>, AppError> {
     let client = state.pool.get().await?;
-    auth::authorize_project(&client, &principal, project, Need::Read).await?;
+    authz::check(&**client, &principal, On::Project(project), Permission::ReadAnalytics, Resource::None).await?;
     let rows = client
         .query(
             &format!("SELECT {COLUMNS} FROM goals WHERE project_id = $1 AND deleted_at IS NULL ORDER BY name, id"),
@@ -94,16 +95,22 @@ pub async fn create(
     Path(project): Path<i64>,
     Json(rule): Json<Rule>,
 ) -> Result<Json<Value>, AppError> {
-    let client = state.pool.get().await?;
-    auth::authorize_project(&client, &principal, project, Need::Write).await?;
+    let mut client = state.pool.get().await?;
+    let access =
+        authz::check(&**client, &principal, On::Project(project), Permission::ManageDefinitions, Resource::None)
+            .await?;
     let Rule { name, kind, value } = rule.clean()?;
-    let row = client
+    let tx = client.transaction().await?;
+    let row = tx
         .query_one(
             &format!("INSERT INTO goals (project_id, name, kind, value) VALUES ($1, $2, $3, $4) RETURNING {COLUMNS}"),
             &[&project, &name, &kind, &value],
         )
         .await?;
-    Ok(Json(json!(Goal::from(&row))))
+    let goal = json!(Goal::from(&row));
+    audit::record(&*tx, access.audit("goal.create").target("goal", row.get::<_, i64>(0)).after(goal.clone())).await?;
+    tx.commit().await?;
+    Ok(Json(goal))
 }
 
 pub async fn update(
@@ -112,10 +119,20 @@ pub async fn update(
     Path((project, id)): Path<(i64, i64)>,
     Json(rule): Json<Rule>,
 ) -> Result<Json<Value>, AppError> {
-    let client = state.pool.get().await?;
-    auth::authorize_project(&client, &principal, project, Need::Write).await?;
+    let mut client = state.pool.get().await?;
+    let access =
+        authz::check(&**client, &principal, On::Project(project), Permission::ManageDefinitions, Resource::Goal(id))
+            .await?;
     let Rule { name, kind, value } = rule.clean()?;
-    let row = client
+    let tx = client.transaction().await?;
+    let before = tx
+        .query_opt(
+            &format!("SELECT {COLUMNS} FROM goals WHERE project_id = $1 AND id = $2 AND deleted_at IS NULL FOR UPDATE"),
+            &[&project, &id],
+        )
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let row = tx
         .query_opt(
             &format!(
                 "UPDATE goals SET name = $3, kind = $4, value = $5
@@ -125,7 +142,14 @@ pub async fn update(
         )
         .await?
         .ok_or(AppError::NotFound)?;
-    Ok(Json(json!(Goal::from(&row))))
+    let goal = json!(Goal::from(&row));
+    let before = json!(Goal::from(&before));
+    // Un enregistrement sans changement n'écrit rien au journal.
+    if before != goal {
+        audit::record(&*tx, access.audit("goal.update").target("goal", id).changes(&before, &goal)).await?;
+    }
+    tx.commit().await?;
+    Ok(Json(goal))
 }
 
 pub async fn delete(
@@ -133,17 +157,23 @@ pub async fn delete(
     principal: Principal,
     Path((project, id)): Path<(i64, i64)>,
 ) -> Result<Json<Value>, AppError> {
-    let client = state.pool.get().await?;
-    auth::authorize_project(&client, &principal, project, Need::Write).await?;
-    let n = client
-        .execute(
-            "UPDATE goals SET deleted_at = now() WHERE project_id = $1 AND id = $2 AND deleted_at IS NULL",
+    let mut client = state.pool.get().await?;
+    let access =
+        authz::check(&**client, &principal, On::Project(project), Permission::ManageDefinitions, Resource::Goal(id))
+            .await?;
+    let tx = client.transaction().await?;
+    let row = tx
+        .query_opt(
+            &format!(
+                "UPDATE goals SET deleted_at = now() WHERE project_id = $1 AND id = $2 AND deleted_at IS NULL
+                 RETURNING {COLUMNS}"
+            ),
             &[&project, &id],
         )
-        .await?;
-    if n == 0 {
-        return Err(AppError::NotFound);
-    }
+        .await?
+        .ok_or(AppError::NotFound)?;
+    audit::record(&*tx, access.audit("goal.delete").target("goal", id).before(json!(Goal::from(&row)))).await?;
+    tx.commit().await?;
     Ok(Json(json!({"deleted": id})))
 }
 
@@ -154,7 +184,7 @@ pub async fn report(
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, AppError> {
     let client = state.pool.get().await?;
-    auth::authorize_project(&client, &principal, project, Need::Read).await?;
+    authz::check(&**client, &principal, On::Project(project), Permission::ReadAnalytics, Resource::None).await?;
     let period = parse_period(&query)?;
     let filters = Filters::parse(&query)?;
     let scope = project_scope(&**client, project).await?;

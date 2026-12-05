@@ -12,6 +12,10 @@
 //! Le calendrier suit l'heure de la base. L'heure de travail d'une tâche (`now`) peut être injectée
 //! (`synalyse jobs run --now <instant>`) : un passage à heure injectée ne déplace pas le calendrier.
 //!
+//! `partitions` et `audit_purge` passent par la connexion propriétaire : la première crée des
+//! tables, la seconde efface des lignes du journal d'audit, que le rôle application ne peut pas
+//! toucher.
+//!
 //! Le serveur de rôle `worker` fait tourner chaque tâche dans sa propre boucle : un long passage de
 //! `retention` ne retarde ni la purge du sel ni un mois demandé par un import.
 
@@ -25,6 +29,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use deadpool_postgres::{Client, Pool, Transaction};
 
+use crate::audit;
 use crate::error::AppError;
 use crate::ingest::salts;
 use crate::recording;
@@ -40,12 +45,15 @@ pub enum Task {
     SaltsPurge,
     /// Enregistrements de session expirés et leurs fichiers.
     RecordingsPurge,
+    /// Journal d'audit : entrées et adresses IP expirées (§ 8.1), par la connexion propriétaire.
+    AuditPurge,
 }
 
 impl Task {
     /// Ordre d'un passage de `synalyse jobs run` : les partitions, puis le sel (une seule
     /// requête), avant les tâches longues.
-    pub const ALL: [Task; 4] = [Task::Partitions, Task::SaltsPurge, Task::Retention, Task::RecordingsPurge];
+    pub const ALL: [Task; 5] =
+        [Task::Partitions, Task::SaltsPurge, Task::Retention, Task::RecordingsPurge, Task::AuditPurge];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -53,6 +61,7 @@ impl Task {
             Self::Retention => "retention",
             Self::SaltsPurge => "salts_purge",
             Self::RecordingsPurge => "recordings_purge",
+            Self::AuditPurge => "audit_purge",
         }
     }
 
@@ -61,13 +70,22 @@ impl Task {
     }
 
     /// Une ligne par projet ; les autres tâches ont une seule ligne, de projet 0.
-    fn per_project(self) -> bool {
+    pub fn per_project(self) -> bool {
         matches!(self, Self::Retention)
     }
 
+    /// Tâche qui passe par la connexion propriétaire (`SYNALYSE_DATABASE_OWNER_URL`).
+    pub fn needs_owner(self) -> bool {
+        matches!(self, Self::Partitions | Self::AuditPurge)
+    }
+
     /// Délai entre deux passages réussis.
-    fn interval(self) -> chrono::Duration {
-        chrono::Duration::hours(1)
+    pub fn interval(self) -> chrono::Duration {
+        match self {
+            // Gardes comptées en jours : quatre passages par jour suffisent.
+            Self::AuditPurge => chrono::Duration::hours(6),
+            _ => chrono::Duration::hours(1),
+        }
     }
 }
 
@@ -182,7 +200,7 @@ const FINISH: &str = "UPDATE job_state
 #[derive(Clone)]
 pub struct Runner {
     pool: Pool,
-    /// Connexion propriétaire, pour la tâche `partitions` (rôle `worker`).
+    /// Connexion propriétaire, pour `partitions` et `audit_purge` (rôle `worker`).
     owner: Option<Pool>,
     data_dir: PathBuf,
     /// Nom de l'exécuteur dans `job_state.holder`.
@@ -191,17 +209,22 @@ pub struct Runner {
 
 impl Runner {
     pub fn new(pool: Pool, owner: Option<Pool>, data_dir: PathBuf, application: &str) -> Self {
-        let host = std::env::var("HOSTNAME")
-            .ok()
-            .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
-            .map(|h| h.trim().to_string())
-            .filter(|h| !h.is_empty());
-        let pid = std::process::id();
-        let holder = match host {
-            Some(host) => format!("{application} {pid}@{host}"),
-            None => format!("{application} {pid}"),
-        };
-        Self { pool, owner, data_dir, holder }
+        Self { pool, owner, data_dir, holder: instance_name(application) }
+    }
+
+    /// Connexion d'une tâche : propriétaire pour celles qui en ont besoin.
+    fn pool_for(&self, task: Task) -> Result<&Pool, AppError> {
+        if !task.needs_owner() {
+            return Ok(&self.pool);
+        }
+        self.owner.as_ref().ok_or_else(|| {
+            AppError::Internal(format!(
+                "connexion propriétaire absente : la tâche « {} » tourne sur un serveur de rôle worker \
+                 ou par « synalyse jobs run {} », avec SYNALYSE_DATABASE_OWNER_URL",
+                task.name(),
+                task.name()
+            ))
+        })
     }
 
     /// Lignes de `job_state` : une par tâche globale, une par projet pour `retention`.
@@ -251,7 +274,7 @@ impl Runner {
     async fn run_locked(&self, task: Task, request: &Request, report: &mut Report) -> Result<(), AppError> {
         let project = if task.per_project() { request.project } else { None };
         let injected = request.now.is_some();
-        let mut client = self.pool.get().await?;
+        let mut client = self.pool_for(task)?.get().await?;
         let mut done: Vec<i64> = Vec::new();
         // Par ligne : étapes faites et lignes supprimées dans ce passage.
         let mut steps: HashMap<i64, (usize, u64)> = HashMap::new();
@@ -282,6 +305,9 @@ impl Runner {
                     };
                     let seconds = (!injected).then(|| delay.num_milliseconds() as f64 / 1000.0);
                     tx.execute(FINISH, &[&task.name(), &id, &seconds, &!step.busy]).await?;
+                    if injected && task == Task::Retention && (step.rows > 0 || step.archived_days > 0) {
+                        record_injected(&tx, id, now, &step).await?;
+                    }
                     tx.commit().await?;
                     let missing = step
                         .files
@@ -376,19 +402,14 @@ impl Runner {
                     .then(|| format!("recordings_purge : {} enregistrement(s) supprimé(s)", files.len()));
                 Ok(Step { files, ..Step::new(Next::Interval, line) })
             }
+            Task::AuditPurge => audit::purge(&**tx, now).await,
             Task::Partitions => Err(AppError::Internal("la tâche « partitions » prend un bail".into())),
         }
     }
 
     /// Tâche sous bail, par la connexion propriétaire.
     async fn run_leased(&self, task: Task, request: &Request, report: &mut Report) -> Result<(), AppError> {
-        let Some(owner) = &self.owner else {
-            return Err(AppError::Internal(
-                "connexion propriétaire absente : la tâche « partitions » tourne sur un serveur de rôle worker \
-                 ou par « synalyse jobs run partitions », avec SYNALYSE_DATABASE_OWNER_URL"
-                    .into(),
-            ));
-        };
+        let owner = self.pool_for(task)?;
         let label = task.name();
         let injected = request.now.is_some();
         let now = request.now.unwrap_or_else(Utc::now);
@@ -449,6 +470,43 @@ impl Runner {
     }
 }
 
+/// Nom d'un processus dans `job_state.holder` et `server_heartbeats` : application, pid,
+/// machine, puis quatre octets tirés une fois par processus. En conteneur, le pid vaut souvent 1,
+/// et deux conteneurs en réseau hôte partagent le nom de la machine : le suffixe les distingue,
+/// comme deux incarnations successives d'un conteneur redémarré.
+pub fn instance_name(application: &str) -> String {
+    static SUFFIX: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let suffix = SUFFIX.get_or_init(|| crate::ids::hex(&crate::ids::random_bytes::<4>()));
+    format!("{} {suffix}", instance_prefix(application))
+}
+
+/// Début du nom d'un processus, commun à ses incarnations successives : application, pid, machine.
+pub fn instance_prefix(application: &str) -> String {
+    let host = std::env::var("HOSTNAME")
+        .ok()
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty());
+    let pid = std::process::id();
+    match host {
+        Some(host) => format!("{application} {pid}@{host}"),
+        None => format!("{application} {pid}"),
+    }
+}
+
+/// Suppression faite à un instant injecté (`synalyse jobs run --now <instant>`) : une décision de
+/// l'exploitant, écrite au journal de l'organisation du projet dans la transaction de l'étape.
+async fn record_injected(tx: &Transaction<'_>, project: i64, now: DateTime<Utc>, step: &Step) -> Result<(), AppError> {
+    let org: Option<i64> =
+        tx.query_opt("SELECT org_id FROM projects WHERE id = $1", &[&project]).await?.map(|r| r.get(0));
+    let entry = audit::Entry::system("commande synalyse jobs run", "jobs.retention")
+        .org(org)
+        .project(Some(project))
+        .target("project", project)
+        .after(serde_json::json!({ "instant": now, "archived_days": step.archived_days, "rows": step.rows }));
+    audit::record(&**tx, entry).await
+}
+
 /// Erreur d'une étape : enregistrée sur sa ligne, si personne d'autre ne la tient.
 async fn record_error(
     client: &Client,
@@ -459,7 +517,7 @@ async fn record_error(
 ) -> Result<(), AppError> {
     client
         .execute(
-            "UPDATE job_state SET last_error = $3,
+            "UPDATE job_state SET last_error = $3, last_error_at = now(),
                     next_run = COALESCE(now() + make_interval(secs => $4::float8), next_run)
               WHERE (task, project_id) IN (SELECT task, project_id FROM job_state
                                             WHERE task = $1 AND project_id = $2 FOR UPDATE SKIP LOCKED)",
@@ -570,7 +628,8 @@ impl Lease {
                     SET holder = NULL, lease_until = NULL,
                         next_run = COALESCE(now() + make_interval(secs => $3::float8), next_run),
                         last_ok = CASE WHEN $4::text IS NULL THEN now() ELSE last_ok END,
-                        last_error = $4
+                        last_error = $4,
+                        last_error_at = CASE WHEN $4::text IS NULL THEN last_error_at ELSE now() END
                   WHERE task = $1 AND project_id = 0 AND generation = $2",
                 &[&self.task.name(), &self.generation, &delay_seconds, &error],
             )
@@ -629,6 +688,13 @@ mod tests {
         assert_eq!(Task::ALL[0], Task::Partitions, "les partitions passent avant le reste");
         assert_eq!(Task::ALL[1], Task::SaltsPurge, "le sel avant les tâches longues");
         assert!(Task::Retention.per_project() && !Task::Partitions.per_project());
+        assert_eq!(Task::parse("audit_purge"), Some(Task::AuditPurge));
+        let owners: Vec<Task> = Task::ALL.into_iter().filter(|t| t.needs_owner()).collect();
+        assert_eq!(
+            owners,
+            [Task::Partitions, Task::AuditPurge],
+            "seules ces tâches touchent ce que l'application ne peut pas"
+        );
     }
 
     #[test]
@@ -640,6 +706,15 @@ mod tests {
         assert!(!Request::default().explicit(), "passage régulier du serveur");
         assert!(Request { project: Some(3), ..Request::default() }.explicit());
         assert!(!Request { tasks: vec![Task::Retention], quiet: true, ..Request::default() }.explicit());
+    }
+
+    #[test]
+    fn instance_names_are_unique_per_process() {
+        let name = instance_name("synalyse serve");
+        assert_eq!(name, instance_name("synalyse serve"), "le même pour tout le processus");
+        let prefix = instance_prefix("synalyse serve");
+        let suffix = name.strip_prefix(&format!("{prefix} ")).expect("le nom commence par le préfixe");
+        assert!(suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_hexdigit()), "{name}");
     }
 
     #[test]

@@ -43,6 +43,7 @@ pub const MIGRATIONS: &[Migration] = &[
     sql(8, "audience_archive", include_str!("../../migrations/0008_audience_archive.sql")),
     Migration { version: 9, name: "etendre", heavy: true, step: Step::Rust(etendre::run) },
     sql(10, "taches", include_str!("../../migrations/0010_taches.sql")),
+    sql(11, "acces", include_str!("../../migrations/0011_acces.sql")),
 ];
 
 /// Verrou consultatif : un seul processus migre à la fois.
@@ -140,25 +141,33 @@ pub fn refusal(status: &Status) -> Option<String> {
 /// Vérifie que le schéma est à jour ; sinon, le message à afficher.
 pub async fn check(pool: &Pool) -> Result<(), String> {
     let client = pool.get().await.map_err(|e| format!("connexion à la base : {e}"))?;
+    match schema_problem(&**client).await {
+        Ok(None) => Ok(()),
+        Ok(Some(message)) => Err(message),
+        Err(error) => Err(format!("lecture du schéma : {error}")),
+    }
+}
+
+/// Schéma en retard (le message à afficher), lu sur une connexion déjà tenue ; une erreur de la
+/// base est rendue à part : elle ne dit rien du schéma.
+pub async fn schema_problem(client: &impl GenericClient) -> Result<Option<String>, AppError> {
     let readable: bool = client
         .query_one(
             "SELECT t.oid IS NULL OR has_table_privilege(t.oid, 'SELECT')
                FROM (SELECT to_regclass('schema_migrations') AS oid) t",
             &[],
         )
-        .await
-        .map_err(|e| format!("lecture du schéma : {e}"))?
+        .await?
         .get(0);
     if !readable {
-        return Err("le rôle de connexion ne peut pas lire l'état du schéma : lancez « synalyse migrate » \
-                    (connexion propriétaire, SYNALYSE_DATABASE_OWNER_URL), qui lui donne ses droits"
-            .into());
+        return Ok(Some(
+            "le rôle de connexion ne peut pas lire l'état du schéma : lancez « synalyse migrate » \
+             (connexion propriétaire, SYNALYSE_DATABASE_OWNER_URL), qui lui donne ses droits"
+                .into(),
+        ));
     }
-    let applied = applied(&**client).await.map_err(|e| format!("lecture du schéma : {e}"))?;
-    match refusal(&status_of(applied.as_deref())) {
-        None => Ok(()),
-        Some(message) => Err(message),
-    }
+    let applied = applied(client).await?;
+    Ok(refusal(&status_of(applied.as_deref())))
 }
 
 /// Applique les migrations manquantes avec la connexion propriétaire. Renvoie les versions appliquées.
@@ -241,16 +250,7 @@ async fn run_migrations(client: &mut Client, options: Options) -> Result<Vec<i32
     for migration in pending {
         let started = std::time::Instant::now();
         match migration.step {
-            Step::Sql(script) => {
-                let tx = client.transaction().await?;
-                tx.batch_execute(script).await?;
-                tx.execute(
-                    "INSERT INTO schema_migrations (version, name, heavy, completed) VALUES ($1, $2, $3, true)",
-                    &[&migration.version, &migration.name, &migration.heavy],
-                )
-                .await?;
-                tx.commit().await?;
-            }
+            Step::Sql(script) => apply_sql(client, migration, script).await?,
             Step::Rust(step) => step(client).await?,
         }
         tracing::info!(
@@ -264,9 +264,64 @@ async fn run_migrations(client: &mut Client, options: Options) -> Result<Vec<i32
     Ok(done)
 }
 
+/// Essais d'une migration SQL dont un verrou n'a pas été obtenu.
+pub(crate) const LOCK_ATTEMPTS: u32 = 5;
+/// Attente entre deux essais.
+pub(crate) const LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Erreur d'un DDL qui n'a rien changé et peut être retentée : verrou non obtenu dans le délai,
+/// ou interblocage, par exemple avec un ANALYZE automatique sur une table tout juste chargée.
+fn retryable(error: &tokio_postgres::Error) -> bool {
+    error.code() == Some(&SqlState::LOCK_NOT_AVAILABLE) || error.code() == Some(&SqlState::T_R_DEADLOCK_DETECTED)
+}
+
+/// Applique un script SQL en une transaction, sous `lock_timeout` (décision 11) : une migration
+/// légère passe serveurs en marche, et une table chaude tenue par une requête longue ne doit pas
+/// bloquer derrière elle toutes les requêtes des serveurs. Un verrou non obtenu est retenté
+/// quelques fois, puis la migration s'arrête sans rien changer.
+async fn apply_sql(client: &mut Client, migration: &Migration, script: &str) -> Result<(), AppError> {
+    let mut attempt = 1;
+    loop {
+        let tx = client.transaction().await?;
+        tx.batch_execute(&format!("SET LOCAL lock_timeout = '{DDL_LOCK_TIMEOUT}'")).await?;
+        match tx.batch_execute(script).await {
+            Ok(()) => {
+                tx.execute(
+                    "INSERT INTO schema_migrations (version, name, heavy, completed) VALUES ($1, $2, $3, true)",
+                    &[&migration.version, &migration.name, &migration.heavy],
+                )
+                .await?;
+                tx.commit().await?;
+                return Ok(());
+            }
+            Err(error) if retryable(&error) => {
+                drop(tx);
+                if attempt >= LOCK_ATTEMPTS {
+                    return Err(AppError::bad(format!(
+                        "migration {} « {} » : verrou non obtenu en {DDL_LOCK_TIMEOUT} ou interblocage, {LOCK_ATTEMPTS} \
+                         fois ; une requête longue tient une table (rapport, conservation, autre migration). Rien \
+                         n'a changé : relancez « synalyse migrate » un peu plus tard",
+                        migration.version, migration.name
+                    )));
+                }
+                tracing::warn!(
+                    version = migration.version,
+                    essai = attempt,
+                    "migration : verrou non obtenu, nouvel essai dans {} s",
+                    LOCK_RETRY_DELAY.as_secs()
+                );
+                attempt += 1;
+                tokio::time::sleep(LOCK_RETRY_DELAY).await;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
 /// Droits du rôle application : lecture et écriture des données, aucun DDL, lecture seule de
-/// l'état des migrations, aucun accès aux anciennes tables `*_v1`. Les partitions créées plus
-/// tard par le propriétaire reçoivent les mêmes droits.
+/// l'état des migrations, ajout seul dans le journal d'audit (ni UPDATE, ni DELETE, ni TRUNCATE),
+/// aucun accès aux anciennes tables `*_v1`. Les partitions créées plus tard par le propriétaire
+/// reçoivent les mêmes droits.
 pub async fn grant(owner: &Pool, app_role: &str) -> Result<(), AppError> {
     let client = owner.get().await?;
     let role = quote_ident(app_role);
@@ -285,6 +340,7 @@ pub async fn grant(owner: &Pool, app_role: &str) -> Result<(), AppError> {
              GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {role};
              GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO {role};
              REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON schema_migrations FROM {role};
+             REVOKE UPDATE, DELETE, TRUNCATE ON audit_log FROM {role};
              ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {role};
              ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO {role};"
         ))
@@ -305,11 +361,14 @@ pub async fn grant(owner: &Pool, app_role: &str) -> Result<(), AppError> {
         client.batch_execute(&format!("REVOKE ALL ON {} FROM {role}", quote_ident(&table))).await?;
     }
     // « Sans DDL » se vérifie : ni superutilisateur, ni droit de créer dans le schéma, ni membre
-    // du propriétaire des tables.
+    // du propriétaire des tables ; le journal d'audit, en ajout seul, aussi.
     let row = client
         .query_opt(
             "SELECT r.rolsuper, has_schema_privilege(r.oid, 'public', 'CREATE'),
-                    pg_has_role(r.oid, c.relowner, 'MEMBER')
+                    pg_has_role(r.oid, c.relowner, 'MEMBER'),
+                    has_table_privilege(r.oid, 'public.audit_log', 'UPDATE')
+                      OR has_table_privilege(r.oid, 'public.audit_log', 'DELETE')
+                      OR has_table_privilege(r.oid, 'public.audit_log', 'TRUNCATE')
                FROM pg_roles r CROSS JOIN pg_class c
               WHERE r.rolname = $1 AND c.oid = 'public.events'::regclass",
             &[&app_role],
@@ -323,6 +382,10 @@ pub async fn grant(owner: &Pool, app_role: &str) -> Result<(), AppError> {
             "il peut créer des objets dans le schéma public (droit CREATE, à retirer par son propriétaire)",
         ),
         (row.get::<_, bool>(2), "il est membre du rôle propriétaire des tables"),
+        (
+            row.get::<_, bool>(3),
+            "il peut modifier ou effacer le journal d'audit (droit hérité d'un autre rôle, ou de PUBLIC)",
+        ),
     ]
     .into_iter()
     .filter_map(|(bad, why)| bad.then_some(why))
@@ -373,7 +436,7 @@ mod tests {
     #[test]
     fn versions_are_ordered_and_only_0009_is_heavy() {
         let versions: Vec<i32> = MIGRATIONS.iter().map(|m| m.version).collect();
-        assert_eq!(versions, (1..=10).collect::<Vec<_>>());
+        assert_eq!(versions, (1..=11).collect::<Vec<_>>());
         let heavy: Vec<i32> = MIGRATIONS.iter().filter(|m| m.heavy).map(|m| m.version).collect();
         assert_eq!(heavy, [9]);
         assert!(matches!(MIGRATIONS[8].step, Step::Rust(_)));
@@ -383,21 +446,25 @@ mod tests {
     fn schema_status_and_messages() {
         assert_eq!(status_of(None), Status::Empty);
         let old: Vec<(i32, bool)> = (1..=8).map(|v| (v, true)).collect();
-        assert_eq!(status_of(Some(&old)), Status::Behind { versions: vec![9, 10], heavy: true });
+        assert_eq!(status_of(Some(&old)), Status::Behind { versions: vec![9, 10, 11], heavy: true });
         let message = refusal(&status_of(Some(&old))).unwrap();
         assert!(message.contains("synalyse migrate") && message.contains("lourde"), "{message}");
         let mut started = old.clone();
         started.push((9, false));
         assert_eq!(
             status_of(Some(&started)),
-            Status::Behind { versions: vec![9, 10], heavy: true },
+            Status::Behind { versions: vec![9, 10, 11], heavy: true },
             "0009 interrompue"
         );
         let mut nine = old.clone();
         nine.push((9, true));
-        assert_eq!(status_of(Some(&nine)), Status::Behind { versions: vec![10], heavy: false }, "0010 est légère");
+        assert_eq!(
+            status_of(Some(&nine)),
+            Status::Behind { versions: vec![10, 11], heavy: false },
+            "0010 et 0011 sont légères"
+        );
         let mut done = nine.clone();
-        done.push((10, true));
+        done.extend([(10, true), (11, true)]);
         assert_eq!(status_of(Some(&done)), Status::UpToDate);
         assert_eq!(refusal(&Status::UpToDate), None);
         let light = refusal(&Status::Behind { versions: vec![10], heavy: false }).unwrap();

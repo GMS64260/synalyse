@@ -1,0 +1,831 @@
+//! Point d'autorisation unique (architecture § 8.1) : `check(principal, portée, permission,
+//! ressource)`.
+//!
+//! Toute route de l'API passe par ici avant de lire ou d'écrire quoi que ce soit ; une couche
+//! posée sur le routeur de `/api` (`guard`) refuse une réponse réussie qui ne l'aurait pas fait.
+//!
+//! - **Rôle sur un projet** : celui de `project_memberships` s'il y en a un, sinon le rôle dans
+//!   l'organisation. Les propriétaires et administrateurs de l'organisation gardent le leur sur
+//!   tous ses projets. Le rôle de projet `none` retire tout accès au projet.
+//! - **Jetons d'API** : leur seul projet, selon leur portée : `read` (analyses), `read_personal`
+//!   (analyses, personnes et enregistrements), `ingest`, `admin`.
+//! - **Support** : un compte du personnel (`users.support_staff`) n'a aucun droit propre sur les
+//!   organisations dont il n'est pas membre. Un administrateur de l'organisation lui ouvre un
+//!   accès borné dans le temps (`support_grants`), en lecture seule par défaut, avec ou sans les
+//!   personnes et les enregistrements ; « avec modifications » ne couvre que les objectifs et les
+//!   entonnoirs, jamais les réglages d'un site. Chaque action passée par cet accès est écrite au
+//!   journal d'audit de l'organisation, qui le lit, avec la personne ou l'enregistrement consulté.
+//!
+//! Un projet inconnu, d'une autre organisation ou fermé à l'utilisateur donne la même réponse
+//! (404) : son existence ne fuit pas. Un droit manquant sur un projet visible donne 403.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use axum::extract::Request;
+use axum::http::StatusCode;
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use serde::Serialize;
+use tokio_postgres::GenericClient;
+
+use crate::audit;
+use crate::auth::{Principal, Scope};
+use crate::error::AppError;
+
+/// Catalogue des permissions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Permission {
+    /// Lire son propre compte (`/me`).
+    ReadAccount,
+    /// Voir un projet et ses réglages.
+    ReadProject,
+    /// Lire les analyses : audience, objectifs, entonnoirs, parcours, rétention.
+    ReadAnalytics,
+    /// Voir les personnes : liste, fiche, fil d'activité.
+    ViewPeople,
+    /// Voir et rejouer les enregistrements de session.
+    ViewRecordings,
+    /// Supprimer un enregistrement.
+    DeleteRecordings,
+    /// Gérer les objectifs et les entonnoirs.
+    ManageDefinitions,
+    /// Importer des événements datés.
+    Ingest,
+    /// Gérer les jetons d'API.
+    ManageTokens,
+    /// Donner un rôle propre à un projet.
+    ManageMembers,
+    /// Administrer le projet : nom, domaines, fuseau, conservation, enregistrements, Matomo.
+    AdminProject,
+    /// Voir l'organisation et ses projets.
+    ReadOrganization,
+    /// Administrer l'organisation : créer des projets, régler le journal d'audit.
+    AdminOrganization,
+    /// Lire le journal d'audit de l'organisation.
+    ReadAudit,
+    /// Ouvrir et fermer l'accès du support.
+    ManageSupport,
+    /// Voir l'état du service (page « État »).
+    ViewStatus,
+}
+
+impl Permission {
+    #[cfg(test)]
+    pub const ALL: [Permission; 16] = [
+        Self::ReadAccount,
+        Self::ReadProject,
+        Self::ReadAnalytics,
+        Self::ViewPeople,
+        Self::ViewRecordings,
+        Self::DeleteRecordings,
+        Self::ManageDefinitions,
+        Self::Ingest,
+        Self::ManageTokens,
+        Self::ManageMembers,
+        Self::AdminProject,
+        Self::ReadOrganization,
+        Self::AdminOrganization,
+        Self::ReadAudit,
+        Self::ManageSupport,
+        Self::ViewStatus,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ReadAccount => "read_account",
+            Self::ReadProject => "read_project",
+            Self::ReadAnalytics => "read_analytics",
+            Self::ViewPeople => "view_people",
+            Self::ViewRecordings => "view_recordings",
+            Self::DeleteRecordings => "delete_recordings",
+            Self::ManageDefinitions => "manage_definitions",
+            Self::Ingest => "ingest",
+            Self::ManageTokens => "manage_tokens",
+            Self::ManageMembers => "manage_members",
+            Self::AdminProject => "admin_project",
+            Self::ReadOrganization => "read_organization",
+            Self::AdminOrganization => "admin_organization",
+            Self::ReadAudit => "read_audit",
+            Self::ManageSupport => "manage_support",
+            Self::ViewStatus => "view_status",
+        }
+    }
+
+    fn level(self) -> Level {
+        match self {
+            Self::ReadAccount => Level::Account,
+            Self::ReadOrganization
+            | Self::AdminOrganization
+            | Self::ReadAudit
+            | Self::ManageSupport
+            | Self::ViewStatus => Level::Organization,
+            _ => Level::Project,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Level {
+    Account,
+    Organization,
+    Project,
+}
+
+/// Rôle d'un utilisateur, dans une organisation ou sur un projet, du moins au plus puissant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    /// Rôle de projet seulement : aucun accès au projet.
+    None,
+    Viewer,
+    Member,
+    Admin,
+    Owner,
+}
+
+impl Role {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "none" => Some(Self::None),
+            "viewer" => Some(Self::Viewer),
+            "member" => Some(Self::Member),
+            "admin" => Some(Self::Admin),
+            "owner" => Some(Self::Owner),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Viewer => "viewer",
+            Self::Member => "member",
+            Self::Admin => "admin",
+            Self::Owner => "owner",
+        }
+    }
+
+    /// Rôle effectif sur un projet : les administrateurs de l'organisation gardent le leur, les
+    /// autres prennent celui du projet s'il y en a un.
+    pub fn on_project(org: Role, project: Option<Role>) -> Role {
+        if org >= Role::Admin { org } else { project.unwrap_or(org) }
+    }
+
+    pub fn allows(self, permission: Permission) -> bool {
+        use Permission::*;
+        match permission {
+            ReadAccount => false,
+            ReadProject | ReadAnalytics | ViewPeople | ViewRecordings | ReadOrganization => self >= Role::Viewer,
+            DeleteRecordings | ManageDefinitions => self >= Role::Member,
+            Ingest | ManageTokens | ManageMembers | AdminProject => self >= Role::Admin,
+            AdminOrganization | ReadAudit | ManageSupport | ViewStatus => self >= Role::Admin,
+        }
+    }
+}
+
+/// Ce que permet la portée d'un jeton d'API, sur son seul projet.
+fn scope_allows(scope: Scope, permission: Permission) -> bool {
+    use Permission::*;
+    match scope {
+        // Un jeton de lecture circule (tableaux de bord tiers, adresses `?token_auth=`) : les
+        // personnes et les enregistrements demandent une portée explicite.
+        Scope::Read => matches!(permission, ReadProject | ReadAnalytics),
+        Scope::ReadPersonal => matches!(permission, ReadProject | ReadAnalytics | ViewPeople | ViewRecordings),
+        Scope::Ingest => permission == Ingest,
+        // Un jeton ne donne jamais d'accès à une personne.
+        Scope::Admin => permission.level() == Level::Project && permission != ManageMembers,
+    }
+}
+
+/// Accès ouvert au support par une organisation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Grant {
+    pub id: i64,
+    /// Modifier les objectifs et les entonnoirs.
+    pub write: bool,
+    /// Voir les personnes et les enregistrements.
+    pub personal_data: bool,
+}
+
+impl Grant {
+    /// Lecture des analyses toujours ; personnes et enregistrements, modification des objectifs
+    /// et des entonnoirs sur demande. Jamais les réglages d'un site (domaines, conservation,
+    /// enregistrement des sessions : des décisions du responsable de traitement), ni les jetons,
+    /// les rôles, l'accès du support ou le journal.
+    pub fn allows(&self, permission: Permission) -> bool {
+        use Permission::*;
+        match permission {
+            ReadProject | ReadAnalytics => true,
+            ViewPeople | ViewRecordings => self.personal_data,
+            ManageDefinitions => self.write,
+            _ => false,
+        }
+    }
+}
+
+/// Auteur d'une action, tel que l'écrit le journal d'audit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Actor {
+    User(i64),
+    Token(i64),
+    Support {
+        user: i64,
+        grant: i64,
+    },
+    /// Commande en ligne ou tâche de fond.
+    System,
+    /// Auteur inconnu : connexion refusée ou bloquée, quel que soit le compte visé.
+    Anonymous,
+}
+
+/// Ressource précise visée, quand la route en a une. La décision ne la regarde pas encore
+/// (l'appartenance au projet est vérifiée par le SQL de chaque route) ; l'entrée écrite au journal
+/// pour un accès du support la nomme, par son seul identifiant, jamais par une propriété.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resource<'a> {
+    None,
+    /// Personne, par son identifiant pseudonyme.
+    Visitor(i64),
+    Recording(&'a str),
+    Goal(i64),
+    Funnel(i64),
+    Token(i64),
+    User(i64),
+    Grant(i64),
+}
+
+impl Resource<'_> {
+    /// Type et identifiant de la cible d'une entrée du journal.
+    fn target(self) -> Option<(&'static str, String)> {
+        match self {
+            Self::None => None,
+            Self::Visitor(id) => Some(("visitor", id.to_string())),
+            Self::Recording(id) => Some(("recording", id.to_string())),
+            Self::Goal(id) => Some(("goal", id.to_string())),
+            Self::Funnel(id) => Some(("funnel", id.to_string())),
+            Self::Token(id) => Some(("token", id.to_string())),
+            Self::User(id) => Some(("user", id.to_string())),
+            Self::Grant(id) => Some(("support_grant", id.to_string())),
+        }
+    }
+}
+
+/// Ce que vise une vérification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum On {
+    /// Le compte de l'appelant.
+    Account,
+    Org(i64),
+    Project(i64),
+}
+
+/// Accès accordé : de quoi écrire au journal d'audit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Access {
+    pub org_id: Option<i64>,
+    pub project_id: Option<i64>,
+    pub actor: Actor,
+    /// Rôle effectif d'un utilisateur membre (dans l'organisation, ou sur le projet).
+    pub role: Option<Role>,
+}
+
+impl Access {
+    /// Entrée du journal d'audit pour une action faite avec cet accès.
+    pub fn audit(&self, action: &'static str) -> audit::Entry {
+        audit::Entry::new(self.actor, action).org(self.org_id).project(self.project_id)
+    }
+
+    pub fn user_id(&self) -> Option<i64> {
+        match self.actor {
+            Actor::User(id) | Actor::Support { user: id, .. } => Some(id),
+            _ => None,
+        }
+    }
+}
+
+tokio::task_local! {
+    static CHECKED: Arc<AtomicBool>;
+}
+
+fn mark() {
+    let _ = CHECKED.try_with(|checked| checked.store(true, Ordering::Relaxed));
+}
+
+/// Route volontairement ouverte sans principal (connexion, déconnexion) : le garde la laisse passer.
+pub fn public() {
+    mark();
+}
+
+/// Vérifie que `principal` a `permission` sur `on`, pour `resource`. Le seul point de décision
+/// de l'API. Seul un accès accordé marque la requête pour le garde : une route qui ignore un refus
+/// et répond 200 est changée en erreur.
+///
+/// À appeler hors de la transaction de l'action : l'entrée qu'écrit un accès du support (accordé
+/// ou refusé) est alors validée même si l'action échoue ensuite.
+pub async fn check(
+    client: &impl GenericClient,
+    principal: &Principal,
+    on: On,
+    permission: Permission,
+    resource: Resource<'_>,
+) -> Result<Access, AppError> {
+    settle(decide(client, principal, on, permission, resource).await)
+}
+
+/// Marque la requête pour le garde si l'accès est accordé, et seulement alors.
+fn settle(decision: Result<Access, AppError>) -> Result<Access, AppError> {
+    if decision.is_ok() {
+        mark();
+    }
+    decision
+}
+
+async fn decide(
+    client: &impl GenericClient,
+    principal: &Principal,
+    on: On,
+    permission: Permission,
+    resource: Resource<'_>,
+) -> Result<Access, AppError> {
+    let level = match on {
+        On::Account => Level::Account,
+        On::Org(_) => Level::Organization,
+        On::Project(_) => Level::Project,
+    };
+    if permission.level() != level {
+        return Err(AppError::Internal(format!("permission {} demandée au mauvais niveau", permission.name())));
+    }
+    match (principal, on) {
+        (Principal::User { id, .. }, On::Account) => {
+            Ok(Access { org_id: None, project_id: None, actor: Actor::User(*id), role: None })
+        }
+        (Principal::Token { .. }, On::Account | On::Org(_)) => Err(AppError::Forbidden),
+        (Principal::Token { id, project_id, scope }, On::Project(project)) => {
+            if *project_id != project {
+                return Err(AppError::NotFound);
+            }
+            let org: i64 = client
+                .query_opt("SELECT org_id FROM projects WHERE id = $1 AND archived_at IS NULL", &[&project])
+                .await?
+                .ok_or(AppError::NotFound)?
+                .get(0);
+            if !scope_allows(*scope, permission) {
+                return Err(AppError::Forbidden);
+            }
+            Ok(Access { org_id: Some(org), project_id: Some(project), actor: Actor::Token(*id), role: None })
+        }
+        (Principal::User { id, .. }, On::Org(org)) => {
+            let role = client
+                .query_opt("SELECT role FROM memberships WHERE org_id = $1 AND user_id = $2", &[&org, id])
+                .await?
+                .and_then(|row| Role::parse(row.get(0)))
+                .ok_or(AppError::NotFound)?;
+            if !role.allows(permission) {
+                return Err(AppError::Forbidden);
+            }
+            Ok(Access { org_id: Some(org), project_id: None, actor: Actor::User(*id), role: Some(role) })
+        }
+        (Principal::User { id, staff }, On::Project(project)) => {
+            let row = client
+                .query_opt(
+                    "SELECT p.org_id, m.role, pm.role FROM projects p
+                       LEFT JOIN memberships m ON m.org_id = p.org_id AND m.user_id = $2
+                       LEFT JOIN project_memberships pm ON pm.project_id = p.id AND pm.user_id = $2
+                      WHERE p.id = $1 AND p.archived_at IS NULL",
+                    &[&project, id],
+                )
+                .await?
+                .ok_or(AppError::NotFound)?;
+            let org: i64 = row.get(0);
+            let org_role = row.get::<_, Option<&str>>(1).and_then(Role::parse);
+            let project_role = row.get::<_, Option<&str>>(2).and_then(Role::parse);
+            let Some(org_role) = org_role else {
+                return support(client, *id, *staff, org, project, permission, resource).await;
+            };
+            let role = Role::on_project(org_role, project_role);
+            if role == Role::None {
+                return Err(AppError::NotFound);
+            }
+            if !role.allows(permission) {
+                return Err(AppError::Forbidden);
+            }
+            Ok(Access { org_id: Some(org), project_id: Some(project), actor: Actor::User(*id), role: Some(role) })
+        }
+    }
+}
+
+/// Accès d'un compte du support à un projet d'une organisation dont il n'est pas membre.
+async fn support(
+    client: &impl GenericClient,
+    user: i64,
+    staff: bool,
+    org: i64,
+    project: i64,
+    permission: Permission,
+    resource: Resource<'_>,
+) -> Result<Access, AppError> {
+    if !staff {
+        return Err(AppError::NotFound);
+    }
+    let grants: Vec<Grant> = client
+        .query(
+            "SELECT id, write, personal_data FROM support_grants
+              WHERE org_id = $1 AND (project_id IS NULL OR project_id = $2)
+                AND closed_at IS NULL AND expires_at > now()
+              ORDER BY id DESC",
+            &[&org, &project],
+        )
+        .await?
+        .iter()
+        .map(|r| Grant { id: r.get(0), write: r.get(1), personal_data: r.get(2) })
+        .collect();
+    let Some(first) = grants.first() else {
+        return Err(AppError::NotFound);
+    };
+    let actor = Actor::Support { user, grant: first.id };
+    let granted = grants.iter().find(|g| g.allows(permission));
+    let access = Access {
+        org_id: Some(org),
+        project_id: Some(project),
+        actor: granted.map(|g| Actor::Support { user, grant: g.id }).unwrap_or(actor),
+        role: None,
+    };
+    // Chaque action du support est écrite au journal de l'organisation, refus compris, avec ce
+    // qu'elle visait : la personne ou l'enregistrement consulté, sinon la route.
+    let request = crate::request::current();
+    let route =
+        request.as_ref().map(|r| format!("{} {}", r.method, r.route.as_deref().unwrap_or("?"))).unwrap_or_default();
+    let mut entry = access
+        .audit(if granted.is_some() { "support.access" } else { "support.denied" })
+        .after(serde_json::json!({ "permission": permission.name(), "route": route }));
+    entry = match resource.target() {
+        Some((kind, id)) => entry.target(kind, id),
+        None => entry.target("route", route),
+    };
+    audit::record(client, entry).await?;
+    if granted.is_none() {
+        return Err(AppError::Forbidden);
+    }
+    Ok(access)
+}
+
+/// Projet accessible à un utilisateur, avec son rôle effectif (ou l'accès du support).
+#[derive(Debug, Clone, Serialize)]
+pub struct Visible {
+    pub id: i64,
+    pub org_id: i64,
+    pub name: String,
+    pub timezone: String,
+    pub role: Option<Role>,
+    pub support: Option<serde_json::Value>,
+}
+
+/// Projets que `check` ouvrirait à cet utilisateur, pour `/me`.
+pub async fn visible_projects(client: &impl GenericClient, user: i64, staff: bool) -> Result<Vec<Visible>, AppError> {
+    let mut projects: Vec<Visible> = client
+        .query(
+            "SELECT p.id, p.org_id, p.name, p.timezone, m.role, pm.role FROM projects p
+               JOIN memberships m ON m.org_id = p.org_id AND m.user_id = $1
+               LEFT JOIN project_memberships pm ON pm.project_id = p.id AND pm.user_id = $1
+              WHERE p.archived_at IS NULL ORDER BY p.name, p.id",
+            &[&user],
+        )
+        .await?
+        .iter()
+        .filter_map(|r| {
+            let org_role = Role::parse(r.get(4))?;
+            let role = Role::on_project(org_role, r.get::<_, Option<&str>>(5).and_then(Role::parse));
+            (role != Role::None).then(|| Visible {
+                id: r.get(0),
+                org_id: r.get(1),
+                name: r.get(2),
+                timezone: r.get(3),
+                role: Some(role),
+                support: None,
+            })
+        })
+        .collect();
+    if staff {
+        let rows = client
+            .query(
+                "SELECT p.id, p.org_id, p.name, p.timezone, max(g.expires_at), bool_or(g.write), bool_or(g.personal_data)
+                   FROM support_grants g
+                   JOIN projects p ON p.org_id = g.org_id AND (g.project_id IS NULL OR g.project_id = p.id)
+                  WHERE g.closed_at IS NULL AND g.expires_at > now() AND p.archived_at IS NULL
+                    AND NOT EXISTS (SELECT 1 FROM memberships m WHERE m.org_id = p.org_id AND m.user_id = $1)
+                  GROUP BY p.id ORDER BY p.name, p.id",
+                &[&user],
+            )
+            .await?;
+        projects.extend(rows.iter().map(|r| Visible {
+            id: r.get(0),
+            org_id: r.get(1),
+            name: r.get(2),
+            timezone: r.get(3),
+            role: None,
+            support: Some(serde_json::json!({
+                "until": r.get::<_, chrono::DateTime<chrono::Utc>>(4),
+                "write": r.get::<_, bool>(5),
+                "personal_data": r.get::<_, bool>(6),
+            })),
+        }));
+    }
+    Ok(projects)
+}
+
+/// Garde du routeur de `/api` : une réponse réussie d'une route qui n'est passée ni par `check`
+/// ni par `public` est remplacée par une erreur 500 et journalisée. Le test
+/// `every_api_route_goes_through_authz` vérifie en plus le code de chaque route.
+pub async fn guard(request: Request, next: Next) -> Response {
+    let checked = Arc::new(AtomicBool::new(false));
+    let route = request.extensions().get::<axum::extract::MatchedPath>().map(|p| p.as_str().to_string());
+    let method = request.method().clone();
+    let response = CHECKED.scope(checked.clone(), next.run(request)).await;
+    if checked.load(Ordering::Relaxed) || !(response.status().is_success() || response.status().is_redirection()) {
+        return response;
+    }
+    tracing::error!(%method, route = route.as_deref().unwrap_or("?"), "route d'API sans passage par authz : réponse refusée");
+    (StatusCode::INTERNAL_SERVER_ERROR, AppError::Internal("route sans autorisation".into())).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roles_on_projects() {
+        use Role::*;
+        assert_eq!(Role::on_project(Member, Option::None), Member, "sans rôle de projet, celui de l'organisation");
+        assert_eq!(Role::on_project(Member, Some(Viewer)), Viewer, "restreint sur un projet");
+        assert_eq!(Role::on_project(Viewer, Some(Admin)), Admin, "élargi sur un projet");
+        assert_eq!(Role::on_project(Member, Some(None)), None, "fermé");
+        assert_eq!(Role::on_project(Admin, Some(None)), Admin, "un administrateur de l'organisation garde tout");
+        assert_eq!(Role::on_project(Owner, Some(Viewer)), Owner);
+    }
+
+    #[test]
+    fn rights_matrix() {
+        use Permission::*;
+        assert!(Role::Viewer.allows(ReadAnalytics) && Role::Viewer.allows(ViewPeople));
+        assert!(!Role::Viewer.allows(ManageDefinitions));
+        assert!(Role::Member.allows(ManageDefinitions) && Role::Member.allows(DeleteRecordings));
+        assert!(
+            !Role::Member.allows(ManageTokens) && !Role::Member.allows(Ingest) && !Role::Member.allows(AdminProject)
+        );
+        assert!(Role::Admin.allows(ManageTokens) && Role::Admin.allows(ManageMembers));
+        assert!(!Role::Member.allows(ReadAudit) && Role::Admin.allows(ReadAudit) && Role::Owner.allows(ViewStatus));
+        assert!(!Role::None.allows(ReadProject), "le rôle « none » ne lit rien");
+        for permission in Permission::ALL {
+            assert!(!Role::Owner.allows(ReadAccount) || permission != ReadAccount);
+        }
+    }
+
+    #[test]
+    fn token_scopes() {
+        use Permission::*;
+        assert!(scope_allows(Scope::Read, ReadAnalytics) && scope_allows(Scope::Read, ReadProject));
+        assert!(
+            !scope_allows(Scope::Read, ViewPeople) && !scope_allows(Scope::Read, ViewRecordings),
+            "un jeton de lecture ne voit ni les personnes ni les enregistrements"
+        );
+        assert!(scope_allows(Scope::ReadPersonal, ViewPeople) && scope_allows(Scope::ReadPersonal, ViewRecordings));
+        assert!(!scope_allows(Scope::ReadPersonal, DeleteRecordings) && !scope_allows(Scope::ReadPersonal, Ingest));
+        assert!(!scope_allows(Scope::Read, ManageDefinitions), "un jeton de lecture ne modifie rien");
+        assert!(!scope_allows(Scope::Read, Ingest) && scope_allows(Scope::Ingest, Ingest));
+        assert!(!scope_allows(Scope::Ingest, ReadAnalytics), "un jeton d'import ne lit pas les statistiques");
+        assert!(scope_allows(Scope::Admin, ManageTokens) && scope_allows(Scope::Admin, Ingest));
+        assert!(!scope_allows(Scope::Admin, ManageMembers), "un jeton ne donne pas de rôle à une personne");
+        for org_level in [ReadOrganization, AdminOrganization, ReadAudit, ManageSupport, ViewStatus, ReadAccount] {
+            assert!(!scope_allows(Scope::Admin, org_level), "{}", org_level.name());
+        }
+    }
+
+    #[test]
+    fn support_is_read_only_by_default() {
+        use Permission::*;
+        let read = Grant { id: 1, write: false, personal_data: false };
+        assert!(read.allows(ReadAnalytics) && read.allows(ReadProject));
+        for denied in [ViewPeople, ViewRecordings, ManageDefinitions, AdminProject, DeleteRecordings, Ingest] {
+            assert!(!read.allows(denied), "{}", denied.name());
+        }
+        let personal = Grant { personal_data: true, ..read };
+        assert!(personal.allows(ViewPeople) && personal.allows(ViewRecordings) && !personal.allows(AdminProject));
+        let write = Grant { id: 2, write: true, personal_data: true };
+        assert!(write.allows(ManageDefinitions));
+        // Domaines, conservation, enregistrement des sessions : jamais au support.
+        for never in [
+            AdminProject,
+            ManageTokens,
+            ManageMembers,
+            ManageSupport,
+            ReadAudit,
+            AdminOrganization,
+            Ingest,
+            DeleteRecordings,
+        ] {
+            assert!(!write.allows(never), "jamais au support : {}", never.name());
+        }
+    }
+
+    #[test]
+    fn resources_name_their_target() {
+        assert_eq!(Resource::None.target(), None);
+        assert_eq!(Resource::Visitor(42).target(), Some(("visitor", "42".to_string())));
+        assert_eq!(Resource::Recording("abc").target(), Some(("recording", "abc".to_string())));
+    }
+
+    #[test]
+    fn permission_names_are_unique() {
+        let mut names: Vec<&str> = Permission::ALL.iter().map(|p| p.name()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), Permission::ALL.len());
+    }
+
+    /// Le garde refuse une réponse réussie d'une route qui n'a pas demandé d'autorisation.
+    #[tokio::test]
+    async fn the_guard_refuses_a_route_without_authz() {
+        use axum::Router;
+        use axum::routing::get;
+        use tower::ServiceExt;
+        let router = Router::new()
+            .route("/ouverte", get(|| async { "oubli" }))
+            .route(
+                "/publique",
+                get(|| async {
+                    public();
+                    "connexion"
+                }),
+            )
+            .route("/refusee", get(|| async { StatusCode::UNAUTHORIZED }))
+            .layer(axum::middleware::from_fn(guard));
+        let status = |path: &'static str| {
+            let router = router.clone();
+            async move {
+                router
+                    .oneshot(Request::builder().uri(path).body(axum::body::Body::empty()).unwrap())
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+        assert_eq!(status("/ouverte").await, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(status("/publique").await, StatusCode::OK);
+        assert_eq!(status("/refusee").await, StatusCode::UNAUTHORIZED);
+    }
+
+    /// Le garde ne compte qu'un accès accordé : une route qui ignore un refus est changée en erreur.
+    #[tokio::test]
+    async fn an_ignored_refusal_does_not_satisfy_the_guard() {
+        use axum::Router;
+        use axum::routing::get;
+        use tower::ServiceExt;
+        let access = Access { org_id: Some(1), project_id: Some(2), actor: Actor::User(3), role: Some(Role::Viewer) };
+        let router = Router::new()
+            .route(
+                "/refus-ignore",
+                get(|| async {
+                    // Ce que ferait `let _ = authz::check(…).await;` sur un refus.
+                    let _ = settle(Err(AppError::Forbidden));
+                    "200 quand même"
+                }),
+            )
+            .route(
+                "/accorde",
+                get(move || async move {
+                    let _ = settle(Ok(access));
+                    "lu"
+                }),
+            )
+            .layer(axum::middleware::from_fn(guard));
+        let status = |path: &'static str| {
+            let router = router.clone();
+            async move {
+                router
+                    .oneshot(Request::builder().uri(path).body(axum::body::Body::empty()).unwrap())
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+        assert_eq!(status("/refus-ignore").await, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(status("/accorde").await, StatusCode::OK);
+    }
+
+    /// Chaque route du routeur de `/api` (et le rapport Matomo) appelle `authz::check` dans son
+    /// gestionnaire, ou dans une fonction du même module qu'il appelle ; seules la connexion et la
+    /// déconnexion appellent `authz::public`. Chaque appel de `check` se sert de son résultat :
+    /// `.await?`, ou la lecture oui/non de `granted(…)`. Le garde est la dernière couche du
+    /// routeur : une route ajoutée après lui y échapperait. Lu dans le code : une route ajoutée
+    /// sans vérification fait échouer ce test, et le garde ci-dessus la refuserait à l'exécution.
+    #[test]
+    fn every_api_route_goes_through_authz() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("api");
+        let router = std::fs::read_to_string(root.join("mod.rs")).unwrap();
+        let body = function_body(&router, "router").expect("api::router");
+        let statements = body.trim_end_matches('}').trim_end();
+        assert!(
+            statements.ends_with(".layer(axum::middleware::from_fn(authz::guard))"),
+            "le garde est la dernière couche du routeur de /api"
+        );
+        let unused = regex::Regex::new(
+            r"let\s+_\s*=\s*authz::check\(|authz::check\([^;]*\.await\s*\.(ok|is_ok|is_err|unwrap_or)",
+        )
+        .unwrap();
+        for file in std::fs::read_dir(&root).unwrap() {
+            let path = file.unwrap().path();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(!unused.is_match(&text), "{} : résultat d'authz::check ignoré", path.display());
+            for (at, _) in text.match_indices("authz::check(") {
+                let used = text[..at].trim_end().ends_with("granted(") || {
+                    let rest = &text[at + "authz::check(".len()..];
+                    let close = closing_parenthesis(rest).expect("appel d'authz::check fermé");
+                    rest[close + 1..].trim_start().starts_with(".await?")
+                };
+                assert!(used, "{} : authz::check sans `.await?` ni `granted(…)`", path.display());
+            }
+        }
+        let handler = regex::Regex::new(r"\b(?:get|post|put|patch|delete)\((\w+)::(\w+)\)").unwrap();
+        let mut routes: Vec<(String, String)> =
+            handler.captures_iter(&router).map(|c| (c[1].to_string(), c[2].to_string())).collect();
+        routes.push(("matomo".into(), "report".into()));
+        assert!(routes.len() >= 30, "routes lues : {}", routes.len());
+        let public = [("account", "login"), ("account", "logout")];
+        let mut missing = Vec::new();
+        for (module, name) in &routes {
+            let text = std::fs::read_to_string(root.join(format!("{module}.rs"))).unwrap();
+            let body = function_body(&text, name).unwrap_or_else(|| panic!("{module}::{name} introuvable"));
+            let expected =
+                if public.contains(&(module.as_str(), name.as_str())) { "authz::public(" } else { "authz::check(" };
+            let direct = body.contains(expected);
+            // Une fonction du même module appelée par le gestionnaire, qui vérifie elle-même.
+            let helper = || {
+                let call = regex::Regex::new(r"\b(\w+)\(").unwrap();
+                call.captures_iter(&body).any(|c| {
+                    let callee = &c[1];
+                    callee != name.as_str() && function_body(&text, callee).is_some_and(|b| b.contains("authz::check("))
+                })
+            };
+            if !(direct || helper()) {
+                missing.push(format!("{module}::{name}"));
+            }
+        }
+        assert!(missing.is_empty(), "routes sans passage par authz : {missing:?}");
+    }
+
+    /// Position de la parenthèse qui ferme une liste ouverte juste avant `text`.
+    fn closing_parenthesis(text: &str) -> Option<usize> {
+        let mut depth = 1usize;
+        for (i, c) in text.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Corps d'une fonction `fn name(` d'un fichier source, accolades équilibrées.
+    fn function_body(text: &str, name: &str) -> Option<String> {
+        let signature = regex::Regex::new(&format!(r"\bfn {name}\b(<[^>]*>)?\s*\(")).unwrap().find(text)?;
+        // Fin de la liste des paramètres (parenthèses équilibrées), puis première accolade : le corps.
+        let mut depth = 1usize;
+        let mut params_end = None;
+        for (i, c) in text[signature.end()..].char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        params_end = Some(signature.end() + i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let params_end = params_end?;
+        let open = params_end + text[params_end..].find('{')?;
+        let mut depth = 0usize;
+        for (i, c) in text[open..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(text[open..open + i + 1].to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+}

@@ -13,10 +13,11 @@ use serde_json::{Value, json};
 use tokio_postgres::{GenericClient, IsolationLevel};
 
 use crate::AppState;
-use crate::auth::{self, Need, Principal};
+use crate::auth::Principal;
+use crate::authz::{self, On, Permission, Resource};
 use crate::error::AppError;
 use crate::store::pg::audience::{self, Dimension, Rank, Totals};
-use crate::store::{DayRange, Filters, ProjectScope};
+use crate::store::{DayRange, Filters, ProjectScope, QueryContext};
 
 const MAX_RANGE_DAYS: i64 = 800;
 
@@ -55,11 +56,13 @@ pub(super) fn period_from_days(from: NaiveDate, to: NaiveDate) -> Result<Period,
     Ok(Period { from, to })
 }
 
-/// Projet interrogé et son fuseau courant.
-pub(super) async fn project_scope(client: &impl GenericClient, project_id: i64) -> Result<ProjectScope, AppError> {
-    let timezone: String =
-        client.query_one("SELECT timezone FROM projects WHERE id = $1", &[&project_id]).await?.get(0);
-    Ok(ProjectScope { id: project_id, tz: timezone.parse().unwrap_or(chrono_tz::UTC) })
+/// Contexte des requêtes d'analyse d'un projet : son fuseau courant et le drapeau réservé du
+/// mode exempté.
+pub(super) async fn project_scope(client: &impl GenericClient, project_id: i64) -> Result<QueryContext, AppError> {
+    let row = client.query_one("SELECT timezone, exempt_mode FROM projects WHERE id = $1", &[&project_id]).await?;
+    let timezone: String = row.get(0);
+    let scope = ProjectScope { id: project_id, tz: timezone.parse().unwrap_or(chrono_tz::UTC) };
+    Ok(QueryContext::new(scope, row.get(1)))
 }
 
 fn point(totals: &Totals) -> Value {
@@ -81,7 +84,7 @@ pub async fn summary(
         return Err(AppError::bad("Le détail par heure porte sur une seule journée."));
     }
     let mut client = state.pool.get().await?;
-    auth::authorize_project(&client, &principal, project_id, Need::Read).await?;
+    authz::check(&**client, &principal, On::Project(project_id), Permission::ReadAnalytics, Resource::None).await?;
     let filters = Filters::parse(&query)?;
     let tx = client.build_transaction().isolation_level(IsolationLevel::RepeatableRead).read_only(true).start().await?;
     let scope = project_scope(&*tx, project_id).await?;
@@ -159,7 +162,7 @@ pub async fn breakdown(
         .ok_or_else(|| AppError::bad("Dimension inconnue."))?;
     let limit: i64 = query.get("limit").and_then(|l| l.parse().ok()).unwrap_or(10).clamp(1, 500);
     let client = state.pool.get().await?;
-    auth::authorize_project(&client, &principal, project_id, Need::Read).await?;
+    authz::check(&**client, &principal, On::Project(project_id), Permission::ReadAnalytics, Resource::None).await?;
     let filters = Filters::parse(&query)?;
     let scope = project_scope(&**client, project_id).await?;
     let range = period.range(&scope)?;
@@ -183,7 +186,7 @@ pub async fn breakdown(
 /// Classement utilisé par les rapports compatibles Matomo, trié par visites ou par déclenchements.
 pub(super) async fn audience_rank(
     client: &impl GenericClient,
-    scope: &ProjectScope,
+    scope: &QueryContext,
     range: &DayRange,
     dim: Dimension,
     limit: i64,
@@ -199,7 +202,7 @@ pub async fn realtime(
     Path(project_id): Path<i64>,
 ) -> Result<Json<Value>, AppError> {
     let client = state.pool.get().await?;
-    auth::authorize_project(&client, &principal, project_id, Need::Read).await?;
+    authz::check(&**client, &principal, On::Project(project_id), Permission::ReadAnalytics, Resource::None).await?;
     let (five, thirty) = audience::realtime(&**client, project_id).await?;
     Ok(Json(json!({ "last_5_minutes": five, "last_30_minutes": thirty })))
 }

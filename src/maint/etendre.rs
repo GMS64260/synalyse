@@ -14,8 +14,9 @@ use chrono::{DateTime, NaiveDate, Utc};
 use deadpool_postgres::{Client, Transaction};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
+use tokio_postgres::error::SqlState;
 
-use super::{DDL_LOCK_TIMEOUT, lock_timeout_message};
+use super::{DDL_LOCK_TIMEOUT, LOCK_ATTEMPTS, LOCK_RETRY_DELAY, lock_timeout_message};
 use crate::db::{month_of, months_between, next_month};
 use crate::error::AppError;
 use crate::store::pg::{partitions, v1};
@@ -105,21 +106,43 @@ async fn run_steps(client: &mut Client) -> Result<(), AppError> {
         }
         None => {
             announce_sizes(client, "").await?;
-            let tx = client.transaction().await?;
-            // Un serveur encore connecté retient les anciennes tables : on échoue vite au lieu
-            // de bloquer derrière lui toutes les requêtes suivantes.
-            tx.batch_execute(&format!("SET LOCAL lock_timeout = '{DDL_LOCK_TIMEOUT}'")).await?;
-            tx.batch_execute(DDL).await.map_err(|e| {
-                let what = "migration 9, renommage des anciennes tables";
-                AppError::Internal(lock_timeout_message(&e, what).unwrap_or_else(|| format!("{what} : {e}")))
-            })?;
-            tx.execute(
-                "INSERT INTO schema_migrations (version, name, heavy, completed, progress)
-                 VALUES ($1, 'etendre', true, false, '{}')",
-                &[&VERSION],
-            )
-            .await?;
-            tx.commit().await?;
+            let mut attempt = 1;
+            loop {
+                let tx = client.transaction().await?;
+                // Un serveur encore connecté retient les anciennes tables : on échoue vite au lieu
+                // de bloquer derrière lui toutes les requêtes suivantes.
+                tx.batch_execute(&format!("SET LOCAL lock_timeout = '{DDL_LOCK_TIMEOUT}'")).await?;
+                match tx.batch_execute(DDL).await {
+                    Ok(()) => {
+                        tx.execute(
+                            "INSERT INTO schema_migrations (version, name, heavy, completed, progress)
+                             VALUES ($1, 'etendre', true, false, '{}')",
+                            &[&VERSION],
+                        )
+                        .await?;
+                        tx.commit().await?;
+                        break;
+                    }
+                    // Un ANALYZE automatique sur des tables tout juste chargées peut interbloquer
+                    // le renommage : la transaction n'a rien changé, elle est rejouée.
+                    Err(e) if e.code() == Some(&SqlState::T_R_DEADLOCK_DETECTED) && attempt < LOCK_ATTEMPTS => {
+                        drop(tx);
+                        tracing::warn!(essai = attempt, "0009 : interblocage pendant le renommage, nouvel essai");
+                        attempt += 1;
+                        tokio::time::sleep(LOCK_RETRY_DELAY).await;
+                    }
+                    Err(e) => {
+                        let what = "migration 9, renommage des anciennes tables";
+                        let detail = match e.as_db_error() {
+                            Some(db) => format!("{} ({})", db.message(), db.code().code()),
+                            None => e.to_string(),
+                        };
+                        return Err(AppError::Internal(
+                            lock_timeout_message(&e, what).unwrap_or_else(|| format!("{what} : {detail}")),
+                        ));
+                    }
+                }
+            }
             tracing::info!("0009 : anciennes tables renommées en *_v1, nouveau schéma créé");
             json!({})
         }

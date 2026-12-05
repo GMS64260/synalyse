@@ -55,6 +55,41 @@ test('une organisation ne voit ni ne modifie les projets d\'une autre', async ()
   assert.ok(!listed.body.projects.some((p) => p.id === project.id));
 });
 
+test('une organisation ne lit ni ne règle l\'organisation, l\'accès du support ou les membres d\'une autre', async () => {
+  const mine = await login('dev@synalyse.test');
+  const other = await login('autre@synalyse.test');
+  const project = await newProject(mine);
+  const myOrg = project.org_id;
+  const otherOrg = (await call('GET', '/api/me', { cookie: other })).body.organizations[0].id;
+  const grant = await call('POST', `/api/orgs/${myOrg}/support`, { cookie: mine, body: { project_id: project.id, hours: 1 } });
+  assert.equal(grant.status, 200, JSON.stringify(grant.body));
+  try {
+    for (const [method, path, body] of [
+      ['GET', `/api/orgs/${myOrg}`],
+      ['PATCH', `/api/orgs/${myOrg}`, { name: 'Pirate' }],
+      ['GET', `/api/orgs/${myOrg}/support`],
+      ['DELETE', `/api/orgs/${myOrg}/support/${grant.body.id}`],
+      ['GET', `/api/orgs/${myOrg}/status`],
+      ['GET', `/api/projects/${project.id}/members`],
+      ['PUT', `/api/projects/${project.id}/members/1`, { role: 'viewer' }],
+    ]) {
+      const res = await call(method, path, { cookie: other, body });
+      assert.equal(res.status, 404, `${method} ${path}`);
+    }
+    // L'accès d'une organisation ne se ferme pas par l'adresse d'une autre.
+    const crossed = await call('DELETE', `/api/orgs/${otherOrg}/support/${grant.body.id}`, { cookie: other });
+    assert.equal(crossed.status, 404);
+    assert.equal((await call('GET', `/api/orgs/${myOrg}/support`, { cookie: mine })).body.grants.find((g) => g.id === grant.body.id).open, true);
+    assert.equal((await call('GET', `/api/orgs/${myOrg}`, { cookie: mine })).body.name !== 'Pirate', true);
+    // Un jeton, même d'administration, ne gère ni les membres ni l'organisation.
+    const admin = await newToken(mine, project.id, 'admin');
+    assert.equal((await call('GET', `/api/projects/${project.id}/members`, { token: admin.token })).status, 403);
+    assert.equal((await call('GET', `/api/orgs/${myOrg}`, { token: admin.token })).status, 403);
+  } finally {
+    await call('DELETE', `/api/orgs/${myOrg}/support/${grant.body.id}`, { cookie: mine });
+  }
+});
+
 test('un jeton n\'ouvre que son projet et que sa portée', async () => {
   const cookie = await login();
   const a = await newProject(cookie);
@@ -71,10 +106,21 @@ test('un jeton n\'ouvre que son projet et que sa portée', async () => {
   assert.equal((await stats(b.id, read.token)).status, 404, 'autre projet');
   assert.equal((await call('GET', `/api/projects/${a.id}/tokens`, { token: read.token })).status, 403);
   assert.equal((await call('GET', '/api/me', { token: read.token })).status, 403);
+  // Les personnes et les enregistrements demandent la portée read_personal.
+  const personal = await newToken(cookie, a.id, 'read_personal');
+  for (const path of [`/api/projects/${a.id}/visitors`, `/api/projects/${a.id}/recordings`]) {
+    assert.equal((await call('GET', path, { token: read.token })).status, 403, `read : ${path}`);
+    assert.equal((await call('GET', path, { token: personal.token })).status, 200, `read_personal : ${path}`);
+  }
+  assert.equal((await stats(a.id, personal.token)).status, 200);
+  assert.equal((await imp(a.id, personal.token)).status, 403);
+  const matomo = await call('POST', `/api/projects/${a.id}/tokens`, { cookie, body: { name: 'm', scope: 'read_personal', matomo_compatible: true } });
+  assert.equal(matomo.status, 400, 'un jeton compatible Matomo ne lit que les analyses');
 
   // La valeur du jeton n'est jamais relisible ; une fois révoqué, il ne passe plus.
   const list = await call('GET', `/api/projects/${a.id}/tokens`, { cookie });
-  assert.ok(list.body.tokens.length === 2 && !JSON.stringify(list.body).includes(read.token));
+  assert.ok(list.body.tokens.length === 3 && !JSON.stringify(list.body).includes(read.token));
+  assert.ok(list.body.tokens.every((t) => t.created_by === 'dev@synalyse.test'), 'l\'auteur de chaque jeton');
   assert.equal((await call('DELETE', `/api/projects/${b.id}/tokens/${read.id}`, { cookie })).status, 404, 'révocation par le mauvais projet');
   assert.equal((await call('DELETE', `/api/projects/${a.id}/tokens/${read.id}`, { cookie })).status, 200);
   assert.equal((await stats(a.id, read.token)).status, 401);

@@ -12,7 +12,9 @@ use tokio::sync::mpsc;
 use tokio_postgres::Row;
 
 use crate::AppState;
-use crate::auth::{self, Need, Principal};
+use crate::audit;
+use crate::auth::Principal;
+use crate::authz::{self, Access, On, Permission, Resource};
 use crate::error::AppError;
 use crate::recording;
 
@@ -65,7 +67,7 @@ pub async fn list(
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, AppError> {
     let client = state.pool.get().await?;
-    auth::authorize_project(&client, &principal, project_id, Need::Read).await?;
+    authz::check(&**client, &principal, On::Project(project_id), Permission::ViewRecordings, Resource::None).await?;
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let min_active_ms = query.min_active.unwrap_or(0).clamp(0, 86_400) * 1000;
     let visitor = match query.visitor.as_deref() {
@@ -104,18 +106,19 @@ async fn find(
     principal: &Principal,
     project_id: i64,
     id: &str,
-    need: Need,
-) -> Result<(deadpool_postgres::Client, Row), AppError> {
-    let client = state.pool.get().await?;
-    auth::authorize_project(&client, principal, project_id, need).await?;
+    permission: Permission,
+) -> Result<(deadpool_postgres::Client, Row, Access), AppError> {
     if !recording::valid_id(id) {
         return Err(AppError::NotFound);
     }
+    let client = state.pool.get().await?;
+    let access =
+        authz::check(&**client, principal, On::Project(project_id), permission, Resource::Recording(id)).await?;
     let row = client
         .query_opt(&format!("SELECT {COLUMNS} FROM recordings WHERE project_id = $1 AND id = $2"), &[&project_id, &id])
         .await?
         .ok_or(AppError::NotFound)?;
-    Ok((client, row))
+    Ok((client, row, access))
 }
 
 pub async fn get(
@@ -123,7 +126,7 @@ pub async fn get(
     principal: Principal,
     Path((project_id, id)): Path<(i64, String)>,
 ) -> Result<Json<Value>, AppError> {
-    let (_, row) = find(&state, &principal, project_id, &id, Need::Read).await?;
+    let (_, row, _) = find(&state, &principal, project_id, &id, Permission::ViewRecordings).await?;
     Ok(Json(recording_json(&row)))
 }
 
@@ -133,7 +136,7 @@ pub async fn events(
     principal: Principal,
     Path((project_id, id)): Path<(i64, String)>,
 ) -> Result<Response, AppError> {
-    drop(find(&state, &principal, project_id, &id, Need::Read).await?);
+    drop(find(&state, &principal, project_id, &id, Permission::ViewRecordings).await?);
     let path = recording::file_path(&state.config.data_dir, project_id, &id);
     if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
         return Err(AppError::NotFound);
@@ -161,8 +164,26 @@ pub async fn delete(
     principal: Principal,
     Path((project_id, id)): Path<(i64, String)>,
 ) -> Result<Json<Value>, AppError> {
-    let (client, _) = find(&state, &principal, project_id, &id, Need::Write).await?;
-    client.execute("DELETE FROM recordings WHERE project_id = $1 AND id = $2", &[&project_id, &id]).await?;
+    let (mut client, _, access) = find(&state, &principal, project_id, &id, Permission::DeleteRecordings).await?;
+    let tx = client.transaction().await?;
+    // Supprimé ici, ou rien : deux suppressions simultanées, ou la purge passée entre-temps,
+    // n'écrivent pas deux fois au journal.
+    let row = tx
+        .query_opt(
+            &format!("DELETE FROM recordings WHERE project_id = $1 AND id = $2 RETURNING {COLUMNS}"),
+            &[&project_id, &id],
+        )
+        .await?
+        .ok_or(AppError::NotFound)?;
+    // Ce que l'enregistrement était, sans la personne : début, durée, taille.
+    let recording = recording_json(&row);
+    let entry = access.audit("recording.delete").target("recording", &id).before(json!({
+        "started_at": recording["started_at"],
+        "duration_ms": recording["duration_ms"],
+        "bytes": recording["bytes"],
+    }));
+    audit::record(&*tx, entry).await?;
+    tx.commit().await?;
     state.usage.forget(project_id);
     let dir = state.config.data_dir.clone();
     tokio::task::spawn_blocking(move || recording::delete_file(&dir, project_id, &id)).await.ok();

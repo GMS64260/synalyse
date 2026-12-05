@@ -1,13 +1,24 @@
 //! Configuration lue dans l'environnement.
+//!
+//! Un secret se donne de préférence dans un fichier : pour toute variable secrète `NOM`
+//! (adresses de la base, mot de passe d'administration, et tout secret à venir), `NOM_FILE`
+//! nomme un fichier dont le contenu, sans le saut de ligne final, en tient lieu. Aucune variable
+//! obligatoire ne porte donc de secret (architecture § 8.1).
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
 pub struct Config {
     pub listen: SocketAddr,
+    /// Écoute interne de `/metrics` (`SYNALYSE_METRICS_LISTEN`) ; aucune si absente.
+    pub metrics_listen: Option<SocketAddr>,
     pub database_url: String,
     /// Connexion du propriétaire du schéma (migrations, partitions). Par défaut, la même.
     pub owner_database_url: String,
+    /// Certificat de l'autorité du serveur PostgreSQL (`SYNALYSE_DATABASE_CA_FILE`), pour
+    /// `sslmode=verify-full` quand l'adresse ne nomme pas le sien (`sslrootcert`).
+    pub database_ca_file: Option<PathBuf>,
     /// Adresse publique du service, par exemple `https://stats.exemple.fr`.
     pub base_url: String,
     /// Nombre de mandataires de confiance devant le service. 0 : l'adresse du
@@ -60,18 +71,33 @@ impl Roles {
     pub fn http(&self) -> bool {
         self.web || self.ingest || self.query
     }
+
+    /// Rôles sous la forme de `SYNALYSE_ROLES`.
+    pub fn names(&self) -> String {
+        [("web", self.web), ("ingest", self.ingest), ("query", self.query), ("worker", self.worker)]
+            .iter()
+            .filter_map(|(name, on)| on.then_some(*name))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
 }
 
 impl Config {
     pub fn from_env() -> Result<Self, String> {
         let listen = env_or("SYNALYSE_LISTEN", "127.0.0.1:8292");
         let listen = listen.parse().map_err(|_| format!("SYNALYSE_LISTEN invalide : {listen}"))?;
-        let database_url =
-            std::env::var("SYNALYSE_DATABASE_URL").map_err(|_| "SYNALYSE_DATABASE_URL est obligatoire".to_string())?;
-        let owner_database_url = std::env::var("SYNALYSE_DATABASE_OWNER_URL")
-            .ok()
+        let metrics_listen = match std::env::var("SYNALYSE_METRICS_LISTEN").ok().filter(|v| !v.is_empty()) {
+            Some(text) => Some(text.parse().map_err(|_| format!("SYNALYSE_METRICS_LISTEN invalide : {text}"))?),
+            None => None,
+        };
+        let database_url = secret("SYNALYSE_DATABASE_URL")?
+            .filter(|url| !url.is_empty())
+            .ok_or("SYNALYSE_DATABASE_URL (ou SYNALYSE_DATABASE_URL_FILE) est obligatoire")?;
+        let owner_database_url = secret("SYNALYSE_DATABASE_OWNER_URL")?
             .filter(|url| !url.is_empty())
             .unwrap_or_else(|| database_url.clone());
+        let database_ca_file =
+            std::env::var("SYNALYSE_DATABASE_CA_FILE").ok().filter(|v| !v.is_empty()).map(PathBuf::from);
         let base_url = env_or("SYNALYSE_BASE_URL", "http://localhost:8292").trim_end_matches('/').to_string();
         let proxies = env_or("SYNALYSE_TRUSTED_PROXIES", "0");
         let trusted_proxies = proxies.parse().map_err(|_| format!("SYNALYSE_TRUSTED_PROXIES invalide : {proxies}"))?;
@@ -80,7 +106,17 @@ impl Config {
             Ok(text) => Roles::parse(&text)?,
             Err(_) => Roles::default(),
         };
-        Ok(Self { listen, database_url, owner_database_url, base_url, trusted_proxies, data_dir, roles })
+        Ok(Self {
+            listen,
+            metrics_listen,
+            database_url,
+            owner_database_url,
+            database_ca_file,
+            base_url,
+            trusted_proxies,
+            data_dir,
+            roles,
+        })
     }
 
     pub fn secure_cookies(&self) -> bool {
@@ -90,6 +126,36 @@ impl Config {
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
+}
+
+/// Valeur d'une variable secrète : `NOM`, ou le contenu du fichier nommé par `NOM_FILE`.
+/// None si aucune des deux n'est donnée (une variable vide ne compte pas) ; une erreur si les
+/// deux le sont, ou si le fichier ne se lit pas. Le message nomme la variable et le fichier,
+/// jamais leur contenu.
+pub fn secret(name: &str) -> Result<Option<String>, String> {
+    secret_from(name, |key| std::env::var(key).ok(), |path| std::fs::read_to_string(path))
+}
+
+fn secret_from(
+    name: &str,
+    var: impl Fn(&str) -> Option<String>,
+    read: impl Fn(&str) -> std::io::Result<String>,
+) -> Result<Option<String>, String> {
+    let file_key = format!("{name}_FILE");
+    match (var(name).filter(|value| !value.is_empty()), var(&file_key).filter(|path| !path.is_empty())) {
+        (Some(_), Some(_)) => Err(format!("{name} et {file_key} sont donnés tous les deux : gardez-en un seul")),
+        (Some(value), None) => Ok(Some(value)),
+        (None, Some(path)) => {
+            let text = read(&path).map_err(|e| format!("{file_key} : lecture de {path} impossible ({e})"))?;
+            // Un fichier écrit à la main finit souvent par un saut de ligne, qui n'appartient pas au secret.
+            let value = text.strip_suffix('\n').map(|t| t.strip_suffix('\r').unwrap_or(t)).unwrap_or(&text);
+            if value.is_empty() {
+                return Err(format!("{file_key} : le fichier {path} est vide"));
+            }
+            Ok(Some(value.to_string()))
+        }
+        (None, None) => Ok(None),
+    }
 }
 
 #[cfg(test)]
@@ -105,5 +171,37 @@ mod tests {
         assert!(worker.worker && !worker.http());
         assert!(Roles::parse("web,cuisine").unwrap_err().contains("cuisine"));
         assert!(Roles::parse(" , ").is_err());
+        assert_eq!(front.names(), "web,ingest,query");
+        assert_eq!(Roles::parse(&Roles::default().names()).unwrap(), Roles::default());
+    }
+
+    #[test]
+    fn secrets_come_from_a_variable_or_a_file() {
+        fn files(path: &str) -> std::io::Result<String> {
+            match path {
+                "/run/secrets/url" => Ok("postgres://a:secret@db/s\n".to_string()),
+                "/run/secrets/crlf" => Ok("mot-de-passe\r\n".to_string()),
+                "/run/secrets/vide" => Ok("\n".to_string()),
+                _ => Err(std::io::Error::new(std::io::ErrorKind::NotFound, "absent")),
+            }
+        }
+        fn read(pairs: &'static [(&'static str, &'static str)], name: &str) -> Result<Option<String>, String> {
+            secret_from(name, |key| pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| v.to_string()), files)
+        }
+        assert_eq!(read(&[("X", "valeur")], "X"), Ok(Some("valeur".into())));
+        assert_eq!(read(&[("X_FILE", "/run/secrets/url")], "X"), Ok(Some("postgres://a:secret@db/s".into())));
+        assert_eq!(read(&[("X_FILE", "/run/secrets/crlf")], "X"), Ok(Some("mot-de-passe".into())));
+        assert_eq!(read(&[], "X"), Ok(None));
+        let both = read(&[("X", "a"), ("X_FILE", "/run/secrets/url")], "X").unwrap_err();
+        assert!(both.contains("X_FILE") && !both.contains("secret"), "{both}");
+        let missing = read(&[("X_FILE", "/nulle-part")], "X").unwrap_err();
+        assert!(missing.contains("/nulle-part"), "{missing}");
+        assert!(read(&[("X_FILE", "/run/secrets/vide")], "X").unwrap_err().contains("vide"));
+        // Un modèle Compose écrit souvent `X: ${X:-}` à côté de X_FILE : la variable vide ne compte pas.
+        assert_eq!(
+            read(&[("X", ""), ("X_FILE", "/run/secrets/url")], "X"),
+            Ok(Some("postgres://a:secret@db/s".into()))
+        );
+        assert_eq!(read(&[("X", "")], "X"), Ok(None));
     }
 }

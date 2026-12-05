@@ -85,8 +85,11 @@ test('recherche, pagination et cloisonnement des fiches', async () => {
   assert.equal((await call('GET', `/api/projects/${foreign.id}/visitors/${id}`, { cookie: stranger })).status, 404);
   assert.deepEqual((await call('GET', `/api/projects/${foreign.id}/visitors/${id}/events`, { cookie: stranger })).body.events, []);
   assert.equal((await call('GET', `/api/projects/${project.id}/visitors/pas-un-nombre`, { cookie })).status, 404);
+  // Un jeton de lecture ne voit que les analyses ; read_personal ouvre les personnes.
   const reader = await newToken(cookie, project.id, 'read');
-  assert.equal((await call('GET', `/api/projects/${project.id}/visitors/${id}`, { token: reader.token })).status, 200);
+  assert.equal((await call('GET', `/api/projects/${project.id}/visitors/${id}`, { token: reader.token })).status, 403);
+  const personal = await newToken(cookie, project.id, 'read_personal');
+  assert.equal((await call('GET', `/api/projects/${project.id}/visitors/${id}`, { token: personal.token })).status, 200);
 });
 
 test('rétention par semaine et par jour, sur des visites datées', async () => {

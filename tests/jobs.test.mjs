@@ -205,7 +205,7 @@ test('job_state : une ligne par tâche et par projet ; arguments de jobs run', {
   const listed = await cli(['jobs', 'run', '--project', String(project.id), 'retention', 'recordings_purge']);
   assert.equal(listed.code, 0, listed.stderr);
   assert.equal(await sql(`SELECT count(*) FROM job_state WHERE task = 'retention' AND project_id = ${project.id}`), '1');
-  assert.equal(await sql("SELECT string_agg(task, ',' ORDER BY task) FROM job_state WHERE project_id = 0"), 'partitions,recordings_purge,salts_purge');
+  assert.equal(await sql("SELECT string_agg(task, ',' ORDER BY task) FROM job_state WHERE project_id = 0"), 'audit_purge,partitions,recordings_purge,salts_purge');
   assert.equal(await sql("SELECT count(*) FROM job_state j WHERE task = 'retention' AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.id = j.project_id)"), '0');
   const forced = await cli(['jobs', 'run', '--now', '--project', String(project.id), 'retention']);
   assert.equal(forced.code, 0, forced.stderr);
@@ -240,7 +240,8 @@ test('serve sans rôle worker se passe de la connexion propriétaire ; le rôle 
   assert.match(worker.stderr, /ne peut pas créer les partitions.*SYNALYSE_DATABASE_OWNER_URL.*SYNALYSE_ROLES/s, worker.stderr);
   const jobs = await cli(['jobs', 'run', '--now', 'partitions'], { env: WITHOUT_OWNER });
   assert.notEqual(jobs.code, 0);
-  assert.match(jobs.stderr, /partitions : .*SYNALYSE_DATABASE_OWNER_URL/s, jobs.stderr);
+  // Seule la tâche partitions est écartée : la connexion propriétaire reste pour audit_purge.
+  assert.match(jobs.stderr, /partitions écartée : .*SYNALYSE_DATABASE_OWNER_URL/s, jobs.stderr);
   const unknown = await cli(['serve'], { env: { SYNALYSE_ROLES: 'web,cuisine' } });
   assert.notEqual(unknown.code, 0);
   assert.match(unknown.stderr, /rôle inconnu « cuisine »/);
@@ -278,6 +279,13 @@ test('deux exécuteurs ne lancent jamais la même tâche en même temps', { skip
   assert.equal(first.code, 0, first.stderr);
   assert.match(first.stdout, /1 journée\(s\) archivée\(s\)/);
   assert.equal(await sql(`SELECT count(*) || ' ' || sum(sessions) FROM audience_archive_days WHERE project_id = ${project.id}`), '1 1');
+  // Une suppression avancée par l'exploitant est écrite au journal de l'organisation du projet.
+  const audit = await call('GET', `/api/orgs/${project.org_id}/audit?action=jobs.retention&project=${project.id}`, { cookie });
+  assert.equal(audit.status, 200);
+  const entry = audit.body.entries.find((e) => e.after.archived_days === 1);
+  assert.ok(entry, JSON.stringify(audit.body.entries));
+  assert.deepEqual([entry.actor.type, entry.actor.label, entry.target.id], ['system', 'commande synalyse jobs run', String(project.id)]);
+  assert.equal(Date.parse(entry.after.instant), Date.parse('2030-01-01T12:00:00Z'));
 
   // Tâche sous bail : le second exécuteur voit le bail et s'abstient.
   let lease, other;

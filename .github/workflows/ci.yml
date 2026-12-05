@@ -69,13 +69,19 @@ jobs:
         run: ./target/debug/synalyse migrate
       - name: Serveurs et comptes d'essai
         # Les rôles séparés, comme sur plusieurs machines : le serveur HTTP sans la connexion
-        # propriétaire, le serveur de rôle worker (tâches de fond, partitions) avec elle.
+        # propriétaire, /metrics sur une écoute interne à part ; le serveur de rôle worker (tâches
+        # de fond, partitions) avec elle, lue dans un fichier (SYNALYSE_*_FILE), journaux en JSON.
         run: |
-          SYNALYSE_ROLES=web,ingest,query ./target/debug/synalyse serve > server.log 2>&1 &
-          SYNALYSE_ROLES=worker SYNALYSE_LISTEN=127.0.0.1:8293 SYNALYSE_DATABASE_OWNER_URL="$OWNER_URL" \
-            ./target/debug/synalyse serve > worker.log 2>&1 &
+          SYNALYSE_ROLES=web,ingest,query SYNALYSE_METRICS_LISTEN=127.0.0.1:9292 \
+            ./target/debug/synalyse serve > server.log 2>&1 &
+          (umask 077; printf '%s\n' "$OWNER_URL" > "$RUNNER_TEMP/owner-url")
+          SYNALYSE_ROLES=worker SYNALYSE_LISTEN=127.0.0.1:8293 SYNALYSE_DATABASE_OWNER_URL_FILE="$RUNNER_TEMP/owner-url" \
+            SYNALYSE_LOG_FORMAT=json ./target/debug/synalyse serve > worker.log 2>&1 &
           for i in $(seq 1 40); do curl -sf http://127.0.0.1:8292/healthz && break; sleep 0.5; done
           for i in $(seq 1 40); do curl -sf http://127.0.0.1:8293/healthz && break; sleep 0.5; done
+          for i in $(seq 1 40); do curl -sf http://127.0.0.1:8293/readyz && break; sleep 0.5; done
+          curl -sf http://127.0.0.1:8292/readyz
+          curl -sf http://127.0.0.1:9292/metrics | grep -q '^synalyse_database_up 1'
           export SYNALYSE_ADMIN_PASSWORD=dev-password-local-1234
           ./target/debug/synalyse admin create --email dev@synalyse.test --org "Démo"
           ./target/debug/synalyse admin create --email autre@synalyse.test --org "Autre organisation"
@@ -88,6 +94,7 @@ jobs:
           SYNALYSE_TEST_CLI: ./target/debug/synalyse
           SYNALYSE_TEST_DB: synalyse
           SYNALYSE_TEST_PSQL: docker exec -i ${{ job.services.postgres.id }} psql
+          SYNALYSE_TEST_METRICS: http://127.0.0.1:9292
         run: node --test tests/*.test.mjs
       - name: Journaux des serveurs
         if: failure()
@@ -147,7 +154,8 @@ jobs:
           ./target/debug/synalyse migrate verify 9
       - name: Serveurs
         run: |
-          SYNALYSE_ROLES=web,ingest,query ./target/debug/synalyse serve > server.log 2>&1 &
+          SYNALYSE_ROLES=web,ingest,query SYNALYSE_METRICS_LISTEN=127.0.0.1:9292 \
+            ./target/debug/synalyse serve > server.log 2>&1 &
           SYNALYSE_ROLES=worker SYNALYSE_LISTEN=127.0.0.1:8293 SYNALYSE_DATABASE_OWNER_URL="$OWNER_URL" \
             ./target/debug/synalyse serve > worker.log 2>&1 &
           for i in $(seq 1 40); do curl -sf http://127.0.0.1:8292/healthz && break; sleep 0.5; done
@@ -163,6 +171,7 @@ jobs:
           SYNALYSE_TEST_CLI: ./target/debug/synalyse
           SYNALYSE_TEST_DB: synalyse
           SYNALYSE_TEST_PSQL: docker exec -i ${{ job.services.postgres.id }} psql
+          SYNALYSE_TEST_METRICS: http://127.0.0.1:9292
         run: node --test tests/*.test.mjs
       - name: Journaux des serveurs
         if: failure()

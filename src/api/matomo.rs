@@ -13,10 +13,11 @@ use tokio_postgres::GenericClient;
 
 use super::stats::{Period, period_from_days};
 use crate::store::pg::audience::{self, AudienceDay, Dimension};
-use crate::store::{DayRange, ProjectScope};
+use crate::store::{DayRange, ProjectScope, QueryContext};
 use crate::{
     AppState,
-    auth::{self, Scope},
+    auth::{self, Principal, Scope},
+    authz::{self, On, Permission, Resource},
     error::AppError,
 };
 
@@ -38,6 +39,15 @@ pub async fn report(State(state): State<AppState>, Form(params): Form<HashMap<St
     response
 }
 
+/// Décision d'authz lue comme un oui ou un non ; une autre erreur remonte.
+fn granted(decision: Result<authz::Access, AppError>) -> Result<bool, AppError> {
+    match decision {
+        Ok(_) => Ok(true),
+        Err(AppError::Forbidden | AppError::NotFound) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 async fn read(state: &AppState, params: &HashMap<String, String>) -> Result<Value, AppError> {
     let get = |key: &str| params.get(key).map(String::as_str).unwrap_or("");
     if get("module") != "API" {
@@ -51,14 +61,27 @@ async fn read(state: &AppState, params: &HashMap<String, String>) -> Result<Valu
         return Err(AppError::Unauthorized);
     }
     let client = state.pool.get().await?;
-    let (project, scope) = auth::authenticate_token(&client, token).await?;
+    let principal = auth::authenticate_token(&client, token).await?;
+    let Principal::Token { project_id: project, scope, .. } = principal else {
+        return Err(AppError::Unauthorized);
+    };
     let row = client
-        .query_opt("SELECT matomo_site_id, timezone FROM projects WHERE id = $1 AND archived_at IS NULL", &[&project])
+        .query_opt(
+            "SELECT matomo_site_id, timezone, exempt_mode FROM projects WHERE id = $1 AND archived_at IS NULL",
+            &[&project],
+        )
         .await?
         .ok_or(AppError::Unauthorized)?;
     let site: Option<i32> = row.get(0);
-    let visible = site.filter(|_| matches!(scope, Scope::Read | Scope::Admin));
-    let admin = site.filter(|_| scope == Scope::Admin);
+    // Ce que le jeton ouvre sur son projet, décidé par authz : lire les analyses, l'administrer.
+    let readable = granted(
+        authz::check(&**client, &principal, On::Project(project), Permission::ReadAnalytics, Resource::None).await,
+    )?;
+    let administrable = granted(
+        authz::check(&**client, &principal, On::Project(project), Permission::AdminProject, Resource::None).await,
+    )?;
+    let visible = site.filter(|_| readable);
+    let admin = site.filter(|_| administrable);
     let method = get("method");
     match method {
         "UsersManager.hasSuperUserAccess" => return Ok(json!(false)),
@@ -68,7 +91,12 @@ async fn read(state: &AppState, params: &HashMap<String, String>) -> Result<Valu
         "SitesManager.getSitesIdWithAtLeastViewAccess" => return Ok(json!(visible.into_iter().collect::<Vec<_>>())),
         _ => {}
     }
-    if scope != Scope::Read || site.is_none() || get("idSite").parse::<i32>().ok() != site {
+    // Rapports : jetons de lecture seulement, comme les jetons « view » de Matomo.
+    if !readable
+        || !matches!(scope, Scope::Read | Scope::ReadPersonal)
+        || site.is_none()
+        || get("idSite").parse::<i32>().ok() != site
+    {
         return Err(AppError::Forbidden);
     }
 
@@ -76,7 +104,7 @@ async fn read(state: &AppState, params: &HashMap<String, String>) -> Result<Valu
     let tz = timezone.parse::<Tz>().unwrap_or(chrono_tz::UTC);
     let today = Utc::now().with_timezone(&tz).date_naive();
     let (period, series) = dates(today, get("period"), get("date"))?;
-    let scope = ProjectScope { id: project, tz };
+    let scope = QueryContext::new(ProjectScope { id: project, tz }, row.get(2));
     let range = period.range(&scope)?;
     if matches!(method, "VisitsSummary.get" | "Actions.get") {
         return summary(&**client, &scope, &range, series, method == "Actions.get").await;
@@ -209,7 +237,7 @@ impl Totals {
 
 async fn summary(
     client: &impl GenericClient,
-    scope: &ProjectScope,
+    scope: &QueryContext,
     range: &DayRange,
     series: Option<Series>,
     pages_only: bool,

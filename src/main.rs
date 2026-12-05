@@ -2,7 +2,9 @@
 
 mod analysis;
 mod api;
+mod audit;
 mod auth;
+mod authz;
 mod config;
 mod db;
 mod error;
@@ -11,8 +13,11 @@ mod ingest;
 mod jobs;
 mod maint;
 mod meta;
+mod metrics;
 mod recording;
 mod referrer;
+mod request;
+mod status;
 mod store;
 mod ua;
 mod web;
@@ -42,6 +47,8 @@ pub struct AppState {
     pub salts: Arc<ingest::SaltStore>,
     pub logins: Arc<auth::LoginLimiter>,
     pub usage: Arc<recording::Usage>,
+    /// Dernier résultat de `/readyz`, calculé une fois à la fois.
+    pub readiness: Arc<status::ReadyCache>,
 }
 
 const USAGE: &str = "Usage :
@@ -55,23 +62,35 @@ const USAGE: &str = "Usage :
                                         --drop supprime ensuite les anciennes tables si rien ne diffère
   synalyse jobs run [--now [<instant>]] [--allow-future] [--project <id>] [<tâche>…]
                                         lance les tâches de fond dues (toutes, ou celles nommées :
-                                        partitions, salts_purge, retention, recordings_purge) ;
-                                        --now les lance même si elles ne sont pas dues, à l'heure
-                                        donnée (RFC 3339) s'il y en a une. Un instant futur avance les
-                                        suppressions : il demande --allow-future, ne vaut que pour
-                                        partitions et retention, et --project pour retention ;
-                                        partitions demande la connexion propriétaire. Les tâches
-                                        voient le même SYNALYSE_DATA_DIR que les serveurs
+                                        partitions, salts_purge, retention, recordings_purge,
+                                        audit_purge) ; --now les lance même si elles ne sont pas
+                                        dues, à l'heure donnée (RFC 3339) s'il y en a une. Un instant
+                                        futur avance les suppressions : il demande --allow-future, ne
+                                        vaut que pour partitions et retention, et --project pour
+                                        retention ; partitions et audit_purge demandent la connexion
+                                        propriétaire. Les tâches voient le même SYNALYSE_DATA_DIR que
+                                        les serveurs
+  synalyse status [--json]               état du service : serveurs, file d'écriture, pertes, refus,
+                                        tâches de fond, partitions, sauvegarde, disque et alertes ;
+                                        sort en erreur s'il y a une alerte de niveau erreur
   synalyse matomo import <projet>        importe un export Matomo NDJSON depuis l’entrée standard
   synalyse audience archive             archive les visites expirées et purge leurs détails
                                         (« jobs run --now retention »)
-  synalyse admin create --email <e-mail> [--org <nom>] [--name <nom>]
-                                        crée un compte propriétaire et son organisation ;
-                                        le mot de passe vient de SYNALYSE_ADMIN_PASSWORD ou est généré
+  synalyse admin create --email <e-mail> [--org <nom>] [--name <nom>] [--support]
+                                        crée un compte propriétaire et son organisation ; avec
+                                        --support, un compte du support, sans organisation ni droit
+                                        propre. Le mot de passe vient de SYNALYSE_ADMIN_PASSWORD (ou
+                                        SYNALYSE_ADMIN_PASSWORD_FILE) ou est généré
+  synalyse admin support --email <e-mail> [--off]
+                                        fait d'un compte existant un compte du support, ou le lui retire
 
 Configuration (variables d'environnement) :
   SYNALYSE_DATABASE_URL     postgres://utilisateur:motdepasse@hote/base   (obligatoire)
-                            rôle application : lecture et écriture des données, sans DDL
+                            rôle application : lecture et écriture des données, sans DDL.
+                            sslmode=disable, prefer (par défaut), require ou verify-full ;
+                            sslrootcert=<fichier> ou SYNALYSE_DATABASE_CA_FILE pour verify-full
+  <VARIABLE>_FILE           pour toute variable secrète (adresses de la base, mot de passe
+                            d'administration) : fichier dont le contenu en tient lieu
   SYNALYSE_DATABASE_OWNER_URL  connexion du propriétaire du schéma (migrations, partitions) ;
                             par défaut SYNALYSE_DATABASE_URL. Seuls « migrate », « jobs run
                             partitions » et un serveur de rôle worker s'en servent. Connexion
@@ -80,13 +99,38 @@ Configuration (variables d'environnement) :
   SYNALYSE_ROLES            rôles de « serve », séparés par des virgules : web, ingest, query
                             (routes HTTP) et worker (tâches de fond, partitions) ; tous par défaut
   SYNALYSE_LISTEN           adresse d'écoute, 127.0.0.1:8292 par défaut
+  SYNALYSE_METRICS_LISTEN   écoute interne de /metrics (Prometheus), /readyz et /healthz ; aucune
+                            par défaut. À ne pas exposer publiquement
+  SYNALYSE_LOG_FORMAT       text (par défaut) ou json : une ligne JSON par événement de journal
   SYNALYSE_BASE_URL         adresse publique du service
   SYNALYSE_TRUSTED_PROXIES  nombre de mandataires de confiance devant le service (0 par défaut)
   SYNALYSE_DATA_DIR         dossier des enregistrements de session, ./data par défaut";
 
+/// Journal du processus : texte lisible, ou une ligne JSON par événement
+/// (`SYNALYSE_LOG_FORMAT=json`), avec l'identifiant de la requête en cours. Ni adresse IP de
+/// visiteur ni donnée personnelle n'y entre (voir `request`).
+fn init_logging() -> Result<(), String> {
+    let format = std::env::var("SYNALYSE_LOG_FORMAT").unwrap_or_default();
+    match format.as_str() {
+        "" | "text" => tracing_subscriber::fmt().with_target(false).init(),
+        "json" => tracing_subscriber::fmt()
+            .json()
+            .flatten_event(true)
+            .with_current_span(true)
+            .with_span_list(false)
+            .with_target(false)
+            .init(),
+        other => return Err(format!("SYNALYSE_LOG_FORMAT invalide : {other} (text ou json)")),
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt().with_target(false).init();
+    if let Err(message) = init_logging() {
+        eprintln!("synalyse : {message}");
+        std::process::exit(2);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
@@ -115,7 +159,10 @@ async fn main() {
         },
         ["matomo", "import", project] => matomo_import(project).await,
         ["audience", "archive"] => archive_audience().await,
+        ["status"] => show_status(false).await,
+        ["status", "--json"] => show_status(true).await,
         ["admin", "create", rest @ ..] => admin_create(rest).await,
+        ["admin", "support", rest @ ..] => admin_support(rest).await,
         _ => {
             eprintln!("{USAGE}");
             std::process::exit(2);
@@ -131,14 +178,19 @@ async fn main() {
 /// autre que `migrate` ne modifie le schéma.
 async fn open(application: &str) -> Result<(Config, Pool), String> {
     let config = Config::from_env()?;
-    let pool = db::connect(&config.database_url, 16, application)?;
+    let pool = app_pool(&config, 16, application)?;
     maint::check(&pool).await?;
     Ok((config, pool))
 }
 
-/// Pool de la connexion propriétaire : migrations et partitions.
+/// Pool du rôle application, sans vérifier le schéma.
+fn app_pool(config: &Config, size: usize, application: &str) -> Result<Pool, String> {
+    db::connect(&config.database_url, config.database_ca_file.as_deref(), size, application)
+}
+
+/// Pool de la connexion propriétaire : migrations, partitions, purge du journal d'audit.
 fn owner_pool(config: &Config, application: &str) -> Result<Pool, String> {
-    db::connect(&config.owner_database_url, 2, application)
+    db::connect(&config.owner_database_url, config.database_ca_file.as_deref(), 2, application)
 }
 
 /// Rôle de la connexion application, s'il diffère de celui du propriétaire. Quand l'adresse ne
@@ -155,7 +207,7 @@ async fn app_role(config: &Config, owner: &Pool) -> Result<Option<String>, Strin
         let row = client.query_one("SELECT current_user::text", &[]).await.map_err(|e| e.to_string())?;
         Ok::<String, String>(row.get(0))
     };
-    let app = current(db::connect(&config.database_url, 1, "synalyse migrate")?).await?;
+    let app = current(app_pool(config, 1, "synalyse migrate")?).await?;
     let owner = current(owner.clone()).await?;
     Ok((app != owner).then_some(app))
 }
@@ -301,7 +353,10 @@ fn check_future(
         ));
     }
     let selected = request.selected();
-    if let Some(task) = selected.iter().find(|t| matches!(t, jobs::Task::SaltsPurge | jobs::Task::RecordingsPurge)) {
+    if let Some(task) = selected
+        .iter()
+        .find(|t| matches!(t, jobs::Task::SaltsPurge | jobs::Task::RecordingsPurge | jobs::Task::AuditPurge))
+    {
         return Err(format!(
             "--now {instant} est dans le futur : refusé pour {}, qui effacerait des données encore conservées ; \
              nommez les tâches voulues (partitions, retention)",
@@ -316,27 +371,31 @@ fn check_future(
 
 async fn jobs_run(request: jobs::Request) -> Result<(), String> {
     let (config, pool) = open("synalyse jobs run").await?;
-    let wants_partitions = request.tasks.is_empty() || request.tasks.contains(&jobs::Task::Partitions);
     let mut problems = Vec::new();
-    let owner = if wants_partitions {
-        let owner = owner_pool(&config, "synalyse jobs run")?;
-        match maint::check_owner(&owner).await {
-            Ok(()) => Some(owner),
-            Err(message) => {
-                problems.push(format!("partitions : {message}"));
-                None
-            }
-        }
-    } else {
+    // Connexion propriétaire pour les tâches qui en ont besoin : partitions (droits du
+    // propriétaire des tables, dont celui d'en créer) et audit_purge (le rôle application ne peut
+    // rien effacer du journal ; la purge n'a besoin que des droits du propriétaire sur audit_log).
+    let owned: Vec<jobs::Task> = request.selected().into_iter().filter(|t| t.needs_owner()).collect();
+    let mut skipped: Vec<jobs::Task> = Vec::new();
+    let owner = if owned.is_empty() {
         None
+    } else {
+        let owner = owner_pool(&config, "synalyse jobs run")?;
+        if owned.contains(&jobs::Task::Partitions)
+            && let Err(message) = maint::check_owner(&owner).await
+        {
+            problems.push(format!("partitions écartée : {message}"));
+            skipped.push(jobs::Task::Partitions);
+        }
+        Some(owner)
     };
     let runner = jobs::Runner::new(pool, owner, config.data_dir.clone(), "synalyse jobs run");
     runner.ensure_rows().await.map_err(|e| e.to_string())?;
-    let report = if problems.is_empty() {
+    let report = if skipped.is_empty() {
         runner.run(&request).await
     } else {
-        // Sans connexion propriétaire, les autres tâches demandées tournent quand même.
-        let tasks: Vec<jobs::Task> = request.selected().into_iter().filter(|t| *t != jobs::Task::Partitions).collect();
+        // Une tâche écartée n'empêche pas les autres, chacune nommée dans les erreurs.
+        let tasks: Vec<jobs::Task> = request.selected().into_iter().filter(|t| !skipped.contains(t)).collect();
         if tasks.is_empty() { jobs::Report::default() } else { runner.run(&jobs::Request { tasks, ..request }).await }
     };
     for line in report.lines.iter().chain(&report.notes) {
@@ -358,12 +417,16 @@ async fn admin_create(args: &[&str]) -> Result<(), String> {
     if !email.contains('@') {
         return Err("adresse e-mail invalide".into());
     }
+    let support = args.contains(&"--support");
+    if support && option(args, "--org").is_some() {
+        return Err("un compte du support n'a pas d'organisation : --org et --support s'excluent".into());
+    }
     let org = option(args, "--org").unwrap_or("Mon organisation").to_string();
     let name = option(args, "--name").unwrap_or("").to_string();
-    let (password, generated) = match std::env::var("SYNALYSE_ADMIN_PASSWORD") {
-        Ok(p) if p.chars().count() >= 12 => (p, false),
-        Ok(_) => return Err("SYNALYSE_ADMIN_PASSWORD doit compter au moins 12 caractères".into()),
-        Err(_) => (ids::hex(&ids::random_bytes::<12>()), true),
+    let (password, generated) = match config::secret("SYNALYSE_ADMIN_PASSWORD")? {
+        Some(p) if p.chars().count() >= 12 => (p, false),
+        Some(_) => return Err("SYNALYSE_ADMIN_PASSWORD doit compter au moins 12 caractères".into()),
+        None => (ids::hex(&ids::random_bytes::<12>()), true),
     };
     let (_, pool) = open("synalyse admin create").await?;
     let hash = ids::hash_password(&password);
@@ -379,26 +442,81 @@ async fn admin_create(args: &[&str]) -> Result<(), String> {
     }
     let user_id: i64 = tx
         .query_one(
-            "INSERT INTO users (email, name, password_hash) VALUES ($1, $2, $3) RETURNING id",
-            &[&email, &name, &hash],
+            "INSERT INTO users (email, name, password_hash, support_staff) VALUES ($1, $2, $3, $4) RETURNING id",
+            &[&email, &name, &hash, &support],
         )
         .await
         .map_err(|e| e.to_string())?
         .get(0);
-    let org_id: i64 = tx
-        .query_one("INSERT INTO organizations (name) VALUES ($1) RETURNING id", &[&org])
-        .await
-        .map_err(|e| e.to_string())?
-        .get(0);
-    tx.execute("INSERT INTO memberships (org_id, user_id, role) VALUES ($1, $2, 'owner')", &[&org_id, &user_id])
-        .await
-        .map_err(|e| e.to_string())?;
+    let org_id: Option<i64> = if support {
+        None
+    } else {
+        let org_id: i64 = tx
+            .query_one("INSERT INTO organizations (name) VALUES ($1) RETURNING id", &[&org])
+            .await
+            .map_err(|e| e.to_string())?
+            .get(0);
+        tx.execute("INSERT INTO memberships (org_id, user_id, role) VALUES ($1, $2, 'owner')", &[&org_id, &user_id])
+            .await
+            .map_err(|e| e.to_string())?;
+        Some(org_id)
+    };
+    let entry = audit::Entry::system("commande synalyse admin create", "account.create")
+        .org(org_id)
+        .target("user", user_id)
+        .after(serde_json::json!({ "support_staff": support, "role": if support { None } else { Some("owner") } }));
+    audit::record(&*tx, entry).await.map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
-    println!("Compte créé : {email} (organisation n° {org_id}, « {org} »)");
+    match org_id {
+        Some(org_id) => println!("Compte créé : {email} (organisation n° {org_id}, « {org} »)"),
+        None => {
+            println!("Compte du support créé : {email} (aucune organisation ; un administrateur lui ouvre l'accès)")
+        }
+    }
     if generated {
         println!("Mot de passe généré, affiché cette seule fois : {password}");
     }
     Ok(())
+}
+
+/// `synalyse admin support --email <e-mail> [--off]` : donne ou retire le statut de compte du support.
+async fn admin_support(args: &[&str]) -> Result<(), String> {
+    let email = option(args, "--email").ok_or("--email est obligatoire")?.trim().to_lowercase();
+    let on = !args.contains(&"--off");
+    let (_, pool) = open("synalyse admin support").await?;
+    let mut client = pool.get().await.map_err(|e| e.to_string())?;
+    let tx = client.transaction().await.map_err(|e| e.to_string())?;
+    let user: i64 = tx
+        .query_opt("UPDATE users SET support_staff = $2 WHERE lower(email) = $1 RETURNING id", &[&email, &on])
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("aucun compte pour {email}"))?
+        .get(0);
+    let entry = audit::Entry::system("commande synalyse admin support", "account.support")
+        .target("user", user)
+        .after(serde_json::json!({ "support_staff": on }));
+    audit::record(&*tx, entry).await.map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    if on {
+        println!("{email} est un compte du support : il ne voit une organisation que si elle lui ouvre l'accès.");
+    } else {
+        println!("{email} n'est plus un compte du support.");
+    }
+    Ok(())
+}
+
+/// `synalyse status [--json]` : lit l'état sans exiger un schéma à jour (il le signale).
+async fn show_status(json: bool) -> Result<(), String> {
+    let config = Config::from_env()?;
+    let pool = app_pool(&config, 2, "synalyse status")?;
+    let snapshot = status::collect(&pool, &config.data_dir, status::View::Instance).await;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&snapshot).map_err(|e| e.to_string())?);
+    } else {
+        print!("{}", status::render_text(&snapshot));
+    }
+    let errors = snapshot.alerts.iter().filter(|a| a.level == "error").count();
+    if errors > 0 { Err(format!("{errors} alerte(s) de niveau erreur")) } else { Ok(()) }
 }
 
 async fn health(State(state): State<AppState>) -> Result<&'static str, AppError> {
@@ -441,6 +559,7 @@ fn app(state: AppState) -> Router {
         .route("/", get(web::index))
         .route("/assets/{name}", get(web::asset))
         .route("/healthz", get(health))
+        .route("/readyz", get(status::readyz))
         .route("/c.js", get(tracker))
         .route("/i", post(ingest::collect).options(ingest::preflight))
         .route("/matomo.js", get(ingest::matomo::tracker))
@@ -462,6 +581,18 @@ fn app(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(recording::MAX_WIRE_BYTES)),
         )
         .route("/player", get(web::player))
+        // En dernier : la couche enveloppe toutes les routes, identifiant de requête et journal.
+        .layer(axum::middleware::from_fn_with_state(state.clone(), request::layer))
+        .with_state(state)
+}
+
+/// Routeur d'un processus de rôle worker seul : sondes de santé et de disponibilité.
+fn probes(state: AppState) -> Router {
+    Router::new()
+        .route("/healthz", get(health))
+        .route("/readyz", get(status::readyz))
+        .fallback(not_found)
+        .layer(axum::middleware::from_fn_with_state(state.clone(), request::layer))
         .with_state(state)
 }
 
@@ -487,7 +618,8 @@ async fn serve(migrate: bool) -> Result<(), String> {
         let owner = owner_pool(&config, maint::SERVE_APPLICATION)?;
         apply_migrations(&config, &owner, maint::Options { allow_heavy: false, force: false }).await?;
     }
-    let pool = db::connect(&config.database_url, 16, maint::SERVE_APPLICATION)?;
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), roles = %roles.names(), "démarrage du serveur");
+    let pool = app_pool(&config, 16, maint::SERVE_APPLICATION)?;
     maint::check(&pool).await?;
     // Seul le rôle worker tient la connexion propriétaire : les tâches de fond, dont les partitions.
     let runner = if roles.worker {
@@ -508,6 +640,12 @@ async fn serve(migrate: bool) -> Result<(), String> {
     };
     {
         let client = pool.get().await.map_err(|e| format!("connexion à la base : {e}"))?;
+        if status::audit_writable(&**client).await.map_err(|e| format!("droits du journal d'audit : {e}"))? {
+            tracing::warn!(
+                "journal d'audit modifiable par le rôle du serveur (un seul rôle de base) : il n'est en ajout seul \
+                 qu'avec un rôle application distinct du propriétaire (SYNALYSE_DATABASE_OWNER_URL)"
+            );
+        }
         let month = db::month_of(chrono::Utc::now().date_naive());
         let missing = store::pg::partitions::missing(&**client, &[month, db::next_month(month)])
             .await
@@ -523,6 +661,7 @@ async fn serve(migrate: bool) -> Result<(), String> {
     let (writer, inbox) = mpsc::channel(20_000);
     let writer_task = tokio::spawn(ingest::writer::run(pool.clone(), inbox));
     let listen = config.listen;
+    let metrics_listen = config.metrics_listen;
     if let Some(runner) = runner {
         tokio::spawn(jobs::run_periodically(runner));
     }
@@ -535,20 +674,62 @@ async fn serve(migrate: bool) -> Result<(), String> {
         salts: Arc::default(),
         logins: Arc::default(),
         usage: Arc::default(),
+        readiness: Arc::default(),
     };
-    // Un processus de rôle worker seul ne répond qu'à la sonde de santé.
-    let router = if roles.http() {
-        app(state)
-    } else {
-        Router::new().route("/healthz", get(health)).fallback(not_found).with_state(state)
-    };
+    // Les écoutes d'abord : un serveur qui ne peut pas écouter s'arrête sans laisser de battement.
     let listener = tokio::net::TcpListener::bind(listen).await.map_err(|e| format!("écoute sur {listen} : {e}"))?;
+    let metrics_listener = match metrics_listen {
+        Some(address) => {
+            Some(tokio::net::TcpListener::bind(address).await.map_err(|e| format!("écoute sur {address} : {e}"))?)
+        }
+        None => None,
+    };
+    // Écoute interne de /metrics, à part de l'écoute publique. Son routeur tient l'état, donc la
+    // file d'écriture : il est attendu à l'arrêt avant le rédacteur.
+    let metrics_task = metrics_listener.map(|metrics_listener| {
+        let router = metrics::router(state.clone());
+        tracing::info!(listen = ?metrics_listen, "métriques sur /metrics");
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(metrics_listener, router).with_graceful_shutdown(shutdown_signal()).await {
+                tracing::error!(%error, "écoute des métriques arrêtée");
+            }
+        })
+    });
+    // Battement du serveur et surveillance des alertes, arrêtés par `stop`. Ni l'un ni l'autre ne
+    // tient la file d'écriture : à l'arrêt, le canal se ferme avec le routeur.
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let instance = jobs::instance_name(maint::SERVE_APPLICATION);
+    let beat = status::Beat {
+        pool: state.pool.clone(),
+        name: instance.clone(),
+        prefix: jobs::instance_prefix(maint::SERVE_APPLICATION),
+        roles: roles.names(),
+        data_dir: state.config.data_dir.clone(),
+        writer: state.writer.downgrade(),
+    };
+    let heartbeat = tokio::spawn(status::heartbeat(beat, stopped.clone()));
+    tokio::spawn(status::watch(state.pool.clone(), state.config.data_dir.clone(), stopped));
+    let heartbeat_pool = state.pool.clone();
+    // Un processus de rôle worker seul ne répond qu'aux sondes.
+    let router = if roles.http() { app(state) } else { probes(state) };
     tracing::info!(%listen, ?roles, "synalyse écoute");
     axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(shutdown_signal())
         .await
         .map_err(|e| e.to_string())?;
-    // Le routeur est détruit : le canal se ferme et le rédacteur écrit ce qui reste.
+    // Le battement envoie ses derniers compteurs et s'arrête ; sa ligne disparaît ensuite, sans
+    // qu'un battement en vol la recrée : la page « État » ne montre plus ce serveur.
+    let _ = stop.send(true);
+    if tokio::time::timeout(Duration::from_secs(5), heartbeat).await.is_err() {
+        tracing::warn!("battement non arrêté en 5 s");
+    }
+    status::forget(&heartbeat_pool, &instance).await;
+    if let Some(task) = metrics_task
+        && tokio::time::timeout(Duration::from_secs(5), task).await.is_err()
+    {
+        tracing::warn!("écoute des métriques non arrêtée en 5 s");
+    }
+    // Les routeurs sont détruits : le canal se ferme et le rédacteur écrit ce qui reste.
     if tokio::time::timeout(Duration::from_secs(10), writer_task).await.is_err() {
         tracing::warn!("arrêt avant la fin de l'écriture des derniers événements");
     }
@@ -583,5 +764,7 @@ mod tests {
         );
         assert!(check(&["--now", "2027-01-01T00:00:00Z", "--allow-future", "--project", "3", "retention"]).is_ok());
         assert!(check(&["--now", "2027-01-01T00:00:00Z", "--allow-future", "partitions"]).is_ok());
+        let purge = check(&["--now", "2027-01-01T00:00:00Z", "--allow-future", "audit_purge"]).unwrap_err();
+        assert!(purge.contains("audit_purge"), "le journal d'audit ne se purge jamais en avance : {purge}");
     }
 }

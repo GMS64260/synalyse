@@ -167,6 +167,8 @@ function render() {
   if (route.sub === 'enregistrements') return renderRecordings(project, route.params);
   if (route.sub === 'retention') return renderRetention(project, route.params);
   if (route.sub === 'utilisateurs') return renderPeople(project, route.params);
+  if (route.sub === 'etat') return renderStatus(project, route.params);
+  if (route.sub === 'journal') return renderJournal(project, route.params);
   renderDashboard(project, route.params);
 }
 
@@ -251,7 +253,9 @@ async function renderInstall(summary) {
   const copy = h('button', { class: 'btn quiet', type: 'button', text: 'Copier le code', onclick: async () => {
     try { await navigator.clipboard.writeText(code); copy.textContent = 'Code copié'; } catch { copy.textContent = 'Sélectionnez le code pour le copier'; }
   } });
-  const canAdmin = me.organizations.some((org) => org.id === project.org_id && ['owner', 'admin'].includes(org.role));
+  // Rôle effectif sur ce site (un rôle propre au projet l'emporte sur celui de l'organisation).
+  // Le support ne règle jamais un site, même avec un accès « modifications permises ».
+  const canAdmin = ['owner', 'admin'].includes(summary.role);
   mount(h('div', { class: 'screen wide' }, brand(),
     h('h1', { text: `Installer Synalyse sur ${project.name}` }),
     h('p', { class: 'lead', text: 'Collez cette ligne dans le <head> de toutes les pages à mesurer.' }),
@@ -328,7 +332,7 @@ function matomoSettings(project) {
 const SECTIONS = [['', 'Audience'], ['objectifs', 'Objectifs'], ['entonnoirs', 'Entonnoirs'], ['parcours', 'Parcours'], ['retention', 'Rétention'], ['utilisateurs', 'Utilisateurs'], ['enregistrements', 'Enregistrements']];
 const SHARED_PARAMS = ['period', 'from', 'to', ...Object.keys(FILTER_NAMES)];
 
-function shell(project, params, section, { dated = true, filtered = dated } = {}) {
+function shell(project, params, section, { dated = true, filtered = dated, title: heading = null } = {}) {
   const token = ++renderToken;
   const period = resolvePeriod(params, project.timezone);
   const filters = Object.keys(FILTER_NAMES).filter((key) => params.has(key)).map((key) => [key, params.get(key)]);
@@ -372,10 +376,17 @@ function shell(project, params, section, { dated = true, filtered = dated } = {}
         me = null;
         renderLogin();
       } }))));
-  const nav = h('nav', { class: 'sections', 'aria-label': 'Sections' }, SECTIONS.map(([name, label]) => {
+  // État et Journal, à droite des analyses, pour qui administre l'organisation du site.
+  // Un accès du support sans les personnes ne montre pas leurs sections, qu'il ne peut pas ouvrir.
+  const hidden = project.support && !project.support.personal_data ? ['utilisateurs', 'enregistrements'] : [];
+  const sections = [...SECTIONS.filter(([name]) => !hidden.includes(name)), ...(administered(project) ? ADMIN_SECTIONS : [])];
+  const nav = h('nav', { class: 'sections', 'aria-label': 'Sections' }, sections.map(([name, label]) => {
     const query = shared().toString();
-    return h('a', { href: `#${pathOf(name)}${query ? '?' + query : ''}`, 'aria-current': name === section ? 'page' : null, text: label });
+    return h('a', { href: `#${pathOf(name)}${query ? '?' + query : ''}`, class: name === ADMIN_SECTIONS[0][0] ? 'aside' : null,
+      'aria-current': name === section ? 'page' : null, text: label });
   }));
+  const support = project.support ? h('p', { class: 'notice' }, h('strong', { text: 'Accès du support. ' }),
+    `Ouvert par l'organisation jusqu'au ${fullDate.format(new Date(project.support.until))}, ${project.support.write ? 'objectifs et entonnoirs modifiables' : 'en lecture seule'}${project.support.personal_data ? ', personnes et enregistrements compris' : ''}. Chaque page consultée est inscrite à son journal d'audit.`) : null;
   const chips = h('div', { class: 'filters' }, (filtered ? filters : []).map(([key, value]) => h('span', { class: 'chip' },
     h('span', { text: FILTER_NAMES[key] }), displayLabel(key, value),
     h('button', { type: 'button', 'aria-label': `Retirer le filtre ${FILTER_NAMES[key]}`, text: '×', onclick: () => update({ [key]: null }) }))));
@@ -394,10 +405,10 @@ function shell(project, params, section, { dated = true, filtered = dated } = {}
     live.lastChild.replaceChildren(h('b', { text: nf.format(n) }), n > 1 ? ' visiteurs en ce moment' : ' visiteur en ce moment');
   }).catch(() => {});
   const show = (...nodes) => {
-    const title = `${SECTIONS.find(([name]) => name === section)[1]} de ${project.name}`;
+    const title = heading || `${[...SECTIONS, ...ADMIN_SECTIONS].find(([name]) => name === section)[1]} de ${project.name}`;
     document.title = `${title} · Synalyse`;
     mount(h('a', { class: 'skip', href: '#contenu', text: 'Aller au contenu', onclick: (e) => { e.preventDefault(); document.getElementById('contenu').focus(); } }),
-      topbar, h('main', { id: 'contenu', tabindex: '-1' }, h('h1', { class: 'sr-only', text: title }), nav, chips, ...nodes));
+      topbar, h('main', { id: 'contenu', tabindex: '-1' }, h('h1', { class: 'sr-only', text: title }), nav, support, chips, ...nodes));
     // Sur un écran étroit, la barre des sections défile : la section affichée doit rester visible.
     const current = nav.querySelector('[aria-current]');
     if (current && nav.scrollWidth > nav.clientWidth) nav.scrollLeft = current.offsetLeft - (nav.clientWidth - current.offsetWidth) / 2;
@@ -595,7 +606,7 @@ const GOAL_RULES = {
 
 async function renderGoals(project, params) {
   const ctx = shell(project, params, 'objectifs');
-  const canWrite = me.organizations.some((org) => org.id === project.org_id && ['owner', 'admin', 'member'].includes(org.role));
+  const canWrite = ['owner', 'admin', 'member'].includes(project.role) || Boolean(project.support?.write);
   const body = h('div', {}, h('p', { class: 'empty', role: 'status', text: 'Calcul des objectifs…' }));
   ctx.show(body);
   try {
@@ -1193,6 +1204,517 @@ function recordingPlayer(ctx, rec) {
       h('div', {}, h('dt', { text: 'Appareil' }), h('dd', { text: recordingPlace(rec) || 'Inconnu' })),
       h('div', {}, h('dt', { text: 'Fenêtre' }), h('dd', { text: rec.view_w ? `${rec.view_w} × ${rec.view_h}` : 'Inconnue' }))),
   ];
+}
+
+// ——— Administration : état du service et journal d'audit ———
+// Réservés aux propriétaires et administrateurs de l'organisation du site ; le serveur vérifie de son côté.
+
+const ADMIN_SECTIONS = [['etat', 'État'], ['journal', 'Journal']];
+/** Organisation du site, si l'utilisateur l'administre. */
+const administered = (project) => me.organizations.find((org) => org.id === project.org_id && ['owner', 'admin'].includes(org.role));
+const span = (s) => (s < 120 ? `${nf.format(s)} s` : s < 7200 ? `${nf.format(Math.floor(s / 60))} min` : s < 172800 ? `${nf.format(Math.floor(s / 3600))} h` : `${nf.format(Math.floor(s / 86400))} j`);
+const ago = (s) => (s === null || s === undefined ? 'jamais' : s < 5 ? 'à l’instant' : `il y a ${span(s)}`);
+const gigabytes = (bytes) => `${new Intl.NumberFormat('fr-FR', { maximumFractionDigits: 1 }).format(bytes / 1e9)} Go`;
+const capitalize = (text) => text.charAt(0).toUpperCase() + text.slice(1);
+const count = (n, one, many) => `${nf.format(n)} ${n > 1 ? many : one}`;
+const clock = new Intl.DateTimeFormat('fr-FR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const logDay = new Intl.DateTimeFormat('fr-FR', { day: 'numeric', month: 'short', year: 'numeric' });
+/** Pastille d'état : la couleur double toujours un mot. */
+const stateMark = (tone, text) => h('span', { class: `state ${tone}` }, h('i', { 'aria-hidden': 'true' }), text);
+/** Jauge ; la largeur passe par le CSSOM, la politique de sécurité refusant l'attribut style. */
+function meter(part, tone = '') {
+  const fill = h('i');
+  // Une jauge non vide se voit toujours, même à 0,1 % ; une jauge vide reste vide.
+  fill.style.width = part > 0 ? `${Math.max(1, Math.min(100, part * 100))}%` : '0';
+  return h('span', { class: `meter ${tone}`, 'aria-hidden': 'true' }, fill);
+}
+
+const SERVER_ROLES = { web: 'interface', ingest: 'collecte', query: 'requêtes', worker: 'tâches de fond' };
+const TASKS = {
+  partitions: ['Partitions mensuelles', 'Prépare les tables du mois en cours et du suivant.'],
+  salts_purge: ['Renouvellement des sels', 'Efface les sels des jours passés : un visiteur anonyme n’est pas reconnu le lendemain.'],
+  retention: ['Conservation des visites', 'Agrège puis supprime les visites détaillées au-delà du délai de chaque site.'],
+  recordings_purge: ['Purge des enregistrements', 'Supprime les enregistrements expirés ou au-delà du plafond de stockage.'],
+  audit_purge: ['Purge du journal', 'Applique les durées de garde du journal d’audit et de ses adresses IP.'],
+};
+const LOSSES = { partition: 'Partition du mois absente', queue_full: 'File d’écriture pleine', write_error: 'Erreur d’écriture' };
+const REJECTIONS = {
+  robot: 'Robot reconnu', do_not_track: 'Refus du suivi', unknown_project: 'Site ou clé inconnus', invalid_event: 'Événement invalide',
+  payload: 'Requête illisible', import: 'Import refusé', recording: 'Enregistrement refusé',
+};
+const ALERT_LEVELS = { error: ['Erreur', 'bad'], warning: ['Attention', 'warn'], info: ['À savoir', 'idle'] };
+
+async function renderStatus(project, params) {
+  const org = administered(project);
+  if (!org) return go(`p/${project.id}`);
+  const ctx = shell(project, params, 'etat', { dated: false, title: 'État du service' });
+  const body = h('div', {}, h('p', { class: 'empty', text: 'Lecture de l’état du service…' }));
+  const stamp = h('span', { class: 'hint inline' });
+  // allSites : la liste complète des sites est demandée (ouverte une fois, elle le reste).
+  const view = { allSites: false, loading: false };
+  const load = async () => {
+    if (view.loading) return;
+    view.loading = true;
+    try {
+      const snapshot = await api(`/api/orgs/${org.id}/status${view.allSites ? '?retention=all' : ''}`);
+      if (ctx.stale()) return;
+      body.replaceChildren(...statusView(snapshot, view));
+      stamp.textContent = `Relevé à ${clock.format(new Date(snapshot.at))}, Synalyse ${snapshot.version}. Mis à jour toutes les 30 secondes.`;
+    } catch (error) {
+      ctx.fail(body)(error);
+    } finally {
+      view.loading = false;
+    }
+  };
+  view.reload = load;
+  ctx.show(h('div', { class: 'toolbar' }, h('button', { class: 'btn quiet', type: 'button', text: 'Actualiser', onclick: load }), stamp), body);
+  // L'écran se tient à jour tant qu'il reste affiché.
+  const timer = setInterval(() => {
+    if (ctx.stale()) return clearInterval(timer);
+    if (document.visibilityState === 'visible') load();
+  }, 30000);
+  await load();
+}
+
+function statusView(s, view) {
+  const live = s.servers.filter((srv) => !srv.stale);
+  const sum = (key) => live.reduce((total, srv) => total + (Number(srv.stats?.[key]) || 0), 0);
+  // Pertes et refus viennent de la base : tous les serveurs, arrêtés compris.
+  const counted = (counts, labels) => Object.entries(labels).map(([reason, label]) => [label, Number(counts?.[reason]) || 0]);
+  const total = (counts) => Object.values(counts || {}).reduce((n, v) => n + (Number(v) || 0), 0);
+  const lost = counted(s.ingest.lost_7d, LOSSES);
+  const lostDay = total(s.ingest.lost_24h);
+  const lostWeek = total(s.ingest.lost_7d);
+  const queue = sum('queue');
+  const capacity = sum('queue_capacity');
+  const fill = capacity ? queue / capacity : 0;
+  // Les compteurs d'écriture ne sont rendus que dans la vue de l'instance.
+  const has = (key) => live.some((srv) => srv.stats && key in srv.stats);
+  const gauge = (label, value, note, extra = null, tone = null) => h('div', { class: tone }, h('dt', { text: label }), h('dd', {}, value, h('small', { text: note }), extra));
+  const nodes = [statusVerdict(s)];
+  if (!s.database || s.schema) return nodes;
+  nodes.push(
+    h('h2', { class: 'part-title', text: 'Collecte et écriture' }),
+    h('section', { class: 'slab' },
+      h('dl', { class: 'gauges' },
+        gauge('File d’écriture', nf.format(queue), `sur ${nf.format(capacity)} places`, meter(fill, fill >= 0.8 ? 'warn' : ''), fill >= 0.8 ? 'warn' : null),
+        gauge('En transit', megabytes(sum('bytes_in_flight')), 'reçus, pas encore écrits'),
+        has('written') ? gauge('Collectés', nf.format(sum('written')), 'événements écrits en base') : null,
+        has('imported') ? gauge('Importés', nf.format(sum('imported')), 'événements, historique et API') : null,
+        gauge('Pertes sur 24 heures', nf.format(lostDay), lostDay ? 'acceptés mais pas écrits' : 'aucun événement perdu', null, lostDay ? 'bad' : null)),
+      h('div', { class: 'tallies' }, tally('Pertes sur 7 jours, par cause', lost),
+        s.ingest.rejected_7d ? tally('Refus sur 7 jours, par motif', counted(s.ingest.rejected_7d, REJECTIONS)) : null)),
+    h('p', { class: 'hint', text: `${s.ingest.rejected_7d ? 'Pertes et refus' : 'Pertes'} : tous les serveurs, arrêtés compris.${has('written') ? ' Collectés et importés : depuis le démarrage de chaque serveur actif.' : ''}${s.ingest.rejected_7d ? ' Un refus est voulu : robot, refus du suivi, site inconnu.' : ''} Une perte est un événement accepté que la base n’a pas reçu${lostWeek ? '.' : ' : aucune cette semaine.'}` }),
+    h('h2', { class: 'part-title', text: 'Serveurs' }),
+    h('section', { class: 'slab' }, s.servers.length
+      ? h('ul', { class: 'lines' }, [...s.servers].sort((a, b) => a.stale - b.stale).map((srv) => serverLine(s, srv)))
+      : h('p', { class: 'empty', text: 'Aucun serveur n’a donné signe de vie depuis une journée.' })),
+    h('h2', { class: 'part-title', text: 'Tâches de fond' }),
+    h('section', { class: 'slab' }, h('ul', { class: 'lines' }, s.tasks.map((task) => taskLine(s, task)))),
+    ...retentionPanel(s, view),
+    h('h2', { class: 'part-title', text: 'Stockage' }),
+    storagePanel(s));
+  return nodes;
+}
+
+function statusVerdict(s) {
+  const errors = s.alerts.filter((a) => a.level === 'error').length;
+  const warnings = s.alerts.filter((a) => a.level === 'warning').length;
+  const [tone, title] = !s.database ? ['bad', 'Base de données injoignable']
+    : errors ? ['bad', errors > 1 ? `${errors} problèmes à corriger` : 'Un problème à corriger']
+      : warnings ? ['warn', warnings > 1 ? `${warnings} points à surveiller` : 'Un point à surveiller']
+        : ['ok', 'Tout fonctionne'];
+  const base = !s.database ? 'Synalyse ne joint plus sa base de données : le reste de l’état est inconnu.'
+    : s.schema ? 'Base de données joignable, mais son schéma ne correspond pas à cette version : le reste de l’état est illisible.'
+      : 'Base de données joignable, schéma à jour.';
+  const order = { error: 0, warning: 1, info: 2 };
+  const alerts = [...s.alerts].sort((a, b) => (order[a.level] ?? 3) - (order[b.level] ?? 3));
+  return h('section', { class: 'slab verdict' },
+    h('h2', {}, stateMark(tone, title)),
+    h('p', { class: 'hint', text: base }),
+    alerts.length ? h('ul', { class: 'alerts' }, alerts.map((alert) => {
+      const [word, level] = ALERT_LEVELS[alert.level] || ALERT_LEVELS.info;
+      return h('li', { class: level }, h('span', { class: 'level', text: word }), h('span', { text: capitalize(alert.message) }));
+    })) : null);
+}
+
+function tally(title, rows) {
+  const total = rows.reduce((sum, [, n]) => sum + n, 0);
+  return h('div', { class: 'tally' }, h('h3', {}, title, h('span', { text: nf.format(total) })),
+    h('dl', {}, rows.map(([label, n]) => h('div', { class: n ? null : 'zero' }, h('dt', { text: label }), h('dd', { text: nf.format(n) })))));
+}
+
+function serverLine(s, srv) {
+  const uptime = Math.max(0, Math.round((Date.parse(s.at) - Date.parse(srv.started_at)) / 1000));
+  const roles = srv.roles.split(',').map((role) => SERVER_ROLES[role] || role).join(', ');
+  const queue = Number(srv.stats?.queue) || 0;
+  return h('li', {},
+    h('span', {}, h('strong', { class: 'ident', translate: 'no', text: srv.name }), h('span', { class: 'sub', text: capitalize(roles) })),
+    h('span', {}, srv.stale ? stateMark('warn', 'Muet') : stateMark('ok', 'Actif'),
+      h('span', { class: 'sub', text: srv.stale ? `Dernier signal ${ago(srv.age_seconds)}` : `Signal ${ago(srv.age_seconds)}` })),
+    h('span', { class: 'fig' }, 'Démarré ', h('b', { text: ago(uptime) }), h('span', { class: 'sub', text: `Version ${srv.version}` })),
+    h('span', { class: 'fig' }, 'File ', h('b', { text: nf.format(queue) }), ` sur ${nf.format(Number(srv.stats?.queue_capacity) || 0)}`));
+}
+
+function taskLine(s, task) {
+  const [label, about] = TASKS[task.task] || [task.task, ''];
+  const state = task.holder ? stateMark('ok', 'En cours')
+    : task.failing ? stateMark('bad', 'En erreur')
+      : task.overdue ? stateMark('warn', 'En retard')
+        : task.last_ok ? stateMark('ok', 'À jour') : stateMark('idle', 'Pas encore passée');
+  const next = task.next_run ? Math.round((Date.parse(task.next_run) - Date.parse(s.at)) / 1000) : null;
+  const detail = task.rows > 1
+    ? [task.failing ? `${count(task.failing, 'site en erreur', 'sites en erreur')}` : null, task.overdue ? `${count(task.overdue, 'site en retard', 'sites en retard')}` : null].filter(Boolean).join(', ')
+    : '';
+  // Une erreur écrite par un serveur d'une version antérieure n'a pas de date : elle reste affichée, sans âge.
+  const error = task.last_error
+    ? h('span', { class: 'fig' }, 'Erreur ', h('b', { text: task.last_error_at ? ago(task.last_error_age_seconds) : 'depuis une date inconnue' }))
+    : task.last_error_at
+      ? h('span', { class: 'fig' }, 'Dernière erreur ', h('b', { text: ago(task.last_error_age_seconds) }), h('span', { class: 'sub', text: 'Résolue' }))
+      : h('span', { class: 'fig', text: 'Aucune erreur connue' });
+  return h('li', {},
+    h('span', {}, h('strong', { text: label }), h('span', { class: 'sub', text: about })),
+    h('span', {}, state, detail ? h('span', { class: 'sub', text: detail }) : null),
+    h('span', { class: 'fig' }, 'Dernier succès ', h('b', { text: ago(task.last_ok_age_seconds) }),
+      h('span', { class: 'sub', text: next === null ? '' : next > 0 ? `Prochain passage dans ${span(next)}` : 'Passage dû' })),
+    error,
+    task.last_error ? h('p', { class: 'problem', text: task.last_error }) : null);
+}
+
+/** Conservation par site : les comptes viennent du serveur, la liste complète est demandée à l'ouverture. */
+function retentionPanel(s, view) {
+  const r = s.retention;
+  if (!r.projects) return [];
+  const at = Date.parse(s.at);
+  const line = (p) => {
+    const next = p.next_run ? Math.round((Date.parse(p.next_run) - at) / 1000) : null;
+    return h('li', {},
+      h('span', {}, h('strong', { text: p.name }), h('span', { class: 'sub', text: `Site n° ${p.project_id}` })),
+      h('span', {}, p.last_error ? stateMark('bad', 'En erreur') : p.late ? stateMark('warn', 'En retard') : p.last_ok ? stateMark('ok', 'À jour') : stateMark('idle', 'Premier passage à venir')),
+      h('span', { class: 'fig' }, 'Dernier succès ', h('b', { text: ago(p.last_ok_age_seconds) })),
+      h('span', { class: 'fig', text: next === null ? 'Passage à planifier' : next > 0 ? `Prochain passage dans ${span(next)}` : 'Passage dû' }),
+      p.last_error ? h('p', { class: 'problem', text: p.last_error }) : null);
+  };
+  const flagged = r.listed.filter((p) => p.last_error || p.late);
+  const summary = r.flagged
+    ? `${count(r.flagged, 'site demande', 'sites demandent')} votre attention, sur ${count(r.projects, 'site', 'sites')}.`
+    : r.projects > 1 ? `Les ${nf.format(r.projects)} sites de l’organisation sont à jour.` : 'Le site de l’organisation est à jour.';
+  const detail = [r.failing ? count(r.failing, 'en erreur', 'en erreur') : null, r.late ? count(r.late, 'en retard', 'en retard') : null,
+    r.waiting ? `${count(r.waiting, 'site attend', 'sites attendent')} son premier passage` : null].filter(Boolean).join(', ');
+  const list = h('ul', { class: 'lines compact' });
+  if (r.complete) list.append(...r.listed.map(line));
+  else list.append(h('li', { class: 'empty', text: 'Lecture de la liste complète…' }));
+  const all = h('details', { class: 'more', ontoggle: () => {
+    // La liste complète n'est demandée qu'à l'ouverture : une organisation peut compter des centaines de sites.
+    if (all.open && !view.allSites) { view.allSites = true; view.reload(); }
+  } }, h('summary', { text: r.projects > 1 ? `Voir les ${nf.format(r.projects)} sites` : 'Voir le site' }), list);
+  if (view.allSites && r.complete) all.open = true;
+  const shown = flagged.slice(0, 20);
+  return [
+    h('h2', { class: 'part-title', text: 'Conservation par site' }),
+    h('section', { class: 'slab' },
+      h('p', { class: 'lead-line' }, stateMark(r.failing ? 'bad' : r.flagged ? 'warn' : 'ok', summary),
+        detail ? h('span', { class: 'sub', text: capitalize(detail) + '.' }) : null),
+      shown.length ? h('ul', { class: 'lines' }, shown.map(line)) : null,
+      r.flagged > shown.length ? h('p', { class: 'hint pad', text: `Et ${count(r.flagged - shown.length, 'autre', 'autres')} dans la liste complète.` }) : null,
+      all),
+  ];
+}
+
+/** Une ligne de disque : place libre, total, jauge ; seuils de l'alerte du serveur (10 %, 5 %). */
+function diskLine(label, disk, path) {
+  const free = disk.free_bytes / disk.total_bytes;
+  const tone = free < 0.05 ? 'bad' : free < 0.1 ? 'warn' : 'ok';
+  return h('span', { class: 'store-line disk' },
+    stateMark(tone, `${label}${gigabytes(disk.free_bytes)} libres`),
+    h('small', {}, `sur ${gigabytes(disk.total_bytes)}, soit ${pf.format(free)} libres`, path ? ', dans ' : '', path ? h('span', { class: 'ident', translate: 'no', text: path }) : null),
+    meter(1 - free, tone === 'ok' ? '' : tone));
+}
+
+function storagePanel(s) {
+  const partitions = h('div', {}, h('dt', { text: 'Partitions' }), h('dd', {}, s.partitions.map((p) => h('span', { class: 'store-line' },
+    stateMark(p.present ? 'ok' : p.current ? 'bad' : 'warn', `${capitalize(monthLabel.format(new Date(p.month + 'T00:00:00Z')))} : ${p.present ? 'prête' : 'absente'}`)))));
+  const old = s.backup && s.backup.age_seconds > 48 * 3600;
+  const backup = h('div', {}, h('dt', { text: 'Dernière sauvegarde' }), s.backup
+    ? h('dd', {}, stateMark(old ? 'warn' : 'ok', capitalize(ago(s.backup.age_seconds))), h('small', { text: logDay.format(new Date(s.backup.at)) + ', ' + clock.format(new Date(s.backup.at)) }))
+    : h('dd', {}, stateMark('idle', 'Inconnue'), h('small', { text: 'Après chaque sauvegarde réussie, écrivez sa date dans le fichier last-backup, à la racine du dossier de données.' })));
+  // Le disque de chaque serveur actif, tel que son battement le rapporte ; sinon celui du processus qui répond.
+  const disks = s.servers.filter((srv) => !srv.stale && srv.stats?.disk?.total_bytes);
+  const several = disks.length > 1;
+  const lines = disks.length
+    ? disks.map((srv) => diskLine(several ? `${srv.name} : ` : '', srv.stats.disk, several ? null : s.disk?.path))
+    : s.disk?.total_bytes ? [diskLine('', s.disk, s.disk.path)] : [];
+  const disk = h('div', {}, h('dt', { text: several ? 'Disques des données' : 'Disque des données' }),
+    h('dd', {}, lines.length ? lines : stateMark('idle', 'Illisible')));
+  const size = s.database_size_bytes == null ? null
+    : h('div', {}, h('dt', { text: 'Base de données' }), h('dd', {}, h('b', { text: gigabytes(s.database_size_bytes) }), h('small', { text: 'index et tables partitionnées compris' })));
+  return h('section', { class: 'slab' }, h('dl', { class: 'store' }, partitions, backup, disk, size));
+}
+
+// ——— Journal d'audit ———
+
+const AUDIT_FILTERS = [
+  ['', 'Toutes les actions'], ['auth.', 'Connexions'], ['support.', 'Support'], ['token.', 'Jetons d’API'], ['project.', 'Sites'],
+  ['member.', 'Rôles'], ['goal.', 'Objectifs'], ['funnel.', 'Entonnoirs'], ['recording.', 'Enregistrements'], ['org.', 'Organisation'],
+  ['account.', 'Comptes'], ['jobs.', 'Tâches de fond'], ['audit.', 'Purges du journal'],
+];
+const AUDIT_ACTIONS = {
+  'auth.login': 'Connexion', 'auth.login_failed': 'Connexion refusée', 'auth.login_blocked': 'Connexions bloquées', 'auth.logout': 'Déconnexion',
+  'account.create': 'Compte créé', 'account.support': 'Compte du support', 'org.update': 'Organisation modifiée',
+  'project.create': 'Site ajouté', 'project.update': 'Site modifié', 'member.update': 'Rôle sur un site modifié',
+  'token.create': 'Jeton d’API créé', 'token.revoke': 'Jeton d’API révoqué',
+  'goal.create': 'Objectif créé', 'goal.update': 'Objectif modifié', 'goal.delete': 'Objectif supprimé',
+  'funnel.create': 'Entonnoir créé', 'funnel.update': 'Entonnoir modifié', 'funnel.delete': 'Entonnoir supprimé',
+  'recording.delete': 'Enregistrement supprimé',
+  'support.open': 'Accès du support ouvert', 'support.close': 'Accès du support fermé',
+  'support.access': 'Consultation par le support', 'support.denied': 'Action refusée au support',
+  'audit.purge': 'Purge du journal', 'jobs.retention': 'Conservation appliquée par commande',
+};
+const REFUSED_ACTIONS = ['auth.login_failed', 'auth.login_blocked', 'support.denied'];
+const ACTOR_TYPES = { user: 'Utilisateur', token: 'Jeton d’API', support: 'Support', system: 'Système', anonymous: 'Auteur inconnu' };
+const ROLE_NAMES = { owner: 'propriétaire', admin: 'administrateur', member: 'membre', viewer: 'lecteur', none: 'aucun accès' };
+const IP_MODES = [['full', 'Adresse complète'], ['truncated', 'Adresse tronquée'], ['none', 'Aucune adresse']];
+const TOKEN_SCOPES = { read: 'lecture des analyses', read_personal: 'analyses, personnes et enregistrements', ingest: 'import', admin: 'administration du site' };
+const AUDIT_FIELDS = {
+  name: 'Nom', domains: 'Domaines', timezone: 'Fuseau horaire', matomo_site_id: 'Site Matomo', audience_retention_days: 'Conservation des visites (jours)',
+  'recording.enabled': 'Enregistrements', 'recording.sample': 'Part enregistrée (%)', 'recording.retention_days': 'Garde des enregistrements (jours)',
+  'recording.mask_text': 'Texte masqué', 'recording.max_mb': 'Plafond de stockage (Mo)',
+  scope: 'Portée', matomo_compatible: 'Compatible Matomo', kind: 'Règle', value: 'Valeur', steps: 'Étapes',
+  project_id: 'Site', hours: 'Durée (heures)', write: 'Modifications permises', personal_data: 'Personnes et enregistrements', reason: 'Motif',
+  project_role: 'Rôle sur le site', role: 'Rôle', support_staff: 'Compte du support', permission: 'Permission demandée',
+  'audit.ip': 'Adresse IP au journal', 'audit.ip_days': 'Garde des adresses (jours)', 'audit.retention_days': 'Garde du journal (jours)',
+  deleted: 'Entrées supprimées', ip_cleared: 'Adresses effacées', ip_truncated: 'Adresses tronquées', at: 'Passage',
+  retention_days: 'Garde du journal (jours)', ip_days: 'Garde des adresses (jours)',
+  instant: 'Instant appliqué', archived_days: 'Jours archivés', rows: 'Lignes supprimées',
+  account: 'Compte visé', route: 'Adresse consultée',
+  started_at: 'Début', duration_ms: 'Durée', bytes: 'Taille',
+};
+const LOGIN_REASONS = { password: 'mot de passe incorrect', unknown_account: 'compte inconnu' };
+
+async function renderJournal(project, params) {
+  const org = administered(project);
+  if (!org) return go(`p/${project.id}`);
+  const ctx = shell(project, params, 'journal', { dated: false, title: `Journal de ${org.name}` });
+  const body = h('div', {}, h('p', { class: 'empty', text: 'Chargement du journal…' }));
+  ctx.show(body);
+  const action = AUDIT_FILTERS.some(([key]) => key && key === params.get('action')) ? params.get('action') : '';
+  const local = params.get('portee') === 'site';
+  const base = `/api/orgs/${org.id}`;
+  const query = (before) => `${base}/audit?limit=50${action ? '&action=' + encodeURIComponent(action) : ''}${local ? '&project=' + project.id : ''}${before ? '&before=' + before : ''}`;
+  try {
+    const [settings, support, page] = await Promise.all([api(base), api(`${base}/support`), api(query())]);
+    if (!ctx.stale()) body.replaceChildren(...journalView(ctx, { org, base, settings, grants: support.grants, page, query, action, local }).filter(Boolean));
+  } catch (error) {
+    ctx.fail(body)(error);
+  }
+}
+
+function journalView(ctx, { org, base, settings, grants, page, query, action, local }) {
+  const names = new Map(me.projects.map((p) => [p.id, p.name]));
+  const filter = h('select', { class: 'field', 'aria-label': 'Actions affichées', onchange: (e) => ctx.update({ action: e.target.value || null }) },
+    AUDIT_FILTERS.map(([key, label]) => h('option', { value: key, text: label, selected: key === action })));
+  const scope = h('select', { class: 'field site', 'aria-label': 'Portée du journal', onchange: (e) => ctx.update({ portee: e.target.value || null }) },
+    h('option', { value: '', text: 'Toute l’organisation', selected: !local }),
+    h('option', { value: 'site', text: `${ctx.project.name} seulement`, selected: local }));
+  const list = h('ol', { class: 'log' });
+  const add = (entries) => list.append(...entries.map((entry) => auditEntry(entry, names)));
+  add(page.entries);
+  const note = h('p', { class: 'hint', role: 'status' });
+  let next = page.next_before;
+  const more = h('button', { class: 'btn quiet', type: 'button', text: 'Entrées plus anciennes', onclick: async () => {
+    more.disabled = true;
+    note.textContent = '';
+    try {
+      const older = await api(query(next));
+      if (ctx.stale()) return;
+      add(older.entries);
+      next = older.next_before;
+      pager.hidden = !next;
+      note.textContent = next ? `${count(older.entries.length, 'entrée ajoutée', 'entrées ajoutées')}.` : 'Début du journal atteint.';
+    } catch (error) {
+      note.textContent = error.message;
+    } finally {
+      more.disabled = false;
+    }
+  } });
+  const pager = h('div', { class: 'row-actions', hidden: !next }, more);
+  const open = grants.some((grant) => grant.open);
+  const support = supportPanel(ctx, base, org, grants, names);
+  return [
+    // Un accès ouvert au support se voit avant tout le reste.
+    open ? support : null,
+    h('div', { class: 'toolbar' }, filter, scope,
+      h('span', { class: 'hint inline', text: `Entrées gardées ${count(settings.audit.retention_days, 'jour', 'jours')}, adresses IP ${settings.audit.ip === 'none' ? 'non notées' : count(settings.audit.ip_days, 'jour', 'jours')}.` })),
+    h('section', { class: 'slab' }, page.entries.length ? list
+      : h('p', { class: 'empty', text: action || local ? 'Aucune entrée ne correspond à ce filtre.' : 'Le journal est vide.' })),
+    pager, note,
+    open ? null : support,
+    auditSettings(base, settings),
+  ];
+}
+
+/** Une valeur du journal, lisible : rôles, sites, durées et dates nommés. */
+function auditValue(key, value, names) {
+  if (value === null || value === undefined) return key === 'project_role' ? 'rôle de l’organisation' : key === 'project_id' ? 'tous les sites' : '—';
+  if (typeof value === 'boolean') return value ? 'oui' : 'non';
+  if (key === 'project_id') return names.get(value) || `site n° ${value}`;
+  if (key === 'role' || key === 'project_role') return ROLE_NAMES[value] || value;
+  if (key === 'scope') return TOKEN_SCOPES[value] || value;
+  if (key === 'audit.ip') return (IP_MODES.find(([mode]) => mode === value) || [, value])[1].toLowerCase();
+  if (key === 'kind' && GOAL_RULES[value]) return GOAL_RULES[value][0];
+  if (key === 'duration_ms') return duration(value / 1000);
+  if (key === 'bytes') return megabytes(value);
+  if (Array.isArray(value)) return value.every((item) => typeof item !== 'object') ? value.join(', ') || '—' : count(value.length, 'élément', 'éléments');
+  if (typeof value === 'number') return nf.format(value);
+  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(value)) return fullDate.format(new Date(value));
+  return typeof value === 'object' ? JSON.stringify(value) : String(value);
+}
+
+/** Avant et après d'une entrée, à plat : `{ recording: { enabled } }` devient `recording.enabled`. */
+function flatValues(value) {
+  const out = {};
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return out;
+  for (const [key, inner] of Object.entries(value)) {
+    if (inner && typeof inner === 'object' && !Array.isArray(inner)) for (const [sub, leaf] of Object.entries(inner)) out[`${key}.${sub}`] = leaf;
+    else out[key] = inner;
+  }
+  return out;
+}
+
+function auditEntry(entry, names) {
+  const before = flatValues(entry.before);
+  const after = flatValues(entry.after);
+  const site = entry.project_id ? names.get(entry.project_id) || `Site n° ${entry.project_id}` : null;
+  const label = (entry.after || entry.before || {}).name;
+  const target = {
+    token: `Jeton${label ? ` « ${label} »` : ''}`, goal: `Objectif${label ? ` « ${label} »` : ''}`, funnel: `Entonnoir${label ? ` « ${label} »` : ''}`,
+    recording: 'Un enregistrement', visitor: `Visiteur n° ${entry.target.id}`, support_grant: `Accès n° ${entry.target.id}`, route: entry.target.id,
+  }[entry.target.type] || (entry.target.type === 'user' && !entry.action.startsWith('auth.') ? `Compte n° ${entry.target.id}` : null);
+  let changes = null;
+  if (REFUSED_ACTIONS.includes(entry.action) && entry.action.startsWith('auth.')) {
+    // Un refus n'a pas d'auteur connu : le compte visé est noté à part.
+    const reason = entry.action === 'auth.login_failed' ? capitalize(LOGIN_REASONS[after.reason] || 'refusée') : 'Trop d’essais : connexions suspendues';
+    changes = h('p', { class: 'changes', text: after.account ? `${reason}, compte ${after.account}` : reason });
+  } else if (!entry.action.startsWith('auth.')) {
+    // Un réglage imbriqué arrive entier : seules ses valeurs qui ont bougé sont montrées.
+    const same = (key) => key in before && key in after && JSON.stringify(before[key]) === JSON.stringify(after[key]);
+    // L'adresse consultée est déjà la cible de l'entrée quand rien d'autre n'est visé.
+    const hidden = (key) => key === 'id' || key === 'public_key' || (key === 'route' && entry.target.type === 'route');
+    const keys = [...new Set([...Object.keys(before), ...Object.keys(after)])].filter((key) => !hidden(key) && !same(key));
+    if (keys.length) {
+      changes = h('dl', { class: 'changes' }, keys.map((key) => h('div', {}, h('dt', { text: `${AUDIT_FIELDS[key] || key} :` }), h('dd', {},
+        key in before && key in after
+          ? [h('del', { text: auditValue(key, before[key], names) }), ' → ', h('ins', { text: auditValue(key, after[key], names) })]
+          : auditValue(key, key in after ? after[key] : before[key], names)))));
+    }
+  }
+  const at = new Date(entry.at);
+  const who = entry.actor.label || ACTOR_TYPES[entry.actor.type] || entry.actor.type;
+  return h('li', { class: REFUSED_ACTIONS.includes(entry.action) ? 'refused' : null },
+    h('time', { datetime: entry.at }, h('span', { text: logDay.format(at) }), h('span', { text: clock.format(at) })),
+    h('span', { class: 'log-what' }, h('strong', { text: AUDIT_ACTIONS[entry.action] || entry.action }),
+      [site, target].some(Boolean) ? h('span', { class: 'sub', translate: entry.target.type === 'route' ? 'no' : null, text: [site, target].filter(Boolean).join(' · ') }) : null),
+    h('span', { class: 'log-who' }, h('span', { text: who }),
+      h('span', { class: 'sub', text: [entry.actor.label ? ACTOR_TYPES[entry.actor.type] : null, entry.ip ? `IP ${entry.ip}` : null].filter(Boolean).join(' · ') })),
+    h('div', { class: 'log-detail' }, changes,
+      entry.request_id ? h('span', { class: 'request ident', translate: 'no', text: `Requête ${entry.request_id}` }) : null));
+}
+
+const SUPPORT_HOURS = [[1, '1 heure'], [4, '4 heures'], [24, '24 heures'], [72, '3 jours'], [168, '7 jours'], [720, '30 jours']];
+
+function supportPanel(ctx, base, org, grants, names) {
+  const open = grants.filter((grant) => grant.open);
+  const error = h('p', { class: 'error', role: 'alert' });
+  const sites = me.projects.filter((p) => p.org_id === org.id && p.role);
+  const site = h('select', { class: 'field', name: 'project' }, h('option', { value: '', text: 'Tous les sites de l’organisation' }),
+    sites.map((p) => h('option', { value: p.id, text: p.name, selected: p.id === ctx.project.id })));
+  const hours = h('select', { class: 'field', name: 'hours' }, SUPPORT_HOURS.map(([value, label]) => h('option', { value, text: label, selected: value === 24 })));
+  const write = h('input', { type: 'checkbox', name: 'write' });
+  const personal = h('input', { type: 'checkbox', name: 'personal_data' });
+  const reason = h('input', { class: 'field', name: 'reason', maxlength: 300, autocomplete: 'off', placeholder: 'Ticket 1234, import qui échoue…' });
+  const submit = h('button', { class: 'btn', type: 'submit', text: 'Ouvrir l’accès' });
+  const form = h('form', { class: 'form', onsubmit: async (event) => {
+    event.preventDefault();
+    submit.disabled = true;
+    error.textContent = '';
+    try {
+      await api(`${base}/support`, { method: 'POST', body: {
+        project_id: site.value ? Number(site.value) : null, hours: Number(hours.value),
+        write: write.checked, personal_data: personal.checked, reason: reason.value,
+      } });
+      render();
+    } catch (failure) {
+      error.textContent = failure.message;
+      submit.disabled = false;
+    }
+  } },
+  h('div', { class: 'settings-grid' }, h('label', {}, 'Sites ouverts', site), h('label', {}, 'Durée', hours)),
+  h('label', { class: 'check' }, write, h('span', {}, 'Permettre de modifier les objectifs et entonnoirs', h('small', { text: 'Objectifs et entonnoirs seulement : jamais les réglages des sites, les jetons ni les rôles. Sans cette case, le support ne fait que lire.' }))),
+  h('label', { class: 'check' }, personal, h('span', {}, 'Montrer les personnes et les enregistrements', h('small', { text: 'Utilisateurs reconnus et enregistrements de session. Sans cette case, le support ne voit que les statistiques.' }))),
+  h('label', { class: 'narrow' }, 'Motif', reason, h('small', { text: 'Visible dans ce journal.' })),
+  error, submit);
+  const line = (grant) => {
+    const where = grant.project_id ? grant.project_name || names.get(grant.project_id) || `Site n° ${grant.project_id}` : 'Tous les sites';
+    const rights = [grant.write ? 'Lecture, objectifs et entonnoirs' : 'Lecture seule', grant.personal_data ? 'personnes et enregistrements compris' : null].filter(Boolean).join(', ');
+    const failure = h('p', { class: 'problem', role: 'alert' });
+    const close = grant.open ? h('button', { class: 'btn quiet danger', type: 'button', text: 'Fermer l’accès', onclick: async () => {
+      close.disabled = true;
+      try {
+        await api(`${base}/support/${grant.id}`, { method: 'DELETE' });
+        render();
+      } catch (problem) {
+        failure.textContent = problem.message;
+        close.disabled = false;
+      }
+    } }) : null;
+    return h('li', {},
+      h('span', {}, h('strong', { text: where }), h('span', { class: 'sub', text: rights })),
+      h('span', {}, grant.open ? stateMark('warn', 'Ouvert') : stateMark('idle', grant.closed_at ? 'Fermé' : 'Expiré'),
+        h('span', { class: 'sub', text: grant.open ? `Jusqu’au ${fullDate.format(new Date(grant.expires_at))}` : `Le ${fullDate.format(new Date(grant.closed_at || grant.expires_at))}` })),
+      h('span', { class: 'fig' }, grant.reason || 'Sans motif',
+        h('span', { class: 'sub', text: `Ouvert le ${fullDate.format(new Date(grant.opened_at))}${grant.opened_by ? ` par ${grant.opened_by}` : ''}` })),
+      h('span', { class: 'end' }, close), failure);
+  };
+  return h('details', { class: open.length ? 'slab settings ahead' : 'slab settings', open: open.length > 0 },
+    h('summary', { text: open.length ? `Accès du support : ${count(open.length, 'accès ouvert', 'accès ouverts')}` : 'Accès du support' }),
+    h('p', { class: 'hint flush', text: 'Le support de Synalyse ne voit vos sites que si vous lui ouvrez un accès, pour une durée limitée. Chacune de ses consultations est inscrite à ce journal.' }),
+    grants.length ? h('ul', { class: 'lines flush grants' }, grants.slice(0, 10).map(line)) : null,
+    h('h2', { class: 'form-title', text: 'Ouvrir un accès' }),
+    form);
+}
+
+function auditSettings(base, settings) {
+  let kept = settings.audit.retention_days;
+  const mode = h('select', { class: 'field', name: 'audit_ip' }, IP_MODES.map(([value, label]) => h('option', { value, text: label, selected: value === settings.audit.ip })));
+  const number = (name, value, min, max) => h('input', { class: 'field', type: 'number', name, value, min, max, step: 1, required: true, inputmode: 'numeric', autocomplete: 'off' });
+  // Bornes du serveur : six mois au plus pour les adresses, un an au moins pour le journal.
+  const ipDays = number('audit_ip_days', settings.audit.ip_days, 1, 183);
+  const days = number('audit_retention_days', kept, 365, 3650);
+  const result = h('p', { class: 'hint', role: 'status' });
+  const save = h('button', { class: 'btn', type: 'submit', text: 'Enregistrer les réglages du journal' });
+  return h('details', { class: 'slab settings' }, h('summary', { text: 'Réglages du journal' }),
+    h('form', { class: 'form', onsubmit: async (event) => {
+      event.preventDefault();
+      const next = days.valueAsNumber;
+      if (next < kept && !confirm('Raccourcir la garde du journal ? Les entrées plus anciennes seront supprimées au prochain passage de la purge.')) return;
+      save.disabled = true;
+      result.textContent = '';
+      try {
+        const saved = await api(base, { method: 'PATCH', body: { audit_ip: mode.value, audit_ip_days: ipDays.valueAsNumber, audit_retention_days: next } });
+        kept = saved.audit.retention_days;
+        result.textContent = 'Réglages du journal enregistrés.';
+      } catch (error) {
+        result.textContent = error.message;
+      } finally {
+        save.disabled = false;
+      }
+    } },
+    h('div', { class: 'settings-grid' },
+      h('label', {}, 'Adresse IP des connexions', mode),
+      h('label', {}, 'Garde des adresses (jours)', ipDays),
+      h('label', {}, 'Garde du journal (jours)', days)),
+    h('p', { class: 'hint', text: 'L’adresse IP n’est notée que pour les connexions, les refus et les déconnexions, puis effacée passé le délai (183 jours au plus). Tronquée, elle ne garde que le réseau : /24 en IPv4, /48 en IPv6. « Aucune adresse » efface aussi celles déjà notées au prochain passage de la purge. Celle des visiteurs de vos sites n’est jamais enregistrée. Le journal se garde un an au moins.' }),
+    result, save));
 }
 
 window.addEventListener('hashchange', () => me && render());

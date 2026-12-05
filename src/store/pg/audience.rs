@@ -6,7 +6,7 @@ use tokio_postgres::GenericClient;
 
 use super::{Sql, session_day, session_where};
 use crate::error::AppError;
-use crate::store::{DayRange, Filters, PAGEVIEW, ProjectScope, custom_sql};
+use crate::store::{DayRange, Filters, PAGEVIEW, QueryContext, custom_sql};
 
 /// Mêmes définitions pour les visites détaillées et les journées archivées.
 pub(crate) const METRICS: &str = "COUNT(*) AS sessions, COUNT(DISTINCT s.actor_id) AS visitors,
@@ -46,7 +46,7 @@ impl Totals {
 /// Totaux des visites détaillées de la période, filtres compris.
 pub async fn totals(
     client: &impl GenericClient,
-    scope: &ProjectScope,
+    scope: &QueryContext,
     range: &DayRange,
     filters: &Filters,
 ) -> Result<Totals, AppError> {
@@ -59,7 +59,7 @@ pub async fn totals(
 /// Série par jour local des visites détaillées.
 pub async fn daily(
     client: &impl GenericClient,
-    scope: &ProjectScope,
+    scope: &QueryContext,
     range: &DayRange,
     filters: &Filters,
 ) -> Result<Vec<(NaiveDate, Totals)>, AppError> {
@@ -74,7 +74,7 @@ pub async fn daily(
 /// Série par heure locale (0 à 23) d'une journée.
 pub async fn hourly(
     client: &impl GenericClient,
-    scope: &ProjectScope,
+    scope: &QueryContext,
     range: &DayRange,
     filters: &Filters,
 ) -> Result<Vec<(i32, Totals)>, AppError> {
@@ -99,7 +99,7 @@ pub struct AudienceDay {
 /// Chaque journée de la période, sans filtre : détail et archives réunis.
 pub async fn audience_days(
     client: &impl GenericClient,
-    scope: &ProjectScope,
+    scope: &QueryContext,
     range: &DayRange,
 ) -> Result<Vec<AudienceDay>, AppError> {
     let mut sql = Sql::new();
@@ -222,7 +222,7 @@ pub enum Rank {
 
 pub async fn breakdown(
     client: &impl GenericClient,
-    scope: &ProjectScope,
+    scope: &QueryContext,
     range: &DayRange,
     filters: &Filters,
     dim: Dimension,
@@ -273,6 +273,7 @@ pub async fn breakdown(
               GROUP BY label ORDER BY {sort} LIMIT {limit}"
         )
     };
+    // Seuil d'effectif du contexte (mode exempté, réservé) : appliqué ici, pour toute ventilation.
     Ok(client
         .query(&sql.text, &sql.refs())
         .await?
@@ -285,6 +286,7 @@ pub async fn breakdown(
             bounces: r.get(4),
             hits: r.get(5),
         })
+        .filter(|row| !scope.hides(row.visitors))
         .collect())
 }
 

@@ -5,7 +5,7 @@ use tokio_postgres::GenericClient;
 
 use super::{Sql, session_where};
 use crate::error::AppError;
-use crate::store::{DayRange, Filters, PAGEVIEW, ProjectScope};
+use crate::store::{DayRange, Filters, PAGEVIEW, QueryContext};
 
 /// Événement lu pour les moteurs d'analyse.
 #[derive(Debug, Clone, Copy)]
@@ -26,7 +26,7 @@ impl EventHit<'_> {
 /// par visite et triés par date puis par ordre d'écriture. La mémoire ne dépend pas du volume.
 pub async fn each_event(
     client: &impl GenericClient,
-    scope: &ProjectScope,
+    scope: &QueryContext,
     range: &DayRange,
     filters: &Filters,
     pageviews_only: bool,

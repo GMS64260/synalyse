@@ -489,10 +489,16 @@ pub async fn collect(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let _held = crate::metrics::InFlight::new(body.len());
     let response = match collect_inner(&state, &headers, &options, body).await {
         Ok(Outcome::Stored | Outcome::Ignored) => StatusCode::NO_CONTENT.into_response(),
         Ok(Outcome::Stop) => StatusCode::GONE.into_response(),
-        Err(e) => e.into_response(),
+        Err(e) => {
+            if matches!(e, AppError::BadRequest(_)) {
+                crate::metrics::reject(crate::metrics::Rejection::Recording, 1);
+            }
+            e.into_response()
+        }
     };
     public(response, "no-store")
 }
@@ -530,13 +536,18 @@ async fn collect_inner(
         .map_err(|_| AppError::TooManyRequests)?
         .map_err(blocking_failed)?;
     let compressed = options.z.as_deref() == Some("1");
-    let (distinct, events_json, events) = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
+    // Le texte décompressé (16 Mio au plus) et sa copie à écrire sont comptés dans les octets en
+    // vol, en plus du corps reçu. Réserver la place avant de décompresser revient à l'admission
+    // par octets (5a-4).
+    let (distinct, events_json, events, _events_held) = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
         let text = if compressed { gunzip_limited(&body)? } else { body.to_vec() };
+        let _text_held = crate::metrics::InFlight::new(text.len());
         let chunk: Chunk = serde_json::from_slice(&text).map_err(|_| AppError::bad("Corps de requête illisible."))?;
         let events = parse_events(chunk.e.get()).map_err(AppError::bad)?;
         // Hors des chaînes, un saut de ligne n'est qu'une espace : on l'ôte, le fichier compte un morceau par ligne.
         let events_json: String = chunk.e.get().chars().filter(|c| *c != '\n' && *c != '\r').collect();
-        Ok((chunk.d, events_json, events))
+        let held = crate::metrics::InFlight::new(events_json.len());
+        Ok((chunk.d, events_json, events, held))
     })
     .await
     .map_err(blocking_failed)??;

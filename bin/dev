@@ -7,6 +7,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 IMAGE=synalyse-build
 CACHE=synalyse_cache
 PORT="${SYNALYSE_DEV_PORT:-8292}"
+# Écoute interne de /metrics du serveur de dev (SYNALYSE_METRICS_LISTEN), publiée sur 127.0.0.1.
+METRICS_PORT="${SYNALYSE_DEV_METRICS_PORT:-8294}"
 NAME=synalyse_dev
 DB=synalyse_dev_db
 NET=synalyse_dev
@@ -14,8 +16,9 @@ NET=synalyse_dev
 DBNAME="${SYNALYSE_DEV_DB_NAME:-synalyse}"
 # Deux rôles, comme en production : le propriétaire du schéma (migrations, partitions) et
 # l'application (lecture et écriture des données, sans DDL). Mots de passe de développement seulement.
-OWNERURL="postgres://synalyse_owner:synalyse-dev-owner@$DB/$DBNAME"
-DBURL="postgres://synalyse_app:synalyse-dev-app@$DB/$DBNAME"
+# SYNALYSE_DEV_DB_PARAMS ajoute des paramètres aux deux adresses (ex. sslmode=require, essais TLS).
+OWNERURL="postgres://synalyse_owner:synalyse-dev-owner@$DB/$DBNAME${SYNALYSE_DEV_DB_PARAMS:+?$SYNALYSE_DEV_DB_PARAMS}"
+DBURL="postgres://synalyse_app:synalyse-dev-app@$DB/$DBNAME${SYNALYSE_DEV_DB_PARAMS:+?$SYNALYSE_DEV_DB_PARAMS}"
 # Réglages locaux non versionnés (verrou partagé des travaux lourds de la machine, réserve mémoire).
 [ -f "$ROOT/.dev.env" ] && . "$ROOT/.dev.env"
 
@@ -100,9 +103,13 @@ SQL
     # rôles par défaut (SYNALYSE_ROLES pour en choisir). Les migrations passent avant le serveur,
     # par la connexion propriétaire.
     "$0" db
+    # Arrêt propre d'abord : le serveur retire son battement de server_heartbeats.
+    sudo -n docker stop -t 10 "$NAME" >/dev/null 2>&1 || true
     sudo -n docker rm -f "$NAME" >/dev/null 2>&1 || true
     "$0" cli migrate
     sudo -n docker run -d --name "$NAME" --network "$NET" --memory 256m -p "127.0.0.1:$PORT:8292" \
+      -p "127.0.0.1:$METRICS_PORT:9292" -e SYNALYSE_METRICS_LISTEN=0.0.0.0:9292 \
+      ${SYNALYSE_LOG_FORMAT:+-e SYNALYSE_LOG_FORMAT="$SYNALYSE_LOG_FORMAT"} \
       -e SYNALYSE_LISTEN=0.0.0.0:8292 -e SYNALYSE_DATABASE_URL="$DBURL" -e SYNALYSE_DATABASE_OWNER_URL="$OWNERURL" \
       -e SYNALYSE_BASE_URL="http://127.0.0.1:$PORT" \
       -e SYNALYSE_TRUSTED_PROXIES="${SYNALYSE_TRUSTED_PROXIES:-0}" ${SYNALYSE_ROLES:+-e SYNALYSE_ROLES="$SYNALYSE_ROLES"} \
@@ -115,17 +122,32 @@ SQL
     # SYNALYSE_DEV_OWNER=app : la connexion propriétaire est celle de l'application (essai d'un
     # processus sans droits de DDL). Le volume des enregistrements est celui du serveur de dev :
     # « jobs run » y efface les fichiers des enregistrements expirés (SYNALYSE_DATA_DIR pour un autre dossier).
+    # SYNALYSE_DEV_SECRETS=file : les adresses passent par SYNALYSE_*_FILE, écrites dans le conteneur
+    # (essai des secrets en fichier) ; aucune variable SYNALYSE_DATABASE_URL n'est alors donnée.
     owner="$OWNERURL"; [ "${SYNALYSE_DEV_OWNER:-}" = app ] && owner="$DBURL"
-    sudo -n docker run --rm -i --network "$NET" -e SYNALYSE_DATABASE_URL="$DBURL" -e SYNALYSE_DATABASE_OWNER_URL="$owner" \
+    if [ "${SYNALYSE_DEV_SECRETS:-}" = file ]; then
+      urls=(-e DEV_URL="$DBURL" -e DEV_OWNER_URL="$owner")
+      launch=(sh -c 'umask 077; printf "%s\n" "$DEV_URL" > /tmp/url; printf "%s" "$DEV_OWNER_URL" > /tmp/owner
+        unset DEV_URL DEV_OWNER_URL
+        SYNALYSE_DATABASE_URL_FILE=/tmp/url SYNALYSE_DATABASE_OWNER_URL_FILE=/tmp/owner exec /cache/target/debug/synalyse "$@"' synalyse)
+    else
+      urls=(-e SYNALYSE_DATABASE_URL="$DBURL" -e SYNALYSE_DATABASE_OWNER_URL="$owner")
+      launch=(/cache/target/debug/synalyse)
+    fi
+    sudo -n docker run --rm -i --network "$NET" "${urls[@]}" \
       -e SYNALYSE_DATA_DIR="${SYNALYSE_DATA_DIR:-/data}" -v synalyse_devdata:/data \
       ${SYNALYSE_ADMIN_PASSWORD:+-e SYNALYSE_ADMIN_PASSWORD="$SYNALYSE_ADMIN_PASSWORD"} \
+      ${SYNALYSE_DATABASE_CA_FILE:+-e SYNALYSE_DATABASE_CA_FILE="$SYNALYSE_DATABASE_CA_FILE"} \
       ${SYNALYSE_LISTEN:+-e SYNALYSE_LISTEN="$SYNALYSE_LISTEN"} ${SYNALYSE_ROLES:+-e SYNALYSE_ROLES="$SYNALYSE_ROLES"} \
+      ${SYNALYSE_LOG_FORMAT:+-e SYNALYSE_LOG_FORMAT="$SYNALYSE_LOG_FORMAT"} \
       ${SYNALYSE_TEST_0009_STOP_AFTER:+-e SYNALYSE_TEST_0009_STOP_AFTER="$SYNALYSE_TEST_0009_STOP_AFTER"} \
       ${SYNALYSE_TEST_JOB_PAUSE_MS:+-e SYNALYSE_TEST_JOB_PAUSE_MS="$SYNALYSE_TEST_JOB_PAUSE_MS"} \
-      -v "$CACHE":/cache:ro "$IMAGE" /cache/target/debug/synalyse "$@" ;;
+      -v "$CACHE":/cache:ro "$IMAGE" "${launch[@]}" "$@" ;;
   # Superutilisateur par défaut ; SYNALYSE_DEV_PSQL_USER=synalyse_app pour se mettre à la place de l'application.
   psql)  sudo -n docker exec -i "$DB" psql -U "${SYNALYSE_DEV_PSQL_USER:-synalyse}" -d "$DBNAME" "$@" ;;
-  stop)  sudo -n docker rm -f "$NAME" "$DB" >/dev/null 2>&1 || true ;;
+  # Arrêt propre du serveur d'abord : il retire son battement, que la page « État » montrerait muet.
+  stop)  sudo -n docker stop -t 10 "$NAME" >/dev/null 2>&1 || true
+         sudo -n docker rm -f "$NAME" "$DB" >/dev/null 2>&1 || true ;;
   logs)  sudo -n docker logs --tail "${1:-60}" "$NAME" ;;
   test)
     # Tests d'intégration contre le serveur de dev. Crée au besoin les deux comptes d'essai.
@@ -133,6 +155,7 @@ SQL
       SYNALYSE_ADMIN_PASSWORD="dev-password-local-1234" "$0" cli admin create --email "${account%%:*}" --org "${account#*:}" >/dev/null 2>&1 || true
     done
     cd "$ROOT" && SYNALYSE_TEST_CLI="$ROOT/bin/dev" SYNALYSE_TEST_CLI_PREFIX=cli SYNALYSE_TEST_DB="$DBNAME" \
+      SYNALYSE_TEST_METRICS="http://127.0.0.1:$METRICS_PORT" \
       SYNALYSE_TEST_PSQL="sudo -n docker exec -i $DB psql" node --test "$@" tests/*.test.mjs ;;
   reprise)
     # Tâche « reprise » : une base au schéma 0008 (tests/reprise/0008.sql, produite par le binaire de 558e09d),
@@ -140,6 +163,7 @@ SQL
     # complète, serveur sous le rôle application. Le serveur de dev revient ensuite sur sa base.
     "$0" db
     trap 'SYNALYSE_DEV_DB_NAME= "$0" run >/dev/null' EXIT
+    sudo -n docker stop -t 10 "$NAME" >/dev/null 2>&1 || true
     sudo -n docker rm -f "$NAME" >/dev/null 2>&1 || true
     sudo -n docker exec -i "$DB" psql -q -v ON_ERROR_STOP=1 -U synalyse -d synalyse \
       -c "DROP DATABASE IF EXISTS synalyse_reprise" -c "CREATE DATABASE synalyse_reprise OWNER synalyse_owner" >/dev/null

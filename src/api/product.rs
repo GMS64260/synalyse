@@ -16,7 +16,9 @@ use super::stats::{Period, parse_period, project_scope};
 use crate::AppState;
 use crate::analysis::funnel::{self, FunnelCalculator, Hit, StepDef};
 use crate::analysis::paths::PathCalculator;
-use crate::auth::{self, Need, Principal};
+use crate::audit;
+use crate::auth::Principal;
+use crate::authz::{self, On, Permission, Resource};
 use crate::error::AppError;
 use crate::store::Filters;
 use crate::store::pg::product::each_event;
@@ -47,6 +49,11 @@ fn clean(body: FunnelBody) -> Result<(String, Vec<StepDef>), AppError> {
     Ok((name, funnel::sanitize(body.steps).map_err(AppError::BadRequest)?))
 }
 
+/// Ce que le journal d'audit garde d'un entonnoir : son nom et ses étapes.
+fn definition(funnel: &Value) -> Value {
+    json!({ "name": funnel["name"], "steps": funnel["steps"] })
+}
+
 fn steps_value(steps: &[StepDef]) -> Value {
     serde_json::to_value(steps).expect("étapes sérialisables")
 }
@@ -57,7 +64,7 @@ pub async fn list_funnels(
     Path(project_id): Path<i64>,
 ) -> Result<Json<Value>, AppError> {
     let client = state.pool.get().await?;
-    auth::authorize_project(&client, &principal, project_id, Need::Read).await?;
+    authz::check(&**client, &principal, On::Project(project_id), Permission::ReadAnalytics, Resource::None).await?;
     let rows = client
         .query(
             &format!(
@@ -75,16 +82,23 @@ pub async fn create_funnel(
     Path(project_id): Path<i64>,
     Json(body): Json<FunnelBody>,
 ) -> Result<Json<Value>, AppError> {
-    let client = state.pool.get().await?;
-    auth::authorize_project(&client, &principal, project_id, Need::Write).await?;
+    let mut client = state.pool.get().await?;
+    let access =
+        authz::check(&**client, &principal, On::Project(project_id), Permission::ManageDefinitions, Resource::None)
+            .await?;
     let (name, steps) = clean(body)?;
-    let row = client
+    let tx = client.transaction().await?;
+    let row = tx
         .query_one(
             &format!("INSERT INTO funnels (project_id, name, steps, created_by) VALUES ($1, $2, $3, $4) RETURNING {FUNNEL_COLUMNS}"),
-            &[&project_id, &name, &steps_value(&steps), &principal.user_id().ok()],
+            &[&project_id, &name, &steps_value(&steps), &access.user_id()],
         )
         .await?;
-    Ok(Json(funnel_json(&row)))
+    let funnel = funnel_json(&row);
+    let entry = access.audit("funnel.create").target("funnel", row.get::<_, i64>(0)).after(definition(&funnel));
+    audit::record(&*tx, entry).await?;
+    tx.commit().await?;
+    Ok(Json(funnel))
 }
 
 pub async fn update_funnel(
@@ -93,10 +107,27 @@ pub async fn update_funnel(
     Path((project_id, funnel_id)): Path<(i64, i64)>,
     Json(body): Json<FunnelBody>,
 ) -> Result<Json<Value>, AppError> {
-    let client = state.pool.get().await?;
-    auth::authorize_project(&client, &principal, project_id, Need::Write).await?;
+    let mut client = state.pool.get().await?;
+    let access = authz::check(
+        &**client,
+        &principal,
+        On::Project(project_id),
+        Permission::ManageDefinitions,
+        Resource::Funnel(funnel_id),
+    )
+    .await?;
     let (name, steps) = clean(body)?;
-    let row = client
+    let tx = client.transaction().await?;
+    let before = tx
+        .query_opt(
+            &format!(
+                "SELECT {FUNNEL_COLUMNS} FROM funnels WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL FOR UPDATE"
+            ),
+            &[&funnel_id, &project_id],
+        )
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let row = tx
         .query_opt(
             &format!(
                 "UPDATE funnels SET name = $3, steps = $4, updated_at = now()
@@ -106,7 +137,14 @@ pub async fn update_funnel(
         )
         .await?
         .ok_or(AppError::NotFound)?;
-    Ok(Json(funnel_json(&row)))
+    let funnel = funnel_json(&row);
+    let (before, after) = (definition(&funnel_json(&before)), definition(&funnel));
+    // Un enregistrement sans changement n'écrit rien au journal.
+    if before != after {
+        audit::record(&*tx, access.audit("funnel.update").target("funnel", funnel_id).changes(&before, &after)).await?;
+    }
+    tx.commit().await?;
+    Ok(Json(funnel))
 }
 
 pub async fn delete_funnel(
@@ -114,15 +152,30 @@ pub async fn delete_funnel(
     principal: Principal,
     Path((project_id, funnel_id)): Path<(i64, i64)>,
 ) -> Result<Json<Value>, AppError> {
-    let client = state.pool.get().await?;
-    auth::authorize_project(&client, &principal, project_id, Need::Write).await?;
-    let n = client
-        .execute(
-            "UPDATE funnels SET deleted_at = now() WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL",
+    let mut client = state.pool.get().await?;
+    let access = authz::check(
+        &**client,
+        &principal,
+        On::Project(project_id),
+        Permission::ManageDefinitions,
+        Resource::Funnel(funnel_id),
+    )
+    .await?;
+    let tx = client.transaction().await?;
+    let row = tx
+        .query_opt(
+            &format!(
+                "UPDATE funnels SET deleted_at = now() WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL
+                 RETURNING {FUNNEL_COLUMNS}"
+            ),
             &[&funnel_id, &project_id],
         )
-        .await?;
-    if n == 0 { Err(AppError::NotFound) } else { Ok(Json(json!({ "deleted": funnel_id }))) }
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let entry = access.audit("funnel.delete").target("funnel", funnel_id).before(definition(&funnel_json(&row)));
+    audit::record(&*tx, entry).await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "deleted": funnel_id })))
 }
 
 /// Lit les événements des visites de la période (filtres compris), groupés par visite et
@@ -175,7 +228,7 @@ pub async fn funnel_report(
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, AppError> {
     let client = state.pool.get().await?;
-    auth::authorize_project(&client, &principal, project_id, Need::Read).await?;
+    authz::check(&**client, &principal, On::Project(project_id), Permission::ReadAnalytics, Resource::None).await?;
     let row = client
         .query_opt(
             "SELECT name, steps FROM funnels WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL",
@@ -205,7 +258,7 @@ pub async fn preview_funnel(
     Json(body): Json<Preview>,
 ) -> Result<Json<Value>, AppError> {
     let client = state.pool.get().await?;
-    auth::authorize_project(&client, &principal, project_id, Need::Read).await?;
+    authz::check(&**client, &principal, On::Project(project_id), Permission::ReadAnalytics, Resource::None).await?;
     let steps = funnel::sanitize(body.steps).map_err(AppError::BadRequest)?;
     Ok(Json(run_funnel(&client, project_id, &query, &steps).await?))
 }
@@ -220,7 +273,7 @@ pub async fn paths(
 ) -> Result<Json<Value>, AppError> {
     let period = parse_period(&query)?;
     let client = state.pool.get().await?;
-    auth::authorize_project(&client, &principal, project_id, Need::Read).await?;
+    authz::check(&**client, &principal, On::Project(project_id), Permission::ReadAnalytics, Resource::None).await?;
     let number = |key: &str, default: usize| query.get(key).and_then(|v| v.parse().ok()).unwrap_or(default);
     let mut calculator = PathCalculator::new(number("depth", 5), number("max_nodes", 6), query.get("start").cloned());
     each_hit(&client, project_id, &period, &query, true, |hit| calculator.push(hit.session, hit.path)).await?;

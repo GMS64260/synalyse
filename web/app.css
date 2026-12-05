@@ -334,3 +334,127 @@ div.rec:hover { background: none; }
   .rec.person { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
   .tl { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* ——— Administration : état du service et journal d'audit ——— */
+[hidden] { display: none !important; }
+::selection { background: var(--terre-fond); color: var(--encre); }
+.sections a.aside { margin-left: auto; }
+.notice { background: var(--terre-fond); border-radius: var(--rayon); padding: 12px 16px; margin: 0 0 14px; max-width: 100%; overflow-wrap: anywhere; }
+.ident { font-variant-ligatures: none; overflow-wrap: anywhere; }
+.sub { display: block; color: var(--granit); font-size: 13px; font-weight: 400; overflow-wrap: anywhere; }
+.state { display: inline-flex; align-items: flex-start; gap: 8px; font-weight: 600; }
+/* La pastille reste au milieu de la première ligne quand le texte passe à la ligne. */
+.state i { flex: none; width: 9px; height: 9px; margin-top: calc(0.75em - 4.5px); border-radius: 50%; background: var(--granit); }
+.state.ok i { background: var(--lichen); }
+.state.warn i { background: var(--terre); }
+.state.bad i { background: var(--prune); }
+.state.bad { color: var(--prune); }
+.state.idle { color: var(--granit); }
+
+.verdict { padding: 20px 24px 22px; display: grid; gap: 10px; }
+.verdict h2 { font-size: 22px; letter-spacing: -0.02em; line-height: 1.25; }
+.verdict h2 .state { gap: 12px; font-weight: 700; }
+.verdict h2 .state i { width: 12px; height: 12px; margin-top: calc(0.625em - 6px); }
+.verdict .hint { margin: 0; }
+.alerts { list-style: none; margin: 6px 0 0; padding: 12px 0 0; border-top: 1px solid var(--schiste); display: grid; gap: 8px; }
+.alerts li { display: grid; grid-template-columns: 84px minmax(0, 1fr); gap: 14px; align-items: baseline; overflow-wrap: anywhere; }
+.alerts .level { font-size: 13px; font-weight: 700; color: var(--granit); }
+.alerts .bad .level { color: var(--prune); }
+.alerts .warn .level { color: var(--terre); }
+
+/* Cinq jauges dans la vue de l'instance, trois dans celle d'une organisation : la rangée se partage. */
+.gauges { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); margin: 0; }
+.gauges > div { padding: 16px 20px 18px; border-right: 1px solid var(--schiste); min-width: 0; }
+.gauges > div:last-child { border-right: 0; }
+.gauges dt { color: var(--granit); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.gauges dd { margin: 2px 0 0; font-size: 24px; line-height: 1.25; font-weight: 700; letter-spacing: -0.02em; }
+.gauges dd small { display: block; font-size: 13px; font-weight: 400; color: var(--granit); letter-spacing: 0; }
+.gauges .bad dd { color: var(--prune); }
+.gauges .warn dd { color: var(--terre); }
+.meter { display: block; height: 6px; background: var(--neve); border-radius: 3px; overflow: hidden; margin-top: 10px; }
+.meter i { display: block; height: 100%; background: var(--serie); border-radius: 3px; }
+.meter.warn i { background: var(--terre); }
+.meter.bad i { background: var(--prune); }
+.tallies { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); border-top: 1px solid var(--schiste); }
+.tally { padding: 14px 20px 16px; min-width: 0; }
+.tally + .tally { border-left: 1px solid var(--schiste); }
+.tally h3 { display: flex; justify-content: space-between; gap: 12px; font-size: 14px; font-weight: 700; margin-bottom: 6px; }
+.tally dl { margin: 0; }
+.tally dl div { display: flex; justify-content: space-between; gap: 12px; padding: 3px 0; font-size: 14px; }
+.tally dt { color: var(--encre); }
+.tally dd { margin: 0; font-weight: 600; }
+.tally .zero dt, .tally .zero dd { color: var(--granit); font-weight: 400; }
+
+.lines { list-style: none; margin: 0; padding: 2px 20px; }
+.lines > li { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 0.9fr) minmax(0, 1fr) minmax(0, 1fr); gap: 4px 20px; align-items: baseline; padding: 13px 0; }
+.lines > li + li { border-top: 1px solid var(--schiste); }
+.lines strong { font-weight: 700; overflow-wrap: anywhere; }
+.lines .fig { color: var(--granit); font-size: 14px; overflow-wrap: anywhere; }
+.lines .fig b { color: var(--encre); font-weight: 600; white-space: nowrap; }
+.lines .problem { grid-column: 1 / -1; margin: 2px 0 0; color: var(--prune); font-size: 14px; overflow-wrap: anywhere; }
+.lines .problem:empty { display: none; }
+.lines .end { justify-self: end; }
+.lines.compact > li { padding: 9px 0; }
+.lines.grants > li { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) minmax(0, 1.4fr) auto; }
+.lines.grants .btn { min-height: 36px; padding: 6px 14px; }
+.lead-line { padding: 16px 20px 4px; }
+.lead-line + .lines { border-top: 1px solid var(--schiste); margin-top: 12px; }
+.hint.pad { margin: 0; padding: 0 20px 12px; }
+.more { border-top: 1px solid var(--schiste); margin-top: 12px; }
+.more summary { cursor: pointer; padding: 12px 20px; color: var(--granit); font-weight: 600; font-size: 14px; }
+.more summary:hover { color: var(--encre); }
+.more .lines { max-height: 480px; overflow-y: auto; border-top: 1px solid var(--schiste); overscroll-behavior: contain; }
+.more .lines > li { content-visibility: auto; contain-intrinsic-size: auto 46px; }
+.store { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); margin: 0; }
+.store > div { padding: 16px 20px 18px; border-right: 1px solid var(--schiste); min-width: 0; }
+.store > div:last-child { border-right: 0; }
+.store dt { color: var(--granit); font-size: 13px; margin-bottom: 6px; }
+.store dd { margin: 0; display: grid; gap: 4px; }
+.store dd small { color: var(--granit); font-size: 13px; overflow-wrap: anywhere; }
+.store-line + .store-line { margin-top: 2px; }
+.store-line.disk { display: grid; gap: 4px; }
+.store-line.disk + .store-line.disk { margin-top: 12px; }
+
+/* Journal : une ligne par entrée, la date en tête, ce qui a changé à droite. */
+.log { list-style: none; margin: 0; padding: 2px 20px; }
+.log > li { display: grid; grid-template-columns: 104px minmax(0, 1.1fr) minmax(0, 1fr) minmax(0, 1.5fr); gap: 4px 20px; align-items: baseline; padding: 13px 0; }
+.log > li + li { border-top: 1px solid var(--schiste); }
+.log time { display: grid; color: var(--granit); font-size: 14px; white-space: nowrap; }
+.log time span:last-child { font-size: 13px; }
+.log-what strong { font-weight: 700; }
+.log li.refused .log-what strong { color: var(--prune); }
+.log-who { overflow-wrap: anywhere; }
+.log-detail { display: grid; gap: 4px; min-width: 0; }
+.changes { margin: 0; font-size: 14px; display: grid; gap: 2px; overflow-wrap: anywhere; }
+.changes div { display: flex; flex-wrap: wrap; gap: 0 6px; }
+.changes dt { color: var(--granit); }
+.changes dd { margin: 0; }
+.changes del { color: var(--granit); text-decoration-color: currentColor; }
+.changes ins { text-decoration: none; font-weight: 600; }
+.request { color: var(--granit); font-size: 12px; }
+.settings .hint.flush { margin: 0 0 6px; }
+.settings .lines.flush { padding: 0; margin-bottom: 8px; border-bottom: 1px solid var(--schiste); }
+.settings .form-title { font-size: 15px; font-weight: 700; margin: 14px 0 0; }
+.settings select.field { max-width: 100%; }
+.settings .narrow { max-width: 760px; }
+.settings.ahead { margin: 0 0 16px; }
+
+@media (max-width: 860px) {
+  .gauges { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .gauges > div { border-bottom: 1px solid var(--schiste); }
+  .gauges > div:nth-child(2n) { border-right: 0; }
+  .gauges > div:last-child { grid-column: 1 / -1; border-bottom: 0; }
+  .gauges dd { font-size: 21px; }
+  .gauges dt { white-space: normal; }
+  .tallies, .store { grid-template-columns: minmax(0, 1fr); }
+  .tally + .tally { border-left: 0; border-top: 1px solid var(--schiste); }
+  .store > div { border-right: 0; }
+  .store > div + div { border-top: 1px solid var(--schiste); }
+  .lines > li, .lines.grants > li { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 6px 16px; }
+  .lines > li > :first-child { grid-column: 1 / -1; }
+  .lines .end { justify-self: start; }
+  .log > li { grid-template-columns: minmax(0, 1fr); gap: 3px; }
+  .log time { display: flex; gap: 8px; }
+  .alerts li { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .sections a.aside { margin-left: 12px; }
+}

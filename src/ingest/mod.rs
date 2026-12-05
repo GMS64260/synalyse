@@ -25,6 +25,7 @@ use serde::Deserialize;
 use crate::AppState;
 use crate::error::AppError;
 use crate::ids;
+use crate::metrics::{self, Rejection};
 use crate::recording::RecordingSettings;
 use crate::referrer::{self, Acquisition};
 use crate::store::{PAGEVIEW, bridge_name};
@@ -341,6 +342,7 @@ pub async fn collect(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let _held = metrics::InFlight::new(body.len());
     cors(match collect_inner(&state, peer, &headers, &body).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => e.into_response(),
@@ -348,14 +350,20 @@ pub async fn collect(
 }
 
 async fn collect_inner(state: &AppState, peer: SocketAddr, headers: &HeaderMap, body: &[u8]) -> Result<(), AppError> {
-    let payload: Payload = serde_json::from_slice(body).map_err(|_| AppError::bad("Corps de requête illisible."))?;
+    let payload: Payload = serde_json::from_slice(body).map_err(|_| {
+        metrics::reject(Rejection::Payload, 1);
+        AppError::bad("Corps de requête illisible.")
+    })?;
     if payload.hit.e.is_empty() || payload.hit.e.len() > MAX_EVENTS_PER_REQUEST {
+        metrics::reject(Rejection::Payload, 1);
         return Err(AppError::bad("Nombre d'événements invalide."));
     }
     let Some(browser) = Browser::from_request(state, peer, headers) else {
+        metrics::reject(Rejection::Robot, 1);
         return Ok(());
     };
     let Some(project) = state.projects.by_key(&state.pool, &payload.k).await? else {
+        metrics::reject(Rejection::UnknownProject, 1);
         return Ok(());
     };
     write_live(state, project, browser, payload.hit).await
@@ -409,15 +417,21 @@ async fn write_live(
         lang: clip_opt(hit.l.as_deref(), 16),
         screen_w: hit.sw.filter(|w| (1..=20_000).contains(w)),
     };
-    for raw in &hit.e {
+    for (index, raw) in hit.e.iter().enumerate() {
         let delay = raw.o.unwrap_or(0).min(MAX_CLIENT_DELAY_MS);
         let ts = now - chrono::Duration::milliseconds(delay as i64);
-        if let Some(event) = build_event(&ctx, ts, raw) {
-            // File pleine : on perd l'événement plutôt que de faire attendre le navigateur.
-            if state.writer.try_send(writer::Msg::Event(Box::new(event))).is_err() {
-                tracing::warn!("file d'écriture pleine, événement abandonné");
-                return Err(AppError::TooManyRequests);
-            }
+        let Some(event) = build_event(&ctx, ts, raw) else {
+            metrics::reject(Rejection::InvalidEvent, 1);
+            continue;
+        };
+        let held = metrics::InFlight::event(&event);
+        // File pleine : on perd l'événement plutôt que de faire attendre le navigateur.
+        if state.writer.try_send(writer::Msg::Event(Box::new(event), held)).is_err() {
+            // Cet événement et les suivants de l'envoi : un majorant, car certains des suivants
+            // auraient pu être refusés (robot, adresse invalide) plutôt qu'écrits.
+            metrics::lose(metrics::Loss::QueueFull, (hit.e.len() - index) as u64);
+            tracing::warn!("file d'écriture pleine, événement abandonné");
+            return Err(AppError::TooManyRequests);
         }
     }
     Ok(())

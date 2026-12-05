@@ -32,15 +32,18 @@ use crate::jobs::retention::sealed_days;
 use crate::meta::persons::{self, Override, Seen};
 use crate::store::pg::{archive, partitions, write};
 use crate::store::{EventRow, EventStore, NewSession, PreparedBatch, SessionDelta, SessionKey, with_title};
-use crate::{db, ids};
+use crate::{db, ids, metrics};
 
 pub enum Msg {
-    Event(Box<IngestEvent>),
+    /// Événement en direct, et sa place comptée dans les octets en vol jusqu'à la fin de
+    /// l'écriture de son lot.
+    Event(Box<IngestEvent>, metrics::InFlight),
     Import {
         project: i64,
         events: Vec<IngestEvent>,
         reply: oneshot::Sender<Result<Written, AppError>>,
         _slot: OwnedSemaphorePermit,
+        _held: metrics::InFlight,
     },
 }
 
@@ -122,13 +125,22 @@ pub async fn run(pool: Pool, mut rx: mpsc::Receiver<Msg>) {
             Some(msg) => Some(msg),
             None => rx.recv().await,
         };
+        // Les gardes des octets en vol suivent le lot jusqu'à la fin de son écriture : un lot qui
+        // attend une base lente reste compté.
+        let mut held = Vec::new();
         let mut batch = match first {
             None => break,
-            Some(Msg::Event(event)) => vec![*event],
-            Some(Msg::Import { project, mut events, reply, _slot }) => {
+            Some(Msg::Event(event, guard)) => {
+                held.push(guard);
+                vec![*event]
+            }
+            Some(Msg::Import { project, mut events, reply, _slot, _held }) => {
                 // Une visite détaillée peut avoir été purgée depuis le dernier import.
                 // On relit la base pour les imports, sans réutiliser le cache du direct.
                 let result = write_batch(&pool, &mut State::default(), &mut events, Some(project)).await;
+                if let Ok(written) = &result {
+                    metrics::written(written.events as u64, true);
+                }
                 state.sessions.retain(|(id, _), _| *id != project);
                 let _ = reply.send(result);
                 continue;
@@ -139,18 +151,26 @@ pub async fn run(pool: Pool, mut rx: mpsc::Receiver<Msg>) {
         while batch.len() < BATCH_MAX {
             tokio::select! {
                 msg = rx.recv() => match msg {
-                    Some(Msg::Event(event)) => batch.push(*event),
+                    Some(Msg::Event(event, guard)) => {
+                        held.push(guard);
+                        batch.push(*event);
+                    }
                     Some(import) => { pending = Some(import); break; },
                     None => break,
                 },
                 _ = &mut deadline => break,
             }
         }
-        if let Err(error) = write_batch(&pool, &mut state, &mut batch, None).await {
-            // Le cache peut contenir des visites qui n'ont pas été validées : on repart de la base.
-            state.sessions.clear();
-            tracing::error!(%error, events = batch.len(), "lot d'événements non écrit");
+        match write_batch(&pool, &mut state, &mut batch, None).await {
+            Ok(written) => metrics::written(written.events as u64, false),
+            Err(error) => {
+                // Le cache peut contenir des visites qui n'ont pas été validées : on repart de la base.
+                state.sessions.clear();
+                metrics::lose(metrics::Loss::WriteError, batch.len() as u64);
+                tracing::error!(%error, events = batch.len(), "lot d'événements non écrit");
+            }
         }
+        drop(held);
     }
 }
 
@@ -180,7 +200,8 @@ async fn write_batch(
                 let before = batch.len();
                 batch.retain(|e| !missing.contains(&db::month_of(e.ts.date_naive())));
                 let dropped = (before - batch.len()) as u64;
-                let total = DROPPED.fetch_add(dropped, Ordering::Relaxed) + dropped;
+                metrics::lose(metrics::Loss::Partition, dropped);
+                let total = DROPPED.load(Ordering::Relaxed);
                 tracing::error!(
                     mois = ?list,
                     ecartes = dropped,

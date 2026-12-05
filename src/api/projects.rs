@@ -10,10 +10,13 @@ use tokio::sync::oneshot;
 use tokio_postgres::Row;
 
 use crate::AppState;
-use crate::auth::{self, Need, Principal, Scope};
+use crate::audit;
+use crate::auth::{self, Principal, Scope};
+use crate::authz::{self, On, Permission, Resource, Role};
 use crate::error::AppError;
 use crate::ids;
 use crate::ingest::{self, RawEvent, VisitorContext, writer::Msg};
+use crate::metrics;
 use crate::recording::{RecordingPatch, RecordingSettings};
 use crate::ua;
 
@@ -65,19 +68,26 @@ fn clean_domains(domains: &[String]) -> Result<Vec<String>, AppError> {
     Ok(out)
 }
 
+/// Projets de l'organisation que l'appelant peut ouvrir : un projet fermé par un rôle de projet
+/// « none » n'est pas listé.
 pub async fn list(
     State(state): State<AppState>,
     principal: Principal,
     Path(org_id): Path<i64>,
 ) -> Result<Json<Value>, AppError> {
     let client = state.pool.get().await?;
-    auth::authorize_org(&client, &principal, org_id, false).await?;
+    let access =
+        authz::check(&**client, &principal, On::Org(org_id), Permission::ReadOrganization, Resource::None).await?;
+    let all = access.role.is_some_and(|role| role >= Role::Admin);
     let rows = client
         .query(
             &format!(
-                "SELECT {PROJECT_COLUMNS} FROM projects WHERE org_id = $1 AND archived_at IS NULL ORDER BY name, id"
+                "SELECT {PROJECT_COLUMNS} FROM projects p WHERE org_id = $1 AND archived_at IS NULL
+                    AND ($2 OR NOT EXISTS (SELECT 1 FROM project_memberships pm
+                                            WHERE pm.project_id = p.id AND pm.user_id = $3 AND pm.role = 'none'))
+                  ORDER BY name, id"
             ),
-            &[&org_id],
+            &[&org_id, &all, &access.user_id()],
         )
         .await?;
     Ok(Json(json!({ "projects": rows.iter().map(project_json).collect::<Vec<_>>() })))
@@ -98,12 +108,14 @@ pub async fn create(
     Path(org_id): Path<i64>,
     Json(body): Json<NewProject>,
 ) -> Result<Json<Value>, AppError> {
-    let client = state.pool.get().await?;
-    auth::authorize_org(&client, &principal, org_id, true).await?;
+    let mut client = state.pool.get().await?;
+    let access =
+        authz::check(&**client, &principal, On::Org(org_id), Permission::AdminOrganization, Resource::None).await?;
     let name = clean_name(&body.name)?;
     let timezone = clean_timezone(body.timezone.as_deref().unwrap_or("UTC"))?;
     let domains = clean_domains(&body.domains)?;
-    let row = client
+    let tx = client.transaction().await?;
+    let row = tx
         .query_one(
             &format!(
                 "INSERT INTO projects (org_id, name, public_key, timezone, domains) VALUES ($1, $2, $3, $4, $5)
@@ -112,6 +124,14 @@ pub async fn create(
             &[&org_id, &name, &ids::random_public_key(), &timezone, &domains],
         )
         .await?;
+    let id: i64 = row.get(0);
+    let entry = access
+        .audit("project.create")
+        .project(Some(id))
+        .target("project", id)
+        .after(json!({ "name": name, "timezone": timezone, "domains": domains }));
+    audit::record(&*tx, entry).await?;
+    tx.commit().await?;
     Ok(Json(project_json(&row)))
 }
 
@@ -121,10 +141,18 @@ pub async fn get(
     Path(project_id): Path<i64>,
 ) -> Result<Json<Value>, AppError> {
     let client = state.pool.get().await?;
-    auth::authorize_project(&client, &principal, project_id, Need::Read).await?;
+    let access =
+        authz::check(&**client, &principal, On::Project(project_id), Permission::ReadProject, Resource::None).await?;
     let row =
         client.query_one(&format!("SELECT {PROJECT_COLUMNS} FROM projects WHERE id = $1"), &[&project_id]).await?;
-    Ok(Json(project_json(&row)))
+    let mut project = project_json(&row);
+    // Rôle effectif, pour que l'interface ne propose que ce qui est permis ; « support » pour un
+    // accès du support.
+    project["role"] = match access.actor {
+        authz::Actor::Support { .. } => json!("support"),
+        _ => json!(access.role),
+    };
+    Ok(Json(project))
 }
 
 #[derive(Deserialize)]
@@ -153,8 +181,9 @@ pub async fn update(
     Path(project_id): Path<i64>,
     Json(body): Json<ProjectPatch>,
 ) -> Result<Json<Value>, AppError> {
-    let client = state.pool.get().await?;
-    auth::authorize_project(&client, &principal, project_id, Need::Admin).await?;
+    let mut client = state.pool.get().await?;
+    let access =
+        authz::check(&**client, &principal, On::Project(project_id), Permission::AdminProject, Resource::None).await?;
     let name = body.name.as_deref().map(clean_name).transpose()?;
     let timezone = body.timezone.as_deref().map(clean_timezone).transpose()?;
     let domains = body.domains.as_deref().map(clean_domains).transpose()?;
@@ -165,17 +194,16 @@ pub async fn update(
     if body.audience_retention_days.is_some_and(|days| !(1..=800).contains(&days)) {
         return Err(AppError::bad("La conservation des visites détaillées doit aller de 1 à 800 jours."));
     }
+    let tx = client.transaction().await?;
     // Un réglage absent de la requête garde sa valeur : on part de ce qui est en base.
-    let recording = match &body.recording {
-        Some(patch) => {
-            let current: Value =
-                client.query_one("SELECT settings FROM projects WHERE id = $1", &[&project_id]).await?.get(0);
-            let merged = RecordingSettings::from_settings(&current).patched(patch);
-            Some(serde_json::to_value(merged).expect("réglages sérialisables"))
-        }
-        None => None,
-    };
-    let row = client
+    let before = tx
+        .query_one(&format!("SELECT {PROJECT_COLUMNS} FROM projects WHERE id = $1 FOR UPDATE"), &[&project_id])
+        .await?;
+    let recording = body.recording.as_ref().map(|patch| {
+        let merged = RecordingSettings::from_settings(&before.get::<_, Value>(7)).patched(patch);
+        serde_json::to_value(merged).expect("réglages sérialisables")
+    });
+    let row = tx
         .query_one(
             &format!(
                 "UPDATE projects SET name = COALESCE($2, name), timezone = COALESCE($3, timezone),
@@ -205,8 +233,14 @@ pub async fn update(
                 error.into()
             }
         })?;
+    let after = project_json(&row);
+    let entry = access.audit("project.update").target("project", project_id).changes(&project_json(&before), &after);
+    if entry.after.as_ref().is_some_and(|a| a.as_object().is_some_and(|m| !m.is_empty())) {
+        audit::record(&*tx, entry).await?;
+    }
+    tx.commit().await?;
     state.projects.invalidate();
-    Ok(Json(project_json(&row)))
+    Ok(Json(after))
 }
 
 pub async fn list_tokens(
@@ -215,17 +249,20 @@ pub async fn list_tokens(
     Path(project_id): Path<i64>,
 ) -> Result<Json<Value>, AppError> {
     let client = state.pool.get().await?;
-    auth::authorize_project(&client, &principal, project_id, Need::Admin).await?;
+    authz::check(&**client, &principal, On::Project(project_id), Permission::ManageTokens, Resource::None).await?;
     let rows = client
         .query(
-            "SELECT id, name, scope, created_at, last_used_at FROM api_tokens
-              WHERE project_id = $1 AND revoked_at IS NULL ORDER BY id",
+            "SELECT t.id, t.name, t.scope, t.created_at, t.last_used_at, u.email FROM api_tokens t
+               LEFT JOIN users u ON u.id = t.created_by
+              WHERE t.project_id = $1 AND t.revoked_at IS NULL ORDER BY t.id",
             &[&project_id],
         )
         .await?;
+    // L'auteur de chaque jeton : un jeton survit au rôle de qui l'a créé.
     Ok(Json(json!({ "tokens": rows.iter().map(|r| json!({
         "id": r.get::<_, i64>(0), "name": r.get::<_, String>(1), "scope": r.get::<_, String>(2),
         "created_at": r.get::<_, DateTime<Utc>>(3), "last_used_at": r.get::<_, Option<DateTime<Utc>>>(4),
+        "created_by": r.get::<_, Option<String>>(5),
     })).collect::<Vec<_>>() })))
 }
 
@@ -244,24 +281,35 @@ pub async fn create_token(
     Path(project_id): Path<i64>,
     Json(body): Json<NewToken>,
 ) -> Result<Json<Value>, AppError> {
-    let client = state.pool.get().await?;
-    auth::authorize_project(&client, &principal, project_id, Need::Admin).await?;
+    let mut client = state.pool.get().await?;
+    let access =
+        authz::check(&**client, &principal, On::Project(project_id), Permission::ManageTokens, Resource::None).await?;
     let name = clean_name(&body.name)?;
-    let scope = Scope::parse(&body.scope).ok_or_else(|| AppError::bad("Portée inconnue : read, ingest ou admin."))?;
+    let scope = Scope::parse(&body.scope)
+        .ok_or_else(|| AppError::bad("Portée inconnue : read, read_personal, ingest ou admin."))?;
     if body.matomo_compatible && scope != Scope::Read {
-        return Err(AppError::bad("Un jeton compatible Matomo doit être en lecture seule."));
+        return Err(AppError::bad("Un jeton compatible Matomo ne lit que les analyses (portée read)."));
     }
     // Certains clients hérités n’acceptent que les chiffres et les lettres.
     let prefix = if body.matomo_compatible { "synm" } else { "syn_" };
     let token = format!("{prefix}{}", ids::random_token());
-    let created_by = principal.user_id().ok();
-    let row = client
+    let tx = client.transaction().await?;
+    let row = tx
         .query_one(
             "INSERT INTO api_tokens (project_id, name, scope, token_hash, created_by) VALUES ($1, $2, $3, $4, $5) RETURNING id",
-            &[&project_id, &name, &body.scope, &auth::token_hash(&token).as_slice(), &created_by],
+            &[&project_id, &name, &body.scope, &auth::token_hash(&token).as_slice(), &access.user_id()],
         )
         .await?;
-    Ok(Json(json!({ "id": row.get::<_, i64>(0), "name": name, "scope": body.scope, "token": token })))
+    let id: i64 = row.get(0);
+    // Le nom et la portée, jamais la valeur du jeton.
+    let entry = access.audit("token.create").target("token", id).after(json!({
+        "name": name,
+        "scope": body.scope,
+        "matomo_compatible": body.matomo_compatible,
+    }));
+    audit::record(&*tx, entry).await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "id": id, "name": name, "scope": body.scope, "token": token })))
 }
 
 pub async fn revoke_token(
@@ -269,15 +317,31 @@ pub async fn revoke_token(
     principal: Principal,
     Path((project_id, token_id)): Path<(i64, i64)>,
 ) -> Result<Json<Value>, AppError> {
-    let client = state.pool.get().await?;
-    auth::authorize_project(&client, &principal, project_id, Need::Admin).await?;
-    let n = client
-        .execute(
-            "UPDATE api_tokens SET revoked_at = now() WHERE id = $1 AND project_id = $2 AND revoked_at IS NULL",
+    let mut client = state.pool.get().await?;
+    let access = authz::check(
+        &**client,
+        &principal,
+        On::Project(project_id),
+        Permission::ManageTokens,
+        Resource::Token(token_id),
+    )
+    .await?;
+    let tx = client.transaction().await?;
+    let row = tx
+        .query_opt(
+            "UPDATE api_tokens SET revoked_at = now() WHERE id = $1 AND project_id = $2 AND revoked_at IS NULL
+             RETURNING name, scope",
             &[&token_id, &project_id],
         )
-        .await?;
-    if n == 0 { Err(AppError::NotFound) } else { Ok(Json(json!({ "revoked": token_id }))) }
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let entry = access
+        .audit("token.revoke")
+        .target("token", token_id)
+        .before(json!({ "name": row.get::<_, String>(0), "scope": row.get::<_, String>(1) }));
+    audit::record(&*tx, entry).await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "revoked": token_id })))
 }
 
 #[derive(Deserialize)]
@@ -341,7 +405,7 @@ pub async fn import(
     Json(body): Json<Import>,
 ) -> Result<Json<Value>, AppError> {
     let client = state.pool.get().await?;
-    auth::authorize_project(&client, &principal, project_id, Need::Ingest).await?;
+    authz::check(&**client, &principal, On::Project(project_id), Permission::Ingest, Resource::None).await?;
     if body.events.len() > IMPORT_MAX {
         return Err(AppError::bad(format!("Au plus {IMPORT_MAX} événements par appel.")));
     }
@@ -389,16 +453,18 @@ pub async fn import(
             });
             Some(event)
         });
-        if let Some(event) = built {
-            events.push(event);
+        match built {
+            Some(event) => events.push(event),
+            None => metrics::reject(metrics::Rejection::Import, 1),
         }
     }
+    let held = metrics::InFlight::new(events.iter().map(metrics::event_bytes).sum());
     let (reply, done) = oneshot::channel();
     let slot =
         state.imports.clone().acquire_owned().await.map_err(|_| AppError::Internal("rédacteur arrêté".into()))?;
     state
         .writer
-        .send(Msg::Import { project: project_id, events, reply, _slot: slot })
+        .send(Msg::Import { project: project_id, events, reply, _slot: slot, _held: held })
         .await
         .map_err(|_| AppError::Internal("rédacteur arrêté".into()))?;
     let written = done.await.map_err(|_| AppError::Internal("rédacteur arrêté".into()))??;

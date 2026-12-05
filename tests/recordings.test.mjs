@@ -196,10 +196,16 @@ test('les enregistrements d\'un site ne sont visibles que de son organisation', 
   assert.equal((await call('DELETE', `/api/projects/${project.id}/recordings/${id}`, { cookie: stranger })).status, 404);
 
   const reader = await newToken(cookie, project.id, 'read');
-  assert.equal((await call('GET', `/api/projects/${project.id}/recordings/${id}`, { token: reader.token })).status, 200);
-  assert.equal((await call('DELETE', `/api/projects/${project.id}/recordings/${id}`, { token: reader.token })).status, 403);
+  assert.equal((await call('GET', `/api/projects/${project.id}/recordings/${id}`, { token: reader.token })).status, 403, 'les analyses seulement');
+  const personal = await newToken(cookie, project.id, 'read_personal');
+  assert.equal((await call('GET', `/api/projects/${project.id}/recordings/${id}`, { token: personal.token })).status, 200);
+  assert.equal((await call('DELETE', `/api/projects/${project.id}/recordings/${id}`, { token: personal.token })).status, 403);
 
-  assert.equal((await call('DELETE', `/api/projects/${project.id}/recordings/${id}`, { cookie })).status, 200);
+  // Deux suppressions simultanées : une seule aboutit, une seule entrée au journal.
+  const both = await Promise.all([1, 2].map(() => call('DELETE', `/api/projects/${project.id}/recordings/${id}`, { cookie })));
+  assert.deepEqual(both.map((r) => r.status).sort(), [200, 404]);
+  const audit = await call('GET', `/api/orgs/${project.org_id}/audit?action=recording.delete&limit=200`, { cookie });
+  assert.equal(audit.body.entries.filter((e) => e.target.id === id).length, 1);
   assert.equal((await call('GET', `/api/projects/${project.id}/recordings/${id}`, { cookie })).status, 404);
   assert.equal((await call('GET', `/api/projects/${project.id}/recordings/${id}/events`, { cookie })).status, 404);
   assert.equal((await call('GET', `/api/projects/${project.id}/recordings`, { cookie })).body.total, 0);

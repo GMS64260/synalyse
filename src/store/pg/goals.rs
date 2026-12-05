@@ -4,7 +4,7 @@ use tokio_postgres::GenericClient;
 
 use super::{Sql, session_where};
 use crate::error::AppError;
-use crate::store::{DayRange, Filters, LEGACY_SYSTEM_NAMES, PAGEVIEW, ProjectScope};
+use crate::store::{DayRange, Filters, LEGACY_SYSTEM_NAMES, PAGEVIEW, QueryContext};
 
 /// Un objectif et ses conversions dans la période.
 #[derive(Debug, Clone, PartialEq)]
@@ -24,7 +24,7 @@ pub struct GoalReport {
 /// Conversions de chaque objectif actif du projet, triés par nom.
 pub async fn report(
     client: &impl GenericClient,
-    scope: &ProjectScope,
+    scope: &QueryContext,
     range: &DayRange,
     filters: &Filters,
 ) -> Result<Vec<GoalReport>, AppError> {

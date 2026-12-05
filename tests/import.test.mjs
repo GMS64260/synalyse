@@ -69,7 +69,7 @@ test('des événements espacés de plus de trente minutes ouvrent une nouvelle s
   const t0 = Date.parse('2026-11-10T09:00:00Z');
   const at = (minutes) => ({ ts: t0 + minutes * 60000, visitor: 'a', ua: 'Mozilla/5.0 Chrome/130', u: 'https://demo.test/' + minutes });
   const res = await call('POST', `/api/projects/${project.id}/import`, { token, body: { events: [at(0), at(29), at(59), at(90), at(95)] } });
-  assert.deepEqual(res.body, { accepted: 5, rejected: 0 });
+  assert.deepEqual(res.body, { accepted: 5, rejected: 0, duplicates: 0 });
   const s = await call('GET', `/api/projects/${project.id}/stats/summary?from=2026-11-10&to=2026-11-10`, { cookie });
   // 0, 29 et 59 minutes s'enchaînent (écarts de 29 et 30 min) ; 90 est à 31 min de 59.
   assert.equal(s.body.sessions, 2);
@@ -94,5 +94,5 @@ test('l\'import écarte les événements invalides et les domaines non autorisé
     { ...base, u: 'javascript:alert(1)' },
     { ...base, u: 'https://demo.test/', t: 'event' },
   ] } });
-  assert.deepEqual(res.body, { accepted: 1, rejected: 3 });
+  assert.deepEqual(res.body, { accepted: 1, rejected: 3, duplicates: 0 });
 });

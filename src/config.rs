@@ -15,6 +15,51 @@ pub struct Config {
     pub trusted_proxies: usize,
     /// Dossier des fichiers écrits par le serveur (enregistrements de session).
     pub data_dir: std::path::PathBuf,
+    /// Rôles du processus `serve` (`SYNALYSE_ROLES`).
+    pub roles: Roles,
+}
+
+/// Rôles d'un processus `serve` (architecture, principe P1) : `web`, `ingest` et `query`
+/// répondent en HTTP ; `worker` lance les tâches de fond et tient seul la connexion propriétaire.
+/// Tous par défaut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Roles {
+    pub web: bool,
+    pub ingest: bool,
+    pub query: bool,
+    pub worker: bool,
+}
+
+impl Default for Roles {
+    fn default() -> Self {
+        Self { web: true, ingest: true, query: true, worker: true }
+    }
+}
+
+impl Roles {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut roles = Self { web: false, ingest: false, query: false, worker: false };
+        for name in text.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+            match name {
+                "web" => roles.web = true,
+                "ingest" => roles.ingest = true,
+                "query" => roles.query = true,
+                "worker" => roles.worker = true,
+                other => {
+                    return Err(format!("SYNALYSE_ROLES : rôle inconnu « {other} » (web, ingest, query, worker)"));
+                }
+            }
+        }
+        if roles == (Self { web: false, ingest: false, query: false, worker: false }) {
+            return Err("SYNALYSE_ROLES ne nomme aucun rôle (web, ingest, query, worker)".into());
+        }
+        Ok(roles)
+    }
+
+    /// Le processus répond aux routes HTTP de l'application ; sinon, seulement à `/healthz`.
+    pub fn http(&self) -> bool {
+        self.web || self.ingest || self.query
+    }
 }
 
 impl Config {
@@ -31,7 +76,11 @@ impl Config {
         let proxies = env_or("SYNALYSE_TRUSTED_PROXIES", "0");
         let trusted_proxies = proxies.parse().map_err(|_| format!("SYNALYSE_TRUSTED_PROXIES invalide : {proxies}"))?;
         let data_dir = env_or("SYNALYSE_DATA_DIR", "./data").into();
-        Ok(Self { listen, database_url, owner_database_url, base_url, trusted_proxies, data_dir })
+        let roles = match std::env::var("SYNALYSE_ROLES") {
+            Ok(text) => Roles::parse(&text)?,
+            Err(_) => Roles::default(),
+        };
+        Ok(Self { listen, database_url, owner_database_url, base_url, trusted_proxies, data_dir, roles })
     }
 
     pub fn secure_cookies(&self) -> bool {
@@ -41,4 +90,20 @@ impl Config {
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roles_parse() {
+        assert_eq!(Roles::default(), Roles::parse("web,ingest,query,worker").unwrap());
+        let front = Roles::parse("web, ingest,query").unwrap();
+        assert!(front.http() && !front.worker);
+        let worker = Roles::parse("worker").unwrap();
+        assert!(worker.worker && !worker.http());
+        assert!(Roles::parse("web,cuisine").unwrap_err().contains("cuisine"));
+        assert!(Roles::parse(" , ").is_err());
+    }
 }

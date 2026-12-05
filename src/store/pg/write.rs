@@ -1,13 +1,45 @@
 //! Écritures du rédacteur : événements par lot (`INSERT … SELECT FROM unnest`, une instruction
 //! par lot, architecture § 5.4), visites créées par lot puis complétées par leurs deltas.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use deadpool_postgres::Transaction;
 
 use crate::error::AppError;
+use crate::ids::{self, Uuid};
 use crate::store::{EventRow, NewSession, SessionDelta, SessionKey};
+
+/// Sérialise les imports datés d'un même projet, d'un serveur à l'autre, jusqu'à la fin de la
+/// transaction : un import rejoué pendant que le premier s'écrit voit ses événements et les
+/// compte comme doublons, au lieu de heurter la clé primaire. Sans attendre (le rédacteur sert
+/// aussi le direct) : faux si un autre import du projet s'écrit.
+pub async fn try_lock_import(tx: &Transaction<'_>, project: i64) -> Result<bool, AppError> {
+    let key = ids::hash_to_id(&[b"synalyse:import", &project.to_be_bytes()]);
+    Ok(tx.query_one("SELECT pg_try_advisory_xact_lock($1)", &[&key]).await?.get(0))
+}
+
+/// Événements d'un import déjà présents : rangs (dans `keys`) de ceux dont la clé primaire
+/// `(project_id, ts, uuid)` existe.
+pub async fn existing(
+    tx: &Transaction<'_>,
+    project: i64,
+    keys: &[(DateTime<Utc>, Uuid)],
+) -> Result<HashSet<usize>, AppError> {
+    if keys.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let ts: Vec<DateTime<Utc>> = keys.iter().map(|k| k.0).collect();
+    let uuid: Vec<Uuid> = keys.iter().map(|k| k.1).collect();
+    let rows = tx
+        .query(
+            "SELECT k.i FROM unnest($2::timestamptz[], $3::uuid[]) WITH ORDINALITY AS k(ts, uuid, i)
+              WHERE EXISTS (SELECT 1 FROM events e WHERE e.project_id = $1 AND e.ts = k.ts AND e.uuid = k.uuid)",
+            &[&project, &ts, &uuid],
+        )
+        .await?;
+    Ok(rows.iter().map(|row| row.get::<_, i64>(0) as usize - 1).collect())
+}
 
 /// Écrit les événements d'un lot en une seule instruction. Le titre de page est déjà dans `props`.
 pub async fn insert_events(tx: &Transaction<'_>, events: &[EventRow]) -> Result<u64, AppError> {

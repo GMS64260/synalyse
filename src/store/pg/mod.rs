@@ -3,6 +3,7 @@
 pub mod archive;
 pub mod audience;
 pub mod goals;
+pub mod partitions;
 pub mod people;
 pub mod product;
 pub mod v1;

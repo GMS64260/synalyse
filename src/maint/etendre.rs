@@ -15,10 +15,10 @@ use deadpool_postgres::{Client, Transaction};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 
-use super::{DDL_LOCK_TIMEOUT, ensure_partitions, lock_timeout_message};
-use crate::db::{month_of, next_month};
+use super::{DDL_LOCK_TIMEOUT, lock_timeout_message};
+use crate::db::{month_of, months_between, next_month};
 use crate::error::AppError;
-use crate::store::pg::v1;
+use crate::store::pg::{partitions, v1};
 
 const VERSION: i32 = 9;
 const DDL: &str = include_str!("../../migrations/0009_etendre.sql");
@@ -43,17 +43,6 @@ async fn progress(client: &Client) -> Result<Option<Value>, AppError> {
         .query_opt("SELECT progress FROM schema_migrations WHERE version = $1", &[&VERSION])
         .await?
         .map(|row| row.get(0)))
-}
-
-/// Mois (premier jour, UTC) de `first` à `last` compris.
-pub fn months_between(first: NaiveDate, last: NaiveDate) -> Vec<NaiveDate> {
-    let mut months = Vec::new();
-    let mut month = month_of(first);
-    while month <= last {
-        months.push(month);
-        month = next_month(month);
-    }
-    months
 }
 
 fn instant(day: NaiveDate) -> DateTime<Utc> {
@@ -143,7 +132,7 @@ async fn run_steps(client: &mut Client) -> Result<(), AppError> {
     all_months.sort();
     all_months.dedup();
     for month in &all_months {
-        ensure_partitions(client, *month).await?;
+        partitions::ensure(client, *month).await?;
     }
 
     let stop_after = std::env::var(TEST_STOP_AFTER).ok().and_then(|n| n.parse::<usize>().ok());
@@ -227,17 +216,6 @@ async fn mark(tx: &Transaction<'_>, patch: Value) -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn months_cover_the_span() {
-        let d = |s: &str| s.parse::<NaiveDate>().unwrap();
-        assert_eq!(
-            months_between(d("2026-11-30"), d("2027-01-02")),
-            [d("2026-11-01"), d("2026-12-01"), d("2027-01-01")]
-        );
-        assert_eq!(months_between(d("2026-11-03"), d("2026-11-04")), [d("2026-11-01")]);
-        assert!(months_between(d("2026-12-01"), d("2026-11-30")).is_empty());
-    }
 
     #[test]
     fn ddl_renames_before_creating() {

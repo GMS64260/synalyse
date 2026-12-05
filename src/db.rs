@@ -40,6 +40,17 @@ pub fn next_month(month: NaiveDate) -> NaiveDate {
     }
 }
 
+/// Mois (premier jour, UTC) de `first` à `last` compris.
+pub fn months_between(first: NaiveDate, last: NaiveDate) -> Vec<NaiveDate> {
+    let mut months = Vec::new();
+    let mut month = month_of(first);
+    while month <= last {
+        months.push(month);
+        month = next_month(month);
+    }
+    months
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -51,6 +62,17 @@ mod tests {
         assert_eq!(next_month(month_of(d)), NaiveDate::from_ymd_opt(2027, 1, 1).unwrap());
         let f = NaiveDate::from_ymd_opt(2028, 2, 29).unwrap();
         assert_eq!(next_month(month_of(f)), NaiveDate::from_ymd_opt(2028, 3, 1).unwrap());
+    }
+
+    #[test]
+    fn months_cover_the_span() {
+        let d = |s: &str| s.parse::<NaiveDate>().unwrap();
+        assert_eq!(
+            months_between(d("2026-11-30"), d("2027-01-02")),
+            [d("2026-11-01"), d("2026-12-01"), d("2027-01-01")]
+        );
+        assert_eq!(months_between(d("2026-11-03"), d("2026-11-04")), [d("2026-11-01")]);
+        assert!(months_between(d("2026-12-01"), d("2026-11-30")).is_empty());
     }
 
     #[test]

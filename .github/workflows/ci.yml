@@ -28,8 +28,10 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U synalyse" --health-interval 5s --health-timeout 5s --health-retries 10
     env:
-      # Deux rôles, comme en production : propriétaire du schéma et application sans DDL.
-      SYNALYSE_DATABASE_OWNER_URL: postgres://synalyse_owner:synalyse-ci-owner@127.0.0.1:5432/synalyse
+      # Deux rôles, comme en production : propriétaire du schéma et application sans DDL. L'adresse
+      # du propriétaire (OWNER_URL, que le binaire ne lit pas) n'est donnée qu'aux étapes qui en
+      # ont besoin : migrations, serveur de rôle worker, tests qui lancent le binaire.
+      OWNER_URL: postgres://synalyse_owner:synalyse-ci-owner@127.0.0.1:5432/synalyse
       SYNALYSE_DATABASE_URL: postgres://synalyse_app:synalyse-ci-app@127.0.0.1:5432/synalyse
       SYNALYSE_LISTEN: 127.0.0.1:8292
       SYNALYSE_BASE_URL: http://127.0.0.1:8292
@@ -62,11 +64,18 @@ jobs:
             -c "CREATE ROLE synalyse_app LOGIN PASSWORD 'synalyse-ci-app'" \
             -c "ALTER DATABASE synalyse OWNER TO synalyse_owner"
       - name: Migrations
+        env:
+          SYNALYSE_DATABASE_OWNER_URL: ${{ env.OWNER_URL }}
         run: ./target/debug/synalyse migrate
-      - name: Serveur et comptes d'essai
+      - name: Serveurs et comptes d'essai
+        # Les rôles séparés, comme sur plusieurs machines : le serveur HTTP sans la connexion
+        # propriétaire, le serveur de rôle worker (tâches de fond, partitions) avec elle.
         run: |
-          ./target/debug/synalyse serve > server.log 2>&1 &
+          SYNALYSE_ROLES=web,ingest,query ./target/debug/synalyse serve > server.log 2>&1 &
+          SYNALYSE_ROLES=worker SYNALYSE_LISTEN=127.0.0.1:8293 SYNALYSE_DATABASE_OWNER_URL="$OWNER_URL" \
+            ./target/debug/synalyse serve > worker.log 2>&1 &
           for i in $(seq 1 40); do curl -sf http://127.0.0.1:8292/healthz && break; sleep 0.5; done
+          for i in $(seq 1 40); do curl -sf http://127.0.0.1:8293/healthz && break; sleep 0.5; done
           export SYNALYSE_ADMIN_PASSWORD=dev-password-local-1234
           ./target/debug/synalyse admin create --email dev@synalyse.test --org "Démo"
           ./target/debug/synalyse admin create --email autre@synalyse.test --org "Autre organisation"
@@ -75,18 +84,19 @@ jobs:
           node-version: 22
       - name: Tests d'intégration
         env:
+          SYNALYSE_DATABASE_OWNER_URL: ${{ env.OWNER_URL }}
           SYNALYSE_TEST_CLI: ./target/debug/synalyse
           SYNALYSE_TEST_DB: synalyse
           SYNALYSE_TEST_PSQL: docker exec -i ${{ job.services.postgres.id }} psql
         run: node --test tests/*.test.mjs
-      - name: Journal du serveur
+      - name: Journaux des serveurs
         if: failure()
-        run: cat server.log
+        run: cat server.log worker.log
 
   reprise:
     # Une base au schéma 0008 avec données (tests/reprise/0008.sql), migrée et vérifiée ; les
     # réponses de l'API comparées à celles d'avant la migration, puis la suite complète, serveur
-    # sous le rôle application.
+    # HTTP sous le rôle application, serveur de rôle worker à part.
     name: Reprise depuis le schéma 0008
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -101,7 +111,7 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U synalyse" --health-interval 5s --health-timeout 5s --health-retries 10
     env:
-      SYNALYSE_DATABASE_OWNER_URL: postgres://synalyse_owner:synalyse-ci-owner@127.0.0.1:5432/synalyse
+      OWNER_URL: postgres://synalyse_owner:synalyse-ci-owner@127.0.0.1:5432/synalyse
       SYNALYSE_DATABASE_URL: postgres://synalyse_app:synalyse-ci-app@127.0.0.1:5432/synalyse
       SYNALYSE_LISTEN: 127.0.0.1:8292
       SYNALYSE_BASE_URL: http://127.0.0.1:8292
@@ -130,13 +140,18 @@ jobs:
           docker exec -i ${{ job.services.postgres.id }} psql -q -v ON_ERROR_STOP=1 -U synalyse_owner -d synalyse \
             < tests/reprise/0008.sql > /dev/null
       - name: Migration et vérification
+        env:
+          SYNALYSE_DATABASE_OWNER_URL: ${{ env.OWNER_URL }}
         run: |
           ./target/debug/synalyse migrate
           ./target/debug/synalyse migrate verify 9
-      - name: Serveur
+      - name: Serveurs
         run: |
-          ./target/debug/synalyse serve > server.log 2>&1 &
+          SYNALYSE_ROLES=web,ingest,query ./target/debug/synalyse serve > server.log 2>&1 &
+          SYNALYSE_ROLES=worker SYNALYSE_LISTEN=127.0.0.1:8293 SYNALYSE_DATABASE_OWNER_URL="$OWNER_URL" \
+            ./target/debug/synalyse serve > worker.log 2>&1 &
           for i in $(seq 1 40); do curl -sf http://127.0.0.1:8292/healthz && break; sleep 0.5; done
+          for i in $(seq 1 40); do curl -sf http://127.0.0.1:8293/healthz && break; sleep 0.5; done
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -144,13 +159,14 @@ jobs:
         run: node tests/reprise/reponses.mjs --comparer
       - name: Suite d'intégration sur la base migrée
         env:
+          SYNALYSE_DATABASE_OWNER_URL: ${{ env.OWNER_URL }}
           SYNALYSE_TEST_CLI: ./target/debug/synalyse
           SYNALYSE_TEST_DB: synalyse
           SYNALYSE_TEST_PSQL: docker exec -i ${{ job.services.postgres.id }} psql
         run: node --test tests/*.test.mjs
-      - name: Journal du serveur
+      - name: Journaux des serveurs
         if: failure()
-        run: cat server.log
+        run: cat server.log worker.log
 
   image:
     name: Image Docker

@@ -19,8 +19,7 @@ use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use chrono::Utc;
-use deadpool_postgres::Pool;
+use chrono::{DateTime, Utc};
 use flate2::Compression;
 use flate2::read::{GzDecoder, MultiGzDecoder};
 use flate2::write::GzEncoder;
@@ -28,6 +27,7 @@ use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
+use tokio_postgres::GenericClient;
 
 use crate::AppState;
 use crate::error::AppError;
@@ -378,10 +378,9 @@ pub fn read_recording(path: &Path, mut sink: impl FnMut(Vec<u8>) -> bool) -> std
     }
 }
 
-pub fn delete_file(data_dir: &Path, project_id: i64, id: &str) {
-    if valid_id(id) {
-        let _ = std::fs::remove_file(file_path(data_dir, project_id, id));
-    }
+/// Supprime le fichier d'un enregistrement ; faux s'il n'existait pas (ou n'a pas pu être supprimé).
+pub fn delete_file(data_dir: &Path, project_id: i64, id: &str) -> bool {
+    valid_id(id) && std::fs::remove_file(file_path(data_dir, project_id, id)).is_ok()
 }
 
 /// Corps d'un envoi : l'identifiant stable du visiteur et les événements.
@@ -645,36 +644,23 @@ async fn collect_inner(
     Ok(Outcome::Stored)
 }
 
-/// Supprime les enregistrements plus vieux que la durée de conservation de leur projet.
-pub async fn purge(pool: &Pool, data_dir: &Path) -> Result<usize, AppError> {
-    let client = pool.get().await?;
-    let rows = client
-        .query(
-            "DELETE FROM recordings r USING projects p
-              WHERE p.id = r.project_id
-                AND r.last_at < now() - make_interval(days =>
-                    LEAST(GREATEST(COALESCE((p.settings #>> '{recording,retention_days}')::int, 30), 1), 365))
-          RETURNING r.project_id, r.id",
-            &[],
-        )
-        .await?;
-    for row in &rows {
-        delete_file(data_dir, row.get(0), row.get::<_, &str>(1));
-    }
-    Ok(rows.len())
+/// Enregistrement expiré à `$1` : plus vieux que la durée de conservation de son projet.
+const EXPIRED: &str = "p.id = r.project_id
+    AND r.last_at < $1::timestamptz - make_interval(days =>
+        LEAST(GREATEST(COALESCE((p.settings #>> '{recording,retention_days}')::int, 30), 1), 365))";
+
+/// Vrai si un enregistrement est expiré.
+pub async fn any_expired(client: &impl GenericClient, now: DateTime<Utc>) -> Result<bool, AppError> {
+    let sql = format!("SELECT EXISTS (SELECT 1 FROM recordings r JOIN projects p ON {EXPIRED})");
+    Ok(client.query_one(&sql, &[&now]).await?.get(0))
 }
 
-/// Purge au démarrage puis toutes les heures.
-pub async fn purge_loop(pool: Pool, data_dir: PathBuf) {
-    let mut tick = tokio::time::interval(Duration::from_secs(3600));
-    loop {
-        tick.tick().await;
-        match purge(&pool, &data_dir).await {
-            Ok(0) => {}
-            Ok(n) => tracing::info!(supprimes = n, "enregistrements expirés supprimés"),
-            Err(e) => tracing::warn!(erreur = %e, "purge des enregistrements"),
-        }
-    }
+/// Supprime les enregistrements expirés (tâche `recordings_purge`) ; renvoie leurs fichiers, à
+/// effacer une fois la transaction validée.
+pub async fn expired(client: &impl GenericClient, now: DateTime<Utc>) -> Result<Vec<(i64, String)>, AppError> {
+    let sql = format!("DELETE FROM recordings r USING projects p WHERE {EXPIRED} RETURNING r.project_id, r.id");
+    let rows = client.query(&sql, &[&now]).await?;
+    Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
 }
 
 #[cfg(test)]

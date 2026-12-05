@@ -21,5 +21,8 @@ ENTRYPOINT ["synalyse"]
 # Le serveur refuse de démarrer sur un schéma en retard. Appliquez d'abord les migrations avec
 # la même image : `docker run --rm -e SYNALYSE_DATABASE_URL=… -e SYNALYSE_DATABASE_OWNER_URL=… <image> migrate`,
 # ou, pour un seul serveur, remplacez la commande par `serve --migrate` (hors migrations lourdes).
-# Le serveur a besoin des deux mêmes adresses : il crée les partitions mensuelles avec la seconde.
+# Seul le rôle worker (SYNALYSE_ROLES, tous les rôles par défaut) a besoin de la seconde adresse :
+# il tient les partitions mensuelles. Les serveurs `SYNALYSE_ROLES=web,ingest,query` s'en passent.
+# Cette connexion est directe (ou pgBouncer en mode session) : la tâche tient des verrous de session.
+# Le worker et `jobs run` montent le même volume de données (SYNALYSE_DATA_DIR) que les serveurs.
 CMD ["serve"]

@@ -109,7 +109,7 @@ test('la purge conserve les rapports, retire les détails et refuse de rouvrir u
   const visitors = (await call('GET', `${root}/visitors`, { cookie })).body.visitors;
   assert.equal(visitors.length, 1);
   assert.equal(visitors[0].user, 'actif');
-  assert.deepEqual((await data([events[0]])).body, { accepted: 0, rejected: 1 });
+  assert.deepEqual((await data([events[0]])).body, { accepted: 0, rejected: 1, duplicates: 0 });
   const { token } = await newToken(cookie, project.id, 'read');
   const report = await matomo('Events.getAction', token, { idSite, period: 'range', date: 'last7' });
   assert.deepEqual(report.body, [{ label: 'Achat', nb_events: 1 }]);

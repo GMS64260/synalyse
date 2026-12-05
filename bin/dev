@@ -96,25 +96,32 @@ END $$;
 SQL
     ;;
   run)
-    # Relance le serveur de dev sur 127.0.0.1:$PORT (binaire de debug du volume de build).
-    # Les migrations passent avant le serveur, par la connexion propriétaire.
+    # Relance le serveur de dev sur 127.0.0.1:$PORT (binaire de debug du volume de build), tous
+    # rôles par défaut (SYNALYSE_ROLES pour en choisir). Les migrations passent avant le serveur,
+    # par la connexion propriétaire.
     "$0" db
     sudo -n docker rm -f "$NAME" >/dev/null 2>&1 || true
     "$0" cli migrate
     sudo -n docker run -d --name "$NAME" --network "$NET" --memory 256m -p "127.0.0.1:$PORT:8292" \
       -e SYNALYSE_LISTEN=0.0.0.0:8292 -e SYNALYSE_DATABASE_URL="$DBURL" -e SYNALYSE_DATABASE_OWNER_URL="$OWNERURL" \
       -e SYNALYSE_BASE_URL="http://127.0.0.1:$PORT" \
-      -e SYNALYSE_TRUSTED_PROXIES="${SYNALYSE_TRUSTED_PROXIES:-0}" \
+      -e SYNALYSE_TRUSTED_PROXIES="${SYNALYSE_TRUSTED_PROXIES:-0}" ${SYNALYSE_ROLES:+-e SYNALYSE_ROLES="$SYNALYSE_ROLES"} \
       -e SYNALYSE_WEB_DIR=/web -v "$ROOT/web":/web:ro -e SYNALYSE_DATA_DIR=/data -v synalyse_devdata:/data \
       -v "$CACHE":/cache:ro "$IMAGE" /cache/target/debug/synalyse serve >/dev/null
     for _ in $(seq 1 40); do curl -sf "http://127.0.0.1:$PORT/healthz" >/dev/null && break; sleep 0.25; done
     echo "http://127.0.0.1:$PORT" ;;
   cli)
     # Lance une commande du binaire (ex. bin/dev cli admin create --email a@b.c) contre la base de dev.
-    sudo -n docker run --rm -i --network "$NET" -e SYNALYSE_DATABASE_URL="$DBURL" -e SYNALYSE_DATABASE_OWNER_URL="$OWNERURL" \
+    # SYNALYSE_DEV_OWNER=app : la connexion propriétaire est celle de l'application (essai d'un
+    # processus sans droits de DDL). Le volume des enregistrements est celui du serveur de dev :
+    # « jobs run » y efface les fichiers des enregistrements expirés (SYNALYSE_DATA_DIR pour un autre dossier).
+    owner="$OWNERURL"; [ "${SYNALYSE_DEV_OWNER:-}" = app ] && owner="$DBURL"
+    sudo -n docker run --rm -i --network "$NET" -e SYNALYSE_DATABASE_URL="$DBURL" -e SYNALYSE_DATABASE_OWNER_URL="$owner" \
+      -e SYNALYSE_DATA_DIR="${SYNALYSE_DATA_DIR:-/data}" -v synalyse_devdata:/data \
       ${SYNALYSE_ADMIN_PASSWORD:+-e SYNALYSE_ADMIN_PASSWORD="$SYNALYSE_ADMIN_PASSWORD"} \
-      ${SYNALYSE_LISTEN:+-e SYNALYSE_LISTEN="$SYNALYSE_LISTEN"} \
+      ${SYNALYSE_LISTEN:+-e SYNALYSE_LISTEN="$SYNALYSE_LISTEN"} ${SYNALYSE_ROLES:+-e SYNALYSE_ROLES="$SYNALYSE_ROLES"} \
       ${SYNALYSE_TEST_0009_STOP_AFTER:+-e SYNALYSE_TEST_0009_STOP_AFTER="$SYNALYSE_TEST_0009_STOP_AFTER"} \
+      ${SYNALYSE_TEST_JOB_PAUSE_MS:+-e SYNALYSE_TEST_JOB_PAUSE_MS="$SYNALYSE_TEST_JOB_PAUSE_MS"} \
       -v "$CACHE":/cache:ro "$IMAGE" /cache/target/debug/synalyse "$@" ;;
   # Superutilisateur par défaut ; SYNALYSE_DEV_PSQL_USER=synalyse_app pour se mettre à la place de l'application.
   psql)  sudo -n docker exec -i "$DB" psql -U "${SYNALYSE_DEV_PSQL_USER:-synalyse}" -d "$DBNAME" "$@" ;;

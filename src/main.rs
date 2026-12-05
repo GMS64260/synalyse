@@ -2,13 +2,13 @@
 
 mod analysis;
 mod api;
-mod archive;
 mod auth;
 mod config;
 mod db;
 mod error;
 mod ids;
 mod ingest;
+mod jobs;
 mod maint;
 mod meta;
 mod recording;
@@ -47,13 +47,24 @@ pub struct AppState {
 const USAGE: &str = "Usage :
   synalyse serve [--migrate]             démarre le serveur ; refuse si le schéma est en retard.
                                         --migrate applique d'abord les migrations légères
-  synalyse migrate [--force]             applique les migrations (connexion propriétaire) puis s'arrête ;
-                                        une migration lourde refuse de commencer tant qu'une autre
-                                        connexion est ouverte sur la base, sauf avec --force
+  synalyse migrate [--force]             applique les migrations (connexion propriétaire), crée les
+                                        partitions de la fenêtre (un échec n'est qu'un avertissement),
+                                        puis s'arrête ; une migration lourde refuse de commencer tant
+                                        qu'une autre connexion est ouverte sur la base, sauf avec --force
   synalyse migrate verify [9] [--drop]   compare les nouvelles tables aux anciennes (*_v1) après la migration 9 ;
                                         --drop supprime ensuite les anciennes tables si rien ne diffère
+  synalyse jobs run [--now [<instant>]] [--allow-future] [--project <id>] [<tâche>…]
+                                        lance les tâches de fond dues (toutes, ou celles nommées :
+                                        partitions, salts_purge, retention, recordings_purge) ;
+                                        --now les lance même si elles ne sont pas dues, à l'heure
+                                        donnée (RFC 3339) s'il y en a une. Un instant futur avance les
+                                        suppressions : il demande --allow-future, ne vaut que pour
+                                        partitions et retention, et --project pour retention ;
+                                        partitions demande la connexion propriétaire. Les tâches
+                                        voient le même SYNALYSE_DATA_DIR que les serveurs
   synalyse matomo import <projet>        importe un export Matomo NDJSON depuis l’entrée standard
   synalyse audience archive             archive les visites expirées et purge leurs détails
+                                        (« jobs run --now retention »)
   synalyse admin create --email <e-mail> [--org <nom>] [--name <nom>]
                                         crée un compte propriétaire et son organisation ;
                                         le mot de passe vient de SYNALYSE_ADMIN_PASSWORD ou est généré
@@ -62,8 +73,12 @@ Configuration (variables d'environnement) :
   SYNALYSE_DATABASE_URL     postgres://utilisateur:motdepasse@hote/base   (obligatoire)
                             rôle application : lecture et écriture des données, sans DDL
   SYNALYSE_DATABASE_OWNER_URL  connexion du propriétaire du schéma (migrations, partitions) ;
-                            par défaut SYNALYSE_DATABASE_URL. Le serveur en a besoin aussi :
-                            il crée les partitions mensuelles
+                            par défaut SYNALYSE_DATABASE_URL. Seuls « migrate », « jobs run
+                            partitions » et un serveur de rôle worker s'en servent. Connexion
+                            directe, ou pgBouncer en mode session : la tâche « partitions » tient
+                            des verrous et des réglages de session
+  SYNALYSE_ROLES            rôles de « serve », séparés par des virgules : web, ingest, query
+                            (routes HTTP) et worker (tâches de fond, partitions) ; tous par défaut
   SYNALYSE_LISTEN           adresse d'écoute, 127.0.0.1:8292 par défaut
   SYNALYSE_BASE_URL         adresse publique du service
   SYNALYSE_TRUSTED_PROXIES  nombre de mandataires de confiance devant le service (0 par défaut)
@@ -88,6 +103,16 @@ async fn main() {
             }
             migrate_verify(version, drop).await
         }
+        ["jobs", "run", rest @ ..] => match jobs_request(rest) {
+            Some((request, allow_future)) => match check_future(&request, allow_future, chrono::Utc::now()) {
+                Ok(()) => jobs_run(request).await,
+                Err(message) => Err(message),
+            },
+            None => {
+                eprintln!("{USAGE}");
+                std::process::exit(2);
+            }
+        },
         ["matomo", "import", project] => matomo_import(project).await,
         ["audience", "archive"] => archive_audience().await,
         ["admin", "create", rest @ ..] => admin_create(rest).await,
@@ -155,6 +180,19 @@ async fn migrate_only(force: bool) -> Result<(), String> {
         let list = applied.iter().map(i32::to_string).collect::<Vec<_>>().join(", ");
         println!("Migrations appliquées : {list} ({:.1} s)", started.elapsed().as_secs_f64());
     }
+    // Partitions de la fenêtre dès la migration : le serveur qui démarre ensuite écrit sans attendre
+    // le premier passage d'un serveur de rôle worker. Rien n'est retiré ici, et un verrou non
+    // obtenu n'arrête pas un déploiement dont le schéma est à jour : le worker reprendra.
+    let runner = jobs::Runner::new(owner.clone(), Some(owner), config.data_dir.clone(), "synalyse migrate");
+    runner.ensure_rows().await.map_err(|e| format!("tâches de fond : {e}"))?;
+    let request = jobs::Request { create_only: true, ..jobs::Request::forced(&[jobs::Task::Partitions]) };
+    let report = runner.run(&request).await;
+    for line in &report.lines {
+        println!("{line}");
+    }
+    for error in &report.errors {
+        eprintln!("avertissement — {error} (le serveur de rôle worker reprendra)");
+    }
     Ok(())
 }
 
@@ -202,17 +240,113 @@ async fn migrate_verify(version: Option<&str>, drop: bool) -> Result<(), String>
 
 async fn matomo_import(project: &str) -> Result<(), String> {
     let project = project.parse::<i64>().ok().filter(|id| *id > 0).ok_or("identifiant de projet invalide")?;
-    let (config, pool) = open("synalyse matomo import").await?;
-    let owner = owner_pool(&config, "synalyse matomo import")?;
-    maint::check_owner(&owner).await?;
-    ingest::matomo_import::run(&pool, &owner, project).await
+    let (_, pool) = open("synalyse matomo import").await?;
+    ingest::matomo_import::run(&pool, project).await
 }
 
 async fn archive_audience() -> Result<(), String> {
-    let (_, pool) = open("synalyse audience archive").await?;
-    let total = archive::run(&pool, chrono::Utc::now()).await.map_err(|error| error.to_string())?;
-    println!("Journées archivées : {total}");
+    let (config, pool) = open("synalyse audience archive").await?;
+    let runner = jobs::Runner::new(pool.clone(), None, config.data_dir.clone(), "synalyse audience archive");
+    runner.ensure_rows().await.map_err(|e| e.to_string())?;
+    let report = runner.run(&jobs::Request::forced(&[jobs::Task::Retention])).await;
+    if !report.errors.is_empty() {
+        return Err(report.errors.join(" ; "));
+    }
+    println!("Journées archivées : {}", report.archived_days);
     Ok(())
+}
+
+/// Arguments de `synalyse jobs run` : la demande et `--allow-future`, ou None s'ils sont invalides.
+fn jobs_request(args: &[&str]) -> Option<(jobs::Request, bool)> {
+    let mut request = jobs::Request::default();
+    let mut allow_future = false;
+    let mut rest = args.iter().peekable();
+    while let Some(arg) = rest.next() {
+        match *arg {
+            "--now" => {
+                request.force = true;
+                if let Some(instant) = rest.peek().and_then(|a| chrono::DateTime::parse_from_rfc3339(a).ok()) {
+                    request.now = Some(instant.with_timezone(&chrono::Utc));
+                    rest.next();
+                }
+            }
+            "--allow-future" => allow_future = true,
+            "--project" => request.project = Some(rest.next()?.parse().ok().filter(|id: &i64| *id > 0)?),
+            name => request.tasks.push(jobs::Task::parse(name)?),
+        }
+    }
+    Some((request, allow_future))
+}
+
+/// Marge sur l'horloge : un instant injecté au-delà de `real` plus cette marge est futur.
+const FUTURE_MARGIN_MINUTES: i64 = 5;
+
+/// Un instant futur avance l'échéance des suppressions : sans garde, une faute de frappe sur
+/// l'année archiverait et purgerait le détail de toute l'instance. Il faut `--allow-future`, et
+/// seules `partitions` (qui ne retire jamais un mois que l'heure réelle garde) et `retention`
+/// d'un seul projet l'acceptent.
+fn check_future(
+    request: &jobs::Request,
+    allow_future: bool,
+    real: chrono::DateTime<chrono::Utc>,
+) -> Result<(), String> {
+    let Some(now) = request.now.filter(|now| *now > real + chrono::Duration::minutes(FUTURE_MARGIN_MINUTES)) else {
+        return Ok(());
+    };
+    let instant = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    if !allow_future {
+        return Err(format!(
+            "--now {instant} est dans le futur : les tâches archiveraient et supprimeraient pour de bon des \
+             données encore conservées. Pour un essai, ajoutez --allow-future"
+        ));
+    }
+    let selected = request.selected();
+    if let Some(task) = selected.iter().find(|t| matches!(t, jobs::Task::SaltsPurge | jobs::Task::RecordingsPurge)) {
+        return Err(format!(
+            "--now {instant} est dans le futur : refusé pour {}, qui effacerait des données encore conservées ; \
+             nommez les tâches voulues (partitions, retention)",
+            task.name()
+        ));
+    }
+    if selected.contains(&jobs::Task::Retention) && request.project.is_none() {
+        return Err(format!("--now {instant} est dans le futur : retention demande alors --project <id>"));
+    }
+    Ok(())
+}
+
+async fn jobs_run(request: jobs::Request) -> Result<(), String> {
+    let (config, pool) = open("synalyse jobs run").await?;
+    let wants_partitions = request.tasks.is_empty() || request.tasks.contains(&jobs::Task::Partitions);
+    let mut problems = Vec::new();
+    let owner = if wants_partitions {
+        let owner = owner_pool(&config, "synalyse jobs run")?;
+        match maint::check_owner(&owner).await {
+            Ok(()) => Some(owner),
+            Err(message) => {
+                problems.push(format!("partitions : {message}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let runner = jobs::Runner::new(pool, owner, config.data_dir.clone(), "synalyse jobs run");
+    runner.ensure_rows().await.map_err(|e| e.to_string())?;
+    let report = if problems.is_empty() {
+        runner.run(&request).await
+    } else {
+        // Sans connexion propriétaire, les autres tâches demandées tournent quand même.
+        let tasks: Vec<jobs::Task> = request.selected().into_iter().filter(|t| *t != jobs::Task::Partitions).collect();
+        if tasks.is_empty() { jobs::Report::default() } else { runner.run(&jobs::Request { tasks, ..request }).await }
+    };
+    for line in report.lines.iter().chain(&report.notes) {
+        println!("{line}");
+    }
+    problems.extend(report.errors);
+    for problem in &problems {
+        eprintln!("erreur — {problem}");
+    }
+    if problems.is_empty() { Ok(()) } else { Err(format!("{} erreur(s)", problems.len())) }
 }
 
 fn option<'a>(args: &[&'a str], name: &str) -> Option<&'a str> {
@@ -348,27 +482,50 @@ async fn shutdown_signal() {
 
 async fn serve(migrate: bool) -> Result<(), String> {
     let config = Config::from_env()?;
-    let owner = owner_pool(&config, maint::SERVE_APPLICATION)?;
+    let roles = config.roles;
     if migrate {
+        let owner = owner_pool(&config, maint::SERVE_APPLICATION)?;
         apply_migrations(&config, &owner, maint::Options { allow_heavy: false, force: false }).await?;
     }
     let pool = db::connect(&config.database_url, 16, maint::SERVE_APPLICATION)?;
     maint::check(&pool).await?;
-    // Le rédacteur crée les partitions du mois suivant (en attendant la tâche « partitions ») :
-    // une connexion propriétaire absente ou sans droits se voit au démarrage, pas le 1er du mois.
-    maint::check_owner(&owner).await?;
+    // Seul le rôle worker tient la connexion propriétaire : les tâches de fond, dont les partitions.
+    let runner = if roles.worker {
+        let owner = owner_pool(&config, maint::SERVE_APPLICATION)?;
+        maint::check_owner(&owner).await?;
+        let runner = jobs::Runner::new(pool.clone(), Some(owner), config.data_dir.clone(), maint::SERVE_APPLICATION);
+        runner.ensure_rows().await.map_err(|e| format!("tâches de fond : {e}"))?;
+        let report = runner.run(&jobs::Request::forced(&[jobs::Task::Partitions])).await;
+        for line in &report.lines {
+            tracing::info!("{line}");
+        }
+        for error in &report.errors {
+            tracing::warn!("{error}");
+        }
+        Some(runner)
+    } else {
+        None
+    };
     {
-        let mut client = owner.get().await.map_err(|e| format!("connexion propriétaire : {e}"))?;
+        let client = pool.get().await.map_err(|e| format!("connexion à la base : {e}"))?;
         let month = db::month_of(chrono::Utc::now().date_naive());
-        for month in [month, db::next_month(month)] {
-            maint::ensure_partitions(&mut client, month).await.map_err(|e| format!("partitions : {e}"))?;
+        let missing = store::pg::partitions::missing(&**client, &[month, db::next_month(month)])
+            .await
+            .map_err(|e| format!("partitions : {e}"))?;
+        if !missing.is_empty() {
+            tracing::warn!(
+                mois = ?missing,
+                "partitions absentes : les événements de ces mois seront écartés tant qu'un serveur de rôle worker \
+                 (ou « synalyse jobs run partitions ») ne les a pas créées"
+            );
         }
     }
     let (writer, inbox) = mpsc::channel(20_000);
-    let writer_task = tokio::spawn(ingest::writer::run(pool.clone(), owner, inbox));
+    let writer_task = tokio::spawn(ingest::writer::run(pool.clone(), inbox));
     let listen = config.listen;
-    tokio::spawn(recording::purge_loop(pool.clone(), config.data_dir.clone()));
-    tokio::spawn(archive::run_periodically(pool.clone()));
+    if let Some(runner) = runner {
+        tokio::spawn(jobs::run_periodically(runner));
+    }
     let state = AppState {
         pool,
         config: Arc::new(config),
@@ -379,9 +536,15 @@ async fn serve(migrate: bool) -> Result<(), String> {
         logins: Arc::default(),
         usage: Arc::default(),
     };
+    // Un processus de rôle worker seul ne répond qu'à la sonde de santé.
+    let router = if roles.http() {
+        app(state)
+    } else {
+        Router::new().route("/healthz", get(health)).fallback(not_found).with_state(state)
+    };
     let listener = tokio::net::TcpListener::bind(listen).await.map_err(|e| format!("écoute sur {listen} : {e}"))?;
-    tracing::info!(%listen, "synalyse écoute");
-    axum::serve(listener, app(state).into_make_service_with_connect_info::<SocketAddr>())
+    tracing::info!(%listen, ?roles, "synalyse écoute");
+    axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(shutdown_signal())
         .await
         .map_err(|e| e.to_string())?;
@@ -390,4 +553,35 @@ async fn serve(migrate: bool) -> Result<(), String> {
         tracing::warn!("arrêt avant la fin de l'écriture des derniers événements");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_future_instant_needs_an_explicit_and_narrow_request() {
+        let real: chrono::DateTime<chrono::Utc> = "2026-12-05T10:00:00Z".parse().unwrap();
+        let parse = |args: &[&str]| jobs_request(args).expect("arguments valides");
+        let check = |args: &[&str]| {
+            let (request, allow) = parse(args);
+            check_future(&request, allow, real)
+        };
+        // Heure réelle, passé, ou à peine en avance : rien à garder.
+        assert!(check(&["--now"]).is_ok());
+        assert!(check(&["--now", "2001-01-02T02:00:01Z", "salts_purge"]).is_ok());
+        assert!(check(&["--now", "2026-12-05T10:04:00Z"]).is_ok(), "marge de l'horloge");
+        // Futur : refusé sans --allow-future, même pour une seule tâche.
+        let refused = check(&["--now", "2027-01-01T00:00:00Z"]).unwrap_err();
+        assert!(refused.contains("--allow-future"), "{refused}");
+        assert!(check(&["--now", "2027-01-01T00:00:00Z", "--project", "3", "retention"]).is_err());
+        // Avec --allow-future : jamais le sel ni les enregistrements, et retention d'un seul projet.
+        assert!(check(&["--now", "2027-01-01T00:00:00Z", "--allow-future"]).unwrap_err().contains("salts_purge"));
+        assert!(check(&["--now", "2027-01-01T00:00:00Z", "--allow-future", "recordings_purge"]).is_err());
+        assert!(
+            check(&["--now", "2027-01-01T00:00:00Z", "--allow-future", "retention"]).unwrap_err().contains("--project")
+        );
+        assert!(check(&["--now", "2027-01-01T00:00:00Z", "--allow-future", "--project", "3", "retention"]).is_ok());
+        assert!(check(&["--now", "2027-01-01T00:00:00Z", "--allow-future", "partitions"]).is_ok());
+    }
 }

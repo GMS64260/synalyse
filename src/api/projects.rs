@@ -297,8 +297,27 @@ pub struct ImportEvent {
     lang: Option<String>,
     #[serde(default)]
     screen_w: Option<i32>,
+    /// Identifiant de l'événement (UUID), pour un import qui a les siens ; sinon un identifiant
+    /// déterministe est calculé. Rejouer un import ne double pas ses événements.
+    #[serde(default)]
+    uuid: Option<String>,
     #[serde(flatten)]
     event: RawEvent,
+}
+
+/// Identifiant déterministe d'un événement importé : même visiteur, même utilisateur, même
+/// instant, même nom et même adresse donnent le même uuid.
+fn import_uuid(project_id: i64, item: &ImportEvent, event: &ingest::IngestEvent) -> ids::Uuid {
+    ids::uuid_v8(&[
+        b"synalyse:import",
+        &project_id.to_be_bytes(),
+        item.visitor.as_bytes(),
+        item.user.as_deref().unwrap_or("").as_bytes(),
+        &item.ts.to_be_bytes(),
+        event.name.as_bytes(),
+        event.host.as_bytes(),
+        event.path.as_bytes(),
+    ])
 }
 
 #[derive(Deserialize)]
@@ -312,7 +331,9 @@ const IMPORT_EARLIEST: i64 = 946_684_800;
 
 /// Import d'événements datés (reprise d'historique, jeux d'essai). La réponse n'arrive
 /// qu'une fois les événements écrits. Les événements d'un même visiteur doivent être
-/// envoyés dans l'ordre chronologique.
+/// envoyés dans l'ordre chronologique. Un mois sans partition donne 503 avec `Retry-After` :
+/// la tâche « partitions » le crée, l'appel se rejoue tel quel (les doublons sont comptés,
+/// pas réécrits).
 pub async fn import(
     State(state): State<AppState>,
     principal: Principal,
@@ -334,8 +355,9 @@ pub async fn import(
         recording: RecordingSettings::default(),
     });
 
-    // Dates plausibles seulement : chaque mois touché reçoit ses partitions, et un instant libre
-    // (an 1, an 9999) en ferait créer à volonté. Un événement hors bornes compte comme refusé.
+    // Dates plausibles seulement : un mois absent est demandé à la tâche « partitions », et un
+    // instant libre (an 1, an 9999) en ferait demander à volonté. Un événement hors bornes, ou dont
+    // l'uuid est illisible, compte comme refusé.
     let earliest = DateTime::<Utc>::from_timestamp(IMPORT_EARLIEST, 0).expect("1er janvier 2000");
     let latest = Utc::now() + chrono::Duration::days(1);
     let mut events = Vec::with_capacity(body.events.len());
@@ -360,7 +382,12 @@ pub async fn import(
                 lang: item.lang.clone().filter(|l| l.len() <= 16),
                 screen_w: item.screen_w.filter(|w| (1..=20_000).contains(w)),
             };
-            ingest::build_event(&ctx, ts, &item.event)
+            let mut event = ingest::build_event(&ctx, ts, &item.event)?;
+            event.uuid = Some(match &item.uuid {
+                Some(text) => ids::Uuid::parse(text.trim())?,
+                None => import_uuid(project_id, item, &event),
+            });
+            Some(event)
         });
         if let Some(event) = built {
             events.push(event);
@@ -374,9 +401,9 @@ pub async fn import(
         .send(Msg::Import { project: project_id, events, reply, _slot: slot })
         .await
         .map_err(|_| AppError::Internal("rédacteur arrêté".into()))?;
-    let accepted = done.await.map_err(|_| AppError::Internal("rédacteur arrêté".into()))??;
-    let rejected = body.events.len() - accepted;
-    Ok(Json(json!({ "accepted": accepted, "rejected": rejected })))
+    let written = done.await.map_err(|_| AppError::Internal("rédacteur arrêté".into()))??;
+    let rejected = body.events.len() - written.events - written.duplicates;
+    Ok(Json(json!({ "accepted": written.events, "rejected": rejected, "duplicates": written.duplicates })))
 }
 
 #[cfg(test)]

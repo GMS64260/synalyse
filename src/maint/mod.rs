@@ -1,17 +1,16 @@
-//! Connexion propriétaire du schéma : migrations, partitions et droits du rôle application.
+//! Connexion propriétaire du schéma : migrations et droits du rôle application. Les partitions
+//! mensuelles sont tenues par la tâche « partitions » (`crate::jobs::partitions`).
 //!
 //! Seule la commande `synalyse migrate` applique une migration. `serve` et les autres
 //! commandes vérifient le schéma et refusent de démarrer s'il est en retard (architecture § 10.1).
 
 pub mod etendre;
 
-use chrono::{Datelike, NaiveDate};
 use deadpool_postgres::{Client, Pool};
 use futures_util::future::BoxFuture;
 use tokio_postgres::GenericClient;
 use tokio_postgres::error::SqlState;
 
-use crate::db::{month_of, next_month};
 use crate::error::AppError;
 
 /// Étape d'une migration : un script SQL appliqué en une transaction, ou une étape Rust qui
@@ -43,6 +42,7 @@ pub const MIGRATIONS: &[Migration] = &[
     sql(7, "goals", include_str!("../../migrations/0007_goals.sql")),
     sql(8, "audience_archive", include_str!("../../migrations/0008_audience_archive.sql")),
     Migration { version: 9, name: "etendre", heavy: true, step: Step::Rust(etendre::run) },
+    sql(10, "taches", include_str!("../../migrations/0010_taches.sql")),
 ];
 
 /// Verrou consultatif : un seul processus migre à la fois.
@@ -337,8 +337,8 @@ pub async fn grant(owner: &Pool, app_role: &str) -> Result<(), AppError> {
 }
 
 /// Vérifie que la connexion propriétaire peut créer les partitions mensuelles : droit CREATE sur
-/// le schéma et droits du propriétaire de `events` et de `sessions`. Le serveur en a besoin
-/// jusqu'à ce que la tâche « partitions » s'en charge.
+/// le schéma et droits du propriétaire de `events` et de `sessions`. Seuls en ont besoin le rôle
+/// `worker`, qui porte la tâche « partitions », et `synalyse jobs run partitions`.
 pub async fn check_owner(owner: &Pool) -> Result<(), String> {
     let client = owner.get().await.map_err(|e| format!("connexion propriétaire : {e}"))?;
     let able: bool = client
@@ -355,7 +355,8 @@ pub async fn check_owner(owner: &Pool) -> Result<(), String> {
         Ok(())
     } else {
         Err("la connexion propriétaire ne peut pas créer les partitions mensuelles d'events et de sessions : \
-             donnez l'adresse du propriétaire du schéma dans SYNALYSE_DATABASE_OWNER_URL"
+             donnez l'adresse du propriétaire du schéma dans SYNALYSE_DATABASE_OWNER_URL, ou retirez le rôle \
+             worker de SYNALYSE_ROLES (un autre serveur le porte)"
             .into())
     }
 }
@@ -365,42 +366,6 @@ pub fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-/// Crée, si elles manquent, les partitions `events` et `sessions` du mois donné (bornes en UTC).
-/// Les partitions de visites gardent 20 % de place libre pour les mises à jour HOT.
-pub async fn ensure_partitions(client: &mut Client, month: NaiveDate) -> Result<(), AppError> {
-    let month = month_of(month);
-    let end = next_month(month);
-    let suffix = format!("y{}m{:02}", month.year(), month.month());
-    // Partitions déjà là : aucun DDL, aucun verrou sur la table mère, aucun droit nécessaire.
-    let present: bool = client
-        .query_one(
-            "SELECT to_regclass($1::text) IS NOT NULL AND to_regclass($2::text) IS NOT NULL",
-            &[&format!("public.events_{suffix}"), &format!("public.sessions_{suffix}")],
-        )
-        .await?
-        .get(0);
-    if present {
-        return Ok(());
-    }
-    let tx = client.transaction().await?;
-    tx.batch_execute(&format!("SET LOCAL lock_timeout = '{DDL_LOCK_TIMEOUT}'")).await?;
-    // Une nouvelle partition peut être demandée par le serveur et l'import en même temps.
-    tx.query_one("SELECT pg_advisory_xact_lock($1, $2)", &[&0x5359_4E50_i32, &month.num_days_from_ce()]).await?;
-    for (table, options) in [("events", ""), ("sessions", " WITH (fillfactor = 80)")] {
-        // Les noms et les bornes sont construits à partir de dates, jamais d'une saisie.
-        let sql = format!(
-            "CREATE TABLE IF NOT EXISTS {table}_{suffix} PARTITION OF {table}
-             FOR VALUES FROM ('{month} 00:00:00+00') TO ('{end} 00:00:00+00'){options}"
-        );
-        tx.batch_execute(&sql).await.map_err(|e| {
-            let what = format!("création de la partition {table}_{suffix}");
-            AppError::Internal(lock_timeout_message(&e, &what).unwrap_or_else(|| format!("{what} : {e}")))
-        })?;
-    }
-    tx.commit().await?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,7 +373,7 @@ mod tests {
     #[test]
     fn versions_are_ordered_and_only_0009_is_heavy() {
         let versions: Vec<i32> = MIGRATIONS.iter().map(|m| m.version).collect();
-        assert_eq!(versions, (1..=9).collect::<Vec<_>>());
+        assert_eq!(versions, (1..=10).collect::<Vec<_>>());
         let heavy: Vec<i32> = MIGRATIONS.iter().filter(|m| m.heavy).map(|m| m.version).collect();
         assert_eq!(heavy, [9]);
         assert!(matches!(MIGRATIONS[8].step, Step::Rust(_)));
@@ -418,14 +383,21 @@ mod tests {
     fn schema_status_and_messages() {
         assert_eq!(status_of(None), Status::Empty);
         let old: Vec<(i32, bool)> = (1..=8).map(|v| (v, true)).collect();
-        assert_eq!(status_of(Some(&old)), Status::Behind { versions: vec![9], heavy: true });
+        assert_eq!(status_of(Some(&old)), Status::Behind { versions: vec![9, 10], heavy: true });
         let message = refusal(&status_of(Some(&old))).unwrap();
         assert!(message.contains("synalyse migrate") && message.contains("lourde"), "{message}");
         let mut started = old.clone();
         started.push((9, false));
-        assert_eq!(status_of(Some(&started)), Status::Behind { versions: vec![9], heavy: true }, "0009 interrompue");
-        let mut done = old.clone();
-        done.push((9, true));
+        assert_eq!(
+            status_of(Some(&started)),
+            Status::Behind { versions: vec![9, 10], heavy: true },
+            "0009 interrompue"
+        );
+        let mut nine = old.clone();
+        nine.push((9, true));
+        assert_eq!(status_of(Some(&nine)), Status::Behind { versions: vec![10], heavy: false }, "0010 est légère");
+        let mut done = nine.clone();
+        done.push((10, true));
         assert_eq!(status_of(Some(&done)), Status::UpToDate);
         assert_eq!(refusal(&Status::UpToDate), None);
         let light = refusal(&Status::Behind { versions: vec![10], heavy: false }).unwrap();

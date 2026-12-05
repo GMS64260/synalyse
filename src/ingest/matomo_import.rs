@@ -1,20 +1,32 @@
 //! Import de visites closes depuis un export NDJSON de la base Matomo.
+//!
+//! Rejouable : une visite déjà importée est reconnue par `matomo_imported_visits` (garde gardée
+//! même avec les uuid déterministes, car les événements migrés par 0009 portent l'uuid de
+//! l'ancienne séquence), et une journée archivée reste scellée. Un mois sans partition est
+//! demandé à la tâche « partitions », que l'import attend.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, Read};
+use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use deadpool_postgres::{Client, Pool};
 use serde::Deserialize;
 
 use super::matomo::{self, Fields};
 use super::{Project, clip};
-use crate::store::pg::write;
+use crate::jobs::retention::sealed_days;
+use crate::store::pg::{partitions, write};
 use crate::store::{EventRow, EventStore, NewSession, PAGEVIEW, PreparedBatch, SessionDelta, bridge_name, with_title};
-use crate::{db, error::AppError, ids, maint, referrer};
+use crate::{db, error::AppError, ids, referrer};
 
 const MAX_LINE: u64 = 4 << 20;
+/// Attente des partitions demandées : la tâche regarde les demandes toutes les dix secondes.
+const PARTITION_WAIT: Duration = Duration::from_secs(300);
+/// Essais d'une visite dont un mois disparaît (supprimé entre-temps, ou en cours de suppression)
+/// entre l'attente et l'écriture : chaque essai redemande le mois.
+const WRITE_ATTEMPTS: usize = 3;
 
 #[derive(Deserialize)]
 struct Visit {
@@ -53,7 +65,7 @@ struct Totals {
     skipped_hits: usize,
 }
 
-pub async fn run(pool: &Pool, owner: &Pool, project_id: i64) -> Result<(), String> {
+pub async fn run(pool: &Pool, project_id: i64) -> Result<(), String> {
     let mut db = pool.get().await.map_err(|e| e.to_string())?;
     let row = db
         .query_opt(
@@ -101,9 +113,7 @@ pub async fn run(pool: &Pool, owner: &Pool, project_id: i64) -> Result<(), Strin
         {
             return Err(format!("ligne {number} : site, dates ou nombre d’actions incohérents"));
         }
-        save(&mut db, owner, &project, visit, &mut months, &mut totals)
-            .await
-            .map_err(|e| format!("ligne {number} : {e}"))?;
+        save(&mut db, &project, visit, &mut months, &mut totals).await.map_err(|e| format!("ligne {number} : {e}"))?;
     }
     println!(
         "Visites importées : {}, déjà présentes : {}, ignorées : {}",
@@ -116,14 +126,67 @@ pub async fn run(pool: &Pool, owner: &Pool, project_id: i64) -> Result<(), Strin
     Ok(())
 }
 
+/// Attend que les mois demandés aient leurs partitions. Un message dit une fois ce qu'on attend.
+async fn wait_for_months(db: &Client, months: &[NaiveDate], known: &mut HashSet<NaiveDate>) -> Result<(), AppError> {
+    let wanted: Vec<NaiveDate> = months.iter().copied().filter(|m| !known.contains(m)).collect();
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let started = std::time::Instant::now();
+    let mut said = false;
+    loop {
+        let missing = partitions::missing(&***db, &wanted).await?;
+        if missing.is_empty() {
+            known.extend(wanted);
+            return Ok(());
+        }
+        let list: Vec<String> = missing.iter().map(|m| m.format("%Y-%m").to_string()).collect();
+        if started.elapsed() > PARTITION_WAIT {
+            return Err(AppError::Internal(format!(
+                "partitions toujours absentes pour {} après {} s : la tâche « partitions » ne les a pas créées \
+                 (serveur de rôle worker arrêté, ou en erreur : voir job_state.last_error). Lancez « synalyse \
+                 jobs run partitions » (connexion propriétaire), puis relancez l'import : les visites déjà \
+                 importées sont reconnues",
+                list.join(", "),
+                PARTITION_WAIT.as_secs()
+            )));
+        }
+        partitions::request(&***db, &missing).await?;
+        if !said {
+            eprintln!("Partitions demandées pour {}, en attente de la tâche « partitions »…", list.join(", "));
+            said = true;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 async fn save(
     db: &mut Client,
-    owner: &Pool,
     project: &Project,
     visit: Visit,
-    months: &mut HashSet<chrono::NaiveDate>,
+    months: &mut HashSet<NaiveDate>,
     totals: &mut Totals,
 ) -> Result<(), AppError> {
+    // Visite déjà importée ou journée archivée : rien à écrire, aucune partition à attendre.
+    // Les mêmes vérifications sont refaites sous verrou dans la transaction d'écriture.
+    let day = visit.first.with_timezone(&project.tz).date_naive();
+    let known = db
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM matomo_imported_visits
+                             WHERE project_id = $1 AND matomo_site_id = $2 AND visit_id = $3),
+                    EXISTS (SELECT 1 FROM audience_archive_days WHERE project_id = $1 AND day = $4)",
+            &[&project.id, &visit.site, &visit.id, &day],
+        )
+        .await?;
+    if known.get::<_, bool>(0) {
+        totals.existing += 1;
+        return Ok(());
+    }
+    if known.get::<_, bool>(1) {
+        totals.skipped += 1;
+        totals.skipped_hits += visit.expected;
+        return Ok(());
+    }
     let parse_local_url = |raw: &str| referrer::parse_url(raw).filter(|url| project.accepts_host(&url.host));
     let mut hits = Vec::new();
     let mut entry = visit.entry.as_deref().and_then(parse_local_url);
@@ -153,36 +216,12 @@ async fn save(
         return Ok(());
     };
     hits.sort_by_key(|(time, _, _)| *time);
-    for month in std::iter::once(visit.first)
+    let mut visit_months: Vec<NaiveDate> = std::iter::once(visit.first)
         .chain(hits.iter().map(|(time, _, _)| *time))
         .map(|time| db::month_of(time.date_naive()))
-    {
-        if months.insert(month) {
-            maint::ensure_partitions(&mut owner.get().await?, month).await?;
-        }
-    }
-
-    let tx = db.transaction().await?;
-    // Garde de l'idempotence, à conserver même quand l'import dédoublonnera par uuid : les
-    // événements migrés par 0009 portent l'uuid de l'ancienne séquence, pas celui calculé ici.
-    let claimed = tx
-        .execute(
-            "INSERT INTO matomo_imported_visits (project_id, matomo_site_id, visit_id) VALUES ($1, $2, $3)
-         ON CONFLICT DO NOTHING",
-            &[&project.id, &visit.site, &visit.id],
-        )
-        .await?;
-    if claimed == 0 {
-        totals.existing += 1;
-        return Ok(());
-    }
-
-    let day = visit.first.with_timezone(&project.tz).date_naive();
-    if crate::archive::sealed_days(&tx, project.id, vec![day]).await?.contains(&day) {
-        totals.skipped += 1;
-        totals.skipped_hits += visit.expected;
-        return Ok(());
-    }
+        .collect();
+    visit_months.sort();
+    visit_months.dedup();
     let session_id = -ids::hash_to_id(&[b"matomo-visit", &visit.site.to_be_bytes(), &visit.id.to_be_bytes()]);
     let visit_id = visit.id.to_string();
     // Un visiteur historique reste anonyme. Le même identifiant ne relie jamais deux jours.
@@ -281,13 +320,54 @@ async fn save(
         screen_w: None,
         country: visit.country.map(|value| clip(&value, 2)),
     };
-    write::insert_sessions(&tx, &[&session]).await?;
-    EventStore::default().persist(&tx, &PreparedBatch { events }).await?;
     let pageviews = counts.pageviews;
-    tx.commit().await?;
-    totals.visits += 1;
-    totals.pageviews += pageviews as usize;
-    totals.hits += count as usize;
-    totals.skipped_hits += visit.expected - count as usize;
-    Ok(())
+    for attempt in 1..=WRITE_ATTEMPTS {
+        wait_for_months(db, &visit_months, months).await?;
+        let tx = db.transaction().await?;
+        // Verrous partagés des mois, puis nouvelle vérification : un mois ancien a pu être supprimé.
+        let locked = partitions::try_lock_months_shared(&*tx, &visit_months).await?;
+        if !locked || !partitions::missing(&*tx, &visit_months).await?.is_empty() {
+            drop(tx);
+            // Le mois sera redemandé et attendu.
+            months.retain(|m| !visit_months.contains(m));
+            if attempt == WRITE_ATTEMPTS {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        }
+        // Garde de l'idempotence, à conserver même quand l'import dédoublonnera par uuid : les
+        // événements migrés par 0009 portent l'uuid de l'ancienne séquence, pas celui calculé ici.
+        let claimed = tx
+            .execute(
+                "INSERT INTO matomo_imported_visits (project_id, matomo_site_id, visit_id) VALUES ($1, $2, $3)
+                 ON CONFLICT DO NOTHING",
+                &[&project.id, &visit.site, &visit.id],
+            )
+            .await?;
+        if claimed == 0 {
+            totals.existing += 1;
+            return Ok(());
+        }
+        // Ce processus n'écrit que l'import : il peut attendre la fin d'une étape de conservation.
+        let sealed = sealed_days(&tx, project.id, &[day], true).await?.unwrap_or_default();
+        if sealed.contains(&day) {
+            totals.skipped += 1;
+            totals.skipped_hits += visit.expected;
+            return Ok(());
+        }
+        write::insert_sessions(&tx, &[&session]).await?;
+        EventStore::default().persist(&tx, &PreparedBatch { events }).await?;
+        tx.commit().await?;
+        totals.visits += 1;
+        totals.pageviews += pageviews as usize;
+        totals.hits += count as usize;
+        totals.skipped_hits += visit.expected - count as usize;
+        return Ok(());
+    }
+    Err(AppError::Internal(
+        "un mois de la visite est supprimé ou en cours de suppression par la tâche « partitions » : relancez \
+         l'import, les visites déjà importées sont reconnues"
+            .into(),
+    ))
 }

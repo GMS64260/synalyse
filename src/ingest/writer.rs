@@ -1,6 +1,17 @@
 //! Rédacteur : reçoit les événements par un canal et les écrit par lots, une transaction par
 //! lot (architecture § 5.4) : identité, visites, puis `EventStore::persist`.
 //!
+//! Il ne crée jamais de partition (§ 3.7) : un mois absent est demandé à la tâche « partitions ».
+//! En direct, les événements de ce mois sont écartés et comptés (le retard est borné : la tâche
+//! tient toujours le mois courant et le suivant) ; un import reçoit 503 et réessaie.
+//!
+//! Le rédacteur sert aussi le direct : un import n'y attend jamais un verrou. Si un autre import
+//! du même projet s'écrit, ou si la conservation archive ce projet, il reçoit 503 et réessaie.
+//!
+//! Un import est rejouable : ses événements portent un uuid déterministe, et ceux dont la clé
+//! primaire existe déjà sont comptés comme doublons, pas réécrits. Les journées archivées restent
+//! scellées.
+//!
 //! Une visite regroupe les événements d'un même acteur tant que deux événements consécutifs
 //! ne sont pas séparés de plus de trente minutes, sur 24 heures au plus. La recherche passe
 //! par la base : plusieurs serveurs peuvent écrire pour le même projet, le cache en mémoire
@@ -8,6 +19,7 @@
 //! une seule requête pour tout le lot.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, Utc};
@@ -16,20 +28,38 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 
 use super::IngestEvent;
 use crate::error::AppError;
+use crate::jobs::retention::sealed_days;
 use crate::meta::persons::{self, Override, Seen};
-use crate::store::pg::write;
+use crate::store::pg::{archive, partitions, write};
 use crate::store::{EventRow, EventStore, NewSession, PreparedBatch, SessionDelta, SessionKey, with_title};
-use crate::{archive, db, ids, maint};
+use crate::{db, ids};
 
 pub enum Msg {
     Event(Box<IngestEvent>),
     Import {
         project: i64,
         events: Vec<IngestEvent>,
-        reply: oneshot::Sender<Result<usize, AppError>>,
+        reply: oneshot::Sender<Result<Written, AppError>>,
         _slot: OwnedSemaphorePermit,
     },
 }
+
+/// Bilan d'un lot écrit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Written {
+    pub events: usize,
+    /// Événements d'import déjà présents (même uuid au même instant), non réécrits.
+    pub duplicates: usize,
+}
+
+/// Délai conseillé à un import qui vise un mois absent : la tâche « partitions » regarde les
+/// demandes toutes les dix secondes.
+const RETRY_AFTER_SECONDS: u64 = 15;
+/// Délai conseillé à un import qui trouve son projet occupé (autre import, archivage d'une journée).
+const BUSY_RETRY_SECONDS: u64 = 5;
+
+/// Événements en direct écartés faute de partition depuis le démarrage du processus.
+pub static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 const BATCH_MAX: usize = 500;
 const BATCH_WAIT: Duration = Duration::from_millis(150);
@@ -68,7 +98,7 @@ impl From<write::OpenSession> for Session {
 struct State {
     /// (projet, acteur) → dernière visite connue.
     sessions: HashMap<(i64, i64), Session>,
-    /// Mois dont les partitions existent.
+    /// Mois dont les partitions existent (direct seulement : un mois ancien peut disparaître).
     months: HashSet<NaiveDate>,
 }
 
@@ -84,7 +114,7 @@ struct Pending {
     events: Vec<EventRow>,
 }
 
-pub async fn run(pool: Pool, owner: Pool, mut rx: mpsc::Receiver<Msg>) {
+pub async fn run(pool: Pool, mut rx: mpsc::Receiver<Msg>) {
     let mut state = State::default();
     let mut pending = None;
     loop {
@@ -98,9 +128,7 @@ pub async fn run(pool: Pool, owner: Pool, mut rx: mpsc::Receiver<Msg>) {
             Some(Msg::Import { project, mut events, reply, _slot }) => {
                 // Une visite détaillée peut avoir été purgée depuis le dernier import.
                 // On relit la base pour les imports, sans réutiliser le cache du direct.
-                let mut imported = State { months: std::mem::take(&mut state.months), ..State::default() };
-                let result = write_batch(&pool, &owner, &mut imported, &mut events, Some(project)).await;
-                state.months = imported.months;
+                let result = write_batch(&pool, &mut State::default(), &mut events, Some(project)).await;
                 state.sessions.retain(|(id, _), _| *id != project);
                 let _ = reply.send(result);
                 continue;
@@ -118,7 +146,7 @@ pub async fn run(pool: Pool, owner: Pool, mut rx: mpsc::Receiver<Msg>) {
                 _ = &mut deadline => break,
             }
         }
-        if let Err(error) = write_batch(&pool, &owner, &mut state, &mut batch, None).await {
+        if let Err(error) = write_batch(&pool, &mut state, &mut batch, None).await {
             // Le cache peut contenir des visites qui n'ont pas été validées : on repart de la base.
             state.sessions.clear();
             tracing::error!(%error, events = batch.len(), "lot d'événements non écrit");
@@ -128,38 +156,108 @@ pub async fn run(pool: Pool, owner: Pool, mut rx: mpsc::Receiver<Msg>) {
 
 async fn write_batch(
     pool: &Pool,
-    owner: &Pool,
     state: &mut State,
-    batch: &mut [IngestEvent],
+    batch: &mut Vec<IngestEvent>,
     imported_project: Option<i64>,
-) -> Result<usize, AppError> {
+) -> Result<Written, AppError> {
     if batch.is_empty() {
-        return Ok(0);
+        return Ok(Written::default());
     }
     // Tri stable : à instant égal, l'ordre d'arrivée, que l'uuid v7 conserve.
     batch.sort_by_key(|e| e.ts);
+    let mut months: Vec<NaiveDate> = batch.iter().map(|e| db::month_of(e.ts.date_naive())).collect();
+    months.dedup();
+    let mut client = pool.get().await?;
 
-    let missing: HashSet<NaiveDate> =
-        batch.iter().map(|e| db::month_of(e.ts.date_naive())).filter(|m| !state.months.contains(m)).collect();
-    if !missing.is_empty() {
-        // Le mois suivant aussi : sa partition existe avant son premier événement.
-        let mut maintenance = owner.get().await?;
-        for month in missing {
-            for month in [month, db::next_month(month)] {
-                maint::ensure_partitions(&mut maintenance, month).await?;
+    if imported_project.is_none() {
+        let unknown: Vec<NaiveDate> = months.iter().copied().filter(|m| !state.months.contains(m)).collect();
+        if !unknown.is_empty() {
+            let missing: HashSet<NaiveDate> = partitions::missing(&**client, &unknown).await?.into_iter().collect();
+            state.months.extend(unknown.iter().filter(|m| !missing.contains(m)));
+            if !missing.is_empty() {
+                let list: Vec<NaiveDate> = missing.iter().copied().collect();
+                partitions::request(&**client, &list).await?;
+                let before = batch.len();
+                batch.retain(|e| !missing.contains(&db::month_of(e.ts.date_naive())));
+                let dropped = (before - batch.len()) as u64;
+                let total = DROPPED.fetch_add(dropped, Ordering::Relaxed) + dropped;
+                tracing::error!(
+                    mois = ?list,
+                    ecartes = dropped,
+                    depuis_le_demarrage = total,
+                    "partition absente : événements perdus, mois demandé à la tâche « partitions » (serveur worker lancé ?)"
+                );
+                if batch.is_empty() {
+                    return Ok(Written::default());
+                }
             }
-            state.months.insert(month);
         }
     }
     if state.sessions.len() > CACHE_MAX {
         state.sessions.clear();
     }
 
-    let mut client = pool.get().await?;
+    // Import : journées archivées lues d'abord, sans verrou ; leurs événements ne demandent aucun
+    // mois. Elles sont relues sous verrou dans la transaction.
+    let import_days = match imported_project {
+        Some(project) => {
+            let mut days: Vec<NaiveDate> = batch.iter().map(|e| e.ts.with_timezone(&e.tz).date_naive()).collect();
+            days.sort_unstable();
+            days.dedup();
+            let archived = archive::archived_days(&**client, project, &days).await?;
+            months = batch
+                .iter()
+                .filter(|e| !archived.contains(&e.ts.with_timezone(&e.tz).date_naive()))
+                .map(|e| db::month_of(e.ts.date_naive()))
+                .collect();
+            months.sort_unstable();
+            months.dedup();
+            days
+        }
+        None => Vec::new(),
+    };
+
     let tx = client.transaction().await?;
+    let mut skipped = vec![false; batch.len()];
+    let mut duplicates = 0;
     let sealed = if let Some(project) = imported_project {
-        let days: HashSet<_> = batch.iter().map(|e| e.ts.with_timezone(&e.tz).date_naive()).collect();
-        archive::sealed_days(&tx, project, days.into_iter().collect()).await?
+        let busy = |message: &str| AppError::Unavailable { message: message.into(), retry_after: BUSY_RETRY_SECONDS };
+        if !write::try_lock_import(&tx, project).await? {
+            return Err(busy("Un autre import de ce projet est en cours d'écriture : réessayez."));
+        }
+        // Verrous des mois d'abord : la tâche ne supprime pas un mois entre la vérification et l'écriture.
+        let locked = partitions::try_lock_months_shared(&*tx, &months).await?;
+        let missing = if locked { partitions::missing(&*tx, &months).await? } else { Vec::new() };
+        if !locked || !missing.is_empty() {
+            drop(tx);
+            partitions::request(&**client, &missing).await?;
+            let list: Vec<String> = missing.iter().map(|m| m.format("%Y-%m").to_string()).collect();
+            let message = if locked {
+                format!("Partitions absentes pour {} : la tâche « partitions » les crée, réessayez.", list.join(", "))
+            } else {
+                "Un mois visé est en cours de maintenance par la tâche « partitions » : réessayez.".to_string()
+            };
+            return Err(AppError::Unavailable { message, retry_after: RETRY_AFTER_SECONDS });
+        }
+        let Some(sealed) = sealed_days(&tx, project, &import_days, false).await? else {
+            return Err(busy("La conservation archive une journée de ce projet : réessayez."));
+        };
+        // Doublons : déjà écrits par un import précédent, ou répétés dans ce lot.
+        let keys: Vec<(DateTime<Utc>, ids::Uuid)> =
+            batch.iter_mut().map(|e| (e.ts, *e.uuid.get_or_insert_with(ids::uuid_v7))).collect();
+        let present = write::existing(&tx, project, &keys).await?;
+        let mut seen = HashSet::new();
+        for (i, key) in keys.iter().enumerate() {
+            let day = batch[i].ts.with_timezone(&batch[i].tz).date_naive();
+            if sealed.contains(&day) {
+                continue;
+            }
+            if present.contains(&i) || !seen.insert(*key) {
+                skipped[i] = true;
+                duplicates += 1;
+            }
+        }
+        sealed
     } else {
         HashSet::new()
     };
@@ -177,9 +275,9 @@ async fn write_batch(
     let mut open = open_sessions(&tx, state, batch, |event| actor_of(event).unwrap_or(event.visitor)).await?;
 
     let mut lot = Pending::default();
-    for event in batch.iter_mut() {
+    for (event, skipped) in batch.iter_mut().zip(skipped) {
         let day = event.ts.with_timezone(&event.tz).date_naive();
-        if sealed.contains(&day) {
+        if skipped || sealed.contains(&day) {
             continue;
         }
         let actor = match (actor_of(event), &event.distinct) {
@@ -220,7 +318,7 @@ async fn write_batch(
         lot.events.push(EventRow {
             project_id: event.project_id,
             ts: event.ts,
-            uuid: ids::uuid_v7(),
+            uuid: event.uuid.unwrap_or_else(ids::uuid_v7),
             name: std::mem::take(&mut event.name),
             actor_id: session.actor_id,
             distinct_id: event.distinct.take(),
@@ -249,7 +347,7 @@ async fn write_batch(
     persons::link(&tx, &lot.links).await?;
     persons::add_overrides(&tx, &lot.overrides).await?;
     tx.commit().await?;
-    Ok(written)
+    Ok(Written { events: written, duplicates })
 }
 
 /// Visites ouvertes lues d'avance : pour chaque (projet, acteur) absent du cache, la visite la

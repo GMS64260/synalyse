@@ -3,7 +3,10 @@
 
 pub mod matomo;
 pub mod matomo_import;
+pub mod salts;
 pub mod writer;
+
+pub use salts::SaltStore;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -14,7 +17,7 @@ use axum::body::Bytes;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use deadpool_postgres::Pool;
 use serde::Deserialize;
@@ -61,6 +64,9 @@ pub struct IngestEvent {
     pub agent: Agent,
     pub lang: Option<String>,
     pub screen_w: Option<i32>,
+    /// Identifiant fixé par l'import (déterministe, ou donné par le client) : un import rejoué
+    /// ne double pas ses événements. None en direct : le rédacteur tire un uuid v7.
+    pub uuid: Option<ids::Uuid>,
 }
 
 #[derive(Debug, Clone)]
@@ -128,36 +134,6 @@ impl ProjectCache {
     /// À appeler quand un projet est modifié sur ce serveur.
     pub fn invalidate(&self) {
         self.entries.write().expect("verrou du cache").clear();
-    }
-}
-
-/// Sels quotidiens partagés entre tous les serveurs par la table `visitor_salts`.
-#[derive(Default)]
-pub struct SaltStore {
-    salts: RwLock<HashMap<NaiveDate, [u8; 32]>>,
-}
-
-impl SaltStore {
-    pub async fn get(&self, pool: &Pool, day: NaiveDate) -> Result<[u8; 32], AppError> {
-        if let Some(salt) = self.salts.read().expect("verrou des sels").get(&day) {
-            return Ok(*salt);
-        }
-        let client = pool.get().await?;
-        let candidate = ids::random_bytes::<32>();
-        client
-            .execute(
-                "INSERT INTO visitor_salts (day, salt) VALUES ($1, $2) ON CONFLICT (day) DO NOTHING",
-                &[&day, &candidate.as_slice()],
-            )
-            .await?;
-        let stored: Vec<u8> = client.query_one("SELECT salt FROM visitor_salts WHERE day = $1", &[&day]).await?.get(0);
-        let salt: [u8; 32] = stored.try_into().map_err(|_| AppError::Internal("sel de taille inattendue".into()))?;
-        // Un sel de plus de deux jours ne sert plus : sa suppression rend les anciennes empreintes irréversibles.
-        client.execute("DELETE FROM visitor_salts WHERE day < CURRENT_DATE - 2", &[]).await?;
-        let mut salts = self.salts.write().expect("verrou des sels");
-        salts.retain(|d, _| (day - *d).num_days().abs() <= 2);
-        salts.insert(day, salt);
-        Ok(salt)
     }
 }
 
@@ -339,6 +315,7 @@ pub fn build_event(ctx: &VisitorContext, ts: DateTime<Utc>, raw: &RawEvent) -> O
         agent: ctx.agent,
         lang: ctx.lang.clone(),
         screen_w: ctx.screen_w,
+        uuid: None,
     })
 }
 
@@ -411,14 +388,14 @@ async fn write_live(
     let identity = stable_id(hit.d.as_deref()).map(|d| canonical(&d));
     // L'empreinte anonyme est calculée dans tous les cas : pour un visiteur identifié, elle
     // sert à retrouver la visite qu'il avait commencée avant de l'être.
-    let today = now.date_naive();
-    let salt = state.salts.get(&state.pool, today).await?;
-    let previous = state.salts.get(&state.pool, today.pred_opt().expect("veille")).await?;
+    // Le sel de la veille ne sert que jusqu'à 2 h UTC : une visite commencée avant minuit continue.
+    let salt = state.salts.today(&state.pool, now).await?;
+    let previous = state.salts.previous(&state.pool, now).await?;
     let anonymous = fingerprint(&salt, project.id, browser.ip, browser.user_agent);
-    let anonymous_prev = fingerprint(&previous, project.id, browser.ip, browser.user_agent);
+    let anonymous_prev = previous.map(|previous| fingerprint(&previous, project.id, browser.ip, browser.user_agent));
     let (visitor, fallbacks) = match &identity {
-        Some((d, _)) => (stable_visitor(project.id, d), [Some(anonymous), Some(anonymous_prev)]),
-        None => (anonymous, [Some(anonymous_prev), None]),
+        Some((d, _)) => (stable_visitor(project.id, d), [Some(anonymous), anonymous_prev]),
+        None => (anonymous, [anonymous_prev, None]),
     };
     let ctx = VisitorContext {
         project,

@@ -165,7 +165,7 @@ test('serve et les autres commandes refusent un schéma en retard ; migrate le r
     const started = await cli(neuve, ['serve', '--migrate'], { SYNALYSE_LISTEN: '192.0.2.1:9' });
     assert.notEqual(started.code, 0);
     assert.match(started.stderr, /écoute sur 192\.0\.2\.1:9/, started.stderr);
-    assert.equal(await sqlOk(neuve, SUPER, 'SELECT count(*) FROM schema_migrations WHERE completed'), '9');
+    assert.equal(await sqlOk(neuve, SUPER, 'SELECT count(*) FROM schema_migrations WHERE completed'), '10');
     assert.equal(await sqlOk(neuve, APP, 'SELECT count(*) FROM persons'), '0', 'droits donnés par serve --migrate');
   } finally {
     await dropDatabase(late);
@@ -293,7 +293,7 @@ test('reprise : un utilisateur migré garde sa fiche, par l\'import comme par le
   const imported = await call('POST', `${root}/import`, { cookie, body: { events: [
     { ts, visitor: 'continuite', user: 'client-1', ua: BROWSER, u: 'https://demo.test/continuite', ti: 'Continuité' },
   ] } });
-  assert.deepEqual(imported.body, { accepted: 1, rejected: 0 });
+  assert.deepEqual(imported.body, { accepted: 1, rejected: 0, duplicates: 0 });
   await track(project.public_key, [{ t: 'pageview', u: 'https://demo.test/continuite/traceur', ti: 'Traceur' }],
     { distinct: 'u:client-1', ua: `${BROWSER} Continuite/${Date.now()}` });
   const feed = await eventually(() => call('GET', `${root}/visitors/${person.id}/events?limit=5`, { cookie }),
@@ -302,7 +302,7 @@ test('reprise : un utilisateur migré garde sa fiche, par l\'import comme par le
   assert.equal((await call('GET', `${root}/visitors`, { cookie })).body.total, total, 'aucune nouvelle personne');
 });
 
-test('le rédacteur écrit le nouveau schéma par lots : uuid v7, acteur, identifiant canonique, fiche', { skip }, async () => {
+test('le rédacteur écrit le nouveau schéma par lots : uuid, acteur, identifiant canonique, fiche', { skip }, async () => {
   const cookie = await login();
   const project = await newProject(cookie, { timezone: 'UTC' });
   const start = Date.UTC(2026, 9, 5, 8);
@@ -317,18 +317,21 @@ test('le rédacteur écrit le nouveau schéma par lots : uuid v7, acteur, identi
     else events.push({ ...base, traits: { rang: i } });
   }
   const res = await call('POST', `/api/projects/${project.id}/import`, { cookie, body: { events } });
-  assert.deepEqual(res.body, { accepted: 1200, rejected: 0 });
+  assert.deepEqual(res.body, { accepted: 1200, rejected: 0, duplicates: 0 });
   const q = (text) => sqlOk(MAIN, SUPER, text);
   const p = project.id;
   assert.equal(await q(`SELECT count(*) || ' ' || count(DISTINCT uuid) FROM events WHERE project_id = ${p}`), '1200 1200');
-  assert.equal(await q(`SELECT count(*) FROM events WHERE project_id = ${p} AND substr(uuid::text, 15, 1) <> '7'`), '0', 'uuid v7');
+  // Import : uuid v8 déterministe ; rejoué, l'import ne double rien.
+  assert.equal(await q(`SELECT count(*) FROM events WHERE project_id = ${p} AND substr(uuid::text, 15, 1) <> '8'`), '0', 'uuid v8');
+  const uuids = await q(`SELECT md5(string_agg(uuid::text, ',' ORDER BY ts, uuid)) FROM events WHERE project_id = ${p}`);
+  const replay = await call('POST', `/api/projects/${project.id}/import`, { cookie, body: { events } });
+  assert.deepEqual(replay.body, { accepted: 0, rejected: 0, duplicates: 1200 });
+  assert.equal(await q(`SELECT md5(string_agg(uuid::text, ',' ORDER BY ts, uuid)) FROM events WHERE project_id = ${p}`), uuids);
   assert.equal(await q(`SELECT string_agg(DISTINCT distinct_id, ',' ORDER BY distinct_id) FROM events WHERE project_id = ${p}`), 'lot-0,lot-1,lot-2');
   assert.equal(await q(`SELECT count(*) FROM events e WHERE project_id = ${p} AND actor_id <> (SELECT person_id FROM person_distinct_ids m WHERE m.project_id = e.project_id AND m.distinct_id = e.distinct_id)`), '0');
   assert.equal(await q(`SELECT count(*) FROM events WHERE project_id = ${p} AND name = '$outlink'`), '300');
   assert.equal(await q(`SELECT count(*) FROM events WHERE project_id = ${p} AND name = 'Achat' AND props->>'$title' = 'Panier'`), '300');
   assert.equal(await q(`SELECT sum(pageviews) || ' ' || sum(actions) || ' ' || sum(events) FROM sessions WHERE project_id = ${p}`), '600 1200 1200');
-  // Ordre d'écriture : à instant égal, l'uuid suit l'ordre d'arrivée ; ici les instants diffèrent.
-  assert.equal(await q(`SELECT bool_and(a < b) FROM (SELECT uuid AS a, lead(uuid) OVER (ORDER BY ts) AS b FROM events WHERE project_id = ${p}) x WHERE b IS NOT NULL`), 't');
   assert.equal(await q(`SELECT count(*) || ' ' || bool_and(is_identified) FROM persons WHERE project_id = ${p}`), '3 true');
   assert.equal(await q(`SELECT properties->>'rang' FROM persons p JOIN person_distinct_ids m ON m.project_id = p.project_id AND m.person_id = p.id WHERE p.project_id = ${p} AND m.distinct_id = 'lot-0'`), '1191', 'propriétés pliées dans l\'ordre');
 
@@ -339,4 +342,6 @@ test('le rédacteur écrit le nouveau schéma par lots : uuid v7, acteur, identi
   assert.equal(visitors.body.visitors[0].user, '77');
   assert.equal(await sqlOk(MAIN, SUPER, `SELECT string_agg(distinct_id, ',') FROM person_distinct_ids WHERE project_id = ${live.id}`), '77');
   assert.equal(await sqlOk(MAIN, SUPER, `SELECT distinct_id FROM events WHERE project_id = ${live.id}`), '77');
+  // En direct : uuid v7, dans l'ordre d'arrivée même à instant égal.
+  assert.equal(await sqlOk(MAIN, SUPER, `SELECT substr(uuid::text, 15, 1) FROM events WHERE project_id = ${live.id}`), '7');
 });

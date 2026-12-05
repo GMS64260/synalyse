@@ -78,6 +78,27 @@ impl tokio_postgres::types::ToSql for Uuid {
     tokio_postgres::types::to_sql_checked!();
 }
 
+impl Uuid {
+    /// Lit un UUID sous sa forme texte : 32 chiffres hexadécimaux, avec ou sans les tirets de
+    /// la forme canonique (8-4-4-4-12).
+    pub fn parse(text: &str) -> Option<Self> {
+        let digits: String = if text.len() == 36 {
+            let dashes = [8, 13, 18, 23];
+            if !text.char_indices().all(|(i, c)| dashes.contains(&i) == (c == '-')) {
+                return None;
+            }
+            text.chars().filter(|c| *c != '-').collect()
+        } else {
+            text.to_string()
+        };
+        // `from_str_radix` accepterait un signe « + » : seuls des chiffres hexadécimaux passent.
+        if digits.len() != 32 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some(Self(unhex(&digits)?.try_into().ok()?))
+    }
+}
+
 impl std::fmt::Display for Uuid {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let h = hex(&self.0);
@@ -208,5 +229,23 @@ mod tests {
         assert_eq!(v8, uuid_v8(&[b"import", b"42"]), "déterministe");
         assert_ne!(v8, uuid_v8(&[b"import", b"43"]));
         assert_eq!(&v8.to_string()[14..15], "8");
+    }
+
+    #[test]
+    fn uuids_parse_from_text() {
+        let a = uuid_v7();
+        assert_eq!(Uuid::parse(&a.to_string()), Some(a));
+        assert_eq!(Uuid::parse(&a.to_string().replace('-', "")), Some(a));
+        assert_eq!(Uuid::parse(&a.to_string().to_uppercase()), Some(a));
+        for bad in [
+            "",
+            "abc",
+            "0190a6e2-7c1f-7000-8000-00000000000",
+            "0190a6e27-c1f-7000-8000-000000000000",
+            "+190a6e2-7c1f-7000-8000-000000000000",
+            "+190a6e27c1f70008000000000000000",
+        ] {
+            assert_eq!(Uuid::parse(bad), None, "{bad}");
+        }
     }
 }

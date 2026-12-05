@@ -477,6 +477,42 @@ mod tests {
     }
 
     #[test]
+    fn partition_ddl_only_in_the_partitions_store() {
+        // Le rédacteur et les imports ne créent jamais de partition (architecture § 3.7) : tout
+        // DDL de partition passe par `pg/partitions.rs`, que seules la tâche « partitions » et la
+        // migration 0009 appellent.
+        let pattern = regex::Regex::new(r"(?i)\b(ATTACH|DETACH)\s+PARTITION\b|\bPARTITION\s+OF\b").unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let allowed = root.join("store").join("pg").join("partitions.rs");
+        let mut pending = vec![root];
+        let mut offenders = Vec::new();
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") && path != allowed {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    offenders.extend(pattern.find_iter(&text).map(|found| {
+                        format!("{}:{}", path.display(), text[..found.start()].matches('\n').count() + 1)
+                    }));
+                }
+            }
+        }
+        assert!(offenders.is_empty(), "DDL de partition hors de store/pg/partitions.rs : {offenders:?}");
+        let users: Vec<&str> = ["ingest/writer.rs", "ingest/matomo_import.rs", "api/projects.rs"]
+            .into_iter()
+            .filter(|file| {
+                let text =
+                    std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(file))
+                        .unwrap();
+                ["partitions::create", "partitions::attach", "partitions::ensure"].iter().any(|f| text.contains(f))
+            })
+            .collect();
+        assert!(users.is_empty(), "le chemin d'écriture appelle le DDL de partition : {users:?}");
+    }
+
+    #[test]
     fn filters_are_typed() {
         let q: HashMap<String, String> = [("channel", "1"), ("referrer", ""), ("page", "/a"), ("autre", "x")]
             .map(|(k, v)| (k.into(), v.into()))

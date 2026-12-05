@@ -11,6 +11,8 @@ use std::collections::HashMap;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::store::legacy_name;
+
 pub const MIN_STEPS: usize = 2;
 pub const MAX_STEPS: usize = 12;
 /// Visites gardées en exemple par étape, pour aller voir qui a abandonné.
@@ -126,6 +128,12 @@ impl Step {
             (StepKind::Event, false) => hit.name.unwrap_or(""),
             _ => return false,
         };
+        // Une étape enregistrée sous l'ancien nom d'un événement du pont Matomo (« outlink »)
+        // reconnaît aussi son nom système (« $outlink »).
+        self.test(value) || (self.kind == StepKind::Event && legacy_name(value).is_some_and(|old| self.test(old)))
+    }
+
+    fn test(&self, value: &str) -> bool {
         match &self.test {
             // « /panier » et « /panier/ » désignent la même page.
             Test::Equals(p) if self.kind == StepKind::Page => trim_slash(value) == trim_slash(p),
@@ -423,6 +431,17 @@ mod tests {
         let parsed: StepDef = serde_json::from_str(r#"{"kind":"page","match":"starts_with","pattern":"/p"}"#).unwrap();
         assert_eq!((parsed.kind, parsed.op), (StepKind::Page, MatchOp::StartsWith));
         assert!(serde_json::from_str::<StepDef>(r#"{"kind":"autre","pattern":"/p"}"#).is_err());
+    }
+
+    #[test]
+    fn legacy_bridge_names_match_their_system_name() {
+        let defs = [step(StepKind::Page, MatchOp::Equals, "/"), step(StepKind::Event, MatchOp::Equals, "outlink")];
+        let result = run(&defs, &[page(1, 0, "/"), event(1, 5, "$outlink"), page(2, 0, "/"), event(2, 5, "Achat")]);
+        assert_eq!(result.steps[1].sessions, 1, "« outlink » reconnaît « $outlink »");
+        let system = [step(StepKind::Page, MatchOp::Equals, "/"), step(StepKind::Event, MatchOp::Equals, "$outlink")];
+        assert_eq!(run(&system, &[page(1, 0, "/"), event(1, 5, "$outlink")]).steps[1].sessions, 1);
+        let other = [step(StepKind::Page, MatchOp::Equals, "/"), step(StepKind::Event, MatchOp::Equals, "Achat")];
+        assert_eq!(run(&other, &[page(1, 0, "/"), event(1, 5, "$Achat")]).steps[1].sessions, 0);
     }
 
     #[test]

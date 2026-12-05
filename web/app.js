@@ -7,6 +7,10 @@ const pf = new Intl.NumberFormat('fr-FR', { style: 'percent', maximumFractionDig
 
 const CHANNELS = { 0: 'Accès direct', 1: 'Moteurs de recherche', 2: 'Réseaux sociaux', 3: 'Sites référents', 4: 'Campagnes', 5: 'Assistants IA' };
 const DEVICES = { 0: 'Inconnu', 1: 'Ordinateur', 2: 'Mobile', 3: 'Tablette' };
+// Événements système : leur nom technique commence par « $ » ; l'interface affiche un libellé.
+const SYSTEM_EVENTS = { $pageview: 'Page vue', $outlink: 'Lien sortant', $download: 'Téléchargement', $matomo_goal: 'Objectif Matomo' };
+/** Libellé d'un nom d'événement : seuls les noms système ont le leur (un nom « constructor » reste tel quel). */
+const eventLabel = (name) => (Object.hasOwn(SYSTEM_EVENTS, name) ? SYSTEM_EVENTS[name] : name);
 const PERIODS = [
   ['today', "Aujourd'hui"], ['yesterday', 'Hier'], ['7d', '7 derniers jours'], ['30d', '30 derniers jours'],
   ['month', 'Ce mois-ci'], ['12m', '12 derniers mois'], ['custom', 'Période personnalisée'],
@@ -494,6 +498,7 @@ function renderDashboard(project, params) {
 function displayLabel(dim, label) {
   if (dim === 'channel') return CHANNELS[label] ?? label;
   if (dim === 'device') return DEVICES[label] ?? label;
+  if (dim === 'event') return eventLabel(label);
   if (label === '') return dim === 'referrer' ? 'Aucun site référent' : dim === 'utm_campaign' ? 'Hors campagne' : '(non renseigné)';
   return label;
 }
@@ -1033,8 +1038,8 @@ function personProfile(ctx, visitor, timeline) {
     h('span', { class: 'rec-place', text: [DEVICES[session.device], session.browser, session.os].filter((part) => part && part !== 'Inconnu').join(', ') }))));
   const events = timeline.events.map((event) => h('li', { class: event.kind === 'event' ? 'tl event' : 'tl' },
     h('time', { datetime: event.ts, text: fullDate.format(new Date(event.ts)) }),
-    h('span', { class: 'tl-what' }, event.kind === 'event' ? h('strong', { text: event.name }) : event.path,
-      event.kind === 'event' ? h('span', { class: 'tl-where', text: ` sur ${event.path}` }) : event.title ? h('span', { class: 'tl-where', text: ` ${event.title}` }) : null)));
+    h('span', { class: 'tl-what' }, event.kind === 'event' ? h('strong', { text: eventLabel(event.name) }) : event.path,
+      event.kind === 'event' ? (event.path ? h('span', { class: 'tl-where', text: ` sur ${event.path}` }) : null) : event.title ? h('span', { class: 'tl-where', text: ` ${event.title}` }) : null)));
   return [
     h('div', { class: 'toolbar' },
       h('a', { class: 'btn quiet', href: ctx.href({ v: null }), text: 'Tous les utilisateurs' }),

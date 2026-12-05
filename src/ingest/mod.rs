@@ -24,10 +24,8 @@ use crate::error::AppError;
 use crate::ids;
 use crate::recording::RecordingSettings;
 use crate::referrer::{self, Acquisition};
+use crate::store::{PAGEVIEW, bridge_name};
 use crate::ua::{self, Agent};
-
-pub const KIND_PAGEVIEW: i16 = 0;
-pub const KIND_EVENT: i16 = 1;
 
 const MAX_EVENTS_PER_REQUEST: usize = 50;
 const MAX_PROPS_BYTES: usize = 4096;
@@ -47,12 +45,14 @@ pub struct IngestEvent {
     /// un visiteur qui vient d'être identifié, son empreinte anonyme (sa visite continue).
     pub fallbacks: [Option<i64>; 2],
     pub identified: bool,
-    /// Identifiant stable tel qu'envoyé, pour la fiche du visiteur. None pour un anonyme.
+    /// Identifiant d'utilisateur donné par le site (« u:… ») : la personne est identifiée.
+    pub user: bool,
+    /// Identifiant stable sous sa forme canonique (sans « u: »), pour la fiche. None pour un anonyme.
     pub distinct: Option<String>,
     /// Propriétés transmises avec identify.
     pub traits: Option<serde_json::Value>,
-    pub kind: i16,
-    pub name: Option<String>,
+    /// Nom de l'événement : « $pageview » pour une page vue, « $outlink »… pour le pont Matomo.
+    pub name: String,
     pub host: String,
     pub path: String,
     pub title: Option<String>,
@@ -172,6 +172,16 @@ pub fn stable_visitor(project_id: i64, distinct_id: &str) -> i64 {
     ids::hash_to_id(&[b"stable", &project_id.to_be_bytes(), distinct_id.as_bytes()])
 }
 
+/// Forme canonique d'un identifiant stable : sans le préfixe « u: », que c.js et l'import
+/// ajoutent et que posthog-js n'ajoute pas (architecture § 3.3). Vrai si le préfixe y était :
+/// c'est un identifiant d'utilisateur donné par le site.
+pub fn canonical(distinct: &str) -> (String, bool) {
+    match distinct.strip_prefix("u:") {
+        Some(rest) if !rest.is_empty() => (rest.to_string(), true),
+        _ => (distinct.to_string(), false),
+    }
+}
+
 /// Identifiant stable envoyé par le navigateur, nettoyé, ou None s'il n'est pas recevable.
 /// Un identifiant d'utilisateur connecté (`u:…`) peut être court ; un identifiant tiré au
 /// hasard par le traceur fait au moins huit caractères.
@@ -254,6 +264,7 @@ pub struct VisitorContext {
     pub visitor: i64,
     pub fallbacks: [Option<i64>; 2],
     pub identified: bool,
+    pub user: bool,
     pub distinct: Option<String>,
     pub traits: Option<serde_json::Value>,
     pub agent: Agent,
@@ -290,16 +301,25 @@ pub fn build_event(ctx: &VisitorContext, ts: DateTime<Utc>, raw: &RawEvent) -> O
     if !ctx.project.accepts_host(&url.host) {
         return None;
     }
-    let (kind, name) = match raw.t.as_deref().unwrap_or("pageview") {
-        "pageview" => (KIND_PAGEVIEW, None),
-        "event" => (KIND_EVENT, Some(clip_opt(raw.n.as_deref(), 100)?)),
-        _ => return None,
-    };
     let props = raw
         .p
         .as_ref()
         .filter(|p| p.is_object() && serde_json::to_string(p).map(|s| s.len() <= MAX_PROPS_BYTES).unwrap_or(false))
         .cloned();
+    let name = match raw.t.as_deref().unwrap_or("pageview") {
+        "pageview" => PAGEVIEW.to_string(),
+        "event" => {
+            let name = clip_opt(raw.n.as_deref(), 100)?;
+            // Le préfixe « $ » est réservé aux événements système.
+            if name.starts_with('$') {
+                return None;
+            }
+            // Liens sortants, téléchargements et objectifs du pont Matomo : nom système, avec le
+            // même prédicat que la migration 0009, quelle que soit la source.
+            bridge_name(&name, props.as_ref()).map_or(name, str::to_string)
+        }
+        _ => return None,
+    };
     Some(IngestEvent {
         project_id: ctx.project.id,
         tz: ctx.project.tz,
@@ -307,9 +327,9 @@ pub fn build_event(ctx: &VisitorContext, ts: DateTime<Utc>, raw: &RawEvent) -> O
         visitor: ctx.visitor,
         fallbacks: ctx.fallbacks,
         identified: ctx.identified,
+        user: ctx.user,
         distinct: ctx.distinct.clone(),
         traits: ctx.traits.clone(),
-        kind,
         name,
         acquisition: referrer::classify(&url, raw.r.as_deref()),
         host: clip(&url.host, 255),
@@ -388,7 +408,7 @@ async fn write_live(
     hit: LiveHit,
 ) -> Result<(), AppError> {
     let now = Utc::now();
-    let distinct = stable_id(hit.d.as_deref());
+    let identity = stable_id(hit.d.as_deref()).map(|d| canonical(&d));
     // L'empreinte anonyme est calculée dans tous les cas : pour un visiteur identifié, elle
     // sert à retrouver la visite qu'il avait commencée avant de l'être.
     let today = now.date_naive();
@@ -396,17 +416,18 @@ async fn write_live(
     let previous = state.salts.get(&state.pool, today.pred_opt().expect("veille")).await?;
     let anonymous = fingerprint(&salt, project.id, browser.ip, browser.user_agent);
     let anonymous_prev = fingerprint(&previous, project.id, browser.ip, browser.user_agent);
-    let (visitor, fallbacks) = match &distinct {
-        Some(d) => (stable_visitor(project.id, d), [Some(anonymous), Some(anonymous_prev)]),
+    let (visitor, fallbacks) = match &identity {
+        Some((d, _)) => (stable_visitor(project.id, d), [Some(anonymous), Some(anonymous_prev)]),
         None => (anonymous, [Some(anonymous_prev), None]),
     };
     let ctx = VisitorContext {
         project,
         visitor,
         fallbacks,
-        identified: distinct.is_some(),
-        traits: distinct.as_ref().and(clean_traits(hit.tr)),
-        distinct,
+        identified: identity.is_some(),
+        user: identity.as_ref().is_some_and(|(_, user)| *user),
+        traits: identity.as_ref().and(clean_traits(hit.tr)),
+        distinct: identity.map(|(d, _)| d),
         agent: browser.agent,
         lang: clip_opt(hit.l.as_deref(), 16),
         screen_w: hit.sw.filter(|w| (1..=20_000).contains(w)),
@@ -461,6 +482,18 @@ mod tests {
     }
 
     #[test]
+    fn canonical_ids_drop_the_user_prefix() {
+        assert_eq!(canonical("u:42"), ("42".to_string(), true));
+        assert_eq!(canonical("123e4567-e89b"), ("123e4567-e89b".to_string(), false));
+        assert_eq!(canonical("u:"), ("u:".to_string(), false));
+        assert_eq!(
+            stable_visitor(1, &canonical("u:42").0),
+            stable_visitor(1, "42"),
+            "c.js et posthog-js : une personne"
+        );
+    }
+
+    #[test]
     fn stable_ids() {
         assert_eq!(stable_id(Some("u:42")).as_deref(), Some("u:42"), "utilisateur connecté à identifiant court");
         assert_eq!(stable_id(Some(" 123e4567-e89b ")).as_deref(), Some("123e4567-e89b"));
@@ -492,6 +525,7 @@ mod tests {
             visitor: 1,
             fallbacks: [None, None],
             identified: false,
+            user: false,
             distinct: None,
             traits: None,
             agent: ua::parse("Mozilla/5.0 (Windows NT 10.0) Chrome/130.0 Safari/537.36"),
@@ -508,13 +542,27 @@ mod tests {
     fn builds_and_filters_events() {
         let now = Utc::now();
         let pv = build_event(&ctx(&[]), now, &raw(r#"{"u":"https://demo.test/a?x=1","ti":"  Titre\n "}"#)).unwrap();
-        assert_eq!((pv.kind, pv.path.as_str(), pv.title.as_deref()), (KIND_PAGEVIEW, "/a", Some("Titre")));
+        assert_eq!((pv.name.as_str(), pv.path.as_str(), pv.title.as_deref()), (PAGEVIEW, "/a", Some("Titre")));
 
         let ev =
             build_event(&ctx(&[]), now, &raw(r#"{"t":"event","n":"Ajout","u":"https://demo.test/a","p":{"sku":"x"}}"#))
                 .unwrap();
-        assert_eq!((ev.kind, ev.name.as_deref()), (KIND_EVENT, Some("Ajout")));
+        assert_eq!(ev.name, "Ajout");
         assert!(ev.props.is_some());
+
+        let event = |json: &str| build_event(&ctx(&[]), now, &raw(json)).map(|e| e.name);
+        assert_eq!(
+            event(r#"{"t":"event","n":"outlink","u":"https://demo.test/","p":{"target_host":"autre.test"}}"#)
+                .as_deref(),
+            Some("$outlink"),
+            "lien sortant du pont Matomo"
+        );
+        assert_eq!(
+            event(r#"{"t":"event","n":"download","u":"https://demo.test/","p":{"version":"2"}}"#).as_deref(),
+            Some("download"),
+            "téléchargement d'application : nom inchangé"
+        );
+        assert_eq!(event(r#"{"t":"event","n":"$pageview","u":"https://demo.test/"}"#), None, "préfixe réservé");
 
         assert!(
             build_event(&ctx(&[]), now, &raw(r#"{"t":"event","u":"https://demo.test/a"}"#)).is_none(),

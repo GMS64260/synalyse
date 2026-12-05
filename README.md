@@ -48,7 +48,36 @@ Sur vos pages, une seule ligne :
 <script async src="https://votre-synalyse.exemple/c.js" data-key="CLÉ_DU_SITE"></script>
 ```
 
-Configuration par variables d'environnement : `SYNALYSE_DATABASE_URL` (obligatoire), `SYNALYSE_LISTEN`, `SYNALYSE_BASE_URL`, `SYNALYSE_TRUSTED_PROXIES`, `SYNALYSE_DATA_DIR` (dossier des enregistrements, à placer sur un volume persistant).
+Configuration par variables d'environnement : `SYNALYSE_DATABASE_URL` (obligatoire), `SYNALYSE_DATABASE_OWNER_URL`, `SYNALYSE_LISTEN`, `SYNALYSE_BASE_URL`, `SYNALYSE_TRUSTED_PROXIES`, `SYNALYSE_DATA_DIR` (dossier des enregistrements, à placer sur un volume persistant).
+
+## Base de données et migrations
+
+Synalyse demande PostgreSQL 16 ou plus, sans extension. Il s'y connecte sous deux rôles. Le rôle propriétaire possède le schéma : il applique les migrations et crée les partitions mensuelles. Le rôle application, celui de `SYNALYSE_DATABASE_URL`, lit et écrit les données sans pouvoir modifier le schéma. Donnez l'adresse du propriétaire dans `SYNALYSE_DATABASE_OWNER_URL`, à `synalyse migrate` comme à `synalyse serve` : le serveur crée lui aussi les partitions des mois à venir, et vérifie au démarrage que cette connexion le peut. Sans elle, un seul rôle fait tout, ce qui convient à un essai.
+
+```sql
+CREATE ROLE synalyse_owner LOGIN PASSWORD '…';
+CREATE ROLE synalyse_app LOGIN PASSWORD '…';
+CREATE DATABASE synalyse OWNER synalyse_owner;
+```
+
+Seule la commande `synalyse migrate` applique les migrations. Elle donne ensuite au rôle application ses droits sur les tables, lui retire le droit de créer des objets dans le schéma `public` et refuse de continuer si ce rôle peut encore modifier le schéma (superutilisateur, membre du propriétaire). `synalyse serve` et les autres commandes refusent de démarrer sur un schéma en retard et indiquent la commande à lancer. Sur une installation à un seul serveur, `synalyse serve --migrate` applique les migrations au démarrage, sauf celles marquées lourdes, qui copient des données : celles-ci passent par `synalyse migrate`, serveurs arrêtés. Sur une base neuve, sans données à copier, `serve --migrate` installe tout le schéma.
+
+Une installation existante n'a qu'un rôle, propriétaire de toutes les tables. Le plus simple est de le garder comme propriétaire : créez seulement le rôle application, donnez l'ancienne adresse dans `SYNALYSE_DATABASE_OWNER_URL` et celle du rôle application dans `SYNALYSE_DATABASE_URL`. Pour confier le schéma à un nouveau rôle propriétaire, transférez d'abord la propriété des objets, en superutilisateur : `REASSIGN OWNED BY ancien_role TO synalyse_owner;`.
+
+La migration 9 réécrit les tables d'événements, de visites et de visiteurs. Elle est lourde. Pour une base existante :
+
+1. arrêtez tous les serveurs Synalyse, de toute version, et ce qui les relance (service systemd, conteneur redémarré automatiquement). `synalyse migrate` refuse de lancer une migration lourde tant qu'une autre connexion est ouverte sur la base et nomme ces connexions ; `synalyse migrate --force` passe outre quand on sait qu'elles ne viennent pas d'un serveur (une session `psql`, par exemple) ;
+2. sauvegardez la base (`pg_dump -Fc`) et vérifiez la place libre : la copie garde les anciennes tables et en écrit de nouvelles, environ une fois et demie plus grosses. Prévoyez au moins deux fois la taille actuelle des tables `events`, `sessions` et `visitors`, plus le journal de PostgreSQL. `synalyse migrate` affiche ce volume en commençant. Un disque plein arrête PostgreSQL ;
+3. lancez `synalyse migrate` : la copie avance mois par mois et reprend où elle s'était arrêtée après une interruption. Sur la base de développement, 67 000 événements ont migré en 5 secondes : la durée croît avec le nombre d'événements ;
+4. lancez `synalyse migrate verify 9` : la commande compare, par projet et par jour, puis événement par événement, les anciennes tables (conservées sous le suffixe `_v1`) et les nouvelles. Elle affiche les écarts, sans identifiant d'utilisateur ni propriété, et sort en erreur s'il en trouve. Les lignes « information » signalent les visites qui changent de jour parce que le fuseau d'un projet a changé depuis leur collecte : le jour se calcule désormais avec le fuseau courant ;
+5. lancez `synalyse migrate verify 9 --drop` : après une vérification sans écart, il supprime les anciennes tables. Faites-le avant de redémarrer les serveurs : ces tables gardent des identifiants d'utilisateurs et des propriétés que la conservation et la suppression des données n'atteignent plus. La sauvegarde de l'étape 2 suffit pour revenir en arrière ;
+6. redémarrez les serveurs.
+
+Revenir à la version précédente, c'est restaurer la sauvegarde : l'ancien binaire ne reconnaît pas le schéma 9 et ne doit pas être relancé sur une base migrée.
+
+Deux définitions changent avec la migration 9. `nb_actions` (API compatible Matomo) ne compte plus les conversions d'objectifs. Un ancien événement personnalisé dont le nom commence par `$`, préfixe désormais réservé aux événements système, n'est plus compté ni comme action ni comme événement personnalisé ; le rapport de `migrate verify` en donne le nombre.
+
+En développement, `bin/dev reprise` rejoue ce parcours sur une base d'essai au schéma 8 (`tests/reprise/0008.sql`) et compare les réponses de l'API avant et après.
 
 ## Reprendre un site Matomo
 

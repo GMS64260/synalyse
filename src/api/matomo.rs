@@ -9,9 +9,11 @@ use axum::response::{IntoResponse, Response};
 use chrono::{Datelike, Days, Months, NaiveDate, Utc};
 use chrono_tz::Tz;
 use serde_json::{Map, Value, json};
-use tokio_postgres::{Client, Row};
+use tokio_postgres::GenericClient;
 
 use super::stats::{Period, period_from_days};
+use crate::store::pg::audience::{self, AudienceDay, Dimension};
+use crate::store::{DayRange, ProjectScope};
 use crate::{
     AppState,
     auth::{self, Scope},
@@ -73,9 +75,11 @@ async fn read(state: &AppState, params: &HashMap<String, String>) -> Result<Valu
     let timezone: String = row.get(1);
     let tz = timezone.parse::<Tz>().unwrap_or(chrono_tz::UTC);
     let today = Utc::now().with_timezone(&tz).date_naive();
-    let (range, series) = dates(today, get("period"), get("date"))?;
+    let (period, series) = dates(today, get("period"), get("date"))?;
+    let scope = ProjectScope { id: project, tz };
+    let range = period.range(&scope)?;
     if matches!(method, "VisitsSummary.get" | "Actions.get") {
-        return summary(&client, project, &range, series, method == "Actions.get").await;
+        return summary(&**client, &scope, &range, series, method == "Actions.get").await;
     }
     if series.is_some() {
         return Err(AppError::bad("Ce rapport attend une période unique."));
@@ -88,7 +92,8 @@ async fn read(state: &AppState, params: &HashMap<String, String>) -> Result<Valu
         "Events.getAction" => ("custom_event", "nb_events"),
         _ => return Err(AppError::bad("Méthode de rapport indisponible.")),
     };
-    let rows = super::stats::audience_rank(&client, project, &range, dimension, limit).await?;
+    let dim = Dimension::parse(dimension).ok_or_else(|| AppError::Internal(format!("dimension {dimension}")))?;
+    let rows = super::stats::audience_rank(&**client, &scope, &range, dim, limit).await?;
     Ok(json!(
         rows.into_iter()
             .map(|(key, count)| {
@@ -182,12 +187,14 @@ struct Totals {
 }
 
 impl Totals {
-    fn add(&mut self, row: &Row) {
-        self.visits += row.get::<_, i64>(1);
-        self.pageviews += row.get::<_, i64>(2);
-        self.actions += row.get::<_, i64>(3);
-        self.bounces += row.get::<_, i64>(4);
-        self.seconds += row.get::<_, f64>(5);
+    /// `nb_actions` : pages vues, liens sortants, téléchargements et événements nommés, sans
+    /// les conversions d'objectifs (définition de `crate::store::is_action`).
+    fn add(&mut self, day: &AudienceDay) {
+        self.visits += day.totals.sessions;
+        self.pageviews += day.totals.pageviews;
+        self.actions += day.totals.actions;
+        self.bounces += day.totals.bounces;
+        self.seconds += day.totals.seconds;
     }
 
     fn json(&self, pages_only: bool) -> Value {
@@ -201,21 +208,21 @@ impl Totals {
 }
 
 async fn summary(
-    client: &Client,
-    project: i64,
-    range: &Period,
+    client: &impl GenericClient,
+    scope: &ProjectScope,
+    range: &DayRange,
     series: Option<Series>,
     pages_only: bool,
 ) -> Result<Value, AppError> {
-    let rows = super::stats::audience_days(client, project, range).await?;
+    let rows = audience::audience_days(client, scope, range).await?;
     if let Some(series) = series {
         let key = |day: NaiveDate| match series {
             Series::Day => day.to_string(),
             Series::Month => day.format("%Y-%m").to_string(),
         };
         let mut grouped = HashMap::<String, Totals>::new();
-        for row in rows {
-            grouped.entry(key(row.get(0))).or_default().add(&row);
+        for row in &rows {
+            grouped.entry(key(row.day)).or_default().add(row);
         }
         let mut values = Map::new();
         for day in range.from.iter_days().take_while(|day| *day <= range.to) {

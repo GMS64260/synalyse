@@ -17,7 +17,7 @@ use crate::error::AppError;
 use crate::recording;
 
 const COLUMNS: &str = "id, started_at, last_at, active_ms, events, bytes, clicks, pages, entry_host, entry_path, \
-                       device, browser, os, view_w, view_h, visitor_id";
+                       device, browser, os, view_w, view_h, actor_id";
 
 fn recording_json(row: &Row) -> Value {
     let started: DateTime<Utc> = row.get(1);
@@ -77,7 +77,7 @@ pub async fn list(
             &format!(
                 "SELECT {COLUMNS} FROM recordings
                   WHERE project_id = $1 AND ($2::timestamptz IS NULL OR started_at < $2) AND active_ms >= $3
-                    AND ($5::bigint IS NULL OR visitor_id = $5)
+                    AND ($5::bigint IS NULL OR actor_id = $5)
                   ORDER BY started_at DESC, id LIMIT $4"
             ),
             &[&project_id, &query.before, &min_active_ms, &(limit + 1), &visitor],

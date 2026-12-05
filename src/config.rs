@@ -6,6 +6,8 @@ use std::net::SocketAddr;
 pub struct Config {
     pub listen: SocketAddr,
     pub database_url: String,
+    /// Connexion du propriétaire du schéma (migrations, partitions). Par défaut, la même.
+    pub owner_database_url: String,
     /// Adresse publique du service, par exemple `https://stats.exemple.fr`.
     pub base_url: String,
     /// Nombre de mandataires de confiance devant le service. 0 : l'adresse du
@@ -21,11 +23,15 @@ impl Config {
         let listen = listen.parse().map_err(|_| format!("SYNALYSE_LISTEN invalide : {listen}"))?;
         let database_url =
             std::env::var("SYNALYSE_DATABASE_URL").map_err(|_| "SYNALYSE_DATABASE_URL est obligatoire".to_string())?;
+        let owner_database_url = std::env::var("SYNALYSE_DATABASE_OWNER_URL")
+            .ok()
+            .filter(|url| !url.is_empty())
+            .unwrap_or_else(|| database_url.clone());
         let base_url = env_or("SYNALYSE_BASE_URL", "http://localhost:8292").trim_end_matches('/').to_string();
         let proxies = env_or("SYNALYSE_TRUSTED_PROXIES", "0");
         let trusted_proxies = proxies.parse().map_err(|_| format!("SYNALYSE_TRUSTED_PROXIES invalide : {proxies}"))?;
         let data_dir = env_or("SYNALYSE_DATA_DIR", "./data").into();
-        Ok(Self { listen, database_url, base_url, trusted_proxies, data_dir })
+        Ok(Self { listen, database_url, owner_database_url, base_url, trusted_proxies, data_dir })
     }
 
     pub fn secure_cookies(&self) -> bool {

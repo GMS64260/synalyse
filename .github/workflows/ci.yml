@@ -28,7 +28,9 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U synalyse" --health-interval 5s --health-timeout 5s --health-retries 10
     env:
-      SYNALYSE_DATABASE_URL: postgres://synalyse:synalyse-ci@127.0.0.1:5432/synalyse
+      # Deux rôles, comme en production : propriétaire du schéma et application sans DDL.
+      SYNALYSE_DATABASE_OWNER_URL: postgres://synalyse_owner:synalyse-ci-owner@127.0.0.1:5432/synalyse
+      SYNALYSE_DATABASE_URL: postgres://synalyse_app:synalyse-ci-app@127.0.0.1:5432/synalyse
       SYNALYSE_LISTEN: 127.0.0.1:8292
       SYNALYSE_BASE_URL: http://127.0.0.1:8292
     steps:
@@ -53,6 +55,14 @@ jobs:
         run: cargo test --locked
       - name: Compilation
         run: cargo build --locked
+      - name: Rôles PostgreSQL
+        run: |
+          docker exec -i ${{ job.services.postgres.id }} psql -q -v ON_ERROR_STOP=1 -U synalyse -d synalyse \
+            -c "CREATE ROLE synalyse_owner LOGIN PASSWORD 'synalyse-ci-owner'" \
+            -c "CREATE ROLE synalyse_app LOGIN PASSWORD 'synalyse-ci-app'" \
+            -c "ALTER DATABASE synalyse OWNER TO synalyse_owner"
+      - name: Migrations
+        run: ./target/debug/synalyse migrate
       - name: Serveur et comptes d'essai
         run: |
           ./target/debug/synalyse serve > server.log 2>&1 &
@@ -66,6 +76,77 @@ jobs:
       - name: Tests d'intégration
         env:
           SYNALYSE_TEST_CLI: ./target/debug/synalyse
+          SYNALYSE_TEST_DB: synalyse
+          SYNALYSE_TEST_PSQL: docker exec -i ${{ job.services.postgres.id }} psql
+        run: node --test tests/*.test.mjs
+      - name: Journal du serveur
+        if: failure()
+        run: cat server.log
+
+  reprise:
+    # Une base au schéma 0008 avec données (tests/reprise/0008.sql), migrée et vérifiée ; les
+    # réponses de l'API comparées à celles d'avant la migration, puis la suite complète, serveur
+    # sous le rôle application.
+    name: Reprise depuis le schéma 0008
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: synalyse
+          POSTGRES_PASSWORD: synalyse-ci
+          POSTGRES_DB: synalyse
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U synalyse" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      SYNALYSE_DATABASE_OWNER_URL: postgres://synalyse_owner:synalyse-ci-owner@127.0.0.1:5432/synalyse
+      SYNALYSE_DATABASE_URL: postgres://synalyse_app:synalyse-ci-app@127.0.0.1:5432/synalyse
+      SYNALYSE_LISTEN: 127.0.0.1:8292
+      SYNALYSE_BASE_URL: http://127.0.0.1:8292
+    steps:
+      - uses: actions/checkout@v4
+      - name: Chaîne Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - name: Compilation
+        run: cargo build --locked
+      - name: Base au schéma 0008
+        run: |
+          docker exec -i ${{ job.services.postgres.id }} psql -q -v ON_ERROR_STOP=1 -U synalyse -d synalyse \
+            -c "CREATE ROLE synalyse_owner LOGIN PASSWORD 'synalyse-ci-owner'" \
+            -c "CREATE ROLE synalyse_app LOGIN PASSWORD 'synalyse-ci-app'" \
+            -c "ALTER DATABASE synalyse OWNER TO synalyse_owner"
+          docker exec -i ${{ job.services.postgres.id }} psql -q -v ON_ERROR_STOP=1 -U synalyse_owner -d synalyse \
+            < tests/reprise/0008.sql > /dev/null
+      - name: Migration et vérification
+        run: |
+          ./target/debug/synalyse migrate
+          ./target/debug/synalyse migrate verify 9
+      - name: Serveur
+        run: |
+          ./target/debug/synalyse serve > server.log 2>&1 &
+          for i in $(seq 1 40); do curl -sf http://127.0.0.1:8292/healthz && break; sleep 0.5; done
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Réponses de l'API avant et après
+        run: node tests/reprise/reponses.mjs --comparer
+      - name: Suite d'intégration sur la base migrée
+        env:
+          SYNALYSE_TEST_CLI: ./target/debug/synalyse
+          SYNALYSE_TEST_DB: synalyse
+          SYNALYSE_TEST_PSQL: docker exec -i ${{ job.services.postgres.id }} psql
         run: node --test tests/*.test.mjs
       - name: Journal du serveur
         if: failure()

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Outils de développement de Synalyse. La compilation tourne dans un conteneur
 # plafonné en mémoire : le VPS ne doit jamais geler à cause d'un build.
-# Usage : bin/dev cargo <args> | build | check | unit | db [--fresh] | run | cli <args> | psql | stop | logs | test | sh
+# Usage : bin/dev cargo <args> | build | check | unit | db [--fresh] | run | cli <args> | psql | stop | logs | test | reprise | sh
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 IMAGE=synalyse-build
@@ -10,7 +10,12 @@ PORT="${SYNALYSE_DEV_PORT:-8292}"
 NAME=synalyse_dev
 DB=synalyse_dev_db
 NET=synalyse_dev
-DBURL="postgres://synalyse:synalyse-dev@$DB/synalyse"
+# Base visée (SYNALYSE_DEV_DB_NAME pour une base d'essai, par exemple celle de la tâche « reprise »).
+DBNAME="${SYNALYSE_DEV_DB_NAME:-synalyse}"
+# Deux rôles, comme en production : le propriétaire du schéma (migrations, partitions) et
+# l'application (lecture et écriture des données, sans DDL). Mots de passe de développement seulement.
+OWNERURL="postgres://synalyse_owner:synalyse-dev-owner@$DB/$DBNAME"
+DBURL="postgres://synalyse_app:synalyse-dev-app@$DB/$DBNAME"
 # Réglages locaux non versionnés (verrou partagé des travaux lourds de la machine, réserve mémoire).
 [ -f "$ROOT/.dev.env" ] && . "$ROOT/.dev.env"
 
@@ -59,13 +64,46 @@ case "$cmd" in
       -e POSTGRES_USER=synalyse -e POSTGRES_PASSWORD=synalyse-dev -e POSTGRES_DB=synalyse \
       -v synalyse_devdb:/var/lib/postgresql/data postgres:17-alpine -c shared_buffers=64MB >/dev/null
     sudo -n docker start "$DB" >/dev/null
-    for _ in $(seq 1 40); do sudo -n docker exec "$DB" pg_isready -q -U synalyse && break; sleep 0.5; done ;;
+    for _ in $(seq 1 40); do sudo -n docker exec "$DB" pg_isready -q -U synalyse && break; sleep 0.5; done
+    # Rôles propriétaire et application ; la base et ses objets passent au propriétaire.
+    sudo -n docker exec -i "$DB" psql -q -v ON_ERROR_STOP=1 -U synalyse -d synalyse >/dev/null <<'SQL'
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'synalyse_owner') THEN
+    CREATE ROLE synalyse_owner LOGIN PASSWORD 'synalyse-dev-owner';
+  END IF;
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'synalyse_app') THEN
+    CREATE ROLE synalyse_app LOGIN PASSWORD 'synalyse-dev-app';
+  END IF;
+END $$;
+ALTER DATABASE synalyse OWNER TO synalyse_owner;
+SQL
+    sudo -n docker exec -i "$DB" psql -q -v ON_ERROR_STOP=1 -U synalyse -d synalyse >/dev/null <<'SQL'
+DO $$
+DECLARE r record;
+BEGIN
+  -- Tables d'abord : leurs séquences d'identité suivent ; puis les séquences indépendantes.
+  FOR r IN SELECT c.relname, c.relkind FROM pg_class c
+            WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p', 'v', 'm')
+              AND pg_get_userbyid(c.relowner) = 'synalyse' LOOP
+    EXECUTE format('ALTER TABLE %I OWNER TO synalyse_owner', r.relname);
+  END LOOP;
+  FOR r IN SELECT c.relname FROM pg_class c
+            WHERE c.relnamespace = 'public'::regnamespace AND c.relkind = 'S'
+              AND pg_get_userbyid(c.relowner) = 'synalyse' LOOP
+    EXECUTE format('ALTER SEQUENCE %I OWNER TO synalyse_owner', r.relname);
+  END LOOP;
+END $$;
+SQL
+    ;;
   run)
     # Relance le serveur de dev sur 127.0.0.1:$PORT (binaire de debug du volume de build).
+    # Les migrations passent avant le serveur, par la connexion propriétaire.
     "$0" db
     sudo -n docker rm -f "$NAME" >/dev/null 2>&1 || true
+    "$0" cli migrate
     sudo -n docker run -d --name "$NAME" --network "$NET" --memory 256m -p "127.0.0.1:$PORT:8292" \
-      -e SYNALYSE_LISTEN=0.0.0.0:8292 -e SYNALYSE_DATABASE_URL="$DBURL" -e SYNALYSE_BASE_URL="http://127.0.0.1:$PORT" \
+      -e SYNALYSE_LISTEN=0.0.0.0:8292 -e SYNALYSE_DATABASE_URL="$DBURL" -e SYNALYSE_DATABASE_OWNER_URL="$OWNERURL" \
+      -e SYNALYSE_BASE_URL="http://127.0.0.1:$PORT" \
       -e SYNALYSE_TRUSTED_PROXIES="${SYNALYSE_TRUSTED_PROXIES:-0}" \
       -e SYNALYSE_WEB_DIR=/web -v "$ROOT/web":/web:ro -e SYNALYSE_DATA_DIR=/data -v synalyse_devdata:/data \
       -v "$CACHE":/cache:ro "$IMAGE" /cache/target/debug/synalyse serve >/dev/null
@@ -73,9 +111,13 @@ case "$cmd" in
     echo "http://127.0.0.1:$PORT" ;;
   cli)
     # Lance une commande du binaire (ex. bin/dev cli admin create --email a@b.c) contre la base de dev.
-    sudo -n docker run --rm -i --network "$NET" -e SYNALYSE_DATABASE_URL="$DBURL" ${SYNALYSE_ADMIN_PASSWORD:+-e SYNALYSE_ADMIN_PASSWORD="$SYNALYSE_ADMIN_PASSWORD"} \
+    sudo -n docker run --rm -i --network "$NET" -e SYNALYSE_DATABASE_URL="$DBURL" -e SYNALYSE_DATABASE_OWNER_URL="$OWNERURL" \
+      ${SYNALYSE_ADMIN_PASSWORD:+-e SYNALYSE_ADMIN_PASSWORD="$SYNALYSE_ADMIN_PASSWORD"} \
+      ${SYNALYSE_LISTEN:+-e SYNALYSE_LISTEN="$SYNALYSE_LISTEN"} \
+      ${SYNALYSE_TEST_0009_STOP_AFTER:+-e SYNALYSE_TEST_0009_STOP_AFTER="$SYNALYSE_TEST_0009_STOP_AFTER"} \
       -v "$CACHE":/cache:ro "$IMAGE" /cache/target/debug/synalyse "$@" ;;
-  psql)  sudo -n docker exec -i "$DB" psql -U synalyse -d synalyse "$@" ;;
+  # Superutilisateur par défaut ; SYNALYSE_DEV_PSQL_USER=synalyse_app pour se mettre à la place de l'application.
+  psql)  sudo -n docker exec -i "$DB" psql -U "${SYNALYSE_DEV_PSQL_USER:-synalyse}" -d "$DBNAME" "$@" ;;
   stop)  sudo -n docker rm -f "$NAME" "$DB" >/dev/null 2>&1 || true ;;
   logs)  sudo -n docker logs --tail "${1:-60}" "$NAME" ;;
   test)
@@ -83,6 +125,24 @@ case "$cmd" in
     for account in "dev@synalyse.test:Démo" "autre@synalyse.test:Autre organisation"; do
       SYNALYSE_ADMIN_PASSWORD="dev-password-local-1234" "$0" cli admin create --email "${account%%:*}" --org "${account#*:}" >/dev/null 2>&1 || true
     done
-    cd "$ROOT" && SYNALYSE_TEST_CLI="$ROOT/bin/dev" SYNALYSE_TEST_CLI_PREFIX=cli node --test "$@" tests/*.test.mjs ;;
+    cd "$ROOT" && SYNALYSE_TEST_CLI="$ROOT/bin/dev" SYNALYSE_TEST_CLI_PREFIX=cli SYNALYSE_TEST_DB="$DBNAME" \
+      SYNALYSE_TEST_PSQL="sudo -n docker exec -i $DB psql" node --test "$@" tests/*.test.mjs ;;
+  reprise)
+    # Tâche « reprise » : une base au schéma 0008 (tests/reprise/0008.sql, produite par le binaire de 558e09d),
+    # migrée et vérifiée, les réponses de l'API comparées à celles d'avant la migration, puis la suite
+    # complète, serveur sous le rôle application. Le serveur de dev revient ensuite sur sa base.
+    "$0" db
+    trap 'SYNALYSE_DEV_DB_NAME= "$0" run >/dev/null' EXIT
+    sudo -n docker rm -f "$NAME" >/dev/null 2>&1 || true
+    sudo -n docker exec -i "$DB" psql -q -v ON_ERROR_STOP=1 -U synalyse -d synalyse \
+      -c "DROP DATABASE IF EXISTS synalyse_reprise" -c "CREATE DATABASE synalyse_reprise OWNER synalyse_owner" >/dev/null
+    sudo -n docker exec -i "$DB" psql -q -v ON_ERROR_STOP=1 -U synalyse_owner -d synalyse_reprise \
+      < "$ROOT/tests/reprise/0008.sql" >/dev/null
+    export SYNALYSE_DEV_DB_NAME=synalyse_reprise
+    "$0" cli migrate
+    "$0" cli migrate verify 9
+    "$0" run
+    (cd "$ROOT" && node tests/reprise/reponses.mjs --comparer)
+    "$0" test "$@" ;;
   *) sed -n 2,4p "$0"; exit 1 ;;
 esac

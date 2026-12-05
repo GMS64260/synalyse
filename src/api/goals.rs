@@ -8,12 +8,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_postgres::Row;
 
-use super::stats::{Sql, parse_period, session_where};
+use super::stats::{parse_period, project_scope};
 use crate::{
     AppState,
     auth::{self, Need, Principal},
     error::AppError,
     ingest::clip,
+    store::{Filters, pg::goals},
 };
 
 const COLUMNS: &str = "id, name, kind, value";
@@ -41,6 +42,10 @@ impl Rule {
         let value = self.value.trim();
         let value = match self.kind.as_str() {
             "page" | "page_prefix" if value.starts_with('/') && !value.contains(['?', '#']) => clip(value, 1024),
+            // Une page vue n'est pas un événement : l'objectif « page » sert à cela.
+            "event" if value == crate::store::PAGEVIEW => {
+                return Err(AppError::bad("Pour compter des pages vues, choisissez un objectif de type page."));
+            }
             "event" if !value.is_empty() => clip(value, 100),
             "matomo" => value
                 .parse::<i32>()
@@ -151,42 +156,38 @@ pub async fn report(
     let client = state.pool.get().await?;
     auth::authorize_project(&client, &principal, project, Need::Read).await?;
     let period = parse_period(&query)?;
-    let mut sql = Sql::new();
-    let filter = session_where(&mut sql, project, &period, &query)?;
-    let project = sql.bind(project);
-    let lower = sql.bind(period.lower);
-    let upper = sql.bind(period.upper + chrono::Duration::days(1));
-    sql.text = format!(
-        "WITH selected AS (SELECT {COLUMNS} FROM goals WHERE project_id = {project} AND deleted_at IS NULL),
-              visits AS (SELECT s.id FROM sessions s WHERE {filter}),
-              conversions AS (
-                  SELECT g.id, COUNT(*) AS hits, COUNT(DISTINCT e.session_id) AS converted
-                  FROM events e JOIN visits v ON v.id = e.session_id
-                  JOIN selected g ON CASE g.kind
-                      WHEN 'page' THEN e.kind = 0 AND e.path = g.value
-                      WHEN 'page_prefix' THEN e.kind = 0 AND starts_with(e.path, g.value)
-                      WHEN 'event' THEN e.kind = 1 AND e.name = g.value
-                      WHEN 'matomo' THEN e.kind = 1 AND e.name = 'matomo_goal' AND e.props->>'goal_id' = g.value
-                  END
-                  WHERE e.project_id = {project} AND e.ts >= {lower} AND e.ts < {upper}
-                  GROUP BY g.id)
-         SELECT g.id, g.name, g.kind, g.value, COALESCE(c.hits, 0), COALESCE(c.converted, 0),
-                (SELECT COUNT(*) FROM visits)
-         FROM selected g LEFT JOIN conversions c ON c.id = g.id ORDER BY g.name, g.id"
-    );
-    let rows = client.query(&sql.text, &sql.refs()).await?;
-    let goals: Vec<Value> = rows
-        .iter()
-        .map(|row| {
-            let mut value = json!(Goal::from(row));
-            let converted: i64 = row.get(5);
-            let sessions: i64 = row.get(6);
-            value["hits"] = json!(row.get::<_, i64>(4));
-            value["converted_sessions"] = json!(converted);
-            value["sessions"] = json!(sessions);
-            value["rate"] = json!(if sessions > 0 { converted as f64 / sessions as f64 } else { 0.0 });
+    let filters = Filters::parse(&query)?;
+    let scope = project_scope(&**client, project).await?;
+    let range = period.range(&scope)?;
+    let goals: Vec<Value> = goals::report(&**client, &scope, &range, &filters)
+        .await?
+        .into_iter()
+        .map(|g| {
+            let rate = if g.sessions > 0 { g.converted as f64 / g.sessions as f64 } else { 0.0 };
+            let mut value = json!(Goal { id: g.id, rule: Rule { name: g.name, kind: g.kind, value: g.value } });
+            value["hits"] = json!(g.hits);
+            value["converted_sessions"] = json!(g.converted);
+            value["sessions"] = json!(g.sessions);
+            value["rate"] = json!(rate);
             value
         })
         .collect();
     Ok(Json(json!({"from": period.from, "to": period.to, "goals": goals})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(kind: &str, value: &str) -> Result<Rule, AppError> {
+        Rule { name: "Essai".into(), kind: kind.into(), value: value.into() }.clean()
+    }
+
+    #[test]
+    fn page_views_are_not_event_goals() {
+        assert!(rule("event", "$pageview").is_err(), "une page vue n'est pas un événement");
+        assert_eq!(rule("event", " Achat ").unwrap().value, "Achat");
+        assert!(rule("event", "outlink").is_ok(), "ancien nom du pont Matomo");
+        assert!(rule("page", "/merci?x").is_err());
+    }
 }

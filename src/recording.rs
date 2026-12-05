@@ -546,20 +546,21 @@ async fn collect_inner(
     let Some(distinct) = ingest::stable_id(distinct.as_deref()) else {
         return Ok(Outcome::Stop);
     };
-    let visitor = ingest::stable_visitor(project.id, &distinct);
     let now = Utc::now();
 
-    let (existing, used) = {
+    let (visitor, existing, used) = {
         let client = state.pool.get().await?;
+        // Même personne que celle des événements : sa correspondance si elle existe.
+        let visitor = crate::meta::persons::actor_for(&**client, project.id, &ingest::canonical(&distinct).0).await?;
         let existing = client
             .query_opt(
-                "SELECT visitor_id, raw_bytes, started_at, last_action_ms FROM recordings
+                "SELECT actor_id, raw_bytes, started_at, last_action_ms FROM recordings
                   WHERE project_id = $1 AND id = $2",
                 &[&project.id, &rid],
             )
             .await?;
         let used = state.usage.used(&client, project.id).await?;
-        (existing, used)
+        (visitor, existing, used)
         // La connexion est rendue ici : la compression et l'écriture sur disque ne la retiennent pas.
     };
     let previous_action = match &existing {
@@ -602,7 +603,7 @@ async fn collect_inner(
     let client = state.pool.get().await?;
     client
         .execute(
-            "INSERT INTO recordings (project_id, id, visitor_id, started_at, last_at, active_ms, events, chunks, bytes,
+            "INSERT INTO recordings (project_id, id, actor_id, started_at, last_at, active_ms, events, chunks, bytes,
                                      raw_bytes, clicks, pages, entry_host, entry_path, device, browser, os, view_w, view_h,
                                      last_action_ms)
              VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)

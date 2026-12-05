@@ -9,8 +9,10 @@ use deadpool_postgres::{Client, Pool};
 use serde::Deserialize;
 
 use super::matomo::{self, Fields};
-use super::{KIND_PAGEVIEW, Project, clip};
-use crate::{db, error::AppError, ids, referrer};
+use super::{Project, clip};
+use crate::store::pg::write;
+use crate::store::{EventRow, EventStore, NewSession, PAGEVIEW, PreparedBatch, SessionDelta, bridge_name, with_title};
+use crate::{db, error::AppError, ids, maint, referrer};
 
 const MAX_LINE: u64 = 4 << 20;
 
@@ -51,7 +53,7 @@ struct Totals {
     skipped_hits: usize,
 }
 
-pub async fn run(pool: &Pool, project_id: i64) -> Result<(), String> {
+pub async fn run(pool: &Pool, owner: &Pool, project_id: i64) -> Result<(), String> {
     let mut db = pool.get().await.map_err(|e| e.to_string())?;
     let row = db
         .query_opt(
@@ -99,7 +101,9 @@ pub async fn run(pool: &Pool, project_id: i64) -> Result<(), String> {
         {
             return Err(format!("ligne {number} : site, dates ou nombre d’actions incohérents"));
         }
-        save(&mut db, &project, visit, &mut months, &mut totals).await.map_err(|e| format!("ligne {number} : {e}"))?;
+        save(&mut db, owner, &project, visit, &mut months, &mut totals)
+            .await
+            .map_err(|e| format!("ligne {number} : {e}"))?;
     }
     println!(
         "Visites importées : {}, déjà présentes : {}, ignorées : {}",
@@ -114,6 +118,7 @@ pub async fn run(pool: &Pool, project_id: i64) -> Result<(), String> {
 
 async fn save(
     db: &mut Client,
+    owner: &Pool,
     project: &Project,
     visit: Visit,
     months: &mut HashSet<chrono::NaiveDate>,
@@ -129,6 +134,10 @@ async fn save(
             .filter_map(|(k, v)| Some((Cow::Borrowed(k.as_str()), Cow::Borrowed(v.as_deref()?))))
             .collect();
         let Some(raw) = matomo::event(&fields) else { continue };
+        // Le préfixe « $ » est réservé aux événements système, comme pour le traceur.
+        if raw.n.as_deref().is_some_and(|name| name.starts_with('$')) {
+            continue;
+        }
         let Some(url) = parse_local_url(&raw.u) else { continue };
         if hit.time < visit.first || hit.time > visit.last {
             continue;
@@ -149,11 +158,13 @@ async fn save(
         .map(|time| db::month_of(time.date_naive()))
     {
         if months.insert(month) {
-            db::ensure_partitions(db, month).await?;
+            maint::ensure_partitions(&mut owner.get().await?, month).await?;
         }
     }
 
     let tx = db.transaction().await?;
+    // Garde de l'idempotence, à conserver même quand l'import dédoublonnera par uuid : les
+    // événements migrés par 0009 portent l'uuid de l'ancienne séquence, pas celui calculé ici.
     let claimed = tx
         .execute(
             "INSERT INTO matomo_imported_visits (project_id, matomo_site_id, visit_id) VALUES ($1, $2, $3)
@@ -186,9 +197,6 @@ async fn save(
         acq.channel = referrer::CHANNEL_CAMPAIGN;
         acq.utm_campaign = acq.utm_campaign.or_else(|| visit.campaign.as_deref().map(|name| clip(name, 200)));
     }
-    let pageviews = hits.iter().filter(|(_, hit, _)| hit.n.is_none()).count() as i32;
-    let exit_path =
-        hits.iter().rev().find(|(_, hit, _)| hit.n.is_none()).map(|(_, _, url)| &url.path).unwrap_or(&entry.path);
     let device: i16 = match visit.device {
         Some(0) => 1,
         Some(1 | 3 | 10) => 2,
@@ -213,43 +221,69 @@ async fn save(
         Some("COS") => "ChromeOS",
         _ => "Autre",
     };
-    let count = hits.len() as i32;
-    tx.execute(
-        "INSERT INTO sessions (project_id, id, visitor_id, started_at, last_at, day, entry_host, entry_path,
-            exit_path, pageviews, events, channel, referrer_host, utm_source, utm_medium, utm_campaign, device, browser, os, lang, country)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)",
-        &[&project.id, &session_id, &visitor_id, &visit.first, &visit.last, &day, &clip(&entry.host, 255),
-            &clip(&entry.path, 1024), &clip(exit_path, 1024), &pageviews, &count, &acq.channel, &acq.referrer_host,
-            &acq.utm_source, &acq.utm_medium, &acq.utm_campaign, &device, &browser, &os,
-            &visit.language.map(|value| clip(&value, 16)), &visit.country.map(|value| clip(&value, 2))],
-    ).await?;
-    let insert = tx
-        .prepare_cached(
-            "INSERT INTO events (project_id, ts, session_id, visitor_id, day, kind, name, host, path, title, props)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
-        )
-        .await?;
-    for (time, hit, url) in hits {
-        let kind: i16 = if hit.n.is_none() { KIND_PAGEVIEW } else { super::KIND_EVENT };
-        let event_day = time.with_timezone(&project.tz).date_naive();
-        tx.execute(
-            &insert,
-            &[
-                &project.id,
-                &time,
-                &session_id,
-                &visitor_id,
-                &event_day,
-                &kind,
-                &hit.n.map(|name| clip(&name, 100)),
-                &clip(&url.host, 255),
-                &clip(&url.path, 1024),
-                &hit.ti.map(|title| clip(&title, 300)),
-                &hit.p,
-            ],
-        )
-        .await?;
+    let mut counts = SessionDelta::default();
+    let mut events = Vec::with_capacity(hits.len());
+    for (rank, (time, hit, url)) in hits.into_iter().enumerate() {
+        let name = match hit.n {
+            None => PAGEVIEW.to_string(),
+            Some(name) => {
+                let name = clip(&name, 100);
+                bridge_name(&name, hit.p.as_ref()).map_or(name, str::to_string)
+            }
+        };
+        let path = clip(&url.path, 1024);
+        counts.add(time, &name, &path);
+        events.push(EventRow {
+            project_id: project.id,
+            ts: time,
+            // Déterministe : la même action d'une même visite Matomo garde le même identifiant.
+            uuid: ids::uuid_v8(&[
+                b"matomo-hit",
+                &project.id.to_be_bytes(),
+                &visit.site.to_be_bytes(),
+                &visit.id.to_be_bytes(),
+                &(rank as u64).to_be_bytes(),
+            ]),
+            name,
+            actor_id: visitor_id,
+            distinct_id: None,
+            session_id: Some(session_id),
+            host: clip(&url.host, 255),
+            path,
+            props: with_title(hit.p, hit.ti.map(|title| clip(&title, 300))),
+        });
     }
+    let count = counts.events;
+    let session = NewSession {
+        project_id: project.id,
+        anchor_at: visit.first,
+        id: session_id,
+        actor_id: visitor_id,
+        identified: false,
+        started_at: visit.first,
+        last_at: visit.last,
+        pageviews: counts.pageviews,
+        actions: counts.actions,
+        events: count,
+        entry_host: clip(&entry.host, 255),
+        entry_path: clip(&entry.path, 1024),
+        exit_path: counts.exit_path.clone().unwrap_or_else(|| clip(&entry.path, 1024)),
+        exit_at: counts.exit_at,
+        channel: acq.channel,
+        referrer_host: acq.referrer_host,
+        utm_source: acq.utm_source,
+        utm_medium: acq.utm_medium,
+        utm_campaign: acq.utm_campaign,
+        device,
+        browser: browser.into(),
+        os: os.into(),
+        lang: visit.language.map(|value| clip(&value, 16)),
+        screen_w: None,
+        country: visit.country.map(|value| clip(&value, 2)),
+    };
+    write::insert_sessions(&tx, &[&session]).await?;
+    EventStore::default().persist(&tx, &PreparedBatch { events }).await?;
+    let pageviews = counts.pageviews;
     tx.commit().await?;
     totals.visits += 1;
     totals.pageviews += pageviews as usize;

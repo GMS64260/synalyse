@@ -1,0 +1,73 @@
+//! Objectifs : conversions des visites de la période.
+
+use tokio_postgres::GenericClient;
+
+use super::{Sql, session_where};
+use crate::error::AppError;
+use crate::store::{DayRange, Filters, LEGACY_SYSTEM_NAMES, PAGEVIEW, ProjectScope};
+
+/// Un objectif et ses conversions dans la période.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GoalReport {
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
+    pub value: String,
+    /// Événements qui remplissent l'objectif.
+    pub hits: i64,
+    /// Visites qui l'ont rempli au moins une fois.
+    pub converted: i64,
+    /// Visites de la période (filtres compris).
+    pub sessions: i64,
+}
+
+/// Conversions de chaque objectif actif du projet, triés par nom.
+pub async fn report(
+    client: &impl GenericClient,
+    scope: &ProjectScope,
+    range: &DayRange,
+    filters: &Filters,
+) -> Result<Vec<GoalReport>, AppError> {
+    let mut sql = Sql::new();
+    let filter = session_where(&mut sql, scope, range, filters);
+    let project = sql.bind(scope.id);
+    let lower = sql.bind(range.start);
+    let upper = sql.bind(range.events_end());
+    let legacy = sql.bind(LEGACY_SYSTEM_NAMES.iter().map(|n| n.to_string()).collect::<Vec<String>>());
+    // Un objectif « événement » nommé comme un ancien événement du pont Matomo (outlink, download,
+    // matomo_goal) continue de compter ces événements sous leur nom système. Une page vue n'est
+    // jamais un événement, même pour un objectif enregistré sous le nom « $pageview ».
+    sql.text = format!(
+        "WITH selected AS (SELECT id, name, kind, value FROM goals WHERE project_id = {project} AND deleted_at IS NULL),
+              visits AS (SELECT s.id FROM sessions s WHERE {filter}),
+              conversions AS (
+                  SELECT g.id, COUNT(*) AS hits, COUNT(DISTINCT e.session_id) AS converted
+                  FROM events e JOIN visits v ON v.id = e.session_id
+                  JOIN selected g ON CASE g.kind
+                      WHEN 'page' THEN e.name = '{PAGEVIEW}' AND e.path = g.value
+                      WHEN 'page_prefix' THEN e.name = '{PAGEVIEW}' AND starts_with(e.path, g.value)
+                      WHEN 'event' THEN e.name <> '{PAGEVIEW}'
+                                        AND (e.name = g.value OR (g.value = ANY({legacy}) AND e.name = '$' || g.value))
+                      WHEN 'matomo' THEN e.name = '$matomo_goal' AND e.props->>'goal_id' = g.value
+                  END
+                  WHERE e.project_id = {project} AND e.ts >= {lower} AND e.ts < {upper}
+                  GROUP BY g.id)
+         SELECT g.id, g.name, g.kind, g.value, COALESCE(c.hits, 0), COALESCE(c.converted, 0),
+                (SELECT COUNT(*) FROM visits)
+         FROM selected g LEFT JOIN conversions c ON c.id = g.id ORDER BY g.name, g.id"
+    );
+    Ok(client
+        .query(&sql.text, &sql.refs())
+        .await?
+        .iter()
+        .map(|r| GoalReport {
+            id: r.get(0),
+            name: r.get(1),
+            kind: r.get(2),
+            value: r.get(3),
+            hits: r.get(4),
+            converted: r.get(5),
+            sessions: r.get(6),
+        })
+        .collect())
+}

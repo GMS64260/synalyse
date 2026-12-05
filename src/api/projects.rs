@@ -307,6 +307,8 @@ pub struct Import {
 }
 
 const IMPORT_MAX: usize = 5000;
+/// Premier instant accepté par l'import : le 1er janvier 2000 à minuit UTC.
+const IMPORT_EARLIEST: i64 = 946_684_800;
 
 /// Import d'événements datés (reprise d'historique, jeux d'essai). La réponse n'arrive
 /// qu'une fois les événements écrits. Les événements d'un même visiteur doivent être
@@ -332,21 +334,28 @@ pub async fn import(
         recording: RecordingSettings::default(),
     });
 
+    // Dates plausibles seulement : chaque mois touché reçoit ses partitions, et un instant libre
+    // (an 1, an 9999) en ferait créer à volonté. Un événement hors bornes compte comme refusé.
+    let earliest = DateTime::<Utc>::from_timestamp(IMPORT_EARLIEST, 0).expect("1er janvier 2000");
+    let latest = Utc::now() + chrono::Duration::days(1);
     let mut events = Vec::with_capacity(body.events.len());
     for item in &body.events {
         let agent = ua::parse(item.ua.as_deref().unwrap_or(""));
-        let built = DateTime::<Utc>::from_timestamp_millis(item.ts).and_then(|ts| {
-            let distinct = ingest::stable_id(item.user.as_ref().map(|u| format!("u:{u}")).as_deref());
+        let ts = DateTime::<Utc>::from_timestamp_millis(item.ts).filter(|ts| (earliest..=latest).contains(ts));
+        let built = ts.and_then(|ts| {
+            let identity = ingest::stable_id(item.user.as_ref().map(|u| format!("u:{u}")).as_deref())
+                .map(|d| ingest::canonical(&d));
             let ctx = VisitorContext {
                 project: project.clone(),
-                visitor: match &distinct {
-                    Some(d) => ingest::stable_visitor(project_id, d),
+                visitor: match &identity {
+                    Some((d, _)) => ingest::stable_visitor(project_id, d),
                     None => ingest::stable_visitor(project_id, &format!("import:{}", item.visitor)),
                 },
                 fallbacks: [None, None],
-                identified: distinct.is_some(),
-                traits: distinct.as_ref().and(ingest::clean_traits(item.traits.clone())),
-                distinct,
+                identified: identity.is_some(),
+                user: identity.is_some(),
+                traits: identity.as_ref().and(ingest::clean_traits(item.traits.clone())),
+                distinct: identity.map(|(d, _)| d),
                 agent,
                 lang: item.lang.clone().filter(|l| l.len() <= 16),
                 screen_w: item.screen_w.filter(|w| (1..=20_000).contains(w)),

@@ -4,21 +4,21 @@ Un serveur Synalyse et son PostgreSQL dans 300 Mio de mémoire en tout, sans swa
 
 | Conteneur | Plafond | Pointe mesurée | Dont |
 |---|---|---|---|
-| PostgreSQL 17 | 176 Mio | 124 Mio | 72 Mio de mémoire partagée, 52 Mio des processus |
-| Synalyse | 124 Mio | 45 Mio | 23 Mio au repos |
-| **Ensemble** | **300 Mio** | **159 Mio** | au même instant |
+| PostgreSQL 17 | 176 Mio | 132 Mio | 72 Mio de mémoire partagée, 60 Mio des processus |
+| Synalyse | 124 Mio | 50 Mio | 23 Mio au repos |
+| **Ensemble** | **300 Mio** | **170 Mio** | au même instant |
 
 | Phase | PostgreSQL | Synalyse |
 |---|---|---|
 | Démarrage, cache de PostgreSQL rempli | 83 Mio | 2 Mio |
-| Suite d'intégration | 103 Mio | 30 Mio |
-| Tests en série, phase « bornes » comprise | 109 Mio | 45 Mio |
-| Banc de référence | 116 Mio | 37 Mio |
-| Tâches de fond, VACUUM | 110 Mio | 37 Mio |
-| ANALYZE | 124 Mio | 35 Mio |
-| Sauvegarde | 110 Mio | 35 Mio |
+| Suite d'intégration | 101 Mio | 29 Mio |
+| Tests en série, phase « bornes » comprise | 110 Mio | 50 Mio |
+| Banc de référence | 114 Mio | 41 Mio |
+| Tâches de fond, VACUUM | 108 Mio | 40 Mio |
+| ANALYZE | 132 Mio | 38 Mio |
+| Sauvegarde | 109 Mio | 38 Mio |
 
-Ces pointes viennent de la tâche « petit » (voir « Vérifier »), lancée le 19 décembre 2026 sur la machine de développement avec le binaire de release, PostgreSQL 17 et les plafonds de ce dossier. Elles comptent la mémoire anonyme, la mémoire partagée et le swap ; le cache de pages, que le noyau reprend à la demande, n'y est pas. Le cache de PostgreSQL est rempli avant la charge : sa mémoire partagée compte entière, comme sur un serveur qui tourne depuis longtemps. La base, elle, reste petite (environ 70 Mo) : le régime établi d'une base de plusieurs millions d'événements n'est pas encore mesuré. PostgreSQL 19 réserve 5 Mio de mémoire partagée de plus (81 Mio).
+Ces pointes viennent de la tâche « petit » de l'intégration continue (voir « Vérifier »), le 19 décembre 2026 : image de release, PostgreSQL 17, plafonds de ce dossier. Sur la machine de développement, le même serveur a donné 124, 45 et 159 Mio : d'un passage à l'autre, la pointe varie de quelques mégaoctets. Les pointes comptent la mémoire anonyme, la mémoire partagée et le swap ; le cache de pages, que le noyau reprend à la demande, n'y est pas. Le cache de PostgreSQL est rempli avant la charge : sa mémoire partagée compte entière, comme sur un serveur qui tourne depuis longtemps. La base, elle, reste petite (environ 70 Mo) : le régime établi d'une base de plusieurs millions d'événements n'est pas encore mesuré. PostgreSQL 19 réserve 5 Mio de mémoire partagée de plus (81 Mio).
 
 ## Installer
 
@@ -71,7 +71,7 @@ Autres variables : `SYNALYSE_PORT` (8292), `SYNALYSE_SECURITY_CONTACT`. Le reste
 
 Le rédacteur de Synalyse prend un verrou consultatif par visiteur et par personne d'un lot, dans une table commune à tout le serveur : jusqu'à 2 000 pour un lot reçu en direct, 10 000 pour une tranche d'import de 5 000 événements. Avec 30 connexions, une transaction peut en prendre 5 600 avec la valeur par défaut, et 20 300 avec 256, pour 3,7 Mio de mémoire partagée de plus. Le serveur règle ses tranches d'import sur ce réglage : 1 280 événements avec la valeur par défaut, 5 000 ici. Une tranche coûte environ 45 ms fixes, quelle que soit sa taille : des tranches de 5 000 importent deux fois plus vite que des tranches de 1 000.
 
-ANALYZE, autovacuum compris, garde en mémoire un échantillon de 300 lignes par point de cette cible. Avec la valeur par défaut (100), 30 000 lignes d'événements aux propriétés larges : jusqu'à 60 Mio, et +30 Mio mesurés en pointe. Avec 50, la moitié.
+ANALYZE, autovacuum compris, garde en mémoire un échantillon de 300 lignes par point de cette cible. Avec la valeur par défaut (100), 30 000 lignes d'événements aux propriétés larges : jusqu'à 60 Mio, et +30 Mio mesurés en pointe. Avec 50, la moitié : c'est encore la phase la plus haute de PostgreSQL.
 
 Toute la mémoire partagée de PostgreSQL est prise au démarrage : c'est le plancher du conteneur (`SHOW shared_memory_size` : 76 Mio avec PostgreSQL 17). Chaque connexion active y ajoute quelques mégaoctets, et chaque tri ou hachage d'une requête jusqu'à 4 Mio. Rien ne limite encore, côté Synalyse, le nombre de requêtes lourdes simultanées : c'est prévu avec les insights (lot 5c).
 

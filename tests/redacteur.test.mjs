@@ -61,7 +61,8 @@ test('lot poison : seul l\'événement refusé par la base est écarté, les 4 9
   assert.equal(await sql(`SELECT count(*) FROM events WHERE project_id = ${p.id}`), '4999');
   assert.equal(await sql(`SELECT count(DISTINCT uuid) FROM events WHERE project_id = ${p.id}`), '4999', 'chacun une fois');
   assert.equal(await sql(`SELECT count(*) FROM events WHERE project_id = ${p.id} AND path = '${POISON}'`), '0');
-  assert.equal(await counter(refused), refusedBefore + 1, 'l\'événement écarté est compté');
+  // Compteur de toute l'instance : d'autres fichiers de tests importent en même temps.
+  assert.ok(await counter(refused) >= refusedBefore + 1, 'l\'événement écarté est compté');
   assert.equal(await counter(lost), lostBefore, 'sans perte');
   // Rejoué : les 4 999 sont des doublons, le poison est de nouveau écarté.
   const again = await importing(cookie, p.id, events);
@@ -194,7 +195,8 @@ test('à l\'import, des propriétés de plus de 64 Kio sont abandonnées sans ê
   assert.deepEqual(r.body, { accepted: 2, rejected: 0, duplicates: 0 });
   const rows = await sql(`SELECT string_agg(name || ':' || coalesce(props::text, '-'), ',' ORDER BY ts) FROM events WHERE project_id = ${p.id}`);
   assert.equal(rows, 'gros:-,petit:{"a": 1}');
-  assert.equal(await counter(dropped), before + 1, 'les propriétés abandonnées sont comptées');
+  // Compteur de toute l'instance : d'autres fichiers de tests envoient en même temps.
+  assert.ok(await counter(dropped) >= before + 1, 'les propriétés abandonnées sont comptées');
 });
 
 test('un texte que PostgreSQL refuserait (octet nul) est nettoyé, pas perdu', {

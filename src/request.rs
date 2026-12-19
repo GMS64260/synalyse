@@ -6,7 +6,7 @@
 //! (span `requete`) et écrit dans le journal d'audit.
 //!
 //! Le journal des requêtes ne garde que la méthode, la route (son modèle, comme
-//! `/api/projects/{project_id}/visitors/{visitor_id}`, jamais l'adresse réelle ni ses paramètres),
+//! `/api/v1/projects/{project_id}/visitors/{visitor_id}`, jamais l'adresse réelle ni ses paramètres),
 //! l'état et la durée : ni adresse IP, ni identifiant de visiteur, ni donnée personnelle.
 
 use std::sync::Arc;
@@ -110,9 +110,9 @@ mod tests {
     #[tokio::test]
     async fn the_current_request_is_visible_inside_its_scope_only() {
         assert!(current_id().is_none());
-        let info = Arc::new(Info { id: "abc".into(), method: Method::GET, route: Some("/api/me".into()) });
+        let info = Arc::new(Info { id: "abc".into(), method: Method::GET, route: Some("/api/v1/me".into()) });
         let seen = CURRENT.scope(info, async { (current_id(), current().and_then(|i| i.route.clone())) }).await;
-        assert_eq!(seen, (Some("abc".to_string()), Some("/api/me".to_string())));
+        assert_eq!(seen, (Some("abc".to_string()), Some("/api/v1/me".to_string())));
         assert!(current_id().is_none());
     }
 }

@@ -7,12 +7,15 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_postgres::Row;
+use utoipa::{IntoParams, ToSchema};
 
+use super::cursor::{self, Cursor};
+use super::doc;
 use crate::AppState;
 use crate::audit;
 use crate::auth::Principal;
 use crate::authz::{self, On, Permission, Resource, Role};
-use crate::error::AppError;
+use crate::error::{AppError, ErrorBody};
 use crate::status;
 
 const ORG_COLUMNS: &str = "id, name, audit_ip, audit_ip_days, audit_retention_days";
@@ -30,6 +33,16 @@ fn org_json(row: &Row) -> Value {
 }
 
 /// `GET /orgs/{org}` : l'organisation, ses réglages du journal et le rôle de l'appelant.
+#[utoipa::path(
+    get,
+    path = "/orgs/{org_id}",
+    operation_id = "admin_get_org",
+    tag = "organisations",
+    summary = "Lire une organisation",
+    params(("org_id" = i64, Path, description = "Identifiant de l'organisation")),
+    responses((status = 200, description = "L'organisation, ses réglages et le rôle de l'appelant.", body = doc::Organization)),
+    security(("session" = []))
+)]
 pub async fn get_org(
     State(state): State<AppState>,
     principal: Principal,
@@ -44,19 +57,37 @@ pub async fn get_org(
     Ok(Json(org))
 }
 
-#[derive(Deserialize)]
+/// Réglages de l'organisation : un champ absent garde sa valeur.
+#[derive(Deserialize, ToSchema)]
 pub struct OrgPatch {
     #[serde(default)]
     name: Option<String>,
+    /// Adresse IP notée au journal pour les connexions : `full`, `truncated` ou `none`.
     #[serde(default)]
     audit_ip: Option<String>,
+    /// Garde des adresses, de 1 à 183 jours.
     #[serde(default)]
     audit_ip_days: Option<i32>,
+    /// Garde du journal, de 365 à 3 650 jours.
     #[serde(default)]
     audit_retention_days: Option<i32>,
 }
 
 /// `PATCH /orgs/{org}` : nom, adresse IP au journal (complète, tronquée, aucune) et durées de garde.
+#[utoipa::path(
+    patch,
+    path = "/orgs/{org_id}",
+    operation_id = "admin_update_org",
+    tag = "organisations",
+    summary = "Régler une organisation",
+    params(("org_id" = i64, Path, description = "Identifiant de l'organisation")),
+    request_body = OrgPatch,
+    responses(
+        (status = 200, description = "L'organisation après modification (sans le rôle de l'appelant).", body = doc::Organization),
+        (status = 400, description = "Valeur hors des bornes (`bad_request`).", body = ErrorBody),
+    ),
+    security(("session" = []))
+)]
 pub async fn update_org(
     State(state): State<AppState>,
     principal: Principal,
@@ -108,21 +139,37 @@ pub async fn update_org(
     Ok(Json(after))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct AuditQuery {
-    /// Entrée la plus ancienne de la page précédente : la page suivante commence avant elle.
+    /// Curseur rendu par la page précédente (`next_cursor`) ; absent pour la première.
     #[serde(default)]
-    before: Option<i64>,
+    cursor: Option<String>,
+    /// Entrées par page, de 1 à 200 (50 par défaut).
     #[serde(default)]
     limit: Option<i64>,
     /// Début du nom des actions retenues : « auth. », « support. », « token.create »…
     #[serde(default)]
     action: Option<String>,
+    /// Entrées d'un seul projet.
     #[serde(default)]
     project: Option<i64>,
 }
 
 /// `GET /orgs/{org}/audit` : journal de l'organisation, du plus récent au plus ancien, par pages.
+#[utoipa::path(
+    get,
+    path = "/orgs/{org_id}/audit",
+    operation_id = "admin_audit_log",
+    tag = "organisations",
+    summary = "Lire le journal d'audit",
+    params(("org_id" = i64, Path, description = "Identifiant de l'organisation"), AuditQuery),
+    responses(
+        (status = 200, description = "Une page du journal, du plus récent au plus ancien.", body = doc::AuditPage),
+        (status = 400, description = "Curseur illisible (`bad_request`).", body = ErrorBody),
+    ),
+    security(("session" = []))
+)]
 pub async fn audit_log(
     State(state): State<AppState>,
     principal: Principal,
@@ -131,13 +178,18 @@ pub async fn audit_log(
 ) -> Result<Json<Value>, AppError> {
     let client = state.pool.get().await?;
     authz::check(&**client, &principal, On::Org(org_id), Permission::ReadAudit, Resource::None).await?;
-    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let limit = cursor::limit(query.limit, 50, 200);
+    let after = match Cursor::decode(cursor::List::Audit, query.cursor.as_deref())? {
+        Some(c) => Some((c.at, c.int_id()?)),
+        None => None,
+    };
     let action = query.action.as_deref().map(str::trim).filter(|a| !a.is_empty() && a.len() <= 64);
-    let mut entries = audit::page(&**client, org_id, query.before, limit + 1, action, query.project).await?;
+    let mut entries = audit::page(&**client, org_id, after, limit + 1, action, query.project).await?;
     let more = entries.len() as i64 > limit;
     entries.truncate(limit as usize);
-    let next = if more { entries.last().map(|e| e["id"].clone()) } else { None };
-    Ok(Json(json!({ "entries": entries, "next_before": next })))
+    let next = entries.last().filter(|_| more).map(|(at, id, _)| Cursor::encode(cursor::List::Audit, *at, id));
+    let entries: Vec<Value> = entries.into_iter().map(|(_, _, entry)| entry).collect();
+    Ok(Json(json!({ "entries": entries, "next_cursor": next })))
 }
 
 fn grant_json(row: &Row) -> Value {
@@ -165,6 +217,17 @@ const GRANT_SELECT: &str = "SELECT g.id, g.project_id, p.name, g.write, g.person
                               LEFT JOIN users u ON u.id = g.opened_by";
 
 /// `GET /orgs/{org}/support` : accès du support ouverts, et les cinquante derniers.
+#[utoipa::path(
+    get,
+    path = "/orgs/{org_id}/support",
+    operation_id = "admin_list_support",
+    tag = "organisations",
+    summary = "Lister les accès du support",
+    description = "Les cinquante derniers accès du support ouverts par l'organisation, du plus récent au plus ancien.",
+    params(("org_id" = i64, Path, description = "Identifiant de l'organisation")),
+    responses((status = 200, description = "Accès du support.", body = doc::SupportGrantList)),
+    security(("session" = []))
+)]
 pub async fn list_support(
     State(state): State<AppState>,
     principal: Principal,
@@ -178,7 +241,8 @@ pub async fn list_support(
     Ok(Json(json!({ "grants": rows.iter().map(grant_json).collect::<Vec<_>>() })))
 }
 
-#[derive(Deserialize)]
+/// Accès du support à ouvrir.
+#[derive(Deserialize, ToSchema)]
 pub struct NewGrant {
     /// Un projet de l'organisation, ou tous.
     #[serde(default)]
@@ -186,10 +250,13 @@ pub struct NewGrant {
     /// Durée de l'accès, en heures (une heure à trente jours).
     #[serde(default)]
     hours: Option<i64>,
+    /// Créer et modifier les objectifs et les entonnoirs (jamais les réglages d'un site).
     #[serde(default)]
     write: bool,
+    /// Voir les personnes et les enregistrements.
     #[serde(default)]
     personal_data: bool,
+    /// Motif, montré au journal (300 caractères au plus).
     #[serde(default)]
     reason: String,
 }
@@ -198,6 +265,20 @@ pub struct NewGrant {
 const SUPPORT_MAX_HOURS: i64 = 720;
 
 /// `POST /orgs/{org}/support` : ouvre un accès du support, borné dans le temps.
+#[utoipa::path(
+    post,
+    path = "/orgs/{org_id}/support",
+    operation_id = "admin_open_support",
+    tag = "organisations",
+    summary = "Ouvrir un accès du support",
+    params(("org_id" = i64, Path, description = "Identifiant de l'organisation")),
+    request_body = NewGrant,
+    responses(
+        (status = 200, description = "L'accès ouvert.", body = doc::SupportGrant),
+        (status = 400, description = "Durée hors bornes ou projet inconnu (`bad_request`).", body = ErrorBody),
+    ),
+    security(("session" = []))
+)]
 pub async fn open_support(
     State(state): State<AppState>,
     principal: Principal,
@@ -243,6 +324,19 @@ pub async fn open_support(
 }
 
 /// `DELETE /orgs/{org}/support/{grant}` : ferme un accès avant son terme.
+#[utoipa::path(
+    delete,
+    path = "/orgs/{org_id}/support/{grant_id}",
+    operation_id = "admin_close_support",
+    tag = "organisations",
+    summary = "Fermer un accès du support",
+    params(
+        ("org_id" = i64, Path, description = "Identifiant de l'organisation"),
+        ("grant_id" = i64, Path, description = "Identifiant de l'accès"),
+    ),
+    responses((status = 200, description = "Accès fermé.", body = doc::Closed)),
+    security(("session" = []))
+)]
 pub async fn close_support(
     State(state): State<AppState>,
     principal: Principal,
@@ -268,7 +362,8 @@ pub async fn close_support(
     Ok(Json(json!({ "closed": grant_id })))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct StatusQuery {
     /// « all » : la conservation de tous les projets de l'organisation, pas seulement ceux en
     /// retard ou en erreur.
@@ -278,6 +373,16 @@ pub struct StatusQuery {
 
 /// `GET /orgs/{org}/status` : état du service vu par l'organisation. Sur une instance qui en porte
 /// plusieurs, ce qui appartient aux autres ou à l'exploitant est réduit (`status::View`).
+#[utoipa::path(
+    get,
+    path = "/orgs/{org_id}/status",
+    operation_id = "admin_status",
+    tag = "organisations",
+    summary = "État du service",
+    params(("org_id" = i64, Path, description = "Identifiant de l'organisation"), StatusQuery),
+    responses((status = 200, description = "État du service vu par l'organisation.", body = status::Snapshot)),
+    security(("session" = []))
+)]
 pub async fn status(
     State(state): State<AppState>,
     principal: Principal,
@@ -293,6 +398,16 @@ pub async fn status(
 
 /// `GET /projects/{project}/members` : membres de l'organisation, leur rôle dans l'organisation,
 /// sur le projet, et le rôle effectif qui en résulte.
+#[utoipa::path(
+    get,
+    path = "/projects/{project_id}/members",
+    operation_id = "admin_list_members",
+    tag = "projets",
+    summary = "Membres d'un projet",
+    params(("project_id" = i64, Path, description = "Identifiant du projet")),
+    responses((status = 200, description = "Membres et rôles.", body = doc::MemberList)),
+    security(("session" = []))
+)]
 pub async fn list_members(
     State(state): State<AppState>,
     principal: Principal,
@@ -330,15 +445,34 @@ pub async fn list_members(
     Ok(Json(json!({ "members": members })))
 }
 
-#[derive(Deserialize)]
+/// Rôle propre à un projet.
+#[derive(Deserialize, ToSchema)]
 pub struct MemberRole {
     /// admin, member, viewer, none ; absent ou null : le rôle de l'organisation s'applique.
     #[serde(default)]
+    #[schema(value_type = Option<Role>)]
     role: Option<String>,
 }
 
 /// `PUT /projects/{project}/members/{user}` : rôle propre au projet, ou retour au rôle de
 /// l'organisation (`role: null`).
+#[utoipa::path(
+    put,
+    path = "/projects/{project_id}/members/{user_id}",
+    operation_id = "admin_set_member",
+    tag = "projets",
+    summary = "Donner un rôle sur un projet",
+    params(
+        ("project_id" = i64, Path, description = "Identifiant du projet"),
+        ("user_id" = i64, Path, description = "Identifiant de l'utilisateur, membre de l'organisation"),
+    ),
+    request_body = MemberRole,
+    responses(
+        (status = 200, description = "Rôle propre et rôle effectif.", body = doc::MemberRoleSet),
+        (status = 400, description = "Rôle inconnu, ou membre administrateur de l'organisation (`bad_request`).", body = ErrorBody),
+    ),
+    security(("session" = []))
+)]
 pub async fn set_member(
     State(state): State<AppState>,
     principal: Principal,

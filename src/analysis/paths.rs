@@ -12,13 +12,15 @@ use serde::Serialize;
 pub const OTHERS: &str = "__autres__";
 pub const EXIT: &str = "__sortie__";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[schema(as = PathNode)]
 pub struct Node {
     pub label: String,
     pub sessions: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[schema(as = PathLink)]
 pub struct Link {
     pub level: usize,
     pub from: String,
@@ -26,7 +28,7 @@ pub struct Link {
     pub sessions: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 pub struct PathsResult {
     pub sessions_in_period: u64,
     /// Visites qui contiennent la page de départ (toutes, s'il n'y en a pas).

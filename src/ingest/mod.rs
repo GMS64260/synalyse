@@ -191,7 +191,7 @@ pub fn client_ip(headers: &HeaderMap, peer: SocketAddr, trusted_proxies: usize) 
         .unwrap_or_else(|| peer.ip())
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct RawEvent {
     /// Type : « pageview » (défaut) ou « event ».
     #[serde(default)]

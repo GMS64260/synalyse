@@ -1,0 +1,135 @@
+name: Publication
+
+# Seulement sur une étiquette de version « v* » (vX.Y.Z, celle de Cargo.toml) : l'image de
+# production (Dockerfile, deux étages) publiée sur ghcr.io, avec son attestation de provenance
+# (SLSA, actions/attest-build-provenance) et sa nomenclature CycloneDX attestée (actions/attest),
+# toutes deux poussées dans le registre à côté de l'image. Vérification :
+#   gh attestation verify oci://ghcr.io/<dépôt>:<version> --repo <dépôt>
+# Actions épinglées par leur empreinte de commit (version en commentaire) ; Dependabot les suit.
+#
+# Garde-fous : le commit étiqueté doit être sur main et sa CI (tests, reprise, restauration,
+# cargo deny, image) doit être passée ; la tâche de publication tourne dans l'environnement
+# « publication », où l'on exige une approbation (Settings → Environments → publication →
+# Required reviewers) et où l'on limite les étiquettes admises (Deployment tags : v*). Protéger
+# aussi les étiquettes v* (Settings → Rules → Rulesets) : seul un mainteneur les pose.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publication-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  controle:
+    name: Commit de main, CI passée
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Le commit étiqueté est sur main
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::le commit $GITHUB_SHA de $GITHUB_REF_NAME n'est pas sur main"
+            exit 1
+          fi
+      - name: La CI de ce commit est passée
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          conclusion=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=push&status=completed" \
+            --jq '[.workflow_runs[].conclusion] | first // "absente"')
+          if [ "$conclusion" != success ]; then
+            echo "::error::CI de $GITHUB_SHA : $conclusion (attendue : success)"
+            exit 1
+          fi
+
+  image:
+    name: Image, provenance et nomenclature
+    needs: controle
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: publication
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Étiquette et version de Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::étiquette $GITHUB_REF_NAME, mais Cargo.toml annonce la version $version"
+            exit 1
+          fi
+          # Les noms d'images de ghcr.io sont en minuscules.
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - name: Chaîne Rust (pour la nomenclature)
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Nomenclature CycloneDX
+        env:
+          CYCLONEDX_VERSION: 0.5.10
+          CYCLONEDX_SHA256: 528be9dd99ae522c3ee14fb881fd0cbf51767e8f12b74248f437e6a66b1a3c1b
+        run: |
+          curl -fsSL --proto '=https' -o "$RUNNER_TEMP/cyclonedx.tar.xz" \
+            "https://github.com/CycloneDX/cyclonedx-rust-cargo/releases/download/cargo-cyclonedx-$CYCLONEDX_VERSION/cargo-cyclonedx-x86_64-unknown-linux-musl.tar.xz"
+          echo "$CYCLONEDX_SHA256  $RUNNER_TEMP/cyclonedx.tar.xz" | sha256sum -c --quiet
+          tar -xJf "$RUNNER_TEMP/cyclonedx.tar.xz" -C "$RUNNER_TEMP"
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) \
+            "$RUNNER_TEMP/cargo-cyclonedx-x86_64-unknown-linux-musl/cargo-cyclonedx" cyclonedx \
+            --format json --spec-version 1.6 --override-filename synalyse.cdx
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+      - name: Attestation de provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+      - name: Attestation de la nomenclature
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          sbom-path: synalyse.cdx.json
+          push-to-registry: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nomenclature-cyclonedx
+          path: synalyse.cdx.json
+          if-no-files-found: error

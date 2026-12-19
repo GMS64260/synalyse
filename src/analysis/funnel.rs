@@ -19,7 +19,7 @@ pub const MAX_STEPS: usize = 12;
 const SAMPLE_SIZE: usize = 50;
 const NEXT_PAGES: usize = 5;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum StepKind {
     /// Une page vue, comparée par son chemin.
@@ -28,7 +28,7 @@ pub enum StepKind {
     Event,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MatchOp {
     Equals,
@@ -38,7 +38,7 @@ pub enum MatchOp {
     Regex,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct StepDef {
     #[serde(default)]
     pub name: String,
@@ -146,7 +146,7 @@ impl Step {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, utoipa::ToSchema)]
 pub struct NextPage {
     /// Vrai : la visite s'est arrêtée là. Faux : elle a continué sur `path`.
     pub exit: bool,
@@ -154,7 +154,7 @@ pub struct NextPage {
     pub sessions: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, utoipa::ToSchema)]
 pub struct StepResult {
     pub name: String,
     pub sessions: u64,
@@ -169,7 +169,7 @@ pub struct StepResult {
     pub dropped_sessions: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, utoipa::ToSchema)]
 pub struct FunnelResult {
     pub sessions_in_period: u64,
     pub entered: u64,

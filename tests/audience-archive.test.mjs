@@ -22,7 +22,7 @@ test('les rapports Matomo suivent le contrat d’une intégration existante et r
   const cookie = await login();
   const project = await newProject(cookie, { timezone: 'UTC' });
   const idSite = project.id + 200_000;
-  const root = `/api/projects/${project.id}`;
+  const root = `/api/v1/projects/${project.id}`;
   assert.equal((await call('PATCH', root, { cookie, body: { matomo_site_id: idSite } })).status, 200);
   const tokenRoute = `${root}/tokens`;
   const compatible = await call('POST', tokenRoute, { cookie, body: { name: 'Rapport Matomo', scope: 'read', matomo_compatible: true } });
@@ -79,7 +79,7 @@ test('la purge conserve les rapports, retire les détails et refuse de rouvrir u
   const cookie = await login();
   const project = await newProject(cookie, { timezone: 'UTC' });
   const idSite = project.id + 200_000;
-  const root = `/api/projects/${project.id}`;
+  const root = `/api/v1/projects/${project.id}`;
   const older = dateAgo(4), newer = dateAgo(0);
   const day = (date) => Date.parse(`${date}T00:03:00Z`);
   const events = [

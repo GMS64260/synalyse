@@ -13,9 +13,9 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -35,6 +35,10 @@ use crate::{ingest, referrer, ua};
 
 /// Taille maximale d'un morceau sur le réseau, puis une fois décompressé.
 pub const MAX_WIRE_BYTES: usize = 2 << 20;
+/// Corps trop gros : lus et jetés jusqu'à cette taille, en ce temps au plus, avant la réponse 413
+/// (`read_body`).
+const DRAIN_MAX_BYTES: u64 = 8 << 20;
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CHUNK_BYTES: u64 = 16 << 20;
 const MAX_EVENTS_PER_CHUNK: usize = 50_000;
 /// Morceaux décompressés et lus en même temps : chacun peut occuper quelques dizaines de mégaoctets.
@@ -47,7 +51,7 @@ const MAX_RECORDING_MINUTES: i64 = 120;
 const ACTIVE_GAP_MS: f64 = 5_000.0;
 
 /// Réglages des enregistrements d'un projet (`projects.settings -> 'recording'`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(default)]
 pub struct RecordingSettings {
     pub enabled: bool,
@@ -67,7 +71,7 @@ impl Default for RecordingSettings {
 }
 
 /// Modification partielle des réglages : un champ absent garde sa valeur.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, utoipa::ToSchema)]
 pub struct RecordingPatch {
     #[serde(default)]
     enabled: Option<bool>,
@@ -487,8 +491,12 @@ pub async fn collect(
     State(state): State<AppState>,
     Query(options): Query<WireOptions>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
+    let body = match read_body(&headers, body, Limits::WIRE).await {
+        Ok(body) => body,
+        Err(e) => return public(e.into_response(), "no-store"),
+    };
     let _held = crate::metrics::InFlight::new(body.len());
     let response = match collect_inner(&state, &headers, &options, body).await {
         Ok(Outcome::Stored | Outcome::Ignored) => StatusCode::NO_CONTENT.into_response(),
@@ -501,6 +509,70 @@ pub async fn collect(
         }
     };
     public(response, "no-store")
+}
+
+/// Bornes de lecture d'un corps.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    /// Corps gardé au plus.
+    keep: usize,
+    /// Au-delà de `keep`, octets lus et jetés au plus avant de répondre.
+    drain: u64,
+    /// Temps accordé à cette lecture à vide.
+    drain_time: Duration,
+}
+
+/// Mémoire réservée d'avance pour un corps, au plus, quelle que soit sa taille annoncée.
+const PREALLOC_MAX: usize = 64 * 1024;
+
+impl Limits {
+    const WIRE: Self = Self { keep: MAX_WIRE_BYTES, drain: DRAIN_MAX_BYTES, drain_time: DRAIN_TIMEOUT };
+}
+
+/// Lit le corps d'un envoi, `limits.keep` octets au plus. Un corps plus gros est lu jusqu'au bout
+/// et jeté au fil de l'eau (la mémoire ne tient qu'un fragment), dans les bornes `drain` et
+/// `drain_time`, avant la réponse 413 : sans cela, le serveur répondait avant d'avoir tout reçu,
+/// fermait la connexion, et le navigateur qui envoyait encore voyait une connexion coupée au lieu
+/// du 413. Un corps annoncé (`Content-Length`) au-delà de `drain` est refusé sans être lu.
+async fn read_body(headers: &HeaderMap, body: Body, limits: Limits) -> Result<Bytes, AppError> {
+    use futures_util::StreamExt;
+
+    let announced =
+        headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+    if announced.is_some_and(|n| n > limits.drain) {
+        return Err(AppError::PayloadTooLarge);
+    }
+    let mut stream = body.into_data_stream();
+    // Préallocation plafonnée : un en-tête Content-Length ne coûte rien à annoncer, la mémoire ne
+    // suit que les octets reçus.
+    let mut kept = Vec::with_capacity(announced.map_or(0, |n| n.min(PREALLOC_MAX.min(limits.keep) as u64) as usize));
+    let mut seen: u64 = 0;
+    // Taille annoncée déjà trop grande : rien n'est gardé, le corps est lu à vide tout de suite.
+    let mut deadline =
+        announced.is_some_and(|n| n > limits.keep as u64).then(|| tokio::time::Instant::now() + limits.drain_time);
+    loop {
+        let next = match deadline {
+            None => stream.next().await,
+            Some(deadline) => match tokio::time::timeout_at(deadline, stream.next()).await {
+                Ok(next) => next,
+                Err(_) => return Err(AppError::PayloadTooLarge),
+            },
+        };
+        let Some(chunk) = next else { break };
+        let chunk = chunk.map_err(|_| AppError::bad("Corps de requête interrompu."))?;
+        seen += chunk.len() as u64;
+        if seen > limits.drain {
+            return Err(AppError::PayloadTooLarge);
+        }
+        if deadline.is_none() && kept.len() + chunk.len() <= limits.keep {
+            kept.extend_from_slice(&chunk);
+        } else if deadline.is_none() {
+            // Trop gros : la suite est lue à vide.
+            kept = Vec::new();
+            deadline = Some(tokio::time::Instant::now() + limits.drain_time);
+        }
+    }
+    if deadline.is_some() { Err(AppError::PayloadTooLarge) } else { Ok(Bytes::from(kept)) }
 }
 
 fn blocking_failed(e: impl std::fmt::Display) -> AppError {
@@ -674,9 +746,297 @@ pub async fn expired(client: &impl GenericClient, now: DateTime<Utc>) -> Result<
     Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
 }
 
+/// Âge (dernière écriture) à partir duquel un fichier sans ligne est orphelin. Le fichier est écrit
+/// avant sa ligne : un jour laisse une large marge sur la durée maximale d'un enregistrement (2 h).
+const ORPHAN_AGE: Duration = Duration::from_secs(24 * 3600);
+/// Essais d'intégration seulement : âge des orphelins en secondes, à la place de `ORPHAN_AGE`.
+const TEST_ORPHAN_AGE: &str = "SYNALYSE_TEST_ORPHAN_AGE_S";
+/// Fichiers orphelins effacés au plus par passage de la purge.
+pub const ORPHANS_PER_PASS: usize = 1000;
+
+/// Fichiers d'enregistrement présents sur le disque, avec leur dernière écriture. Un fichier qui
+/// disparaît pendant la lecture du dossier est ignoré ; un nom qui n'est pas celui d'un
+/// enregistrement aussi.
+pub fn files_on_disk(data_dir: &Path) -> std::io::Result<Vec<(i64, String, SystemTime)>> {
+    let mut out = Vec::new();
+    let projects = match std::fs::read_dir(data_dir.join("recordings")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(e),
+    };
+    for project in projects {
+        let project = project?;
+        let Some(project_id) = project.file_name().to_str().and_then(|n| n.parse::<i64>().ok()) else {
+            continue;
+        };
+        if !project.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let files = match std::fs::read_dir(project.path()) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        for file in files {
+            let file = file?;
+            let name = file.file_name();
+            let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".rec")).filter(|id| valid_id(id)) else {
+                continue;
+            };
+            let Ok(modified) = file.metadata().and_then(|m| m.modified()) else { continue };
+            out.push((project_id, id.to_owned(), modified));
+        }
+    }
+    Ok(out)
+}
+
+/// Sous-ensemble de `files` sans ligne dans `recordings`, dans l'ordre reçu.
+pub async fn without_row(client: &impl GenericClient, files: &[(i64, String)]) -> Result<Vec<(i64, String)>, AppError> {
+    let mut out = Vec::new();
+    for chunk in files.chunks(1000) {
+        let (projects, ids): (Vec<i64>, Vec<String>) = chunk.iter().cloned().unzip();
+        let rows = client
+            .query(
+                "SELECT f.project_id, f.id FROM unnest($1::bigint[], $2::text[]) WITH ORDINALITY AS f(project_id, id, n)
+                  WHERE NOT EXISTS (SELECT 1 FROM recordings r WHERE r.project_id = f.project_id AND r.id = f.id)
+                  ORDER BY f.n",
+                &[&projects, &ids],
+            )
+            .await?;
+        out.extend(rows.iter().map(|row| (row.get(0), row.get(1))));
+    }
+    Ok(out)
+}
+
+/// Fichier de `SYNALYSE_DATA_DIR` qui porte l'identité de la base (table `instance`) à laquelle
+/// le dossier appartient. Une sauvegarde l'emporte avec le dossier.
+pub const INSTANCE_MARK: &str = "instance";
+
+/// Appartenance du dossier de données.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DataDir {
+    /// Marqué pour cette base.
+    Ours,
+    /// Pas encore de dossier des enregistrements : rien à examiner.
+    Empty,
+    /// Marqué pour une autre base : rien ne doit y être effacé au nom de celle-ci.
+    Other { mark: String, id: String },
+    /// Sans marque, et pas réclamé : plus de la moitié des fichiers sont inconnus de cette base.
+    Unclaimed { id: String, unknown: usize, on_disk: usize },
+}
+
+impl DataDir {
+    /// Avertissement à journaliser, avec de quoi rattacher le dossier à la main s'il est le bon.
+    pub fn warning(&self, data_dir: &Path) -> Option<String> {
+        let fix = |id: &str| {
+            format!("si c'est bien son dossier, écrivez « {id} » dans {}", data_dir.join(INSTANCE_MARK).display())
+        };
+        match self {
+            Self::Ours | Self::Empty => None,
+            Self::Other { mark, id } => Some(format!(
+                "dossier de données marqué pour une autre base ({mark}, celle-ci : {id}) : fichiers orphelins non \
+                 examinés ; {}",
+                fix(id)
+            )),
+            Self::Unclaimed { id, unknown, on_disk } => Some(format!(
+                "dossier de données sans marque, dont {unknown} fichier(s) sur {on_disk} sont inconnus de cette base : \
+                 fichiers orphelins non examinés ; {}",
+                fix(id)
+            )),
+        }
+    }
+}
+
+/// Identité de la base.
+pub async fn instance_id(client: &impl GenericClient) -> Result<String, AppError> {
+    Ok(client.query_one("SELECT id::text FROM instance", &[]).await?.get(0))
+}
+
+/// Marque lue dans le dossier, s'il en porte une.
+pub fn read_mark(data_dir: &Path) -> std::io::Result<Option<String>> {
+    match std::fs::read_to_string(data_dir.join(INSTANCE_MARK)) {
+        Ok(text) => Ok(Some(text.trim().to_owned())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Pose la marque dans un dossier qui existe, si elle n'y est pas encore (sans écraser celle
+/// qu'un autre processus viendrait de poser) ; rend la marque en place.
+pub fn write_mark(data_dir: &Path, id: &str) -> std::io::Result<String> {
+    match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o644).open(data_dir.join(INSTANCE_MARK)) {
+        Ok(mut file) => {
+            file.write_all(format!("{id}\n").as_bytes())?;
+            file.sync_all()?;
+            Ok(id.to_owned())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(read_mark(data_dir)?.unwrap_or_default()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Un dossier sans marque est réclamé par une base s'il est vide d'enregistrements, ou si elle en
+/// connaît au moins la moitié : installation neuve, mise à jour depuis une version sans marque,
+/// restauration d'une sauvegarde sans marque. Une base branchée par erreur sur le dossier d'une
+/// autre n'en connaît que ce qu'elle y a écrit depuis.
+fn may_claim(on_disk: usize, unknown: usize) -> bool {
+    unknown.saturating_mul(2) <= on_disk
+}
+
+/// Appartenance du dossier de données à cette base ; un dossier sans marque est réclamé quand
+/// `may_claim` le permet.
+pub async fn data_dir_owner(client: &impl GenericClient, data_dir: &Path) -> Result<DataDir, AppError> {
+    if !data_dir.join("recordings").is_dir() {
+        return Ok(DataDir::Empty);
+    }
+    let id = instance_id(client).await?;
+    let io = |e: std::io::Error| AppError::Internal(format!("marque du dossier de données : {e}"));
+    let mark = match read_mark(data_dir).map_err(io)? {
+        Some(mark) => mark,
+        None => {
+            let files = list_files(data_dir).await?;
+            let keys: Vec<(i64, String)> = files.into_iter().map(|(project, id, _)| (project, id)).collect();
+            let unknown = without_row(client, &keys).await?.len();
+            if !may_claim(keys.len(), unknown) {
+                return Ok(DataDir::Unclaimed { id, unknown, on_disk: keys.len() });
+            }
+            write_mark(data_dir, &id).map_err(io)?
+        }
+    };
+    Ok(if mark == id { DataDir::Ours } else { DataDir::Other { mark, id } })
+}
+
+async fn list_files(data_dir: &Path) -> Result<Vec<(i64, String, SystemTime)>, AppError> {
+    let dir = data_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || files_on_disk(&dir))
+        .await
+        .map_err(|e| AppError::Internal(format!("lecture du dossier des enregistrements : {e}")))?
+        .map_err(|e| AppError::Internal(format!("lecture du dossier des enregistrements : {e}")))
+}
+
+/// Fichiers orphelins à effacer (tâche `recordings_purge`) : sans ligne et sans écriture depuis
+/// `ORPHAN_AGE`, dans un dossier marqué pour cette base (à vérifier avant, `data_dir_owner`). Ils viennent d'une écriture en base qui a échoué après celle du fichier, ou d'une
+/// sauvegarde restaurée : un enregistrement commencé entre la copie de la base et celle du dossier
+/// a son fichier, pas sa ligne. Sans ce ménage, ni la conservation ni l'effacement d'une personne
+/// ne l'atteindraient.
+pub async fn orphans(client: &impl GenericClient, data_dir: &Path) -> Result<Vec<(i64, String)>, AppError> {
+    let age =
+        std::env::var(TEST_ORPHAN_AGE).ok().and_then(|v| v.parse::<u64>().ok()).map_or(ORPHAN_AGE, Duration::from_secs);
+    let files = list_files(data_dir).await?;
+    let now = SystemTime::now();
+    let old: Vec<(i64, String)> = files
+        .into_iter()
+        .filter(|(_, _, modified)| now.duration_since(*modified).is_ok_and(|elapsed| elapsed >= age))
+        .map(|(project, id, _)| (project, id))
+        .collect();
+    let mut found = without_row(client, &old).await?;
+    found.truncate(ORPHANS_PER_PASS);
+    Ok(found)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
+
+    const SMALL: Limits = Limits { keep: 10, drain: 100, drain_time: Duration::from_millis(200) };
+
+    /// Corps en fragments de `size` octets, `count` fois, qui compte ce qui en a été lu ; puis,
+    /// avec `hang`, ne finit jamais.
+    fn chunked(size: usize, count: usize, hang: bool, read: Arc<AtomicU64>) -> Body {
+        let chunks = futures_util::stream::iter((0..count).map(move |_| {
+            read.fetch_add(size as u64, Ordering::SeqCst);
+            Ok::<_, std::io::Error>(Bytes::from(vec![b'x'; size]))
+        }));
+        if hang {
+            use futures_util::StreamExt;
+            Body::from_stream(chunks.chain(futures_util::stream::pending()))
+        } else {
+            Body::from_stream(chunks)
+        }
+    }
+
+    fn length(n: u64) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_LENGTH, n.into());
+        headers
+    }
+
+    #[tokio::test]
+    async fn a_body_within_the_limit_is_kept() {
+        let body = read_body(&HeaderMap::new(), Body::from("0123456789"), SMALL).await.unwrap();
+        assert_eq!(&body[..], b"0123456789");
+        let read = Arc::new(AtomicU64::new(0));
+        let body = read_body(&HeaderMap::new(), chunked(5, 2, false, read), SMALL).await.unwrap();
+        assert_eq!(body.len(), 10);
+    }
+
+    /// Un corps trop gros est lu jusqu'au bout avant le 413 : le client reçoit la réponse.
+    #[tokio::test]
+    async fn a_body_too_large_is_drained_before_the_refusal() {
+        let read = Arc::new(AtomicU64::new(0));
+        let error = read_body(&HeaderMap::new(), chunked(7, 12, false, read.clone()), SMALL).await.unwrap_err();
+        assert!(matches!(error, AppError::PayloadTooLarge));
+        assert_eq!(read.load(Ordering::SeqCst), 84, "tout le corps a été lu");
+    }
+
+    #[test]
+    fn the_data_dir_mark_is_written_once() {
+        let dir = std::env::temp_dir().join(format!("synalyse-marque-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(write_mark(&dir, "aaaa").is_err(), "un dossier absent n'est pas créé");
+        std::fs::create_dir(&dir).unwrap();
+        assert_eq!(read_mark(&dir).unwrap(), None);
+        assert_eq!(write_mark(&dir, "aaaa").unwrap(), "aaaa");
+        assert_eq!(write_mark(&dir, "bbbb").unwrap(), "aaaa", "une marque posée n'est jamais remplacée");
+        assert_eq!(read_mark(&dir).unwrap().as_deref(), Some("aaaa"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_full_of_unknown_files_is_not_claimed() {
+        assert!(may_claim(0, 0), "dossier vide");
+        assert!(may_claim(10, 0) && may_claim(10, 5), "au moins la moitié des fichiers connus");
+        assert!(!may_claim(10, 6), "surtout des fichiers inconnus");
+        assert!(!may_claim(10, 10), "aucun fichier connu : le dossier d'une autre base");
+    }
+
+    /// Lecture à vide bornée : en taille, en temps, et sans lecture pour une taille annoncée trop grande.
+    #[tokio::test]
+    async fn draining_is_bounded() {
+        let read = Arc::new(AtomicU64::new(0));
+        let error = read_body(&HeaderMap::new(), chunked(30, 10, false, read.clone()), SMALL).await.unwrap_err();
+        assert!(matches!(error, AppError::PayloadTooLarge));
+        assert!(read.load(Ordering::SeqCst) <= 120, "lecture arrêtée après la borne : {}", read.load(Ordering::SeqCst));
+
+        let read = Arc::new(AtomicU64::new(0));
+        let started = std::time::Instant::now();
+        let error = read_body(&HeaderMap::new(), chunked(20, 1, true, read), SMALL).await.unwrap_err();
+        assert!(matches!(error, AppError::PayloadTooLarge));
+        assert!(started.elapsed() < Duration::from_secs(5), "un envoi qui traîne n'est pas attendu sans fin");
+
+        let read = Arc::new(AtomicU64::new(0));
+        let error = read_body(&length(101), chunked(1, 1, true, read.clone()), SMALL).await.unwrap_err();
+        assert!(matches!(error, AppError::PayloadTooLarge));
+        assert_eq!(read.load(Ordering::SeqCst), 0, "rien n'est lu");
+        // Taille annoncée au-delà de ce qui est gardé : lecture à vide dès le premier octet, donc
+        // bornée dans le temps même si le corps traîne.
+        let read = Arc::new(AtomicU64::new(0));
+        let started = std::time::Instant::now();
+        let error = read_body(&length(50), chunked(1, 1, true, read), SMALL).await.unwrap_err();
+        assert!(matches!(error, AppError::PayloadTooLarge));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // Un corps dans la limite qui traîne n'est pas coupé par la borne de la lecture à vide.
+        let read = Arc::new(AtomicU64::new(0));
+        let slow = tokio::time::timeout(
+            Duration::from_millis(400),
+            read_body(&HeaderMap::new(), chunked(5, 1, true, read), SMALL),
+        )
+        .await;
+        assert!(slow.is_err(), "seul un corps déjà trop gros a un délai");
+    }
 
     #[test]
     fn settings_defaults_and_limits() {

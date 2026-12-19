@@ -17,6 +17,7 @@ mod metrics;
 mod recording;
 mod referrer;
 mod request;
+mod security_txt;
 mod status;
 mod store;
 mod ua;
@@ -28,7 +29,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use deadpool_postgres::Pool;
@@ -58,7 +59,11 @@ const USAGE: &str = "Usage :
                                         partitions de la fenêtre (un échec n'est qu'un avertissement),
                                         puis s'arrête ; une migration lourde refuse de commencer tant
                                         qu'une autre connexion est ouverte sur la base, sauf avec --force
-  synalyse migrate verify [9] [--drop]   compare les nouvelles tables aux anciennes (*_v1) après la migration 9 ;
+  synalyse migrate verify                vérifie une base (après une restauration notamment) : schéma à
+                                        jour, sel du jour en table UNLOGGED, partitions du mois et des
+                                        deux suivants, fichiers des enregistrements présents dans
+                                        SYNALYSE_DATA_DIR, nombre de lignes
+  synalyse migrate verify 9 [--drop]     compare les nouvelles tables aux anciennes (*_v1) après la migration 9 ;
                                         --drop supprime ensuite les anciennes tables si rien ne diffère
   synalyse jobs run [--now [<instant>]] [--allow-future] [--project <id>] [<tâche>…]
                                         lance les tâches de fond dues (toutes, ou celles nommées :
@@ -83,6 +88,7 @@ const USAGE: &str = "Usage :
                                         SYNALYSE_ADMIN_PASSWORD_FILE) ou est généré
   synalyse admin support --email <e-mail> [--off]
                                         fait d'un compte existant un compte du support, ou le lui retire
+  synalyse openapi                      écrit la description OpenAPI de l'API (docs/openapi.json)
 
 Configuration (variables d'environnement) :
   SYNALYSE_DATABASE_URL     postgres://utilisateur:motdepasse@hote/base   (obligatoire)
@@ -104,7 +110,10 @@ Configuration (variables d'environnement) :
   SYNALYSE_LOG_FORMAT       text (par défaut) ou json : une ligne JSON par événement de journal
   SYNALYSE_BASE_URL         adresse publique du service
   SYNALYSE_TRUSTED_PROXIES  nombre de mandataires de confiance devant le service (0 par défaut)
-  SYNALYSE_DATA_DIR         dossier des enregistrements de session, ./data par défaut";
+  SYNALYSE_DATA_DIR         dossier des enregistrements de session, ./data par défaut
+  SYNALYSE_SECURITY_CONTACT contacts de sécurité de l'exploitant, séparés par des virgules
+                            (adresse électronique, mailto:, https: ou tel:) : sert
+                            /.well-known/security.txt ; sans eux, cette adresse donne 404";
 
 /// Journal du processus : texte lisible, ou une ligne JSON par événement
 /// (`SYNALYSE_LOG_FORMAT=json`), avec l'identifiant de la requête en cours. Ni adresse IP de
@@ -163,6 +172,10 @@ async fn main() {
         ["status", "--json"] => show_status(true).await,
         ["admin", "create", rest @ ..] => admin_create(rest).await,
         ["admin", "support", rest @ ..] => admin_support(rest).await,
+        ["openapi"] => {
+            print!("{}", api::doc::pretty());
+            Ok(())
+        }
         _ => {
             eprintln!("{USAGE}");
             std::process::exit(2);
@@ -255,6 +268,34 @@ async fn migrate_verify(version: Option<&str>, drop: bool) -> Result<(), String>
     let config = Config::from_env()?;
     let owner = owner_pool(&config, "synalyse migrate verify")?;
     let client = owner.get().await.map_err(|e| format!("connexion à la base : {e}"))?;
+    // Sans version : la vérification générale (après une restauration notamment) ; la comparaison
+    // de la migration 9 se demande à part (« verify 9 »).
+    if version.is_none() {
+        if drop {
+            return Err(
+                "--drop ne vaut qu'avec la comparaison de la migration 9 : « synalyse migrate verify 9 --drop »".into(),
+            );
+        }
+        let report =
+            maint::restore::check(&client, &config.data_dir, chrono::Utc::now()).await.map_err(|e| e.to_string())?;
+        for line in &report.lines {
+            println!("{line}");
+        }
+        for warning in &report.warnings {
+            eprintln!("avertissement — {warning}");
+        }
+        if !report.errors.is_empty() {
+            return Err(format!("vérification de la base : {}", report.errors.join(" ; ")));
+        }
+        if store::pg::verify::has_v1(&**client).await.map_err(|e| e.to_string())? {
+            println!(
+                "information — les anciennes tables de la migration 9 (*_v1) existent encore : « synalyse migrate \
+                 verify 9 » les compare aux nouvelles, « --drop » les retire ensuite"
+            );
+        }
+        println!("Base vérifiée.");
+        return Ok(());
+    }
     let applied = maint::applied(&**client).await.map_err(|e| e.to_string())?.unwrap_or_default();
     if !applied.contains(&(9, true)) {
         return Err("la migration 9 n'est pas terminée : lancez d'abord « synalyse migrate »".into());
@@ -550,8 +591,36 @@ async fn recorder() -> Response {
     ))
 }
 
-async fn not_found() -> Response {
-    (StatusCode::NOT_FOUND, AppError::NotFound).into_response()
+/// Adresse inconnue : 404. Sous `/api/` sans version (l'ancien préfixe), 410 et l'adresse
+/// versionnée à employer : l'API n'est servie que sous `/api/v1`.
+async fn not_found(uri: Uri) -> Response {
+    match legacy_api(uri.path()) {
+        Some(rest) => {
+            let target = format!("{}{rest}", api::doc::PREFIX);
+            let message = if target.len() <= 200 {
+                format!(
+                    "L'API sans version n'est plus servie : employez {target} (description : /api/v1/openapi.json)."
+                )
+            } else {
+                "L'API sans version n'est plus servie : employez le préfixe /api/v1 (description : /api/v1/openapi.json)."
+                    .to_string()
+            };
+            AppError::Gone(message).into_response()
+        }
+        None => (StatusCode::NOT_FOUND, AppError::NotFound).into_response(),
+    }
+}
+
+/// Reste de l'adresse après `/api` si elle est de l'ancien préfixe sans version ; None pour une
+/// autre adresse, ou pour `/api/v<n>/…` (une version inconnue, ou une route inconnue de la v1).
+fn legacy_api(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("/api")?;
+    if !(rest.is_empty() || rest.starts_with('/')) {
+        return None;
+    }
+    let first = rest.trim_start_matches('/').split('/').next().unwrap_or("");
+    let versioned = first.len() > 1 && first.starts_with('v') && first[1..].bytes().all(|b| b.is_ascii_digit());
+    (!versioned).then_some(rest)
 }
 
 fn app(state: AppState) -> Router {
@@ -568,18 +637,15 @@ fn app(state: AppState) -> Router {
             get(ingest::matomo::collect).post(ingest::matomo::collect).options(ingest::matomo::preflight),
         )
         .route("/index.php", get(ingest::matomo::opt_out).post(api::matomo::report))
-        .nest("/api", api::router())
+        .route("/.well-known/security.txt", get(security_txt::serve))
+        .nest(api::doc::PREFIX, api::router())
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(64 * 1024))
         // Après la limite générale : ces routes gardent la leur.
         .route("/r.js", get(recorder))
         .route("/r/config", get(recording::config).options(recording::preflight))
-        .route(
-            "/r",
-            post(recording::collect)
-                .options(recording::preflight)
-                .layer(DefaultBodyLimit::max(recording::MAX_WIRE_BYTES)),
-        )
+        // Le corps de /r est lu par `recording::collect` lui-même, borné (MAX_WIRE_BYTES).
+        .route("/r", post(recording::collect).options(recording::preflight))
         .route("/player", get(web::player))
         // En dernier : la couche enveloppe toutes les routes, identifiant de requête et journal.
         .layer(axum::middleware::from_fn_with_state(state.clone(), request::layer))
@@ -739,6 +805,28 @@ async fn serve(migrate: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// L'ancien préfixe `/api/` sans version donne 410 et l'adresse versionnée ; une version
+    /// inconnue, ou une route inconnue de la v1, reste un 404.
+    #[tokio::test]
+    async fn the_unversioned_api_is_gone() {
+        assert_eq!(legacy_api("/api/me"), Some("/me"));
+        assert_eq!(legacy_api("/api"), Some(""));
+        assert_eq!(legacy_api("/api/"), Some("/"));
+        assert_eq!(legacy_api("/api/projects/3/stats/summary"), Some("/projects/3/stats/summary"));
+        assert_eq!(legacy_api("/api/version"), Some("/version"), "« version » n'est pas une version");
+        for other in ["/api/v1/inconnue", "/api/v2/me", "/apis/me", "/", "/index.php", "/api/v1"] {
+            assert_eq!(legacy_api(other), None, "{other}");
+        }
+        let response = not_found("/api/me?x=1".parse().unwrap()).await;
+        assert_eq!(response.status(), StatusCode::GONE);
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["error"]["code"], "gone");
+        assert!(value["error"]["message"].as_str().unwrap().contains("/api/v1/me"), "{value}");
+        let response = not_found("/api/v1/inconnue".parse().unwrap()).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
 
     #[test]
     fn a_future_instant_needs_an_explicit_and_narrow_request() {

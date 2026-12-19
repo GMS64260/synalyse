@@ -7,15 +7,19 @@ use std::collections::{BTreeMap, HashMap};
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use chrono::{Datelike, NaiveDate, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use utoipa::IntoParams;
 
+use super::cursor::{self, Cursor, List};
+use super::doc;
 use super::stats::{parse_period, project_scope};
 use crate::AppState;
 use crate::auth::Principal;
 use crate::authz::{self, On, Permission, Resource};
-use crate::error::AppError;
+use crate::error::{AppError, ErrorBody};
+use crate::ids;
 use crate::meta::persons::{self, Person};
 use crate::store::pg::people;
 
@@ -36,17 +40,19 @@ fn parse_visitor(text: &str) -> Result<i64, AppError> {
     text.parse::<i64>().ok().filter(|id| *id >= 0).ok_or(AppError::NotFound)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct ListQuery {
+    /// Personnes par page, de 1 à 200 (50 par défaut).
     #[serde(default)]
     limit: Option<i64>,
-    /// Curseur : visiteurs vus pour la dernière fois avant cet instant.
+    /// Curseur rendu par la page précédente (`next_cursor`) ; absent pour la première.
     #[serde(default)]
-    before: Option<DateTime<Utc>>,
+    cursor: Option<String>,
     /// Recherche dans l'identifiant d'utilisateur.
     #[serde(default)]
     q: Option<String>,
-    /// « users » : seulement les utilisateurs identifiés par le site.
+    /// `users` : seulement les utilisateurs identifiés par le site.
     #[serde(default)]
     kind: Option<String>,
 }
@@ -64,6 +70,22 @@ fn like_pattern(text: &str) -> String {
     out
 }
 
+/// Personnes du projet, de la plus récemment vue à la plus ancienne, par pages.
+#[utoipa::path(
+    get,
+    path = "/projects/{project_id}/visitors",
+    operation_id = "people_list",
+    tag = "personnes",
+    summary = "Lister les personnes",
+    description = "Visiteurs reconnus (consentement donné ou utilisateur identifié), du plus récemment vu \
+                   au plus ancien, par pages : `next_cursor` se rend tel quel dans `cursor`.",
+    params(("project_id" = i64, Path, description = "Identifiant du projet"), ListQuery),
+    responses(
+        (status = 200, description = "Une page de personnes ; les totaux du projet sur la première.", body = doc::VisitorList),
+        (status = 400, description = "Curseur illisible (`bad_request`).", body = ErrorBody),
+    ),
+    security(("session" = []), ("jeton" = ["read_personal"]), ("jeton" = ["admin"]))
+)]
 pub async fn list(
     State(state): State<AppState>,
     principal: Principal,
@@ -72,25 +94,46 @@ pub async fn list(
 ) -> Result<Json<Value>, AppError> {
     let client = state.pool.get().await?;
     authz::check(&**client, &principal, On::Project(project_id), Permission::ViewPeople, Resource::None).await?;
-    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let limit = cursor::limit(query.limit, 50, 200);
+    let after = match Cursor::decode(List::Visitors, query.cursor.as_deref())? {
+        Some(c) => Some((c.at, c.int_id()?)),
+        None => None,
+    };
     let search = query.q.as_deref().map(str::trim).filter(|q| !q.is_empty()).map(like_pattern);
     let users_only = query.kind.as_deref() == Some("users") || search.is_some();
-    let rows = persons::list(&**client, project_id, query.before, users_only, search.as_deref(), limit + 1).await?;
-    let (total, users) = persons::totals(&**client, project_id).await?;
+    let rows = persons::list(&**client, project_id, after, users_only, search.as_deref(), limit + 1).await?;
+    // Totaux sur la première page seulement : les recompter à chaque page rendrait la lecture de
+    // toute la liste quadratique en nombre de personnes.
+    let (total, users) = match after {
+        None => persons::totals(&**client, project_id).await.map(|(t, u)| (Some(t), Some(u)))?,
+        Some(_) => (None, None),
+    };
     let shown: Vec<&Person> = rows.iter().take(limit as usize).collect();
     let ids: Vec<i64> = shown.iter().map(|p| p.id).collect();
     let counts = people::session_counts(&**client, project_id, &ids).await?;
     let page: Vec<Value> = shown.iter().map(|p| visitor_json(p, counts.get(&p.id).copied().unwrap_or(0))).collect();
-    let next = if rows.len() as i64 > limit { page.last().map(|v| v["last_seen"].clone()) } else { None };
+    let next =
+        shown.last().filter(|_| rows.len() as i64 > limit).map(|p| Cursor::encode(List::Visitors, p.last_seen, p.id));
     Ok(Json(json!({
         "visitors": page,
-        "next_before": next,
+        "next_cursor": next,
         "total": total,
         "users": users,
     })))
 }
 
 /// Fiche d'un visiteur : ses dernières visites et ses enregistrements.
+#[utoipa::path(
+    get,
+    path = "/projects/{project_id}/visitors/{visitor_id}",
+    operation_id = "people_get",
+    tag = "personnes",
+    summary = "Fiche d'une personne",
+    params(("project_id" = i64, Path, description = "Identifiant du projet"), ("visitor_id" = String, Path, description = "Identifiant interne du visiteur, en texte")),
+    responses((status = 200, description = "La personne, ses cinquante dernières visites et le nombre de ses \
+                                            enregistrements.", body = doc::VisitorDetail)),
+    security(("session" = []), ("jeton" = ["read_personal"]), ("jeton" = ["admin"]))
+)]
 pub async fn get(
     State(state): State<AppState>,
     principal: Principal,
@@ -134,16 +177,34 @@ pub async fn get(
     Ok(Json(body))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct EventsQuery {
+    /// Événements par page, de 1 à 500 (100 par défaut).
     #[serde(default)]
     limit: Option<i64>,
+    /// Curseur rendu par la page précédente (`next_cursor`) ; absent pour la première.
     #[serde(default)]
-    before: Option<DateTime<Utc>>,
+    cursor: Option<String>,
 }
 
 /// Fil des pages vues et des événements d'un visiteur, du plus récent au plus ancien. Les
 /// événements de sa visite anonyme rattachée en font partie.
+#[utoipa::path(
+    get,
+    path = "/projects/{project_id}/visitors/{visitor_id}/events",
+    operation_id = "people_events",
+    tag = "personnes",
+    summary = "Fil d'une personne",
+    description = "Pages vues et événements de la personne, du plus récent au plus ancien, par pages. Les \
+                   événements de sa visite anonyme rattachée en font partie.",
+    params(("project_id" = i64, Path, description = "Identifiant du projet"), ("visitor_id" = String, Path, description = "Identifiant interne du visiteur, en texte"), EventsQuery),
+    responses(
+        (status = 200, description = "Une page du fil.", body = doc::Feed),
+        (status = 400, description = "Curseur illisible (`bad_request`).", body = ErrorBody),
+    ),
+    security(("session" = []), ("jeton" = ["read_personal"]), ("jeton" = ["admin"]))
+)]
 pub async fn events(
     State(state): State<AppState>,
     principal: Principal,
@@ -154,16 +215,27 @@ pub async fn events(
     let visitor = parse_visitor(&visitor)?;
     authz::check(&**client, &principal, On::Project(project_id), Permission::ViewPeople, Resource::Visitor(visitor))
         .await?;
-    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let limit = cursor::limit(query.limit, 100, 500);
+    let after = match Cursor::decode(List::Feed, query.cursor.as_deref())? {
+        // L'uuid relu sous sa forme canonique : la requête le compare comme uuid.
+        Some(c) => match ids::Uuid::parse(&c.id) {
+            Some(_) => Some((c.at, c.id)),
+            None => return Err(AppError::bad("Curseur invalide : reprenez la valeur de next_cursor telle quelle.")),
+        },
+        None => None,
+    };
     // Pas de fiche, pas de fil : un anonyme n'en a pas, un identifiant d'un autre projet non plus.
     if persons::get(&**client, project_id, visitor).await?.is_none() {
-        return Ok(Json(json!({ "events": [], "next_before": null })));
+        return Ok(Json(json!({ "events": [], "next_cursor": null })));
     }
     let set = persons::actor_set(&**client, project_id, visitor).await?;
-    let rows = people::feed(&**client, project_id, &set, query.before, limit + 1).await?;
+    let rows = people::feed(&**client, project_id, &set, after, limit + 1).await?;
     let page: Vec<Value> = rows.iter().take(limit as usize).map(feed_json).collect();
-    let next = if rows.len() as i64 > limit { page.last().map(|e| e["ts"].clone()) } else { None };
-    Ok(Json(json!({ "events": page, "next_before": next })))
+    let next = rows
+        .get(limit as usize - 1)
+        .filter(|_| rows.len() as i64 > limit)
+        .map(|e| Cursor::encode(List::Feed, e.ts, &e.uuid));
+    Ok(Json(json!({ "events": page, "next_cursor": next })))
 }
 
 /// Forme historique du fil : « page » ou « event », le titre à part, `session` absente (null)
@@ -287,6 +359,25 @@ pub fn retention_table(
 }
 
 /// `GET retention?from&to&unit` : part des visiteurs reconnus qui reviennent, période après période.
+#[utoipa::path(
+    get,
+    path = "/projects/{project_id}/retention",
+    operation_id = "people_retention",
+    tag = "analyse produit",
+    summary = "Rétention",
+    description = "Visiteurs reconnus qui reviennent, période après période, par cohorte d'arrivée. Des \
+                   effectifs seulement, sans personne nommée : la portée `read` suffit.",
+    params(
+        ("project_id" = i64, Path, description = "Identifiant du projet"),
+        doc::PeriodParams,
+        ("unit" = Option<String>, Query, description = "Période : `day`, `week` (par défaut, du lundi) ou `month`."),
+    ),
+    responses(
+        (status = 200, description = "Cohortes et retours.", body = doc::RetentionTable),
+        (status = 400, description = "Période ou unité invalide (`bad_request`).", body = ErrorBody),
+    ),
+    security(("session" = []), ("jeton" = ["read"]), ("jeton" = ["read_personal"]), ("jeton" = ["admin"]))
+)]
 pub async fn retention(
     State(state): State<AppState>,
     principal: Principal,
@@ -307,6 +398,8 @@ pub async fn retention(
 
 #[cfg(test)]
 mod tests {
+    use chrono::DateTime;
+
     use super::*;
 
     fn d(text: &str) -> NaiveDate {
@@ -377,6 +470,7 @@ mod tests {
             feed_json(&people::FeedEvent {
                 ts: at,
                 name: name.into(),
+                uuid: "0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b".into(),
                 path: "/blog".into(),
                 props,
                 session_id: Some(7),

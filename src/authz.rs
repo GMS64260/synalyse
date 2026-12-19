@@ -28,6 +28,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use tokio_postgres::GenericClient;
+use utoipa::ToSchema;
 
 use crate::audit;
 use crate::auth::{Principal, Scope};
@@ -133,7 +134,7 @@ enum Level {
 }
 
 /// Rôle d'un utilisateur, dans une organisation ou sur un projet, du moins au plus puissant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     /// Rôle de projet seulement : aucun accès au projet.
@@ -184,8 +185,9 @@ impl Role {
     }
 }
 
-/// Ce que permet la portée d'un jeton d'API, sur son seul projet.
-fn scope_allows(scope: Scope, permission: Permission) -> bool {
+/// Ce que permet la portée d'un jeton d'API, sur son seul projet. La description OpenAPI en
+/// tire les portées annoncées pour chaque route (test de `api::doc`).
+pub fn token_allows(scope: Scope, permission: Permission) -> bool {
     use Permission::*;
     match scope {
         // Un jeton de lecture circule (tableaux de bord tiers, adresses `?token_auth=`) : les
@@ -370,7 +372,7 @@ async fn decide(
                 .await?
                 .ok_or(AppError::NotFound)?
                 .get(0);
-            if !scope_allows(*scope, permission) {
+            if !token_allows(*scope, permission) {
                 return Err(AppError::Forbidden);
             }
             Ok(Access { org_id: Some(org), project_id: Some(project), actor: Actor::Token(*id), role: None })
@@ -471,14 +473,28 @@ async fn support(
 }
 
 /// Projet accessible à un utilisateur, avec son rôle effectif (ou l'accès du support).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[schema(as = VisibleProject)]
 pub struct Visible {
     pub id: i64,
     pub org_id: i64,
     pub name: String,
     pub timezone: String,
+    /// Rôle effectif ; null pour un projet ouvert par l'accès du support.
     pub role: Option<Role>,
-    pub support: Option<serde_json::Value>,
+    /// Accès du support qui ouvre ce projet, pour un compte du support.
+    pub support: Option<SupportAccess>,
+}
+
+/// Accès du support ouvert sur un projet, vu par le compte du support.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct SupportAccess {
+    /// Échéance du plus long des accès ouverts.
+    pub until: chrono::DateTime<chrono::Utc>,
+    /// Objectifs et entonnoirs modifiables.
+    pub write: bool,
+    /// Personnes et enregistrements visibles.
+    pub personal_data: bool,
 }
 
 /// Projets que `check` ouvrirait à cet utilisateur, pour `/me`.
@@ -524,11 +540,7 @@ pub async fn visible_projects(client: &impl GenericClient, user: i64, staff: boo
             name: r.get(2),
             timezone: r.get(3),
             role: None,
-            support: Some(serde_json::json!({
-                "until": r.get::<_, chrono::DateTime<chrono::Utc>>(4),
-                "write": r.get::<_, bool>(5),
-                "personal_data": r.get::<_, bool>(6),
-            })),
+            support: Some(SupportAccess { until: r.get(4), write: r.get(5), personal_data: r.get(6) }),
         }));
     }
     Ok(projects)
@@ -584,20 +596,20 @@ mod tests {
     #[test]
     fn token_scopes() {
         use Permission::*;
-        assert!(scope_allows(Scope::Read, ReadAnalytics) && scope_allows(Scope::Read, ReadProject));
+        assert!(token_allows(Scope::Read, ReadAnalytics) && token_allows(Scope::Read, ReadProject));
         assert!(
-            !scope_allows(Scope::Read, ViewPeople) && !scope_allows(Scope::Read, ViewRecordings),
+            !token_allows(Scope::Read, ViewPeople) && !token_allows(Scope::Read, ViewRecordings),
             "un jeton de lecture ne voit ni les personnes ni les enregistrements"
         );
-        assert!(scope_allows(Scope::ReadPersonal, ViewPeople) && scope_allows(Scope::ReadPersonal, ViewRecordings));
-        assert!(!scope_allows(Scope::ReadPersonal, DeleteRecordings) && !scope_allows(Scope::ReadPersonal, Ingest));
-        assert!(!scope_allows(Scope::Read, ManageDefinitions), "un jeton de lecture ne modifie rien");
-        assert!(!scope_allows(Scope::Read, Ingest) && scope_allows(Scope::Ingest, Ingest));
-        assert!(!scope_allows(Scope::Ingest, ReadAnalytics), "un jeton d'import ne lit pas les statistiques");
-        assert!(scope_allows(Scope::Admin, ManageTokens) && scope_allows(Scope::Admin, Ingest));
-        assert!(!scope_allows(Scope::Admin, ManageMembers), "un jeton ne donne pas de rôle à une personne");
+        assert!(token_allows(Scope::ReadPersonal, ViewPeople) && token_allows(Scope::ReadPersonal, ViewRecordings));
+        assert!(!token_allows(Scope::ReadPersonal, DeleteRecordings) && !token_allows(Scope::ReadPersonal, Ingest));
+        assert!(!token_allows(Scope::Read, ManageDefinitions), "un jeton de lecture ne modifie rien");
+        assert!(!token_allows(Scope::Read, Ingest) && token_allows(Scope::Ingest, Ingest));
+        assert!(!token_allows(Scope::Ingest, ReadAnalytics), "un jeton d'import ne lit pas les statistiques");
+        assert!(token_allows(Scope::Admin, ManageTokens) && token_allows(Scope::Admin, Ingest));
+        assert!(!token_allows(Scope::Admin, ManageMembers), "un jeton ne donne pas de rôle à une personne");
         for org_level in [ReadOrganization, AdminOrganization, ReadAudit, ManageSupport, ViewStatus, ReadAccount] {
-            assert!(!scope_allows(Scope::Admin, org_level), "{}", org_level.name());
+            assert!(!token_allows(Scope::Admin, org_level), "{}", org_level.name());
         }
     }
 
@@ -748,10 +760,11 @@ mod tests {
         }
         let handler = regex::Regex::new(r"\b(?:get|post|put|patch|delete)\((\w+)::(\w+)\)").unwrap();
         let mut routes: Vec<(String, String)> =
-            handler.captures_iter(&router).map(|c| (c[1].to_string(), c[2].to_string())).collect();
+            handler.captures_iter(&body).map(|c| (c[1].to_string(), c[2].to_string())).collect();
         routes.push(("matomo".into(), "report".into()));
         assert!(routes.len() >= 30, "routes lues : {}", routes.len());
-        let public = [("account", "login"), ("account", "logout")];
+        // Connexion, déconnexion et description OpenAPI : ouvertes sans principal.
+        let public = [("account", "login"), ("account", "logout"), ("doc", "openapi")];
         let mut missing = Vec::new();
         for (module, name) in &routes {
             let text = std::fs::read_to_string(root.join(format!("{module}.rs"))).unwrap();

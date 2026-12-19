@@ -79,7 +79,7 @@ async function owner(label) {
   const r = await cli(['admin', 'create', '--email', email, '--org', `Org ${label}`], { SYNALYSE_ADMIN_PASSWORD: PASSWORD });
   assert.equal(r.code, 0, r.stderr);
   const cookie = await login(email);
-  const me = await call('GET', '/api/me', { cookie });
+  const me = await call('GET', '/api/v1/me', { cookie });
   return { email, cookie, org: me.body.organizations[0].id, user: me.body.user.id };
 }
 
@@ -93,22 +93,22 @@ async function member(org, from, role, label = 'membre') {
 }
 
 async function project(cookie, org, name = `Projet ${Math.random().toString(36).slice(2, 7)}`) {
-  const res = await call('POST', `/api/orgs/${org}/projects`, { cookie, body: { name, timezone: 'Europe/Paris', domains: ['demo.test'] } });
+  const res = await call('POST', `/api/v1/orgs/${org}/projects`, { cookie, body: { name, timezone: 'Europe/Paris', domains: ['demo.test'] } });
   assert.equal(res.status, 200, JSON.stringify(res.body));
   return res.body;
 }
 
 async function journal(cookie, org, query = '') {
-  const res = await call('GET', `/api/orgs/${org}/audit?limit=200${query}`, { cookie });
+  const res = await call('GET', `/api/v1/orgs/${org}/audit?limit=200${query}`, { cookie });
   assert.equal(res.status, 200, JSON.stringify(res.body));
   return res.body.entries;
 }
 
 test('chaque réponse porte un identifiant de requête, tiré par le serveur sans mandataire de confiance', async () => {
-  const first = await call('GET', '/api/me');
+  const first = await call('GET', '/api/v1/me');
   const id = first.headers.get('x-request-id');
   assert.match(id, /^[0-9a-f]{24}$/);
-  const forged = await call('GET', '/api/me', { headers: { 'x-request-id': 'forge-123' } });
+  const forged = await call('GET', '/api/v1/me', { headers: { 'x-request-id': 'forge-123' } });
   assert.notEqual(forged.headers.get('x-request-id'), 'forge-123', 'la valeur du client est ignorée');
   assert.notEqual(forged.headers.get('x-request-id'), id);
   const page = await probe('/');
@@ -157,14 +157,14 @@ test('/readyz dit si le serveur peut recevoir du trafic ; /metrics reste sur l\'
 test('une rafale de /readyz ne prive ni l\'API ni l\'import de connexions', { skip }, async () => {
   const o = await owner('rafale');
   const p = await project(o.cookie, o.org);
-  const ingest = await call('POST', `/api/projects/${p.id}/tokens`, { cookie: o.cookie, body: { name: 'import', scope: 'ingest' } });
+  const ingest = await call('POST', `/api/v1/projects/${p.id}/tokens`, { cookie: o.cookie, body: { name: 'import', scope: 'ingest' } });
   const event = (n) => ({ ts: Date.parse('2026-11-10T09:00:00Z') + n * 1000, visitor: `r${n}`, ua: BROWSER, u: `https://demo.test/${n}` });
   for (let round = 0; round < 3; round += 1) {
     const started = Date.now();
     const burst = Array.from({ length: 40 }, () => call('GET', '/readyz'));
     const [me, imported] = await Promise.all([
-      call('GET', '/api/me', { cookie: o.cookie }),
-      call('POST', `/api/projects/${p.id}/import`, { token: ingest.body.token, body: { events: [event(round)] } }),
+      call('GET', '/api/v1/me', { cookie: o.cookie }),
+      call('POST', `/api/v1/projects/${p.id}/import`, { token: ingest.body.token, body: { events: [event(round)] } }),
     ]);
     const probes = await Promise.all(burst);
     assert.equal(me.status, 200);
@@ -176,14 +176,14 @@ test('une rafale de /readyz ne prive ni l\'API ni l\'import de connexions', { sk
 
 test('connexions, jetons et réglages sont écrits au journal, avec l\'identifiant de la requête', { skip }, async () => {
   const o = await owner('journal');
-  const wrong = await call('POST', '/api/auth/login', { body: { email: o.email, password: 'pas-le-bon-mot-de-passe' } });
+  const wrong = await call('POST', '/api/v1/auth/login', { body: { email: o.email, password: 'pas-le-bon-mot-de-passe' } });
   assert.equal(wrong.status, 400);
   const p = await project(o.cookie, o.org);
-  const created = await call('POST', `/api/projects/${p.id}/tokens`, { cookie: o.cookie, body: { name: 'export', scope: 'read' } });
+  const created = await call('POST', `/api/v1/projects/${p.id}/tokens`, { cookie: o.cookie, body: { name: 'export', scope: 'read' } });
   assert.equal(created.status, 200);
-  const revoked = await call('DELETE', `/api/projects/${p.id}/tokens/${created.body.id}`, { cookie: o.cookie });
+  const revoked = await call('DELETE', `/api/v1/projects/${p.id}/tokens/${created.body.id}`, { cookie: o.cookie });
   assert.equal(revoked.status, 200);
-  const renamed = await call('PATCH', `/api/projects/${p.id}`, { cookie: o.cookie, body: { name: 'Nouveau nom', timezone: 'Europe/Paris' } });
+  const renamed = await call('PATCH', `/api/v1/projects/${p.id}`, { cookie: o.cookie, body: { name: 'Nouveau nom', timezone: 'Europe/Paris' } });
   assert.equal(renamed.status, 200);
 
   const entries = await journal(o.cookie, o.org);
@@ -214,18 +214,24 @@ test('connexions, jetons et réglages sont écrits au journal, avec l\'identifia
 
   // Pages : du plus récent au plus ancien, sans recouvrement.
   for (let i = 0; i < 3; i += 1) {
-    await call('POST', `/api/projects/${p.id}/tokens`, { cookie: o.cookie, body: { name: `t${i}`, scope: 'read' } });
+    await call('POST', `/api/v1/projects/${p.id}/tokens`, { cookie: o.cookie, body: { name: `t${i}`, scope: 'read' } });
   }
-  const first = await call('GET', `/api/orgs/${o.org}/audit?action=token.create&limit=2`, { cookie: o.cookie });
+  // Toutes au même instant (à la microseconde) : seul l'identifiant les départage.
+  await sql(`UPDATE audit_log SET at = date_trunc('second', now()) WHERE org_id = ${o.org} AND action = 'token.create'`);
+  const first = await call('GET', `/api/v1/orgs/${o.org}/audit?action=token.create&limit=2`, { cookie: o.cookie });
   assert.equal(first.body.entries.length, 2);
   assert.equal(first.body.entries[0].after.name, 't2');
-  assert.ok(first.body.next_before);
-  const next = await call('GET', `/api/orgs/${o.org}/audit?action=token.create&limit=2&before=${first.body.next_before}`, { cookie: o.cookie });
+  assert.ok(first.body.next_cursor);
+  const next = await call('GET', `/api/v1/orgs/${o.org}/audit?action=token.create&limit=2&cursor=${first.body.next_cursor}`, { cookie: o.cookie });
   assert.deepEqual(next.body.entries.map((e) => e.after.name), ['t0', 'export']);
-  assert.equal(next.body.next_before, null);
+  assert.equal(next.body.next_cursor, null);
+  // Un curseur abîmé, ou pris à une autre liste, est refusé.
+  const damaged = await call('GET', `/api/v1/orgs/${o.org}/audit?cursor=${first.body.next_cursor.slice(0, -3)}`, { cookie: o.cookie });
+  assert.equal(damaged.status, 400);
+  assert.equal(damaged.body.error.code, 'bad_request');
 
   // Déconnexion : la révocation de la session est écrite aussi.
-  const out = await call('POST', '/api/auth/logout', { cookie: o.cookie });
+  const out = await call('POST', '/api/v1/auth/logout', { cookie: o.cookie });
   assert.equal(out.status, 200);
   const again = await login(o.email);
   assert.ok((await journal(again, o.org, '&action=auth.logout')).length === 1);
@@ -235,46 +241,46 @@ test('le journal se lit par les administrateurs de l\'organisation seulement', {
   const o = await owner('lecture');
   const m = await member(o.org, o.email, 'member');
   const a = await member(o.org, o.email, 'admin', 'admin');
-  assert.equal((await call('GET', `/api/orgs/${o.org}/audit`, { cookie: m.cookie })).status, 403);
-  assert.equal((await call('GET', `/api/orgs/${o.org}/audit`, { cookie: a.cookie })).status, 200);
+  assert.equal((await call('GET', `/api/v1/orgs/${o.org}/audit`, { cookie: m.cookie })).status, 403);
+  assert.equal((await call('GET', `/api/v1/orgs/${o.org}/audit`, { cookie: a.cookie })).status, 200);
   const stranger = await owner('etranger');
-  assert.equal((await call('GET', `/api/orgs/${o.org}/audit`, { cookie: stranger.cookie })).status, 404);
+  assert.equal((await call('GET', `/api/v1/orgs/${o.org}/audit`, { cookie: stranger.cookie })).status, 404);
   const p = await project(o.cookie, o.org);
-  const token = await call('POST', `/api/projects/${p.id}/tokens`, { cookie: o.cookie, body: { name: 'admin', scope: 'admin' } });
-  assert.equal((await call('GET', `/api/orgs/${o.org}/audit`, { token: token.body.token })).status, 403, 'pas avec un jeton');
+  const token = await call('POST', `/api/v1/projects/${p.id}/tokens`, { cookie: o.cookie, body: { name: 'admin', scope: 'admin' } });
+  assert.equal((await call('GET', `/api/v1/orgs/${o.org}/audit`, { token: token.body.token })).status, 403, 'pas avec un jeton');
 });
 
 test('l\'adresse IP des connexions suit le réglage de l\'organisation : complète, tronquée ou absente', { skip }, async () => {
   const o = await owner('adresse');
   const latest = async () => (await journal(o.cookie, o.org, '&action=auth.login'))[0];
   assert.match((await latest()).ip, /^\d+\.\d+\.\d+\.\d+$|^[0-9a-f:]+$/);
-  const bad = await call('PATCH', `/api/orgs/${o.org}`, { cookie: o.cookie, body: { audit_ip: 'moitié' } });
+  const bad = await call('PATCH', `/api/v1/orgs/${o.org}`, { cookie: o.cookie, body: { audit_ip: 'moitié' } });
   assert.equal(bad.status, 400);
   // Six mois au plus pour les adresses (décision 7).
   for (const days of [0, 184, 400]) {
-    assert.equal((await call('PATCH', `/api/orgs/${o.org}`, { cookie: o.cookie, body: { audit_ip_days: days } })).status, 400, `${days}`);
+    assert.equal((await call('PATCH', `/api/v1/orgs/${o.org}`, { cookie: o.cookie, body: { audit_ip_days: days } })).status, 400, `${days}`);
   }
-  const set = await call('PATCH', `/api/orgs/${o.org}`, { cookie: o.cookie, body: { audit_ip: 'truncated', audit_ip_days: 30 } });
+  const set = await call('PATCH', `/api/v1/orgs/${o.org}`, { cookie: o.cookie, body: { audit_ip: 'truncated', audit_ip_days: 30 } });
   assert.equal(set.status, 200);
   assert.deepEqual(set.body.audit, { ip: 'truncated', ip_days: 30, retention_days: 365 });
   await login(o.email);
   assert.match((await latest()).ip, /^\d+\.\d+\.\d+\.0\/24$|^[0-9a-f:]+\/48$/, 'réseau /24 ou /48');
-  await call('PATCH', `/api/orgs/${o.org}`, { cookie: o.cookie, body: { audit_ip: 'none' } });
+  await call('PATCH', `/api/v1/orgs/${o.org}`, { cookie: o.cookie, body: { audit_ip: 'none' } });
   await login(o.email);
   assert.equal((await latest()).ip, null);
   const change = (await journal(o.cookie, o.org, '&action=org.update'))[0];
   assert.deepEqual(change.after, { audit: { ip: 'none', ip_days: 30, retention_days: 365 } });
-  const org = await call('GET', `/api/orgs/${o.org}`, { cookie: o.cookie });
+  const org = await call('GET', `/api/v1/orgs/${o.org}`, { cookie: o.cookie });
   assert.equal(org.body.role, 'owner');
 });
 
 test('une connexion bloquée est écrite une fois par fenêtre de blocage', { skip }, async () => {
   const o = await owner('bloque');
   for (let i = 0; i < 8; i += 1) {
-    assert.equal((await call('POST', '/api/auth/login', { body: { email: o.email, password: 'faux-mot-de-passe-0' } })).status, 400);
+    assert.equal((await call('POST', '/api/v1/auth/login', { body: { email: o.email, password: 'faux-mot-de-passe-0' } })).status, 400);
   }
-  assert.equal((await call('POST', '/api/auth/login', { body: { email: o.email, password: PASSWORD } })).status, 429);
-  assert.equal((await call('POST', '/api/auth/login', { body: { email: o.email, password: PASSWORD } })).status, 429);
+  assert.equal((await call('POST', '/api/v1/auth/login', { body: { email: o.email, password: PASSWORD } })).status, 429);
+  assert.equal((await call('POST', '/api/v1/auth/login', { body: { email: o.email, password: PASSWORD } })).status, 429);
   const entries = await journal(o.cookie, o.org, '&action=auth.login_');
   assert.equal(entries.filter((e) => e.action === 'auth.login_blocked').length, 1);
   assert.equal(entries.filter((e) => e.action === 'auth.login_failed').length, 8);
@@ -299,14 +305,14 @@ test('la purge du journal passe par la connexion propriétaire, garde un an au m
   const o = await owner('purge');
   // Un an au moins : ni l'API ni le rôle application ne raccourcissent la garde du journal, et
   // les adresses ne se gardent pas plus de six mois.
-  assert.equal((await call('PATCH', `/api/orgs/${o.org}`, { cookie: o.cookie, body: { audit_retention_days: 30 } })).status, 400);
+  assert.equal((await call('PATCH', `/api/v1/orgs/${o.org}`, { cookie: o.cookie, body: { audit_retention_days: 30 } })).status, 400);
   for (const statement of [`UPDATE organizations SET audit_retention_days = 30 WHERE id = ${o.org}`,
     `UPDATE organizations SET audit_ip_days = 400 WHERE id = ${o.org}`]) {
     const r = await psql(statement, APP);
     assert.notEqual(r.code, 0, statement);
     assert.match(r.err, /check constraint/, statement);
   }
-  const set = await call('PATCH', `/api/orgs/${o.org}`, { cookie: o.cookie, body: { audit_retention_days: 365, audit_ip_days: 7 } });
+  const set = await call('PATCH', `/api/v1/orgs/${o.org}`, { cookie: o.cookie, body: { audit_retention_days: 365, audit_ip_days: 7 } });
   assert.equal(set.status, 200, JSON.stringify(set.body));
   const ids = await sql(`INSERT INTO audit_log (at, org_id, actor_type, action, ip) VALUES
       (now() - interval '400 days', ${o.org}, 'system', 'essai.ancien', '198.51.100.7'),
@@ -351,33 +357,33 @@ test('un rôle propre à un projet restreint, élargit ou ferme l\'accès d\'un 
   const p1 = await project(o.cookie, o.org, 'Premier');
   const p2 = await project(o.cookie, o.org, 'Second');
   const set = (user, role, cookie = o.cookie, project = p1.id) =>
-    call('PUT', `/api/projects/${project}/members/${user}`, { cookie, body: { role } });
-  const goal = (project) => call('POST', `/api/projects/${project}/goals`, { cookie: m.cookie, body: { name: 'Achat', kind: 'event', value: 'achat' } });
+    call('PUT', `/api/v1/projects/${project}/members/${user}`, { cookie, body: { role } });
+  const goal = (project) => call('POST', `/api/v1/projects/${project}/goals`, { cookie: m.cookie, body: { name: 'Achat', kind: 'event', value: 'achat' } });
 
-  assert.equal((await call('GET', `/api/projects/${p1.id}`, { cookie: m.cookie })).body.role, 'member');
+  assert.equal((await call('GET', `/api/v1/projects/${p1.id}`, { cookie: m.cookie })).body.role, 'member');
   assert.equal((await set(m.user, 'viewer')).status, 200);
   assert.equal((await goal(p1.id)).status, 403, 'lecteur sur ce projet');
-  assert.equal((await call('GET', `/api/projects/${p1.id}/stats/summary?${RANGE}`, { cookie: m.cookie })).status, 200);
+  assert.equal((await call('GET', `/api/v1/projects/${p1.id}/stats/summary?${RANGE}`, { cookie: m.cookie })).status, 200);
   assert.equal((await goal(p2.id)).status, 200, 'membre sur les autres');
 
   assert.equal((await set(m.user, 'none')).status, 200);
-  assert.equal((await call('GET', `/api/projects/${p1.id}`, { cookie: m.cookie })).status, 404);
-  const listed = await call('GET', `/api/orgs/${o.org}/projects`, { cookie: m.cookie });
+  assert.equal((await call('GET', `/api/v1/projects/${p1.id}`, { cookie: m.cookie })).status, 404);
+  const listed = await call('GET', `/api/v1/orgs/${o.org}/projects`, { cookie: m.cookie });
   assert.deepEqual(listed.body.projects.map((p) => p.id), [p2.id]);
-  const me = await call('GET', '/api/me', { cookie: m.cookie });
+  const me = await call('GET', '/api/v1/me', { cookie: m.cookie });
   assert.deepEqual(me.body.projects.map((p) => [p.id, p.role]), [[p2.id, 'member']]);
 
   assert.equal((await set(m.user, 'admin')).status, 200);
-  assert.equal((await call('GET', `/api/projects/${p1.id}/tokens`, { cookie: m.cookie })).status, 200);
-  assert.equal((await call('GET', `/api/projects/${p2.id}/tokens`, { cookie: m.cookie })).status, 403);
+  assert.equal((await call('GET', `/api/v1/projects/${p1.id}/tokens`, { cookie: m.cookie })).status, 200);
+  assert.equal((await call('GET', `/api/v1/projects/${p2.id}/tokens`, { cookie: m.cookie })).status, 403);
   assert.equal((await set(m.user, 'viewer', m.cookie, p2.id)).status, 403, 'pas administrateur du second');
-  const members = await call('GET', `/api/projects/${p1.id}/members`, { cookie: m.cookie });
+  const members = await call('GET', `/api/v1/projects/${p1.id}/members`, { cookie: m.cookie });
   assert.deepEqual(members.body.members.find((x) => x.user_id === m.user), {
     user_id: m.user, email: m.email, name: '', org_role: 'member', project_role: 'admin', role: 'admin', fixed: false,
   });
 
   assert.equal((await set(m.user, null)).status, 200);
-  assert.equal((await call('GET', `/api/projects/${p1.id}/tokens`, { cookie: m.cookie })).status, 403, 'retour au rôle de l\'organisation');
+  assert.equal((await call('GET', `/api/v1/projects/${p1.id}/tokens`, { cookie: m.cookie })).status, 403, 'retour au rôle de l\'organisation');
   assert.equal((await set(o.user, 'viewer')).status, 400, 'le propriétaire garde son rôle');
   assert.equal((await set(m.user, 'owner')).status, 400);
   const stranger = await owner('ailleurs');
@@ -396,89 +402,89 @@ test('le support ne voit une organisation que par un accès ouvert, borné, jour
   assert.equal(created.code, 0, created.stderr);
   assert.match(created.stdout, /Compte du support créé/);
   const s = await login(email);
-  const me = await call('GET', '/api/me', { cookie: s });
+  const me = await call('GET', '/api/v1/me', { cookie: s });
   assert.equal(me.body.user.support_staff, true);
   // Un accès s'ouvre au support dans son ensemble : d'autres organisations ont pu en ouvrir un.
   assert.ok(!me.body.projects.some((x) => x.org_id === o.org), 'rien de cette organisation');
-  assert.equal((await call('GET', `/api/projects/${p.id}`, { cookie: s })).status, 404, 'aucun droit propre');
+  assert.equal((await call('GET', `/api/v1/projects/${p.id}`, { cookie: s })).status, 404, 'aucun droit propre');
 
   for (const body of [{ hours: 0 }, { hours: 721 }, { project_id: 1, hours: 2 }]) {
-    assert.equal((await call('POST', `/api/orgs/${o.org}/support`, { cookie: o.cookie, body })).status, 400, JSON.stringify(body));
+    assert.equal((await call('POST', `/api/v1/orgs/${o.org}/support`, { cookie: o.cookie, body })).status, 400, JSON.stringify(body));
   }
   const m = await member(o.org, o.email, 'member');
-  assert.equal((await call('POST', `/api/orgs/${o.org}/support`, { cookie: m.cookie, body: { hours: 2 } })).status, 403);
-  const grant = await call('POST', `/api/orgs/${o.org}/support`, { cookie: o.cookie, body: { project_id: p.id, hours: 2, reason: 'ticket 42' } });
+  assert.equal((await call('POST', `/api/v1/orgs/${o.org}/support`, { cookie: m.cookie, body: { hours: 2 } })).status, 403);
+  const grant = await call('POST', `/api/v1/orgs/${o.org}/support`, { cookie: o.cookie, body: { project_id: p.id, hours: 2, reason: 'ticket 42' } });
   assert.equal(grant.status, 200, JSON.stringify(grant.body));
   assert.equal(grant.body.open, true);
   assert.equal(grant.body.write, false);
 
-  const seen = await call('GET', '/api/me', { cookie: s });
+  const seen = await call('GET', '/api/v1/me', { cookie: s });
   assert.deepEqual(
     seen.body.projects.filter((x) => x.org_id === o.org).map((x) => [x.id, x.role, x.support.write, x.support.personal_data]),
     [[p.id, null, false, false]],
   );
-  assert.equal((await call('GET', `/api/projects/${p.id}`, { cookie: s })).body.role, 'support');
-  assert.equal((await call('GET', `/api/projects/${p.id}/stats/summary?${RANGE}`, { cookie: s })).status, 200);
-  assert.equal((await call('GET', `/api/projects/${p.id}/visitors`, { cookie: s })).status, 403, 'lecture seule, sans les personnes');
-  assert.equal((await call('POST', `/api/projects/${p.id}/goals`, { cookie: s, body: { name: 'x', kind: 'event', value: 'x' } })).status, 403);
-  assert.equal((await call('GET', `/api/projects/${p.id}/tokens`, { cookie: s })).status, 403, 'jamais les jetons');
-  assert.equal((await call('GET', `/api/orgs/${o.org}/audit`, { cookie: s })).status, 404, 'ni le journal');
+  assert.equal((await call('GET', `/api/v1/projects/${p.id}`, { cookie: s })).body.role, 'support');
+  assert.equal((await call('GET', `/api/v1/projects/${p.id}/stats/summary?${RANGE}`, { cookie: s })).status, 200);
+  assert.equal((await call('GET', `/api/v1/projects/${p.id}/visitors`, { cookie: s })).status, 403, 'lecture seule, sans les personnes');
+  assert.equal((await call('POST', `/api/v1/projects/${p.id}/goals`, { cookie: s, body: { name: 'x', kind: 'event', value: 'x' } })).status, 403);
+  assert.equal((await call('GET', `/api/v1/projects/${p.id}/tokens`, { cookie: s })).status, 403, 'jamais les jetons');
+  assert.equal((await call('GET', `/api/v1/orgs/${o.org}/audit`, { cookie: s })).status, 404, 'ni le journal');
 
   // Le client voit chaque action du support, refus compris.
   const entries = await journal(o.cookie, o.org, '&action=support.');
   const access = entries.find((e) => e.action === 'support.access' && e.target.id.endsWith('/stats/summary'));
   assert.ok(access, JSON.stringify(entries.map((e) => [e.action, e.target.id])));
-  assert.equal(access.target.id, 'GET /api/projects/{project_id}/stats/summary');
+  assert.equal(access.target.id, 'GET /api/v1/projects/{project_id}/stats/summary');
   assert.match(access.actor.label, new RegExp(`^${email.replace(/[.]/g, '\\.')} \\(accès du support n° ${grant.body.id}\\)$`));
   assert.equal(access.actor.type, 'support');
-  assert.deepEqual(access.after, { permission: 'read_analytics', route: 'GET /api/projects/{project_id}/stats/summary' });
+  assert.deepEqual(access.after, { permission: 'read_analytics', route: 'GET /api/v1/projects/{project_id}/stats/summary' });
   const denied = entries.find((e) => e.action === 'support.denied' && e.after.permission === 'view_people');
   assert.ok(denied);
   assert.ok(entries.find((e) => e.action === 'support.open' && e.after.reason === 'ticket 42'));
 
   // Personnes sur demande : le journal nomme la personne consultée, par son seul identifiant.
-  const wide = await call('POST', `/api/orgs/${o.org}/support`, { cookie: o.cookie, body: { personal_data: true, hours: 1 } });
-  assert.equal((await call('GET', `/api/projects/${p.id}/visitors`, { cookie: s })).status, 200);
-  assert.equal((await call('GET', `/api/projects/${p.id}/visitors/424242`, { cookie: s })).status, 404, 'personne inconnue');
+  const wide = await call('POST', `/api/v1/orgs/${o.org}/support`, { cookie: o.cookie, body: { personal_data: true, hours: 1 } });
+  assert.equal((await call('GET', `/api/v1/projects/${p.id}/visitors`, { cookie: s })).status, 200);
+  assert.equal((await call('GET', `/api/v1/projects/${p.id}/visitors/424242`, { cookie: s })).status, 404, 'personne inconnue');
   const person = (await journal(o.cookie, o.org, '&action=support.access')).find((e) => e.target.type === 'visitor');
   assert.deepEqual(person.target, { type: 'visitor', id: '424242' });
-  assert.equal(person.after.route, 'GET /api/projects/{project_id}/visitors/{visitor_id}');
+  assert.equal(person.after.route, 'GET /api/v1/projects/{project_id}/visitors/{visitor_id}');
 
   // Modifications sur demande : objectifs et entonnoirs, jamais les réglages du site.
-  const write = await call('POST', `/api/orgs/${o.org}/support`, { cookie: o.cookie, body: { project_id: p.id, write: true, hours: 1 } });
+  const write = await call('POST', `/api/v1/orgs/${o.org}/support`, { cookie: o.cookie, body: { project_id: p.id, write: true, hours: 1 } });
   assert.equal(write.status, 200);
-  assert.equal((await call('POST', `/api/projects/${p.id}/goals`, { cookie: s, body: { name: 'Achat', kind: 'event', value: 'achat' } })).status, 200);
+  assert.equal((await call('POST', `/api/v1/projects/${p.id}/goals`, { cookie: s, body: { name: 'Achat', kind: 'event', value: 'achat' } })).status, 200);
   for (const body of [{ name: 'Renommé' }, { recording: { enabled: true } }, { audience_retention_days: 30 }, { domains: ['autre.test'] }]) {
-    assert.equal((await call('PATCH', `/api/projects/${p.id}`, { cookie: s, body })).status, 403, JSON.stringify(body));
+    assert.equal((await call('PATCH', `/api/v1/projects/${p.id}`, { cookie: s, body })).status, 403, JSON.stringify(body));
   }
   assert.ok((await journal(o.cookie, o.org, '&action=support.denied')).some((e) => e.after.permission === 'admin_project'));
 
   // Fermeture.
   for (const id of [grant.body.id, wide.body.id, write.body.id]) {
-    assert.equal((await call('DELETE', `/api/orgs/${o.org}/support/${id}`, { cookie: o.cookie })).status, 200);
+    assert.equal((await call('DELETE', `/api/v1/orgs/${o.org}/support/${id}`, { cookie: o.cookie })).status, 200);
   }
-  assert.equal((await call('DELETE', `/api/orgs/${o.org}/support/${grant.body.id}`, { cookie: o.cookie })).status, 404, 'déjà fermé');
-  assert.equal((await call('GET', `/api/projects/${p.id}`, { cookie: s })).status, 404);
-  const list = await call('GET', `/api/orgs/${o.org}/support`, { cookie: o.cookie });
+  assert.equal((await call('DELETE', `/api/v1/orgs/${o.org}/support/${grant.body.id}`, { cookie: o.cookie })).status, 404, 'déjà fermé');
+  assert.equal((await call('GET', `/api/v1/projects/${p.id}`, { cookie: s })).status, 404);
+  const list = await call('GET', `/api/v1/orgs/${o.org}/support`, { cookie: o.cookie });
   assert.deepEqual(list.body.grants.map((g) => g.open), [false, false, false]);
 
   // Un accès échu ne vaut plus rien.
-  const late = await call('POST', `/api/orgs/${o.org}/support`, { cookie: o.cookie, body: { hours: 1 } });
-  assert.equal((await call('GET', `/api/projects/${p.id}`, { cookie: s })).status, 200);
+  const late = await call('POST', `/api/v1/orgs/${o.org}/support`, { cookie: o.cookie, body: { hours: 1 } });
+  assert.equal((await call('GET', `/api/v1/projects/${p.id}`, { cookie: s })).status, 200);
   await sql(`UPDATE support_grants SET opened_at = now() - interval '3 hours', expires_at = now() - interval '1 minute' WHERE id = ${late.body.id}`);
-  assert.equal((await call('GET', `/api/projects/${p.id}`, { cookie: s })).status, 404);
+  assert.equal((await call('GET', `/api/v1/projects/${p.id}`, { cookie: s })).status, 404);
   // Un compte qui n'est pas du support ne profite jamais d'un accès ouvert.
-  const last = await call('POST', `/api/orgs/${o.org}/support`, { cookie: o.cookie, body: { hours: 1 } });
+  const last = await call('POST', `/api/v1/orgs/${o.org}/support`, { cookie: o.cookie, body: { hours: 1 } });
   const outsider = await owner('dehors');
-  assert.equal((await call('GET', `/api/projects/${p.id}`, { cookie: outsider.cookie })).status, 404);
-  assert.equal((await call('DELETE', `/api/orgs/${o.org}/support/${last.body.id}`, { cookie: o.cookie })).status, 200);
+  assert.equal((await call('GET', `/api/v1/projects/${p.id}`, { cookie: outsider.cookie })).status, 404);
+  assert.equal((await call('DELETE', `/api/v1/orgs/${o.org}/support/${last.body.id}`, { cookie: o.cookie })).status, 200);
 });
 
 test('l\'état du service se lit par l\'API des administrateurs et par « synalyse status »', { skip }, async () => {
   const o = await owner('etat');
   const p = await project(o.cookie, o.org);
   const stranger = await owner('voisin');
-  const res = await eventually(() => call('GET', `/api/orgs/${o.org}/status?retention=all`, { cookie: o.cookie }),
+  const res = await eventually(() => call('GET', `/api/v1/orgs/${o.org}/status?retention=all`, { cookie: o.cookie }),
     (r) => r.status === 200 && r.body.servers.some((x) => !x.stale && x.roles.includes('worker')), { timeout: 20000 });
   assert.equal(res.status, 200);
   const s = res.body;
@@ -501,11 +507,11 @@ test('l\'état du service se lit par l\'API des administrateurs et par « synaly
   assert.equal(s.disk, null);
   assert.ok(!('database_size_bytes' in s) && !('rejected_7d' in s.ingest) && 'lost_7d' in s.ingest, JSON.stringify(s.ingest));
   // Sans ?retention=all : les projets en retard ou en erreur seulement, et les comptes.
-  const flagged = await call('GET', `/api/orgs/${o.org}/status`, { cookie: o.cookie });
+  const flagged = await call('GET', `/api/v1/orgs/${o.org}/status`, { cookie: o.cookie });
   assert.deepEqual([flagged.body.retention.projects, flagged.body.retention.listed.length], [1, 0]);
   const m = await member(o.org, o.email, 'member');
-  assert.equal((await call('GET', `/api/orgs/${o.org}/status`, { cookie: m.cookie })).status, 403);
-  assert.equal((await call('GET', `/api/orgs/${o.org}/status`, { cookie: stranger.cookie })).status, 404);
+  assert.equal((await call('GET', `/api/v1/orgs/${o.org}/status`, { cookie: m.cookie })).status, 403);
+  assert.equal((await call('GET', `/api/v1/orgs/${o.org}/status`, { cookie: stranger.cookie })).status, 404);
 
   // L'exploitant voit l'état entier.
   const text = await cli(['status']);
@@ -533,13 +539,13 @@ test('une organisation ne lit dans l\'état ni les erreurs ni les projets d\'une
              ON CONFLICT (task, project_id) DO UPDATE SET next_run = EXCLUDED.next_run, last_error = EXCLUDED.last_error,
                                                           last_error_at = EXCLUDED.last_error_at`);
   try {
-    const seenByB = (await call('GET', `/api/orgs/${b.org}/status?retention=all`, { cookie: b.cookie })).body;
+    const seenByB = (await call('GET', `/api/v1/orgs/${b.org}/status?retention=all`, { cookie: b.cookie })).body;
     assert.ok(!JSON.stringify(seenByB).includes(secret), 'B ne lit pas l\'erreur de A');
     assert.equal(seenByB.tasks.find((t) => t.task === 'retention').failing, 0);
     assert.deepEqual(seenByB.retention.listed.map((x) => x.project_id), [pb.id]);
     assert.ok(!seenByB.alerts.some((x) => x.code === 'task_failing' && x.message.startsWith('retention')));
 
-    const seenByA = (await call('GET', `/api/orgs/${a.org}/status`, { cookie: a.cookie })).body;
+    const seenByA = (await call('GET', `/api/v1/orgs/${a.org}/status`, { cookie: a.cookie })).body;
     assert.equal(seenByA.tasks.find((t) => t.task === 'retention').failing, 1);
     assert.equal(seenByA.retention.failing, 1);
     assert.deepEqual(seenByA.retention.listed.map((x) => [x.project_id, x.last_error]), [[pa.id, secret]]);

@@ -99,6 +99,7 @@ test('le rôle application lit et écrit les données, sans DDL ni accès aux an
   await refused("CREATE TABLE events_y2099m01 PARTITION OF events FOR VALUES FROM ('2099-01-01') TO ('2099-02-01')", 'partition');
   await refused('TRUNCATE sessions', 'vidage');
   await refused("INSERT INTO schema_migrations (version, name) VALUES (999, 'essai')", 'état des migrations');
+  await refused('UPDATE instance SET created_at = created_at', "identité de l'instance");
   await refused('SELECT 1 FROM events_v1 LIMIT 1', 'anciennes tables');
   await refused('SELECT 1 FROM migration_report LIMIT 1', 'rapport de migration');
   assert.match(await sqlOk(MAIN, APP, 'SELECT count(*) FROM schema_migrations WHERE version = 9 AND completed'), /^1$/);
@@ -165,7 +166,7 @@ test('serve et les autres commandes refusent un schéma en retard ; migrate le r
     const started = await cli(neuve, ['serve', '--migrate'], { SYNALYSE_LISTEN: '192.0.2.1:9' });
     assert.notEqual(started.code, 0);
     assert.match(started.stderr, /écoute sur 192\.0\.2\.1:9/, started.stderr);
-    assert.equal(await sqlOk(neuve, SUPER, 'SELECT count(*) FROM schema_migrations WHERE completed'), '11');
+    assert.equal(await sqlOk(neuve, SUPER, 'SELECT count(*) FROM schema_migrations WHERE completed'), '12');
     assert.equal(await sqlOk(neuve, APP, 'SELECT count(*) FROM persons'), '0', 'droits donnés par serve --migrate');
   } finally {
     await dropDatabase(late);
@@ -182,7 +183,7 @@ test('la migration 0009 reprend sans perte une base au schéma 0008 avec donnée
     const counts = await sqlOk(db, SUPER, `SELECT (SELECT count(*) FROM events) || ' ' || (SELECT count(*) FROM sessions) || ' ' || (SELECT count(*) FROM visitors)`);
     const migrated = await cli(db, ['migrate']);
     assert.equal(migrated.code, 0, migrated.stderr);
-    const verified = await cli(db, ['migrate', 'verify']);
+    const verified = await cli(db, ['migrate', 'verify', '9']);
     assert.equal(verified.code, 0, verified.stdout + verified.stderr);
     const q = (text) => sqlOk(db, SUPER, text);
     assert.equal(await q(`SELECT (SELECT count(*) FROM events) || ' ' || (SELECT count(*) FROM sessions) || ' ' || (SELECT count(*) FROM persons)`), counts);
@@ -226,7 +227,14 @@ test('la migration 0009 reprend sans perte une base au schéma 0008 avec donnée
     assert.equal(dropped.code, 0, dropped.stdout + dropped.stderr);
     assert.match(dropped.stdout, /Anciennes tables supprimées/);
     assert.equal(await q("SELECT count(*) FROM pg_class WHERE relname LIKE '%\\_v1'"), '0');
-    assert.match((await cli(db, ['migrate', 'verify'])).stderr, /rien à comparer/);
+    assert.match((await cli(db, ['migrate', 'verify', '9'])).stderr, /rien à comparer/);
+    // Sans version : la vérification générale de la base (celle d'après une restauration).
+    const general = await cli(db, ['migrate', 'verify']);
+    assert.equal(general.code, 0, general.stdout + general.stderr);
+    assert.match(general.stdout, /Schéma à jour\.[\s\S]*Sel du jour : table UNLOGGED[\s\S]*Partitions présentes[\s\S]*Lignes : organisations \d+[\s\S]*Base vérifiée\./);
+    assert.ok(!general.stdout.includes('*_v1'), 'anciennes tables retirées : rien à en dire');
+    assert.match((await cli(db, ['migrate', 'verify', '--drop'])).stderr, /verify 9 --drop/);
+    assert.match(general.stderr, /enregistrement\(s\) sans fichier/, 'le jeu de reprise n\'a pas les fichiers de ses enregistrements');
   } finally {
     await dropDatabase(db);
   }
@@ -275,17 +283,17 @@ test('la migration 0009 interrompue reprend où elle s\'était arrêtée ; verif
 test('reprise : un utilisateur migré garde sa fiche, par l\'import comme par le traceur', { skip }, async (t) => {
   // Seulement sur la base de la tâche « reprise » (jeu tests/reprise/0008.sql migré).
   const cookie = await login();
-  const me = (await call('GET', '/api/me', { cookie })).body;
+  const me = (await call('GET', '/api/v1/me', { cookie })).body;
   let project;
   for (const org of me.organizations) {
-    const list = (await call('GET', `/api/orgs/${org.id}/projects`, { cookie })).body.projects;
+    const list = (await call('GET', `/api/v1/orgs/${org.id}/projects`, { cookie })).body.projects;
     project = project ?? list.find((p) => p.name === 'Reprise boutique');
   }
   if (!project) {
     t.skip('base de reprise absente');
     return;
   }
-  const root = `/api/projects/${project.id}`;
+  const root = `/api/v1/projects/${project.id}`;
   const person = (await call('GET', `${root}/visitors?q=client-1`, { cookie })).body.visitors.find((v) => v.user === 'client-1');
   assert.ok(person, 'utilisateur migré');
   const total = (await call('GET', `${root}/visitors`, { cookie })).body.total;
@@ -316,7 +324,7 @@ test('le rédacteur écrit le nouveau schéma par lots : uuid, acteur, identifia
     else if (kind === 2) events.push({ ...base, t: 'event', n: 'Achat', ti: 'Panier' });
     else events.push({ ...base, traits: { rang: i } });
   }
-  const res = await call('POST', `/api/projects/${project.id}/import`, { cookie, body: { events } });
+  const res = await call('POST', `/api/v1/projects/${project.id}/import`, { cookie, body: { events } });
   assert.deepEqual(res.body, { accepted: 1200, rejected: 0, duplicates: 0 });
   const q = (text) => sqlOk(MAIN, SUPER, text);
   const p = project.id;
@@ -324,7 +332,7 @@ test('le rédacteur écrit le nouveau schéma par lots : uuid, acteur, identifia
   // Import : uuid v8 déterministe ; rejoué, l'import ne double rien.
   assert.equal(await q(`SELECT count(*) FROM events WHERE project_id = ${p} AND substr(uuid::text, 15, 1) <> '8'`), '0', 'uuid v8');
   const uuids = await q(`SELECT md5(string_agg(uuid::text, ',' ORDER BY ts, uuid)) FROM events WHERE project_id = ${p}`);
-  const replay = await call('POST', `/api/projects/${project.id}/import`, { cookie, body: { events } });
+  const replay = await call('POST', `/api/v1/projects/${project.id}/import`, { cookie, body: { events } });
   assert.deepEqual(replay.body, { accepted: 0, rejected: 0, duplicates: 1200 });
   assert.equal(await q(`SELECT md5(string_agg(uuid::text, ',' ORDER BY ts, uuid)) FROM events WHERE project_id = ${p}`), uuids);
   assert.equal(await q(`SELECT string_agg(DISTINCT distinct_id, ',' ORDER BY distinct_id) FROM events WHERE project_id = ${p}`), 'lot-0,lot-1,lot-2');
@@ -338,7 +346,7 @@ test('le rédacteur écrit le nouveau schéma par lots : uuid, acteur, identifia
   // Traceur : « u:77 » devient « 77 », la personne est identifiée.
   const live = await newProject(cookie);
   await track(live.public_key, [{ t: 'pageview', u: 'https://demo.test/' }], { distinct: 'u:77', ua: `${BROWSER} Lot/${Date.now()}` });
-  const visitors = await eventually(() => call('GET', `/api/projects/${live.id}/visitors`, { cookie }), (r) => r.body.total === 1);
+  const visitors = await eventually(() => call('GET', `/api/v1/projects/${live.id}/visitors`, { cookie }), (r) => r.body.total === 1);
   assert.equal(visitors.body.visitors[0].user, '77');
   assert.equal(await sqlOk(MAIN, SUPER, `SELECT string_agg(distinct_id, ',') FROM person_distinct_ids WHERE project_id = ${live.id}`), '77');
   assert.equal(await sqlOk(MAIN, SUPER, `SELECT distinct_id FROM events WHERE project_id = ${live.id}`), '77');

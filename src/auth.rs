@@ -90,13 +90,18 @@ impl FromRequestParts<AppState> for Principal {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(str::trim);
+        // Ni jeton ni cookie : 401 sans prendre de connexion à la base.
+        let cookie = cookie_value(&parts.headers, SESSION_COOKIE);
+        if bearer.is_none() && cookie.is_none() {
+            return Err(AppError::Unauthorized);
+        }
         let client = state.pool.get().await?;
 
         if let Some(token) = bearer {
             return authenticate_token(&client, token).await;
         }
 
-        let token = cookie_value(&parts.headers, SESSION_COOKIE).ok_or(AppError::Unauthorized)?;
+        let token = cookie.ok_or(AppError::Unauthorized)?;
         let hash = token_hash(token);
         let row = client
             .query_opt(

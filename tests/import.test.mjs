@@ -22,7 +22,7 @@ test('le résumé par jour correspond au jeu d\'essai importé', async () => {
 
   const events = visits.flatMap(toEvents);
   for (let i = 0; i < events.length; i += 2000) {
-    const res = await call('POST', `/api/projects/${project.id}/import`, { token, body: { events: events.slice(i, i + 2000) } });
+    const res = await call('POST', `/api/v1/projects/${project.id}/import`, { token, body: { events: events.slice(i, i + 2000) } });
     assert.equal(res.status, 200);
     assert.equal(res.body.rejected, 0);
   }
@@ -39,7 +39,7 @@ test('le résumé par jour correspond au jeu d\'essai importé', async () => {
   const bounces = visits.filter((v) => v.actions.filter((a) => a.type === 'page').length <= 1).length;
   const seconds = visits.reduce((s, v) => s + (v.actions.at(-1).ts - v.actions[0].ts), 0);
 
-  const res = await call('GET', `/api/projects/${project.id}/stats/summary?from=2026-11-01&to=2026-11-30`, { cookie });
+  const res = await call('GET', `/api/v1/projects/${project.id}/stats/summary?from=2026-11-01&to=2026-11-30`, { cookie });
   assert.equal(res.status, 200);
   const s = res.body;
   assert.equal(s.sessions, visits.length);
@@ -57,7 +57,7 @@ test('le résumé par jour correspond au jeu d\'essai importé', async () => {
   assert.equal(Object.keys(expected).sort()[0], FIRST_DAY);
 
   // Une journée seule, bornes comprises.
-  const one = await call('GET', `/api/projects/${project.id}/stats/summary?from=2026-11-12&to=2026-11-12`, { cookie });
+  const one = await call('GET', `/api/v1/projects/${project.id}/stats/summary?from=2026-11-12&to=2026-11-12`, { cookie });
   assert.equal(one.body.sessions, expected['2026-11-12'].sessions);
   assert.equal(one.body.by_day.length, 1);
 });
@@ -68,17 +68,17 @@ test('des événements espacés de plus de trente minutes ouvrent une nouvelle s
   const { token } = await newToken(cookie, project.id, 'ingest');
   const t0 = Date.parse('2026-11-10T09:00:00Z');
   const at = (minutes) => ({ ts: t0 + minutes * 60000, visitor: 'a', ua: 'Mozilla/5.0 Chrome/130', u: 'https://demo.test/' + minutes });
-  const res = await call('POST', `/api/projects/${project.id}/import`, { token, body: { events: [at(0), at(29), at(59), at(90), at(95)] } });
+  const res = await call('POST', `/api/v1/projects/${project.id}/import`, { token, body: { events: [at(0), at(29), at(59), at(90), at(95)] } });
   assert.deepEqual(res.body, { accepted: 5, rejected: 0, duplicates: 0 });
-  const s = await call('GET', `/api/projects/${project.id}/stats/summary?from=2026-11-10&to=2026-11-10`, { cookie });
+  const s = await call('GET', `/api/v1/projects/${project.id}/stats/summary?from=2026-11-10&to=2026-11-10`, { cookie });
   // 0, 29 et 59 minutes s'enchaînent (écarts de 29 et 30 min) ; 90 est à 31 min de 59.
   assert.equal(s.body.sessions, 2);
   assert.equal(s.body.visitors, 1);
   assert.equal(s.body.pageviews, 5);
 
   // Un second envoi, plus tard, prolonge la session trouvée en base et non en mémoire seulement.
-  await call('POST', `/api/projects/${project.id}/import`, { token, body: { events: [at(110)] } });
-  const again = await call('GET', `/api/projects/${project.id}/stats/summary?from=2026-11-10&to=2026-11-10`, { cookie });
+  await call('POST', `/api/v1/projects/${project.id}/import`, { token, body: { events: [at(110)] } });
+  const again = await call('GET', `/api/v1/projects/${project.id}/stats/summary?from=2026-11-10&to=2026-11-10`, { cookie });
   assert.equal(again.body.sessions, 2);
   assert.equal(again.body.pageviews, 6);
 });
@@ -88,7 +88,7 @@ test('l\'import écarte les événements invalides et les domaines non autorisé
   const project = await newProject(cookie);
   const { token } = await newToken(cookie, project.id, 'ingest');
   const base = { ts: Date.parse('2026-11-10T09:00:00Z'), visitor: 'a', ua: 'Mozilla/5.0 Chrome/130' };
-  const res = await call('POST', `/api/projects/${project.id}/import`, { token, body: { events: [
+  const res = await call('POST', `/api/v1/projects/${project.id}/import`, { token, body: { events: [
     { ...base, u: 'https://demo.test/ok' },
     { ...base, u: 'https://autre-site.test/' },
     { ...base, u: 'javascript:alert(1)' },

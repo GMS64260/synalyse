@@ -7,13 +7,15 @@ use axum::extract::{Path, Query, State};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_postgres::Row;
+use utoipa::ToSchema;
 
+use super::doc;
 use super::stats::{parse_period, project_scope};
 use crate::{
     AppState, audit,
     auth::Principal,
     authz::{self, On, Permission, Resource},
-    error::AppError,
+    error::{AppError, ErrorBody},
     ingest::clip,
     store::{Filters, pg::goals},
 };
@@ -27,10 +29,16 @@ struct Goal {
     rule: Rule,
 }
 
-#[derive(Deserialize, Serialize)]
+/// Règle d'un objectif.
+#[derive(Deserialize, Serialize, ToSchema)]
+#[schema(as = GoalRule)]
 pub struct Rule {
+    /// Nom (100 caractères au plus).
     name: String,
+    /// `page` (chemin exact), `page_prefix` (début du chemin), `event` (nom d'événement) ou
+    /// `matomo` (identifiant d'objectif Matomo).
     kind: String,
+    /// Chemin commençant par `/` sans paramètre, nom d'événement, ou entier positif.
     value: String,
 }
 
@@ -73,6 +81,16 @@ impl From<&Row> for Goal {
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/projects/{project_id}/goals",
+    operation_id = "goals_list",
+    tag = "objectifs",
+    summary = "Lister les objectifs",
+    params(("project_id" = i64, Path, description = "Identifiant du projet")),
+    responses((status = 200, description = "Objectifs du projet, par nom.", body = doc::GoalList)),
+    security(("session" = []), ("jeton" = ["read"]), ("jeton" = ["read_personal"]), ("jeton" = ["admin"]))
+)]
 pub async fn list(
     State(state): State<AppState>,
     principal: Principal,
@@ -89,6 +107,20 @@ pub async fn list(
     Ok(Json(json!({"goals": rows.iter().map(Goal::from).collect::<Vec<_>>()})))
 }
 
+#[utoipa::path(
+    post,
+    path = "/projects/{project_id}/goals",
+    operation_id = "goals_create",
+    tag = "objectifs",
+    summary = "Créer un objectif",
+    params(("project_id" = i64, Path, description = "Identifiant du projet")),
+    request_body = Rule,
+    responses(
+        (status = 200, description = "L'objectif créé.", body = doc::Goal),
+        (status = 400, description = "Règle invalide (`bad_request`).", body = ErrorBody),
+    ),
+    security(("session" = []), ("jeton" = ["admin"]))
+)]
 pub async fn create(
     State(state): State<AppState>,
     principal: Principal,
@@ -113,6 +145,20 @@ pub async fn create(
     Ok(Json(goal))
 }
 
+#[utoipa::path(
+    put,
+    path = "/projects/{project_id}/goals/{goal_id}",
+    operation_id = "goals_update",
+    tag = "objectifs",
+    summary = "Modifier un objectif",
+    params(("project_id" = i64, Path, description = "Identifiant du projet"), ("goal_id" = i64, Path, description = "Identifiant de l'objectif")),
+    request_body = Rule,
+    responses(
+        (status = 200, description = "L'objectif modifié.", body = doc::Goal),
+        (status = 400, description = "Règle invalide (`bad_request`).", body = ErrorBody),
+    ),
+    security(("session" = []), ("jeton" = ["admin"]))
+)]
 pub async fn update(
     State(state): State<AppState>,
     principal: Principal,
@@ -152,6 +198,16 @@ pub async fn update(
     Ok(Json(goal))
 }
 
+#[utoipa::path(
+    delete,
+    path = "/projects/{project_id}/goals/{goal_id}",
+    operation_id = "goals_delete",
+    tag = "objectifs",
+    summary = "Supprimer un objectif",
+    params(("project_id" = i64, Path, description = "Identifiant du projet"), ("goal_id" = i64, Path, description = "Identifiant de l'objectif")),
+    responses((status = 200, description = "Objectif supprimé.", body = doc::Deleted)),
+    security(("session" = []), ("jeton" = ["admin"]))
+)]
 pub async fn delete(
     State(state): State<AppState>,
     principal: Principal,
@@ -177,6 +233,19 @@ pub async fn delete(
     Ok(Json(json!({"deleted": id})))
 }
 
+#[utoipa::path(
+    get,
+    path = "/projects/{project_id}/goals/report",
+    operation_id = "goals_report",
+    tag = "objectifs",
+    summary = "Conversions des objectifs",
+    params(("project_id" = i64, Path, description = "Identifiant du projet"), doc::PeriodParams, doc::FilterParams),
+    responses(
+        (status = 200, description = "Conversions de chaque objectif sur la période.", body = doc::GoalReport),
+        (status = 400, description = "Période ou filtre invalide (`bad_request`).", body = ErrorBody),
+    ),
+    security(("session" = []), ("jeton" = ["read"]), ("jeton" = ["read_personal"]), ("jeton" = ["admin"]))
+)]
 pub async fn report(
     State(state): State<AppState>,
     principal: Principal,

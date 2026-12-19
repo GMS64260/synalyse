@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { BASE, BROWSER, call, login, newProject, track, eventually, dayIn } from './helpers.mjs';
 
 const today = dayIn('Europe/Paris');
-const summary = (cookie, id) => call('GET', `/api/projects/${id}/stats/summary?from=${today}&to=${today}`, { cookie }).then((r) => r.body);
+const summary = (cookie, id) => call('GET', `/api/v1/projects/${id}/stats/summary?from=${today}&to=${today}`, { cookie }).then((r) => r.body);
 const page = (path, extra = {}) => ({ u: `https://demo.test${path}`, ti: `Page ${path}`, ...extra });
 
 test('pages vues et événements d\'un visiteur forment une seule session', async () => {

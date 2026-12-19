@@ -1,0 +1,102 @@
+# API de Synalyse
+
+L'API JSON sert l'interface web et les intégrations (tableaux de bord tiers, scripts d'import, automatisations). Elle est décrite au format OpenAPI 3.1, générée depuis le code : la description est la référence, ce document en donne les règles.
+
+## Adresse et version
+
+Toute l'API est servie sous le préfixe versionné `/api/v1/`, par exemple `https://stats.exemple.fr/api/v1/me`.
+
+L'ancien préfixe sans version (`/api/me`, `/api/projects/…`) n'est plus servi : il répond `410 Gone`, code `gone`, et le message donne l'adresse versionnée à employer. Une adresse inconnue sous `/api/v1/` répond `404`, code `not_found`.
+
+Les routes de collecte et d'exploitation ne font pas partie de cette API et ne sont pas versionnées : `/c.js`, `/i`, `/r`, `/r.js`, `/r/config`, `/matomo.js`, `/matomo.php`, `/index.php` (compatibilité Matomo), `/healthz`, `/readyz`, `/.well-known/security.txt`. Leur compatibilité suit le traceur et les clients Matomo qu'elles servent.
+
+## Description OpenAPI
+
+- `GET /api/v1/openapi.json`, sans authentification : la description de la version servie (schémas des corps et des réponses, paramètres, erreurs, sécurité de chaque opération).
+- `docs/openapi.json` dans le dépôt : la même, versionnée. Un test unitaire échoue si elle diffère de celle que génère le code, et la CI le lance. Après une modification de l'API : `bin/dev openapi` (ou `synalyse openapi > docs/openapi.json`).
+- Un test vérifie aussi que toute route du routeur est décrite, et que toute opération décrite est une route, au même gestionnaire (`operationId` = `module_fonction`). Un autre vérifie que la sécurité annoncée correspond à la permission que le gestionnaire demande.
+- La suite d'intégration valide chaque réponse JSON qu'elle reçoit contre le schéma décrit (`tests/openapi.mjs`) : une propriété ajoutée sans être décrite la fait échouer.
+
+## Authentification
+
+Deux façons, décrites dans la description comme les schémas de sécurité `session` et `jeton` :
+
+- **Session de l'interface** : `POST /api/v1/auth/login` avec `{"email", "password"}` pose le cookie `synalyse_session` (HttpOnly, 30 jours). `POST /api/v1/auth/logout` le retire.
+- **Jeton d'API** : `Authorization: Bearer syn_…`, créé dans l'interface (réglages du projet, section « Jetons d'API ») ou par `POST /api/v1/projects/{project_id}/tokens`. Sa valeur n'est montrée qu'une fois ; seule son empreinte est gardée. Un jeton vaut pour un seul projet et une portée :
+
+| Portée | Ouvre |
+|---|---|
+| `read` | le projet et ses analyses (audience, objectifs, entonnoirs, parcours, rétention) |
+| `read_personal` | en plus, les personnes et les enregistrements de session |
+| `ingest` | l'import d'événements datés |
+| `admin` | tout le projet : réglages, jetons, objectifs, entonnoirs, données personnelles, suppression d'enregistrements |
+
+Un jeton n'ouvre jamais le compte, l'organisation (réglages, journal d'audit, accès du support, état du service) ni les rôles des membres : ces opérations demandent une session. Chaque opération de la description liste les exigences de sécurité qui l'ouvrent : ce sont des alternatives.
+
+## Erreurs
+
+Toute réponse d'erreur de l'API a la même forme :
+
+```json
+{ "error": { "code": "not_found", "message": "Ressource introuvable." } }
+```
+
+Le `code` est stable : un client décide d'après lui (ou d'après le statut HTTP), jamais d'après le `message`, rédigé en français pour une personne et susceptible de changer. Les codes :
+
+| Statut | Code | Sens |
+|---|---|---|
+| 400 | `bad_request` | Requête invalide : paramètre manquant ou hors bornes, valeur refusée, curseur illisible, JSON mal formé. |
+| 401 | `unauthorized` | Ni session ni jeton valide. |
+| 403 | `forbidden` | La ressource est visible, mais la permission manque (rôle, portée du jeton). |
+| 404 | `not_found` | Ressource inconnue, ou hors de portée de l'appelant (une organisation dont il n'est pas membre répond 404, pas 403). |
+| 405 | `method_not_allowed` | Méthode non permise sur cette adresse ; l'en-tête `Allow` donne les autres. |
+| 409 | `conflict` | Conflit avec l'état actuel (identifiant Matomo déjà associé à un autre projet). |
+| 410 | `gone` | Adresse retirée : l'ancien préfixe `/api/` sans version. |
+| 413 | `payload_too_large` | Corps de requête trop gros. |
+| 415 | `unsupported_media_type` | Type de contenu non pris en charge : envoyez `Content-Type: application/json`. |
+| 422 | `invalid_body` | Corps JSON lisible mais de forme inattendue (champ manquant, mauvais type). |
+| 429 | `too_many_requests` | Trop de tentatives (connexion) : réessayez plus tard. |
+| 500 | `internal` | Erreur interne, journalisée par le serveur avec l'identifiant de la requête (`X-Request-Id`). |
+| 503 | `unavailable` | Service momentanément indisponible (partition du mois en cours de création pendant un import) ; `Retry-After` dit quand réessayer. |
+
+Un code nouveau n'apparaît qu'avec un statut nouveau ; un client qui reçoit un code qu'il ne connaît pas se fie au statut HTTP.
+
+## Pagination
+
+Les listes qui grandissent sans borne se lisent par pages, avec un curseur opaque :
+
+- paramètres `limit` (taille de page, bornée) et `cursor` (absent pour la première page) ;
+- réponse `next_cursor` : la valeur à rendre telle quelle dans `cursor` pour la page suivante, `null` à la dernière.
+
+Le curseur ne s'interprète pas et sa forme peut changer d'une version à l'autre du serveur ; il n'ouvre rien par lui-même (la requête garde ses filtres et son contrôle d'accès). Un curseur abîmé, ou pris à une autre liste, répond `400 bad_request`. La pagination repose sur la clé de tri (instant et identifiant) de la dernière ligne lue, pas sur un décalage : une ligne ajoutée en tête entre deux pages n'en décale aucune autre, et deux lignes du même instant ne se perdent pas à la jointure. Ce n'est pas un instantané pour autant : une ligne dont la clé change entre deux pages (une personne revenue, dont la dernière visite avance) passe en tête et n'est pas relue, et une ligne validée en retard avec un instant déjà dépassé n'apparaît qu'à une nouvelle lecture depuis la première page.
+
+Les totaux qui accompagnent une liste (`total`, `users`, `stored_bytes`) ne sont calculés que sur la première page ; les pages suivantes les donnent à `null`.
+
+| Liste | Ordre | `limit` |
+|---|---|---|
+| `GET /api/v1/projects/{project_id}/visitors` | dernière visite, de la plus récente à la plus ancienne | 1 à 200, 50 par défaut |
+| `GET /api/v1/projects/{project_id}/visitors/{visitor_id}/events` | instant, du plus récent au plus ancien | 1 à 500, 100 par défaut |
+| `GET /api/v1/projects/{project_id}/recordings` | début, du plus récent au plus ancien | 1 à 200, 50 par défaut |
+| `GET /api/v1/orgs/{org_id}/audit` | instant, du plus récent au plus ancien | 1 à 200, 50 par défaut |
+
+Les autres listes (projets, jetons, membres, objectifs, entonnoirs, accès du support) restent bornées par nature et ne sont pas paginées. Les rapports (répartitions, parcours) se bornent par leurs propres paramètres (`limit`, `depth`, `max_nodes`).
+
+## Formats
+
+- Instants : RFC 3339 en UTC (`2026-12-05T10:11:12.123456Z`). Jours : `AAAA-MM-JJ`, dans le fuseau du projet.
+- Identifiants des visiteurs et des visites : entiers de 63 bits, transmis en texte (la précision des nombres JavaScript ne suffit pas).
+- Corps de requête : JSON, `Content-Type: application/json`, 64 Kio au plus (8 Mio pour l'import).
+
+## Versions et dépréciation
+
+Dans une version (`v1`), les changements restent compatibles : ajout d'une opération, d'une propriété de réponse, d'un paramètre ou d'un champ de requête facultatif, d'une valeur d'énumération dans une réponse. Un client ignore les propriétés qu'il ne connaît pas.
+
+Un changement incompatible (propriété retirée ou renommée, sens modifié, paramètre devenu obligatoire, route retirée) ne se fait que dans une nouvelle version, servie à côté de l'ancienne sous `/api/v2/`. La politique :
+
+- l'ancienne version reste servie **au moins douze mois** après la publication de la nouvelle ;
+- pendant ce délai, ses réponses portent l'en-tête `Deprecation` (RFC 9745, date de la dépréciation, par exemple `Deprecation: @1798761600`), l'en-tête `Sunset` (RFC 8594, date de fin, par exemple `Sunset: Fri, 01 Jan 2028 00:00:00 GMT`) et un lien `Link: <…/docs/api.md>; rel="deprecation"` ;
+- une opération retirée seule, dans une version encore servie, suit le même délai et porte les mêmes en-têtes ;
+- la dépréciation et sa date de fin sont annoncées dans les notes de version ;
+- après la date de fin, l'ancienne version répond `410 gone`.
+
+Aucune opération n'est dépréciée aujourd'hui. L'ancien préfixe sans version, antérieur à toute version publiée, a été retiré sans délai.

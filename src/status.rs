@@ -80,7 +80,7 @@ pub enum View {
     Organization { id: i64, all_projects: bool },
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct Snapshot {
     pub at: DateTime<Utc>,
     pub version: &'static str,
@@ -108,7 +108,7 @@ pub struct Snapshot {
     pub alerts: Vec<Alert>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct Server {
     pub name: String,
     pub roles: String,
@@ -122,7 +122,7 @@ pub struct Server {
 }
 
 /// Pertes et refus de l'ingestion, gardés en base : tous les serveurs, arrêtés compris.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, utoipa::ToSchema)]
 pub struct IngestCounts {
     pub lost_24h: BTreeMap<String, i64>,
     pub lost_7d: BTreeMap<String, i64>,
@@ -131,7 +131,7 @@ pub struct IngestCounts {
     pub rejected_7d: Option<BTreeMap<String, i64>>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct TaskState {
     pub task: String,
     /// Lignes de la tâche : une, ou une par projet pour `retention`.
@@ -152,7 +152,7 @@ pub struct TaskState {
 }
 
 /// Conservation par projet : comptée en base, les seuls projets à regarder rendus.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, utoipa::ToSchema)]
 pub struct Retention {
     pub projects: i64,
     /// Sans passage réussi depuis 48 heures (ou jamais, pour un projet créé depuis plus longtemps).
@@ -168,7 +168,7 @@ pub struct Retention {
     pub complete: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct ProjectRetention {
     pub project_id: i64,
     pub name: String,
@@ -182,27 +182,27 @@ pub struct ProjectRetention {
     pub late: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct Partition {
     pub month: NaiveDate,
     pub current: bool,
     pub present: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct Backup {
     pub at: DateTime<Utc>,
     pub age_seconds: i64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct Disk {
     pub path: String,
     pub total_bytes: u64,
     pub free_bytes: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 pub struct Alert {
     pub level: &'static str,
     pub code: &'static str,

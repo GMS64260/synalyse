@@ -145,7 +145,7 @@ function mount(...nodes) {
 
 async function boot() {
   try {
-    me = await api('/api/me');
+    me = await api('/api/v1/me');
   } catch (error) {
     if (error.status === 401) return renderLogin();
     return mount(h('div', { class: 'screen' }, brand(), h('h1', { text: 'Synalyse est injoignable' }), h('p', { class: 'lead', text: error.message })));
@@ -185,7 +185,7 @@ function renderLogin() {
     error.textContent = '';
     const data = new FormData(form);
     try {
-      await api('/api/auth/login', { method: 'POST', body: { email: data.get('email'), password: data.get('password') } });
+      await api('/api/v1/auth/login', { method: 'POST', body: { email: data.get('email'), password: data.get('password') } });
       await boot();
     } catch (e) {
       error.textContent = e.message;
@@ -216,10 +216,10 @@ function renderNewProject(first = false) {
     error.textContent = '';
     const data = new FormData(form);
     try {
-      const project = await api(`/api/orgs/${data.get('org')}/projects`, { method: 'POST', body: {
+      const project = await api(`/api/v1/orgs/${data.get('org')}/projects`, { method: 'POST', body: {
         name: data.get('name'), timezone: data.get('timezone'), domains: [data.get('domain')].filter(Boolean),
       } });
-      me = await api('/api/me');
+      me = await api('/api/v1/me');
       go(`p/${project.id}/installation`);
     } catch (e) {
       error.textContent = e.message;
@@ -244,7 +244,7 @@ async function renderInstall(summary) {
   const token = ++renderToken;
   let project;
   try {
-    project = await api(`/api/projects/${summary.id}`);
+    project = await api(`/api/v1/projects/${summary.id}`);
   } catch (error) {
     return mount(h('div', { class: 'screen' }, brand(), h('p', { class: 'error', text: error.message })));
   }
@@ -266,7 +266,106 @@ async function renderInstall(summary) {
       h('li', {}, h('strong', { text: 'Mesurer une action. ' }), "Appelez synalyse('event', 'Inscription') au moment où elle se produit."),
       h('li', {}, h('strong', { text: "Permettre l'opposition. " }), "Reliez un bouton de votre politique de confidentialité à synalyse('optout').")),
     canAdmin ? matomoSettings(project) : null,
-    canAdmin ? audienceSettings(project) : null));
+    canAdmin ? audienceSettings(project) : null,
+    canAdmin ? tokenSettings(project) : null));
+}
+
+// Portées proposées à la création d'un jeton, dans l'ordre des droits (docs/api.md), et leur effet.
+const SCOPE_CHOICES = [
+  ['read', 'Lecture des analyses', 'Audience, objectifs, entonnoirs, parcours et rétention.'],
+  ['read_personal', 'Analyses, personnes et enregistrements', 'En plus des analyses : les utilisateurs reconnus et les enregistrements de session.'],
+  ['ingest', 'Import d’événements', 'Envoi d’événements datés, par exemple une reprise d’historique.'],
+  ['admin', 'Administration du site', 'Tout le site : réglages, jetons, objectifs, entonnoirs, données personnelles.'],
+];
+const scopeLabel = (scope) => SCOPE_CHOICES.find(([value]) => value === scope)?.[1] ?? scope;
+
+function tokenSettings(project) {
+  const base = `/api/v1/projects/${project.id}/tokens`;
+  const summary = h('summary', { text: 'Jetons d’API' });
+  const list = h('div', {}, h('p', { class: 'hint flush', role: 'status', text: 'Chargement des jetons…' }));
+  const reveal = h('div', { class: 'token-reveal', hidden: true });
+
+  const line = (token) => {
+    const failure = h('p', { class: 'problem', role: 'alert' });
+    const revoke = h('button', { class: 'btn quiet danger', type: 'button', text: 'Révoquer', 'aria-label': `Révoquer le jeton ${token.name}`, onclick: async () => {
+      if (!confirm(`Révoquer le jeton « ${token.name} » ? Les outils qui s’en servent perdront l’accès aussitôt.`)) return;
+      revoke.disabled = true;
+      try {
+        await api(`${base}/${token.id}`, { method: 'DELETE' });
+        refresh();
+      } catch (problem) {
+        failure.textContent = problem.message;
+        revoke.disabled = false;
+      }
+    } });
+    return h('li', {},
+      h('span', {}, h('strong', { text: token.name }),
+        h('span', { class: 'sub', text: `Créé le ${fullDate.format(new Date(token.created_at))}${token.created_by ? ` par ${token.created_by}` : ''}` })),
+      h('span', { class: 'fig' }, scopeLabel(token.scope)),
+      h('span', { class: 'fig' }, token.last_used_at ? `Utilisé le ${fullDate.format(new Date(token.last_used_at))}` : 'Jamais utilisé'),
+      h('span', { class: 'end' }, revoke), failure);
+  };
+  async function refresh() {
+    try {
+      const { tokens } = await api(base);
+      summary.textContent = tokens.length ? `Jetons d’API : ${count(tokens.length, 'jeton actif', 'jetons actifs')}` : 'Jetons d’API';
+      list.replaceChildren(tokens.length
+        ? h('ul', { class: 'lines flush grants tokens' }, tokens.map(line))
+        : h('p', { class: 'hint flush', text: 'Aucun jeton actif sur ce site.' }));
+    } catch (problem) {
+      list.replaceChildren(h('p', { class: 'problem', role: 'alert', text: problem.message }));
+    }
+  }
+
+  const name = h('input', { class: 'field', name: 'token_name', required: true, maxlength: 100, autocomplete: 'off', placeholder: 'Tableau de bord de l’équipe…' });
+  const scope = h('select', { class: 'field', name: 'token_scope' }, SCOPE_CHOICES.map(([value, label]) => h('option', { value, text: label })));
+  const scopeHint = h('small', { text: SCOPE_CHOICES[0][2] });
+  scope.addEventListener('change', () => { scopeHint.textContent = SCOPE_CHOICES.find(([value]) => value === scope.value)[2]; });
+  const matomo = h('input', { type: 'checkbox', name: 'token_matomo', onchange: () => {
+    // Un jeton compatible Matomo ne lit que les analyses : la portée suit.
+    if (matomo.checked) { scope.value = 'read'; scope.dispatchEvent(new Event('change')); }
+    scope.disabled = matomo.checked;
+  } });
+  const error = h('p', { class: 'error', role: 'alert' });
+  const submit = h('button', { class: 'btn', type: 'submit', text: 'Créer le jeton' });
+  const form = h('form', { class: 'form', onsubmit: async (event) => {
+    event.preventDefault();
+    submit.disabled = true;
+    error.textContent = '';
+    try {
+      const created = await api(base, { method: 'POST', body: { name: name.value, scope: scope.value, matomo_compatible: matomo.checked } });
+      const value = h('pre', { class: 'snippet', tabindex: '0', translate: 'no', 'aria-label': `Valeur du jeton ${created.name}` }, h('code', { text: created.token }));
+      const copy = h('button', { class: 'btn quiet', type: 'button', text: 'Copier le jeton', onclick: async () => {
+        try { await navigator.clipboard.writeText(created.token); copy.textContent = 'Jeton copié'; } catch { copy.textContent = 'Sélectionnez le jeton pour le copier'; }
+      } });
+      reveal.replaceChildren(
+        h('p', { class: 'hint flush', role: 'status' }, h('strong', { text: `Jeton « ${created.name} » créé. ` }), 'Copiez-le maintenant : sa valeur ne sera plus affichée.'),
+        value,
+        h('div', { class: 'row-actions' }, copy, h('button', { class: 'btn quiet', type: 'button', text: 'J’ai copié le jeton', onclick: () => { reveal.hidden = true; reveal.replaceChildren(); } })));
+      reveal.hidden = false;
+      value.focus();
+      form.reset();
+      scope.disabled = false;
+      scope.dispatchEvent(new Event('change'));
+      refresh();
+    } catch (problem) {
+      error.textContent = problem.message;
+    } finally {
+      submit.disabled = false;
+    }
+  } },
+  h('div', { class: 'settings-grid' }, h('label', {}, 'Nom', name), h('label', {}, 'Portée', scope, scopeHint)),
+  h('label', { class: 'check' }, matomo, h('span', {}, 'Compatible Matomo', h('small', { text: 'Lettres et chiffres seulement, pour les clients Matomo qui refusent tout autre caractère dans token_auth. Lecture des analyses seulement.' }))),
+  error, submit);
+
+  refresh();
+  return h('details', { class: 'slab settings' }, summary,
+    h('p', { class: 'hint flush' }, 'Un jeton ouvre ce seul site à un script ou à un outil, sans compte ni mot de passe, dans la portée choisie. Il s’envoie dans l’en-tête ',
+      h('code', { text: 'Authorization: Bearer' }), '. Opérations, paramètres et réponses : ',
+      h('a', { href: '/api/v1/openapi.json', target: '_blank', rel: 'noopener', text: 'description OpenAPI de l’API' }), '.'),
+    list, reveal,
+    h('h2', { class: 'form-title', text: 'Créer un jeton' }),
+    form);
 }
 
 function audienceSettings(project) {
@@ -284,7 +383,7 @@ function audienceSettings(project) {
       save.disabled = true;
       result.textContent = '';
       try {
-        const saved = await api(`/api/projects/${project.id}`, { method: 'PATCH', body: { audience_retention_days: next } });
+        const saved = await api(`/api/v1/projects/${project.id}`, { method: 'PATCH', body: { audience_retention_days: next } });
         current = saved.audience_retention_days;
         days.value = current;
         result.textContent = 'Durée de conservation enregistrée.';
@@ -316,7 +415,7 @@ function matomoSettings(project) {
       save.disabled = true;
       result.textContent = '';
       try {
-        const saved = await api(`/api/projects/${project.id}`, { method: 'PATCH', body: { matomo_site_id: matomoSiteId, domains: allowed } });
+        const saved = await api(`/api/v1/projects/${project.id}`, { method: 'PATCH', body: { matomo_site_id: matomoSiteId, domains: allowed } });
         site.value = saved.matomo_site_id ?? '';
         domains.value = saved.domains.join(', ');
         result.textContent = saved.matomo_site_id ? 'Site Matomo associé.' : 'Association Matomo retirée.';
@@ -336,7 +435,7 @@ function shell(project, params, section, { dated = true, filtered = dated, title
   const token = ++renderToken;
   const period = resolvePeriod(params, project.timezone);
   const filters = Object.keys(FILTER_NAMES).filter((key) => params.has(key)).map((key) => [key, params.get(key)]);
-  const root = `/api/projects/${project.id}`;
+  const root = `/api/v1/projects/${project.id}`;
   const filterQuery = filters.map(([k, v]) => `&${k}=${encodeURIComponent(v)}`).join('');
   const range = (from = period.from, to = period.to) => `from=${from}&to=${to}${filterQuery}`;
   const pathOf = (name) => `p/${project.id}${name ? '/' + name : ''}`;
@@ -369,10 +468,10 @@ function shell(project, params, section, { dated = true, filtered = dated, title
     : h('strong', { text: project.name });
   const topbar = h('header', { class: 'topbar' }, brand(), projectPicker, live, h('span', { class: 'spacer' }), ...(dated ? [...custom, periodSelect] : []),
     h('details', { class: 'menu' }, h('summary', { class: 'field', text: 'Réglages' }), h('div', { class: 'menu-items' },
-      h('a', { href: `#${pathOf('installation')}`, text: 'Installer le code de suivi' }),
+      h('a', { href: `#${pathOf('installation')}`, text: 'Code de suivi et réglages' }),
       h('a', { href: '#new', text: 'Ajouter un site' }),
       h('button', { type: 'button', text: 'Se déconnecter', onclick: async () => {
-        await api('/api/auth/logout', { method: 'POST' }).catch(() => {});
+        await api('/api/v1/auth/logout', { method: 'POST' }).catch(() => {});
         me = null;
         renderLogin();
       } }))));
@@ -1036,7 +1135,7 @@ function peopleList(ctx, list, q) {
     h('span', { class: 'rec-place', text: `Arrivé le ${dayLabel(visitor.first_seen.slice(0, 10))}` }))));
   return [search,
     h('section', { class: 'slab' }, rows.length ? h('ul', { class: 'recs' }, rows) : h('p', { class: 'empty', text: `Aucun utilisateur ne correspond à « ${q} ».` })),
-    list.next_before ? h('p', { class: 'hint', text: 'Seuls les 100 visiteurs vus le plus récemment sont affichés. Utilisez la recherche pour en trouver un autre.' }) : null];
+    list.next_cursor ? h('p', { class: 'hint', text: 'Seuls les 100 visiteurs vus le plus récemment sont affichés. Utilisez la recherche pour en trouver un autre.' }) : null];
 }
 
 function personProfile(ctx, visitor, timeline) {
@@ -1067,7 +1166,7 @@ function personProfile(ctx, visitor, timeline) {
     h('section', { class: 'slab' }, sessions.length ? h('ul', { class: 'recs' }, sessions) : h('p', { class: 'empty', text: 'Aucune visite.' })),
     h('h2', { class: 'part-title', text: 'Dernières pages vues et actions' }),
     h('section', { class: 'slab' }, events.length ? h('ol', { class: 'timeline' }, events) : h('p', { class: 'empty', text: 'Aucune activité.' })),
-    timeline.next_before ? h('p', { class: 'hint', text: 'Seules les 100 dernières pages vues et actions sont affichées.' }) : null,
+    timeline.next_cursor ? h('p', { class: 'hint', text: 'Seules les 100 dernières pages vues et actions sont affichées.' }) : null,
   ];
 }
 
@@ -1126,7 +1225,7 @@ function recordingList(ctx, settings, list, minActive, visitor) {
     h('section', { class: 'slab' }, rows.length
       ? h('ul', { class: 'recs' }, rows)
       : h('p', { class: 'empty', text: 'Aucun enregistrement ne correspond à ce filtre.' })),
-    list.next_before ? h('p', { class: 'hint', text: 'Seuls les 50 enregistrements les plus récents sont affichés.' }) : null,
+    list.next_cursor ? h('p', { class: 'hint', text: 'Seuls les 50 enregistrements les plus récents sont affichés.' }) : null,
     form,
   ];
 }
@@ -1256,7 +1355,7 @@ async function renderStatus(project, params) {
     if (view.loading) return;
     view.loading = true;
     try {
-      const snapshot = await api(`/api/orgs/${org.id}/status${view.allSites ? '?retention=all' : ''}`);
+      const snapshot = await api(`/api/v1/orgs/${org.id}/status${view.allSites ? '?retention=all' : ''}`);
       if (ctx.stale()) return;
       body.replaceChildren(...statusView(snapshot, view));
       stamp.textContent = `Relevé à ${clock.format(new Date(snapshot.at))}, Synalyse ${snapshot.version}. Mis à jour toutes les 30 secondes.`;
@@ -1499,8 +1598,8 @@ async function renderJournal(project, params) {
   ctx.show(body);
   const action = AUDIT_FILTERS.some(([key]) => key && key === params.get('action')) ? params.get('action') : '';
   const local = params.get('portee') === 'site';
-  const base = `/api/orgs/${org.id}`;
-  const query = (before) => `${base}/audit?limit=50${action ? '&action=' + encodeURIComponent(action) : ''}${local ? '&project=' + project.id : ''}${before ? '&before=' + before : ''}`;
+  const base = `/api/v1/orgs/${org.id}`;
+  const query = (cursor) => `${base}/audit?limit=50${action ? '&action=' + encodeURIComponent(action) : ''}${local ? '&project=' + project.id : ''}${cursor ? '&cursor=' + encodeURIComponent(cursor) : ''}`;
   try {
     const [settings, support, page] = await Promise.all([api(base), api(`${base}/support`), api(query())]);
     if (!ctx.stale()) body.replaceChildren(...journalView(ctx, { org, base, settings, grants: support.grants, page, query, action, local }).filter(Boolean));
@@ -1520,7 +1619,7 @@ function journalView(ctx, { org, base, settings, grants, page, query, action, lo
   const add = (entries) => list.append(...entries.map((entry) => auditEntry(entry, names)));
   add(page.entries);
   const note = h('p', { class: 'hint', role: 'status' });
-  let next = page.next_before;
+  let next = page.next_cursor;
   const more = h('button', { class: 'btn quiet', type: 'button', text: 'Entrées plus anciennes', onclick: async () => {
     more.disabled = true;
     note.textContent = '';
@@ -1528,7 +1627,7 @@ function journalView(ctx, { org, base, settings, grants, page, query, action, lo
       const older = await api(query(next));
       if (ctx.stale()) return;
       add(older.entries);
-      next = older.next_before;
+      next = older.next_cursor;
       pager.hidden = !next;
       note.textContent = next ? `${count(older.entries.length, 'entrée ajoutée', 'entrées ajoutées')}.` : 'Début du journal atteint.';
     } catch (error) {

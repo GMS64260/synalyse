@@ -242,32 +242,34 @@ fn auth_refused(action: &str) -> bool {
     matches!(action, "auth.login_failed" | "auth.login_blocked")
 }
 
-/// Une entrée lue, pour la route du journal.
+/// Entrées du journal d'une organisation, de la plus récente à la plus ancienne, après la
+/// position `after` (instant, identifiant) de la page précédente. Chacune avec sa position.
 pub async fn page(
     client: &impl GenericClient,
     org: i64,
-    before: Option<i64>,
+    after: Option<(DateTime<Utc>, i64)>,
     limit: i64,
     action: Option<&str>,
     project: Option<i64>,
-) -> Result<Vec<Value>, AppError> {
+) -> Result<Vec<(DateTime<Utc>, i64, Value)>, AppError> {
+    let (at, id) = after.unzip();
     let rows = client
         .query(
             "SELECT id, at, project_id, actor_type, actor_label, action, target_type, target_id, before, after,
                     request_id, abbrev(ip)
                FROM audit_log
               WHERE org_id = $1
-                AND ($2::bigint IS NULL OR (at, id) < (SELECT at, id FROM audit_log WHERE id = $2 AND org_id = $1))
+                AND ($2::timestamptz IS NULL OR (at, id) < ($2, $6::bigint))
                 AND ($3::text IS NULL OR starts_with(action, $3))
                 AND ($4::bigint IS NULL OR project_id = $4)
               ORDER BY at DESC, id DESC LIMIT $5",
-            &[&org, &before, &action, &project, &limit],
+            &[&org, &at, &action, &project, &limit, &id],
         )
         .await?;
     Ok(rows
         .iter()
         .map(|r| {
-            json!({
+            let entry = json!({
                 "id": r.get::<_, i64>(0),
                 "at": r.get::<_, DateTime<Utc>>(1),
                 "project_id": r.get::<_, Option<i64>>(2),
@@ -278,7 +280,8 @@ pub async fn page(
                 "after": r.get::<_, Option<Value>>(9),
                 "request_id": r.get::<_, Option<String>>(10),
                 "ip": r.get::<_, Option<String>>(11),
-            })
+            });
+            (r.get(1), r.get(0), entry)
         })
         .collect())
 }

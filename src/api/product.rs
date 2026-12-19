@@ -11,7 +11,9 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_postgres::Row;
+use utoipa::ToSchema;
 
+use super::doc;
 use super::stats::{Period, parse_period, project_scope};
 use crate::AppState;
 use crate::analysis::funnel::{self, FunnelCalculator, Hit, StepDef};
@@ -19,7 +21,7 @@ use crate::analysis::paths::PathCalculator;
 use crate::audit;
 use crate::auth::Principal;
 use crate::authz::{self, On, Permission, Resource};
-use crate::error::AppError;
+use crate::error::{AppError, ErrorBody};
 use crate::store::Filters;
 use crate::store::pg::product::each_event;
 
@@ -35,9 +37,12 @@ fn funnel_json(row: &Row) -> Value {
 
 const FUNNEL_COLUMNS: &str = "id, name, steps, created_at, updated_at";
 
-#[derive(Deserialize)]
+/// Entonnoir à enregistrer.
+#[derive(Deserialize, ToSchema)]
 pub struct FunnelBody {
+    /// Nom (100 caractères au plus).
     name: String,
+    /// Étapes, dans l'ordre (de 2 à 12).
     steps: Vec<StepDef>,
 }
 
@@ -58,6 +63,16 @@ fn steps_value(steps: &[StepDef]) -> Value {
     serde_json::to_value(steps).expect("étapes sérialisables")
 }
 
+#[utoipa::path(
+    get,
+    path = "/projects/{project_id}/funnels",
+    operation_id = "product_list_funnels",
+    tag = "analyse produit",
+    summary = "Lister les entonnoirs",
+    params(("project_id" = i64, Path, description = "Identifiant du projet")),
+    responses((status = 200, description = "Entonnoirs enregistrés, par nom.", body = doc::FunnelList)),
+    security(("session" = []), ("jeton" = ["read"]), ("jeton" = ["read_personal"]), ("jeton" = ["admin"]))
+)]
 pub async fn list_funnels(
     State(state): State<AppState>,
     principal: Principal,
@@ -76,6 +91,20 @@ pub async fn list_funnels(
     Ok(Json(json!({ "funnels": rows.iter().map(funnel_json).collect::<Vec<_>>() })))
 }
 
+#[utoipa::path(
+    post,
+    path = "/projects/{project_id}/funnels",
+    operation_id = "product_create_funnel",
+    tag = "analyse produit",
+    summary = "Enregistrer un entonnoir",
+    params(("project_id" = i64, Path, description = "Identifiant du projet")),
+    request_body = FunnelBody,
+    responses(
+        (status = 200, description = "L'entonnoir enregistré.", body = doc::Funnel),
+        (status = 400, description = "Nom vide ou étapes invalides (`bad_request`).", body = ErrorBody),
+    ),
+    security(("session" = []), ("jeton" = ["admin"]))
+)]
 pub async fn create_funnel(
     State(state): State<AppState>,
     principal: Principal,
@@ -101,6 +130,20 @@ pub async fn create_funnel(
     Ok(Json(funnel))
 }
 
+#[utoipa::path(
+    put,
+    path = "/projects/{project_id}/funnels/{funnel_id}",
+    operation_id = "product_update_funnel",
+    tag = "analyse produit",
+    summary = "Modifier un entonnoir",
+    params(("project_id" = i64, Path, description = "Identifiant du projet"), ("funnel_id" = i64, Path, description = "Identifiant de l'entonnoir")),
+    request_body = FunnelBody,
+    responses(
+        (status = 200, description = "L'entonnoir modifié.", body = doc::Funnel),
+        (status = 400, description = "Nom vide ou étapes invalides (`bad_request`).", body = ErrorBody),
+    ),
+    security(("session" = []), ("jeton" = ["admin"]))
+)]
 pub async fn update_funnel(
     State(state): State<AppState>,
     principal: Principal,
@@ -147,6 +190,16 @@ pub async fn update_funnel(
     Ok(Json(funnel))
 }
 
+#[utoipa::path(
+    delete,
+    path = "/projects/{project_id}/funnels/{funnel_id}",
+    operation_id = "product_delete_funnel",
+    tag = "analyse produit",
+    summary = "Supprimer un entonnoir",
+    params(("project_id" = i64, Path, description = "Identifiant du projet"), ("funnel_id" = i64, Path, description = "Identifiant de l'entonnoir")),
+    responses((status = 200, description = "Entonnoir supprimé.", body = doc::Deleted)),
+    security(("session" = []), ("jeton" = ["admin"]))
+)]
 pub async fn delete_funnel(
     State(state): State<AppState>,
     principal: Principal,
@@ -221,6 +274,19 @@ async fn run_funnel(
 }
 
 /// `GET funnels/{id}/report` : calcule un entonnoir enregistré sur une période.
+#[utoipa::path(
+    get,
+    path = "/projects/{project_id}/funnels/{funnel_id}/report",
+    operation_id = "product_funnel_report",
+    tag = "analyse produit",
+    summary = "Rapport d'un entonnoir",
+    params(("project_id" = i64, Path, description = "Identifiant du projet"), ("funnel_id" = i64, Path, description = "Identifiant de l'entonnoir"), doc::PeriodParams, doc::FilterParams),
+    responses(
+        (status = 200, description = "Passages d'étape en étape sur la période.", body = doc::FunnelReport),
+        (status = 400, description = "Période ou filtre invalide (`bad_request`).", body = ErrorBody),
+    ),
+    security(("session" = []), ("jeton" = ["read"]), ("jeton" = ["read_personal"]), ("jeton" = ["admin"]))
+)]
 pub async fn funnel_report(
     State(state): State<AppState>,
     principal: Principal,
@@ -244,12 +310,30 @@ pub async fn funnel_report(
     Ok(Json(report))
 }
 
-#[derive(Deserialize)]
+/// Étapes à essayer sans les enregistrer.
+#[derive(Deserialize, ToSchema)]
+#[schema(as = FunnelPreview)]
 pub struct Preview {
     steps: Vec<StepDef>,
 }
 
 /// `POST funnels/preview` : calcule des étapes sans les enregistrer, pour essayer avant de garder.
+#[utoipa::path(
+    post,
+    path = "/projects/{project_id}/funnels/preview",
+    operation_id = "product_preview_funnel",
+    tag = "analyse produit",
+    summary = "Essayer un entonnoir",
+    description = "Calcule des étapes sur la période sans les enregistrer. Lecture seule : la portée \
+                   `read` suffit.",
+    params(("project_id" = i64, Path, description = "Identifiant du projet"), doc::PeriodParams, doc::FilterParams),
+    request_body = Preview,
+    responses(
+        (status = 200, description = "Passages d'étape en étape sur la période.", body = doc::FunnelReport),
+        (status = 400, description = "Période, filtre ou étapes invalides (`bad_request`).", body = ErrorBody),
+    ),
+    security(("session" = []), ("jeton" = ["read"]), ("jeton" = ["read_personal"]), ("jeton" = ["admin"]))
+)]
 pub async fn preview_funnel(
     State(state): State<AppState>,
     principal: Principal,
@@ -265,6 +349,26 @@ pub async fn preview_funnel(
 
 /// `GET paths` : parcours de pages les plus fréquents. Paramètres : `depth` (2 à 8),
 /// `max_nodes` (2 à 15), `start` (chemin de la page de départ).
+#[utoipa::path(
+    get,
+    path = "/projects/{project_id}/paths",
+    operation_id = "product_paths",
+    tag = "analyse produit",
+    summary = "Parcours de pages",
+    params(
+        ("project_id" = i64, Path, description = "Identifiant du projet"),
+        doc::PeriodParams,
+        ("depth" = Option<i64>, Query, description = "Pages suivies par parcours, de 2 à 8 (5 par défaut)."),
+        ("max_nodes" = Option<i64>, Query, description = "Pages distinctes par étape, de 2 à 15 (6 par défaut)."),
+        ("start" = Option<String>, Query, description = "Chemin de la page de départ."),
+        doc::FilterParams,
+    ),
+    responses(
+        (status = 200, description = "Pages et passages de l'une à l'autre, étape par étape.", body = doc::PathsReport),
+        (status = 400, description = "Période ou filtre invalide (`bad_request`).", body = ErrorBody),
+    ),
+    security(("session" = []), ("jeton" = ["read"]), ("jeton" = ["read_personal"]), ("jeton" = ["admin"]))
+)]
 pub async fn paths(
     State(state): State<AppState>,
     principal: Principal,

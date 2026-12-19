@@ -13,15 +13,17 @@ use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::json;
+use utoipa::ToSchema;
 
 use crate::AppState;
 use crate::audit;
 use crate::auth::{self, Principal, SESSION_COOKIE, SESSION_DAYS};
 use crate::authz::{self, On, Permission, Resource};
-use crate::error::AppError;
+use crate::error::{AppError, ErrorBody};
 use crate::{ids, ingest};
 
-#[derive(Deserialize)]
+/// Identifiants de connexion.
+#[derive(Deserialize, ToSchema)]
 pub struct Login {
     email: String,
     password: String,
@@ -35,6 +37,22 @@ fn session_cookie(state: &AppState, value: &str, max_age: i64) -> HeaderValue {
     .expect("cookie ASCII")
 }
 
+/// Ouvre une session : la réponse pose le cookie `synalyse_session` (HttpOnly, 30 jours). Huit
+/// échecs en quinze minutes pour une même adresse bloquent les essais suivants (429).
+#[utoipa::path(
+    post,
+    path = "/auth/login",
+    operation_id = "account_login",
+    tag = "compte",
+    summary = "Connexion",
+    request_body = Login,
+    responses(
+        (status = 200, description = "Session ouverte ; cookie `synalyse_session` posé.", body = super::doc::Done),
+        (status = 400, description = "Adresse ou mot de passe manquant ou incorrect (`bad_request`).", body = ErrorBody),
+        (status = 429, description = "Trop d'échecs récents pour cette adresse (`too_many_requests`).", body = ErrorBody),
+    ),
+    security(())
+)]
 pub async fn login(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -104,6 +122,15 @@ pub async fn login(
 }
 
 /// Déconnexion : la session est révoquée, et la révocation journalisée.
+#[utoipa::path(
+    post,
+    path = "/auth/logout",
+    operation_id = "account_logout",
+    tag = "compte",
+    summary = "Déconnexion",
+    responses((status = 200, description = "Session révoquée, cookie effacé.", body = super::doc::Done)),
+    security(())
+)]
 pub async fn logout(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -130,6 +157,15 @@ pub async fn logout(
 
 /// Compte, organisations et projets ouverts à l'utilisateur : son rôle effectif sur chacun, ou
 /// l'accès du support qui le lui ouvre.
+#[utoipa::path(
+    get,
+    path = "/me",
+    operation_id = "account_me",
+    tag = "compte",
+    summary = "Compte courant",
+    responses((status = 200, description = "Compte, organisations et projets ouverts.", body = super::doc::Me)),
+    security(("session" = []))
+)]
 pub async fn me(State(state): State<AppState>, principal: Principal) -> Result<Json<serde_json::Value>, AppError> {
     let client = state.pool.get().await?;
     let access = authz::check(&**client, &principal, On::Account, Permission::ReadAccount, Resource::None).await?;

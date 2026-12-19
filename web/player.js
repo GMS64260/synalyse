@@ -129,7 +129,7 @@
   }
 
   if (!/^\d+$/.test(project || '') || !/^[0-9a-f-]{16,40}$/i.test(recording || '')) return fail('Enregistrement introuvable.');
-  fetch('/api/projects/' + project + '/recordings/' + recording + '/events', { credentials: 'same-origin' })
+  fetch('/api/v1/projects/' + project + '/recordings/' + recording + '/events', { credentials: 'same-origin' })
     .then(function (res) {
       if (res.status === 401) throw new Error('Reconnectez-vous pour lire cet enregistrement.');
       if (!res.ok) throw new Error('Enregistrement introuvable.');

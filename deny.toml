@@ -1,0 +1,53 @@
+# Politique des dépendances, vérifiée par `cargo deny check` (CI, et `bin/dev deny` en local).
+# Synalyse est sous AGPL-3.0-or-later : chaque dépendance doit l'être sous une licence compatible.
+
+[graph]
+# Toutes les cibles : le binaire tourne sous Linux, mais une dépendance propre à une autre
+# plateforme reste dans Cargo.lock et dans l'arbre publié.
+all-features = false
+no-default-features = false
+
+[advisories]
+# Base RustSec : une vulnérabilité connue, une version retirée (« yanked ») ou un avis de
+# fragilité (« unsound ») bloquent ; un avis de crate non maintenue aussi, sauf exception notée ici
+# avec sa raison et sa date.
+yanked = "deny"
+ignore = [
+  # chrono et chrono-tz ne sont plus maintenues (avis du 2026-09-14). Aucune vulnérabilité connue ;
+  # elles portent toutes les dates du code et des pilotes (tokio-postgres, utoipa). Le passage à
+  # jiff est un chantier à part, suivi comme point ouvert. Exception revue au plus tard le 2027-06-01.
+  { id = "RUSTSEC-2026-0543", reason = "chrono non maintenue, sans vulnérabilité ; remplacement planifié" },
+  { id = "RUSTSEC-2026-0555", reason = "chrono-tz non maintenue, sans vulnérabilité ; remplacement planifié" },
+]
+
+[licenses]
+# Licences permissives compatibles avec l'AGPL-3.0-or-later. `ring` est sous « Apache-2.0 AND
+# ISC » : les deux sont permises, l'expression passe.
+allow = [
+  "AGPL-3.0-or-later",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-3-Clause",
+  "ISC",
+  "MIT",
+  "Unicode-3.0",
+  "Zlib",
+]
+confidence-threshold = 0.9
+exceptions = []
+
+[licenses.private]
+ignore = false
+
+[bans]
+# Deux versions d'une même crate alourdissent le binaire : signalé, pas bloquant.
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+[sources]
+# crates.io seulement : ni autre registre, ni dépôt git.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

@@ -28,6 +28,9 @@ pub struct Config {
     pub data_dir: std::path::PathBuf,
     /// Rôles du processus `serve` (`SYNALYSE_ROLES`).
     pub roles: Roles,
+    /// Contacts de sécurité de l'exploitant (`SYNALYSE_SECURITY_CONTACT`), sous forme d'URI
+    /// (`mailto:`, `https:`, `tel:`) : `/.well-known/security.txt` n'est servi que s'il y en a.
+    pub security_contacts: Vec<String>,
 }
 
 /// Rôles d'un processus `serve` (architecture, principe P1) : `web`, `ingest` et `query`
@@ -106,6 +109,7 @@ impl Config {
             Ok(text) => Roles::parse(&text)?,
             Err(_) => Roles::default(),
         };
+        let security_contacts = security_contacts(&std::env::var("SYNALYSE_SECURITY_CONTACT").unwrap_or_default())?;
         Ok(Self {
             listen,
             metrics_listen,
@@ -116,12 +120,50 @@ impl Config {
             trusted_proxies,
             data_dir,
             roles,
+            security_contacts,
         })
     }
 
     pub fn secure_cookies(&self) -> bool {
         self.base_url.starts_with("https://")
     }
+}
+
+/// Contacts de `SYNALYSE_SECURITY_CONTACT`, séparés par des virgules : une adresse électronique
+/// nue devient `mailto:` ; sinon une URI `mailto:`, `https:` ou `tel:` (RFC 9116 : une adresse web
+/// est en https). Une valeur vide n'en donne aucun.
+pub fn security_contacts(text: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for raw in text.split(',').map(str::trim).filter(|c| !c.is_empty()) {
+        let invalid = || {
+            format!(
+                "SYNALYSE_SECURITY_CONTACT : contact invalide « {raw} » (adresse électronique, mailto:, https: ou tel:)"
+            )
+        };
+        if raw.len() > 300 || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(invalid());
+        }
+        let lower = raw.to_ascii_lowercase();
+        let contact = if lower.starts_with("mailto:") || lower.starts_with("tel:") {
+            raw.to_string()
+        } else if lower.starts_with("https://") {
+            if raw.len() <= "https://".len() {
+                return Err(invalid());
+            }
+            raw.to_string()
+        } else if !raw.contains(':')
+            && raw.split_once('@').is_some_and(|(user, host)| !user.is_empty() && host.contains('.'))
+        {
+            format!("mailto:{raw}")
+        } else {
+            return Err(invalid());
+        };
+        if contact.ends_with(':') {
+            return Err(invalid());
+        }
+        out.push(contact);
+    }
+    Ok(out)
 }
 
 fn env_or(key: &str, default: &str) -> String {
@@ -161,6 +203,30 @@ fn secret_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn security_contacts_are_uris() {
+        assert_eq!(security_contacts("").unwrap(), Vec::<String>::new());
+        assert_eq!(security_contacts(" , ").unwrap(), Vec::<String>::new());
+        assert_eq!(
+            security_contacts("securite@exemple.fr, https://exemple.fr/securite ,tel:+33-1-23-45-67-89").unwrap(),
+            ["mailto:securite@exemple.fr", "https://exemple.fr/securite", "tel:+33-1-23-45-67-89"]
+        );
+        assert_eq!(security_contacts("mailto:a@b.fr").unwrap(), ["mailto:a@b.fr"]);
+        for bad in [
+            "http://exemple.fr/securite",
+            "https://",
+            "mailto:",
+            "exemple.fr",
+            "@exemple.fr",
+            "a@b",
+            "a b@exemple.fr",
+            "securite@exemple.fr\nExpires: 2000-01-01T00:00:00Z",
+            "javascript:alert(1)",
+        ] {
+            assert!(security_contacts(bad).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn roles_parse() {

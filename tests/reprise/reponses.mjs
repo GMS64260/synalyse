@@ -1,10 +1,13 @@
 // Réponses de l'API sur le jeu de reprise. Deux modes :
-//   --capturer : interroge un serveur au schéma 0008 (binaire du commit 558e09d) et écrit attendu.json ;
+//   --capturer : interroge un serveur au schéma 0008 (binaire du commit 558e09d, API sous /api :
+//                SYNALYSE_API_PREFIX=/api) et écrit attendu.json ;
 //   --comparer : interroge le serveur courant, sur la même base migrée, et compare avec attendu.json.
 // Seuls les écarts annoncés par l'architecture sont admis ; chacun est vérifié par une règle ci-dessous.
+// Les adresses suivent le préfixe de helpers.mjs (/api/v1 par défaut) : les clés d'attendu.json
+// nomment les requêtes, pas leurs adresses.
 import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
-import { BASE, call, login } from '../helpers.mjs';
+import { API, BASE, call, login } from '../helpers.mjs';
 
 const FICHIER = new URL('./attendu.json', import.meta.url);
 const PROJETS = { boutique: 'Reprise boutique', archives: 'Reprise archives', autre: 'Reprise autre' };
@@ -23,10 +26,10 @@ const ETAPES = [
 const RESERVES = ['outlink', 'download', 'matomo_goal'];
 
 async function projets(cookie) {
-  const me = (await call('GET', '/api/me', { cookie })).body;
+  const me = (await call('GET', `${API}/me`, { cookie })).body;
   const out = {};
   for (const org of me.organizations) {
-    for (const p of (await call('GET', `/api/orgs/${org.id}/projects`, { cookie })).body.projects) out[p.name] = p;
+    for (const p of (await call('GET', `${API}/orgs/${org.id}/projects`, { cookie })).body.projects) out[p.name] = p;
   }
   return out;
 }
@@ -50,7 +53,7 @@ export async function collecter() {
   };
   for (const [nom, projet] of [['boutique', mine[PROJETS.boutique]], ['archives', mine[PROJETS.archives]]]) {
     assert.ok(projet, `projet ${nom} introuvable`);
-    const root = `/api/projects/${projet.id}`;
+    const root = `${API}/projects/${projet.id}`;
     const periodes = nom === 'boutique' ? Object.entries(PERIODES) : [['tout', 'from=2026-11-01&to=2026-12-31']];
     for (const [periode, range] of periodes) {
       await get(`${nom} summary ${periode}`, `${root}/stats/summary?${range}`);
@@ -78,7 +81,9 @@ export async function collecter() {
     await get(`${nom} visitors users`, `${root}/visitors?kind=users&limit=200`);
     await get(`${nom} visitors recherche`, `${root}/visitors?q=client`);
     const first = await get(`${nom} visitors page 1`, `${root}/visitors?limit=3`);
-    if (first.next_before) await get(`${nom} visitors page 2`, `${root}/visitors?limit=3&before=${encodeURIComponent(first.next_before)}`);
+    // Page suivante : `before` (instant) avant la version 1, `cursor` (curseur opaque) depuis.
+    if (first.next_cursor) await get(`${nom} visitors page 2`, `${root}/visitors?limit=3&cursor=${first.next_cursor}`);
+    else if (first.next_before) await get(`${nom} visitors page 2`, `${root}/visitors?limit=3&before=${encodeURIComponent(first.next_before)}`);
     for (const v of list.visitors) {
       const label = v.user ?? `consentant ${v.first_seen}`;
       await get(`${nom} visitor ${label}`, `${root}/visitors/${v.id}`);
@@ -105,9 +110,9 @@ export async function collecter() {
   }
   const p = theirs[PROJETS.autre];
   assert.ok(p, 'projet de l’autre organisation introuvable');
-  await get('autre summary', `/api/projects/${p.id}/stats/summary?${PERIODES.novembre}`, { cookie: autre });
-  await get('autre visitors', `/api/projects/${p.id}/visitors`, { cookie: autre });
-  out['autre cloisonnement'] = { status: (await call('GET', `/api/projects/${p.id}/visitors`, { cookie })).status };
+  await get('autre summary', `${API}/projects/${p.id}/stats/summary?${PERIODES.novembre}`, { cookie: autre });
+  await get('autre visitors', `${API}/projects/${p.id}/visitors`, { cookie: autre });
+  out['autre cloisonnement'] = { status: (await call('GET', `${API}/projects/${p.id}/visitors`, { cookie })).status };
   return out;
 }
 
@@ -142,6 +147,10 @@ async function admis(key, diff, ctx) {
   // 2. Le compteur de visites d'une fiche se lit maintenant sur les visites détaillées : les visites archivées n'y sont plus.
   if (last === 'sessions' && key.startsWith('archives visitor') && diff.after < diff.before) {
     return 'compteur de visites sans les visites archivées';
+  }
+  // 3. Les totaux d'une liste ne sont calculés que sur la première page (5a-3b) : null ensuite.
+  if (['total', 'users'].includes(last) && path.length === 1 && / page [2-9]\d*$/.test(key) && diff.after === null) {
+    return 'totaux sur la première page seulement';
   }
   return null;
 }
@@ -179,7 +188,7 @@ async function comparer() {
   const ctx = {
     async goalCount(nom, from, to) {
       const id = mine[PROJETS[nom]].id;
-      const res = await call('GET', `/api/projects/${id}/stats/breakdown?dim=event&limit=500&from=${from}&to=${to}`, { cookie });
+      const res = await call('GET', `${API}/projects/${id}/stats/breakdown?dim=event&limit=500&from=${from}&to=${to}`, { cookie });
       return res.body.rows.find((r) => r.label === '$matomo_goal')?.count ?? 0;
     },
   };
@@ -195,6 +204,17 @@ async function comparer() {
       for (const [i, c] of (before.body.cohorts ?? []).entries()) {
         after.body.cohorts[i].values = after.body.cohorts[i]?.values.slice(0, c.values.length);
       }
+    }
+    // 3. Pagination : `next_before` (instant de la dernière ligne) est devenu `next_cursor` (curseur
+    // opaque) avec l'API v1. Admis si les deux disent la même chose : une page suivante ou non.
+    if (before.body && after.body && 'next_before' in before.body && 'next_cursor' in after.body) {
+      const same = (before.body.next_before === null) === (after.body.next_cursor === null);
+      if (!same) { unexplained++; console.log(`✗ ${key} : page suivante ${JSON.stringify(before.body.next_before)} → ${JSON.stringify(after.body.next_cursor)}`); }
+      else explained++;
+      before = structuredClone(before);
+      delete before.body.next_before;
+      after.body = { ...after.body };
+      delete after.body.next_cursor;
     }
     if (key.includes(' breakdown event ')) {
       const problems = eventRows(before.body, after.body);

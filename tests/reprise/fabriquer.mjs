@@ -4,15 +4,15 @@
 // Ce script a servi une fois ; il reste versionné pour que le jeu puisse être refait à l'identique.
 // Procédure suivie (base vide, serveur et CLI du commit 558e09d, comptes d'essai créés par
 // `synalyse admin create`, mot de passe dev-password-local-1234) :
-//   SYNALYSE_DEV_URL=http://127.0.0.1:8294 SYNALYSE_TEST_CLI=<cli du binaire 558e09d> node tests/reprise/fabriquer.mjs
-//   SYNALYSE_DEV_URL=http://127.0.0.1:8294 node tests/reprise/reponses.mjs --capturer
+//   SYNALYSE_API_PREFIX=/api SYNALYSE_DEV_URL=http://127.0.0.1:8294 SYNALYSE_TEST_CLI=<cli du binaire 558e09d> node tests/reprise/fabriquer.mjs
+//   SYNALYSE_API_PREFIX=/api SYNALYSE_DEV_URL=http://127.0.0.1:8294 node tests/reprise/reponses.mjs --capturer
 //   pg_dump --no-owner --no-privileges (sels, sessions de connexion et jetons retirés) > tests/reprise/0008.sql
 // Les dates sont fixes, sauf celles des envois publics (traceur, pont Matomo), datés du jour de fabrication.
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { generateVisits } from '../../dev/fixtures.mjs';
-import { BASE, BROWSER, call, eventually, login, track } from '../helpers.mjs';
+import { API, BASE, BROWSER, call, eventually, login, track } from '../helpers.mjs';
 
 const exec = promisify(execFile);
 const cli = process.env.SYNALYSE_TEST_CLI;
@@ -35,20 +35,20 @@ async function run(args, input) {
 }
 
 async function project(cookie, name, { timezone, site, retention }) {
-  const me = await call('GET', '/api/me', { cookie });
+  const me = await call('GET', `${API}/me`, { cookie });
   const org = me.body.organizations[0].id;
-  const created = await call('POST', `/api/orgs/${org}/projects`, { cookie, body: { name, timezone, domains: ['demo.test'] } });
+  const created = await call('POST', `${API}/orgs/${org}/projects`, { cookie, body: { name, timezone, domains: ['demo.test'] } });
   assert.equal(created.status, 200);
   const patch = {};
   if (site) patch.matomo_site_id = site;
   if (retention) patch.audience_retention_days = retention;
-  if (Object.keys(patch).length) assert.equal((await call('PATCH', `/api/projects/${created.body.id}`, { cookie, body: patch })).status, 200);
+  if (Object.keys(patch).length) assert.equal((await call('PATCH', `${API}/projects/${created.body.id}`, { cookie, body: patch })).status, 200);
   return created.body;
 }
 
 async function importer(cookie, id, events) {
   for (let i = 0; i < events.length; i += 2000) {
-    const res = await call('POST', `/api/projects/${id}/import`, { cookie, body: { events: events.slice(i, i + 2000) } });
+    const res = await call('POST', `${API}/projects/${id}/import`, { cookie, body: { events: events.slice(i, i + 2000) } });
     assert.equal(res.status, 200, JSON.stringify(res.body));
     assert.equal(res.body.rejected, 0, JSON.stringify(res.body));
   }
@@ -112,7 +112,7 @@ async function boutique(cookie) {
   await matomo({ download: 'https://demo.test/fichier.pdf' });
   await matomo({ idgoal: '7', revenue: '5' });
   // Enregistrement de session du visiteur consentant.
-  assert.equal((await call('PATCH', `/api/projects/${p.id}`, { cookie, body: { recording: { enabled: true } } })).status, 200);
+  assert.equal((await call('PATCH', `${API}/projects/${p.id}`, { cookie, body: { recording: { enabled: true } } })).status, 200);
   const now = Date.now();
   const rec = await fetch(`${BASE}/r?k=${p.public_key}&rid=0123456789abcdef0123456789abcdef`, {
     method: 'POST', headers: { 'content-type': 'text/plain', 'user-agent': `${BROWSER} Reprise/2` },
@@ -142,20 +142,20 @@ async function boutique(cookie) {
   ].join('\n') + '\n';
   await run(['matomo', 'import', String(p.id)], ndjson);
 
-  assert.equal((await call('POST', `/api/projects/${p.id}/goals`, { cookie, body: { name: 'Merci', kind: 'page', value: '/merci' } })).status, 200);
-  assert.equal((await call('POST', `/api/projects/${p.id}/goals`, { cookie, body: { name: 'Produits', kind: 'page_prefix', value: '/produits' } })).status, 200);
-  assert.equal((await call('POST', `/api/projects/${p.id}/goals`, { cookie, body: { name: 'Ajout', kind: 'event', value: 'Panier › Ajout' } })).status, 200);
-  assert.equal((await call('POST', `/api/projects/${p.id}/goals`, { cookie, body: { name: 'Objectif 7', kind: 'matomo', value: '7' } })).status, 200);
+  assert.equal((await call('POST', `${API}/projects/${p.id}/goals`, { cookie, body: { name: 'Merci', kind: 'page', value: '/merci' } })).status, 200);
+  assert.equal((await call('POST', `${API}/projects/${p.id}/goals`, { cookie, body: { name: 'Produits', kind: 'page_prefix', value: '/produits' } })).status, 200);
+  assert.equal((await call('POST', `${API}/projects/${p.id}/goals`, { cookie, body: { name: 'Ajout', kind: 'event', value: 'Panier › Ajout' } })).status, 200);
+  assert.equal((await call('POST', `${API}/projects/${p.id}/goals`, { cookie, body: { name: 'Objectif 7', kind: 'matomo', value: '7' } })).status, 200);
   const steps = [
     { name: 'Accueil', kind: 'page', match: 'equals', pattern: '/' },
     { name: 'Fiche', kind: 'page', match: 'starts_with', pattern: '/produits/' },
     { name: 'Ajout', kind: 'event', match: 'equals', pattern: 'Panier › Ajout' },
     { name: 'Merci', kind: 'page', match: 'ends_with', pattern: '/merci' },
   ];
-  assert.equal((await call('POST', `/api/projects/${p.id}/funnels`, { cookie, body: { name: 'Achat', steps } })).status, 200);
+  assert.equal((await call('POST', `${API}/projects/${p.id}/funnels`, { cookie, body: { name: 'Achat', steps } })).status, 200);
   // Les envois publics sont asynchrones : on attend qu'ils soient écrits.
   const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Paris' }).format(new Date());
-  await eventually(() => call('GET', `/api/projects/${p.id}/stats/summary?from=${today}&to=${today}`, { cookie }), (r) => r.body.events >= 12, { timeout: 8000 });
+  await eventually(() => call('GET', `${API}/projects/${p.id}/stats/summary?from=${today}&to=${today}`, { cookie }), (r) => r.body.events >= 12, { timeout: 8000 });
 }
 
 async function archives(cookie) {
@@ -177,11 +177,11 @@ async function archives(cookie) {
   events.push(page(at('2026-12-04T10:00:00Z'), 'fidele', '/retour', { user: 'fidele' }));
   await importer(cookie, p.id, events);
   // Conservation de deux jours : les journées de novembre sont agrégées puis purgées, « parti » disparaît.
-  assert.equal((await call('PATCH', `/api/projects/${p.id}`, { cookie, body: { audience_retention_days: 2 } })).status, 200);
+  assert.equal((await call('PATCH', `${API}/projects/${p.id}`, { cookie, body: { audience_retention_days: 2 } })).status, 200);
   await run(['audience', 'archive']);
   await run(['audience', 'archive']);
   // Puis une conservation longue : le jeu ne bouge plus quand la tâche horaire repasse.
-  assert.equal((await call('PATCH', `/api/projects/${p.id}`, { cookie, body: { audience_retention_days: 800 } })).status, 200);
+  assert.equal((await call('PATCH', `${API}/projects/${p.id}`, { cookie, body: { audience_retention_days: 800 } })).status, 200);
 }
 
 async function autre() {

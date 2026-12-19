@@ -1,25 +1,33 @@
 name: CI
 
+# Actions épinglées par leur empreinte de commit (version en commentaire), images par leur
+# empreinte : Dependabot (.github/dependabot.yml) propose les mises à jour. Les images des
+# services ne sont pas suivies par Dependabot : à mettre à jour avec celles du Dockerfile.
 on:
   push:
     branches: [main]
   pull_request:
+  # Chaque lundi, cargo deny seul : un nouvel avis RustSec sur un Cargo.lock inchangé se voit
+  # sans attendre le prochain commit (SECURITY.md).
+  schedule:
+    - cron: "17 5 * * 1"
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   test:
+    if: github.event_name != 'schedule'
     name: Format, lint, tests
     runs-on: ubuntu-latest
     timeout-minutes: 30
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
         env:
           POSTGRES_USER: synalyse
           POSTGRES_PASSWORD: synalyse-ci
@@ -36,12 +44,14 @@ jobs:
       SYNALYSE_LISTEN: 127.0.0.1:8292
       SYNALYSE_BASE_URL: http://127.0.0.1:8292
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Chaîne Rust
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt,clippy
           rustup default stable
-      - uses: actions/cache@v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -54,6 +64,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Tests unitaires
+        # Dont : chaque route du routeur décrite dans OpenAPI et l'inverse, docs/openapi.json à jour.
         run: cargo test --locked
       - name: Compilation
         run: cargo build --locked
@@ -85,9 +96,9 @@ jobs:
           export SYNALYSE_ADMIN_PASSWORD=dev-password-local-1234
           ./target/debug/synalyse admin create --email dev@synalyse.test --org "Démo"
           ./target/debug/synalyse admin create --email autre@synalyse.test --org "Autre organisation"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          node-version: 24
       - name: Tests d'intégration
         env:
           SYNALYSE_DATABASE_OWNER_URL: ${{ env.OWNER_URL }}
@@ -101,6 +112,7 @@ jobs:
         run: cat server.log worker.log
 
   reprise:
+    if: github.event_name != 'schedule'
     # Une base au schéma 0008 avec données (tests/reprise/0008.sql), migrée et vérifiée ; les
     # réponses de l'API comparées à celles d'avant la migration, puis la suite complète, serveur
     # HTTP sous le rôle application, serveur de rôle worker à part.
@@ -109,7 +121,7 @@ jobs:
     timeout-minutes: 30
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
         env:
           POSTGRES_USER: synalyse
           POSTGRES_PASSWORD: synalyse-ci
@@ -123,12 +135,14 @@ jobs:
       SYNALYSE_LISTEN: 127.0.0.1:8292
       SYNALYSE_BASE_URL: http://127.0.0.1:8292
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Chaîne Rust
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
-      - uses: actions/cache@v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -152,6 +166,7 @@ jobs:
         run: |
           ./target/debug/synalyse migrate
           ./target/debug/synalyse migrate verify 9
+          ./target/debug/synalyse migrate verify
       - name: Serveurs
         run: |
           SYNALYSE_ROLES=web,ingest,query SYNALYSE_METRICS_LISTEN=127.0.0.1:9292 \
@@ -160,9 +175,9 @@ jobs:
             ./target/debug/synalyse serve > worker.log 2>&1 &
           for i in $(seq 1 40); do curl -sf http://127.0.0.1:8292/healthz && break; sleep 0.5; done
           for i in $(seq 1 40); do curl -sf http://127.0.0.1:8293/healthz && break; sleep 0.5; done
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          node-version: 24
       - name: Réponses de l'API avant et après
         run: node tests/reprise/reponses.mjs --comparer
       - name: Suite d'intégration sur la base migrée
@@ -177,10 +192,203 @@ jobs:
         if: failure()
         run: cat server.log worker.log
 
+  restauration:
+    if: github.event_name != 'schedule'
+    # La base remplie par la suite d'intégration et son dossier de données sauvegardés par
+    # bin/backup, restaurés par bin/restore dans une base et un dossier neufs ; le serveur sur la
+    # base restaurée rend les mêmes réponses (tests/restauration/reponses.mjs), puis la suite
+    # complète y passe. Les scripts tournent dans l'image PostgreSQL du service (pg_dump de la même
+    # version majeure, tar et sha256sum de busybox), sous le compte du lanceur.
+    name: Sauvegarde et restauration
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+        env:
+          POSTGRES_USER: synalyse
+          POSTGRES_PASSWORD: synalyse-ci
+          POSTGRES_DB: synalyse
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U synalyse" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      PG_IMAGE: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+      OWNER_URL: postgres://synalyse_owner:synalyse-ci-owner@127.0.0.1:5432/synalyse
+      SYNALYSE_DATABASE_URL: postgres://synalyse_app:synalyse-ci-app@127.0.0.1:5432/synalyse
+      RESTORED_OWNER_URL: postgres://synalyse_owner:synalyse-ci-owner@127.0.0.1:5432/synalyse_restauree
+      RESTORED_APP_URL: postgres://synalyse_app:synalyse-ci-app@127.0.0.1:5432/synalyse_restauree
+      SYNALYSE_LISTEN: 127.0.0.1:8292
+      SYNALYSE_BASE_URL: http://127.0.0.1:8292
+      SYNALYSE_DATA_DIR: donnees
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Chaîne Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - name: Compilation
+        run: cargo build --locked
+      - name: Rôles PostgreSQL et migrations
+        env:
+          SYNALYSE_DATABASE_OWNER_URL: ${{ env.OWNER_URL }}
+        run: |
+          docker exec -i ${{ job.services.postgres.id }} psql -q -v ON_ERROR_STOP=1 -U synalyse -d synalyse \
+            -c "CREATE ROLE synalyse_owner LOGIN PASSWORD 'synalyse-ci-owner'" \
+            -c "CREATE ROLE synalyse_app LOGIN PASSWORD 'synalyse-ci-app'" \
+            -c "ALTER DATABASE synalyse OWNER TO synalyse_owner"
+          ./target/debug/synalyse migrate
+      - name: Serveurs et comptes d'essai
+        run: |
+          mkdir -p "$SYNALYSE_DATA_DIR"
+          SYNALYSE_ROLES=web,ingest,query SYNALYSE_METRICS_LISTEN=127.0.0.1:9292 \
+            ./target/debug/synalyse serve > server.log 2>&1 &
+          echo $! > server.pid
+          SYNALYSE_ROLES=worker SYNALYSE_LISTEN=127.0.0.1:8293 SYNALYSE_DATABASE_OWNER_URL="$OWNER_URL" \
+            ./target/debug/synalyse serve > worker.log 2>&1 &
+          echo $! > worker.pid
+          for i in $(seq 1 40); do curl -sf http://127.0.0.1:8292/healthz && break; sleep 0.5; done
+          for i in $(seq 1 40); do curl -sf http://127.0.0.1:8293/readyz && break; sleep 0.5; done
+          export SYNALYSE_ADMIN_PASSWORD=dev-password-local-1234
+          ./target/debug/synalyse admin create --email dev@synalyse.test --org "Démo"
+          ./target/debug/synalyse admin create --email autre@synalyse.test --org "Autre organisation"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Base remplie par la suite d'intégration
+        env:
+          SYNALYSE_DATABASE_OWNER_URL: ${{ env.OWNER_URL }}
+          SYNALYSE_TEST_CLI: ./target/debug/synalyse
+          SYNALYSE_TEST_DB: synalyse
+          SYNALYSE_TEST_PSQL: docker exec -i ${{ job.services.postgres.id }} psql
+          SYNALYSE_TEST_METRICS: http://127.0.0.1:9292
+        run: node --test tests/*.test.mjs
+      - name: Réponses avant la sauvegarde
+        run: node tests/restauration/reponses.mjs --capturer "$RUNNER_TEMP/avant.json"
+      - name: Sauvegarde (bin/backup)
+        # Serveurs arrêtés : la base ne bouge plus entre la capture et la sauvegarde.
+        env:
+          SYNALYSE_DATABASE_OWNER_URL: ${{ env.OWNER_URL }}
+        run: |
+          kill "$(cat server.pid)" "$(cat worker.pid)"
+          while kill -0 "$(cat server.pid)" 2>/dev/null || kill -0 "$(cat worker.pid)" 2>/dev/null; do sleep 0.2; done
+          mkdir -p "$RUNNER_TEMP/sauvegardes"
+          docker run --rm --network host --user "$(id -u):$(id -g)" \
+            -e SYNALYSE_DATABASE_OWNER_URL -e SYNALYSE_DATA_DIR=/data -v "$PWD/$SYNALYSE_DATA_DIR":/data \
+            -v "$PWD/bin":/opt/synalyse:ro -v "$RUNNER_TEMP/sauvegardes":/sauvegardes "$PG_IMAGE" \
+            /opt/synalyse/backup /sauvegardes
+          cat "$SYNALYSE_DATA_DIR/last-backup"
+      - name: Restauration (bin/restore) dans une base et un dossier neufs
+        env:
+          SYNALYSE_DATABASE_OWNER_URL: ${{ env.RESTORED_OWNER_URL }}
+        run: |
+          docker exec -i ${{ job.services.postgres.id }} psql -q -v ON_ERROR_STOP=1 -U synalyse -d synalyse \
+            -c "CREATE DATABASE synalyse_restauree OWNER synalyse_owner"
+          mkdir restauree
+          docker run --rm --network host --user "$(id -u):$(id -g)" \
+            -e SYNALYSE_DATABASE_OWNER_URL -e SYNALYSE_DATA_DIR=/data -v "$PWD/restauree":/data \
+            -v "$PWD/bin":/opt/synalyse:ro -v "$RUNNER_TEMP/sauvegardes":/sauvegardes:ro "$PG_IMAGE" \
+            sh -c '/opt/synalyse/restore /sauvegardes/synalyse-*'
+      - name: Migration et vérification de la base restaurée
+        env:
+          SYNALYSE_DATABASE_OWNER_URL: ${{ env.RESTORED_OWNER_URL }}
+          SYNALYSE_DATABASE_URL: ${{ env.RESTORED_APP_URL }}
+          SYNALYSE_DATA_DIR: restauree
+        run: |
+          ./target/debug/synalyse migrate
+          ./target/debug/synalyse migrate verify
+      - name: Mêmes réponses sur la base restaurée
+        # Sans le rôle worker : aucune tâche de fond ne touche la base pendant la comparaison.
+        env:
+          SYNALYSE_DATABASE_URL: ${{ env.RESTORED_APP_URL }}
+          SYNALYSE_DATA_DIR: restauree
+        run: |
+          SYNALYSE_ROLES=web,ingest,query SYNALYSE_METRICS_LISTEN=127.0.0.1:9292 \
+            ./target/debug/synalyse serve > restored-server.log 2>&1 &
+          echo $! > server.pid
+          for i in $(seq 1 40); do curl -sf http://127.0.0.1:8292/readyz && break; sleep 0.5; done
+          node tests/restauration/reponses.mjs --comparer "$RUNNER_TEMP/avant.json"
+      - name: Suite d'intégration sur la base restaurée
+        env:
+          SYNALYSE_DATABASE_OWNER_URL: ${{ env.RESTORED_OWNER_URL }}
+          SYNALYSE_DATABASE_URL: ${{ env.RESTORED_APP_URL }}
+          SYNALYSE_DATA_DIR: restauree
+          SYNALYSE_TEST_CLI: ./target/debug/synalyse
+          SYNALYSE_TEST_DB: synalyse_restauree
+          SYNALYSE_TEST_PSQL: docker exec -i ${{ job.services.postgres.id }} psql
+          SYNALYSE_TEST_METRICS: http://127.0.0.1:9292
+        run: |
+          SYNALYSE_ROLES=worker SYNALYSE_LISTEN=127.0.0.1:8293 ./target/debug/synalyse serve > restored-worker.log 2>&1 &
+          for i in $(seq 1 40); do curl -sf http://127.0.0.1:8293/readyz && break; sleep 0.5; done
+          node --test tests/*.test.mjs
+      - name: Journaux des serveurs
+        if: failure()
+        run: cat server.log worker.log restored-server.log restored-worker.log 2>/dev/null || true
+
+  dependances:
+    # Licences compatibles AGPL, avis RustSec, sources (crates.io seulement), doublons : deny.toml.
+    # Nomenclature CycloneDX des dépendances, en artefact de chaque exécution. Binaires publiés des
+    # deux outils, vérifiés par leur empreinte (mêmes versions que bin/dev deny et bin/dev sbom).
+    name: Dépendances (cargo deny, nomenclature)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Chaîne Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Outils (binaires publiés, empreintes vérifiées)
+        env:
+          DENY_VERSION: 0.22.3
+          DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+          CYCLONEDX_VERSION: 0.5.10
+          CYCLONEDX_SHA256: 528be9dd99ae522c3ee14fb881fd0cbf51767e8f12b74248f437e6a66b1a3c1b
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --proto '=https' -o deny.tar.gz \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/$DENY_VERSION/cargo-deny-$DENY_VERSION-x86_64-unknown-linux-musl.tar.gz"
+          echo "$DENY_SHA256  deny.tar.gz" | sha256sum -c --quiet
+          tar -xzf deny.tar.gz
+          curl -fsSL --proto '=https' -o cyclonedx.tar.xz \
+            "https://github.com/CycloneDX/cyclonedx-rust-cargo/releases/download/cargo-cyclonedx-$CYCLONEDX_VERSION/cargo-cyclonedx-x86_64-unknown-linux-musl.tar.xz"
+          echo "$CYCLONEDX_SHA256  cyclonedx.tar.xz" | sha256sum -c --quiet
+          tar -xJf cyclonedx.tar.xz
+          mkdir -p "$RUNNER_TEMP/outils"
+          install -m 755 "cargo-deny-$DENY_VERSION-x86_64-unknown-linux-musl/cargo-deny" \
+            cargo-cyclonedx-x86_64-unknown-linux-musl/cargo-cyclonedx "$RUNNER_TEMP/outils/"
+          echo "$RUNNER_TEMP/outils" >> "$GITHUB_PATH"
+      - name: cargo deny
+        run: cargo deny --locked check
+      - name: Nomenclature CycloneDX
+        run: |
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) \
+            cargo cyclonedx --format json --spec-version 1.6 --override-filename synalyse.cdx
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nomenclature-cyclonedx
+          path: synalyse.cdx.json
+          if-no-files-found: error
+
   image:
+    if: github.event_name != 'schedule'
     name: Image Docker
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: docker build -t synalyse:ci .

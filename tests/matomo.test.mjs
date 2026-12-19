@@ -8,7 +8,7 @@ test('un identifiant Matomo peut être associé ou retiré par un administrateur
   const a = await newProject(cookie);
   const b = await newProject(cookie);
   const site = a.id + 100_000;
-  const update = (project, body, auth = cookie) => call('PATCH', `/api/projects/${project.id}`, { cookie: auth, body });
+  const update = (project, body, auth = cookie) => call('PATCH', `/api/v1/projects/${project.id}`, { cookie: auth, body });
   assert.equal(a.matomo_site_id, null);
   assert.equal((await update(a, { matomo_site_id: 0 })).status, 400);
   assert.equal((await update(a, { matomo_site_id: site }, await login('autre@synalyse.test'))).status, 404);
@@ -23,7 +23,7 @@ test('le pont reçoit pages, clics et objectifs sans importer les identifiants d
   const cookie = await login();
   const project = await newProject(cookie, { timezone: 'UTC' });
   const site = project.id + 100_000;
-  assert.equal((await call('PATCH', `/api/projects/${project.id}`, { cookie, body: { matomo_site_id: site } })).status, 200);
+  assert.equal((await call('PATCH', `/api/v1/projects/${project.id}`, { cookie, body: { matomo_site_id: site } })).status, 200);
   const send = (payload, { method = 'GET', headers = {} } = {}) => {
     const args = new URLSearchParams({ idsite: site, rec: '1', send_image: '0', url: 'https://demo.test/a?secret=123', ...payload });
     return probe(`${BASE}/matomo.php${method === 'POST' ? '' : '?' + args}`, {
@@ -44,11 +44,11 @@ test('le pont reçoit pages, clics et objectifs sans importer les identifiants d
   await send({}, { method: 'HEAD' });
 
   const date = dayIn('UTC');
-  const stats = `/api/projects/${project.id}/stats`;
+  const stats = `/api/v1/projects/${project.id}/stats`;
   const range = `from=${date}&to=${date}`;
   const { body: summary } = await eventually(() => call('GET', `${stats}/summary?${range}`, { cookie }), r => r.body.events === 4);
   assert.deepEqual([summary.sessions, summary.pageviews, summary.events], [1, 1, 4]);
-  const visitors = await call('GET', `/api/projects/${project.id}/visitors`, { cookie });
+  const visitors = await call('GET', `/api/v1/projects/${project.id}/visitors`, { cookie });
   assert.equal(visitors.body.visitors.length, 0);
   const optOut = await probe('/index.php?module=CoreAdminHome&action=optOutJS');
   assert.equal(optOut.status, 200);

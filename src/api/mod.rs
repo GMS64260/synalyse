@@ -1,7 +1,13 @@
-//! API JSON de l'interface et des intégrations.
+//! API JSON de l'interface et des intégrations, servie sous `/api/v1` (`doc::PREFIX`).
+//!
+//! Toute réponse d'erreur a la forme `{"error": {"code", "message"}}` (`crate::error`) : celles
+//! des gestionnaires par `AppError`, celles d'axum (corps illisible, type de contenu, méthode non
+//! permise, corps trop gros) par `normalize_errors`.
 
 mod account;
 mod admin;
+mod cursor;
+pub mod doc;
 mod goals;
 pub mod matomo;
 mod people;
@@ -11,9 +17,13 @@ mod recordings;
 mod stats;
 
 use axum::Router;
-use axum::extract::DefaultBodyLimit;
+use axum::extract::{DefaultBodyLimit, Request};
+use axum::http::header;
+use axum::middleware::Next;
+use axum::response::Response;
 use axum::routing::{delete, get, post, put};
 
+use crate::error::{ErrorCode, error_response};
 use crate::{AppState, authz};
 
 /// Routes de l'API. Chacune passe par `authz::check` (ou `authz::public` pour la connexion et la
@@ -53,5 +63,117 @@ pub fn router() -> Router<AppState> {
         .route("/projects/{project_id}/recordings", get(recordings::list))
         .route("/projects/{project_id}/recordings/{recording_id}", get(recordings::get).delete(recordings::delete))
         .route("/projects/{project_id}/recordings/{recording_id}/events", get(recordings::events))
+        .route("/openapi.json", get(doc::openapi))
+        .layer(axum::middleware::from_fn(normalize_errors))
         .layer(axum::middleware::from_fn(authz::guard))
+}
+
+/// Longueur gardée du détail d'un refus d'axum.
+const DETAIL_MAX: usize = 300;
+
+/// Donne la forme normalisée à une réponse d'erreur qui ne l'a pas : refus d'un extracteur d'axum
+/// (JSON illisible : 400 ; de forme inattendue : 422 ; type de contenu : 415 ; corps trop gros :
+/// 413), méthode non permise (405). Le statut et les en-têtes `Allow` et `Retry-After` sont
+/// gardés ; le détail d'axum, en anglais, suit le message.
+async fn normalize_errors(request: Request, next: Next) -> Response {
+    let response = next.run(request).await;
+    let status = response.status();
+    if !(status.is_client_error() || status.is_server_error()) {
+        return response;
+    }
+    let json = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/json"));
+    if json {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let detail: String = axum::body::to_bytes(body, 4096)
+        .await
+        .map(|bytes| {
+            String::from_utf8_lossy(&bytes).trim().chars().filter(|c| !c.is_control()).take(DETAIL_MAX).collect()
+        })
+        .unwrap_or_default();
+    let code = ErrorCode::from_status(status);
+    let message = if detail.is_empty() { code.message().to_string() } else { format!("{} ({detail})", code.message()) };
+    let mut normalized = error_response(code, message);
+    *normalized.status_mut() = status;
+    for name in [header::ALLOW, header::RETRY_AFTER] {
+        if let Some(value) = parts.headers.get(&name) {
+            normalized.headers_mut().insert(name, value.clone());
+        }
+    }
+    normalized
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::{Method, StatusCode};
+    use axum::routing::post;
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    #[derive(serde::Deserialize)]
+    struct Body1 {
+        #[allow(dead_code)]
+        name: String,
+    }
+
+    async fn accept(axum::Json(_): axum::Json<Body1>) -> &'static str {
+        "ok"
+    }
+
+    async fn call(
+        method: Method,
+        content_type: Option<&str>,
+        body: &'static str,
+    ) -> (StatusCode, Option<String>, Value) {
+        let app: Router = Router::new()
+            .route("/x", post(accept))
+            .layer(DefaultBodyLimit::max(64))
+            .layer(axum::middleware::from_fn(normalize_errors));
+        let mut request = axum::http::Request::builder().method(method).uri("/x");
+        if let Some(content_type) = content_type {
+            request = request.header(header::CONTENT_TYPE, content_type);
+        }
+        let response = app.oneshot(request.body(Body::from(body)).unwrap()).await.unwrap();
+        let status = response.status();
+        let allow = response.headers().get(header::ALLOW).map(|v| v.to_str().unwrap().to_string());
+        let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
+        (status, allow, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    /// Les refus d'axum prennent la forme normalisée, avec leur statut et leur code.
+    #[tokio::test]
+    async fn framework_errors_have_the_normalized_shape() {
+        let json = Some("application/json");
+        let cases = [
+            (Method::POST, json, "{", StatusCode::BAD_REQUEST, "bad_request"),
+            (Method::POST, json, "{\"nom\":1}", StatusCode::UNPROCESSABLE_ENTITY, "invalid_body"),
+            (Method::POST, Some("text/plain"), "{}", StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type"),
+            (
+                Method::POST,
+                json,
+                "{\"name\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+            ),
+            (Method::GET, None, "", StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed"),
+        ];
+        for (method, content_type, body, status, code) in cases {
+            let (got, allow, value) = call(method.clone(), content_type, body).await;
+            assert_eq!((got, value["error"]["code"].as_str()), (status, Some(code)), "{method} {body}");
+            assert!(value["error"]["message"].as_str().is_some_and(|m| !m.is_empty()));
+            if status == StatusCode::METHOD_NOT_ALLOWED {
+                assert_eq!(allow.as_deref(), Some("POST"), "l'en-tête Allow reste");
+            }
+        }
+        let (status, _, value) = call(Method::POST, json, "{\"name\":\"a\"}").await;
+        assert_eq!((status, value), (StatusCode::OK, Value::Null), "une réponse réussie passe telle quelle");
+    }
 }

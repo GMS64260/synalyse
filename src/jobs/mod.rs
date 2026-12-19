@@ -397,9 +397,28 @@ impl Runner {
                         dir.display()
                     )));
                 }
-                let files = recording::expired(&**tx, now).await?;
-                let line = (!files.is_empty())
-                    .then(|| format!("recordings_purge : {} enregistrement(s) supprimé(s)", files.len()));
+                let mut files = recording::expired(&**tx, now).await?;
+                let mut lines = Vec::new();
+                if !files.is_empty() {
+                    lines.push(format!("recordings_purge : {} enregistrement(s) supprimé(s)", files.len()));
+                }
+                // Fichiers sans ligne : effacés eux aussi une fois la transaction validée, mais
+                // seulement dans un dossier qui appartient à cette base.
+                let owner = recording::data_dir_owner(&**tx, &self.data_dir).await?;
+                if owner == recording::DataDir::Ours {
+                    let orphans = recording::orphans(&**tx, &self.data_dir).await?;
+                    if !orphans.is_empty() {
+                        lines.push(format!("{} fichier(s) orphelin(s) effacé(s)", orphans.len()));
+                        files.extend(orphans);
+                    }
+                } else if let Some(warning) = owner.warning(&self.data_dir) {
+                    tracing::warn!("recordings_purge : {warning}");
+                    lines.push(warning);
+                }
+                let line = (!lines.is_empty()).then(|| {
+                    let text = lines.join(" ; ");
+                    if text.starts_with("recordings_purge") { text } else { format!("recordings_purge : {text}") }
+                });
                 Ok(Step { files, ..Step::new(Next::Interval, line) })
             }
             Task::AuditPurge => audit::purge(&**tx, now).await,

@@ -1,8 +1,25 @@
 // Enregistrements de session : consentement exigé, réglages, stockage, lecture, cloisonnement, suppression.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { gzipSync } from 'node:zlib';
 import { BASE, BROWSER, call, login, newProject, newToken, probe } from './helpers.mjs';
+
+// Facultatif : la commande psql (bin/dev test et la CI la donnent) sert à créer des égalités d'instant.
+const PSQL = process.env.SYNALYSE_TEST_PSQL?.split(' ').filter(Boolean);
+const DB = process.env.SYNALYSE_TEST_DB || 'synalyse';
+const SUPER = process.env.SYNALYSE_TEST_SUPERUSER || 'synalyse';
+
+function sql(text) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(PSQL[0], [...PSQL.slice(1), '-U', SUPER, '-d', DB, '-v', 'ON_ERROR_STOP=1', '-qAt', '-f', '-']);
+    let err = '';
+    child.stderr.on('data', (d) => { err += d; });
+    child.stdout.resume();
+    child.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`${text}\n${err}`))));
+    child.stdin.end(text);
+  });
+}
 
 const rid = () => [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
 
@@ -25,7 +42,7 @@ function send(key, id, events, { distinct = 'visiteur-consentant-1', gzip = fals
 }
 
 const enable = (cookie, project, recording = {}) =>
-  call('PATCH', `/api/projects/${project.id}`, { cookie, body: { recording: { enabled: true, ...recording } } });
+  call('PATCH', `/api/v1/projects/${project.id}`, { cookie, body: { recording: { enabled: true, ...recording } } });
 
 test('les enregistrements sont coupés par défaut et la configuration publique le dit', async () => {
   const cookie = await login();
@@ -38,7 +55,7 @@ test('les enregistrements sont coupés par défaut et la configuration publique 
   assert.deepEqual(await (await fetch(`${BASE}/r/config?k=cle-inconnue`)).json(), { record: false, sample: 100, mask_text: false });
 
   assert.equal((await send(project.public_key, rid(), sample(Date.now()))).status, 410, 'le navigateur doit s\'arrêter');
-  const list = await call('GET', `/api/projects/${project.id}/recordings`, { cookie });
+  const list = await call('GET', `/api/v1/projects/${project.id}/recordings`, { cookie });
   assert.equal(list.body.total, 0);
 });
 
@@ -53,7 +70,7 @@ test('les réglages sont bornés et réservés aux administrateurs', async () =>
   assert.deepEqual(config, { record: true, sample: 100, mask_text: true });
 
   const reader = await newToken(cookie, project.id, 'read');
-  assert.equal((await call('PATCH', `/api/projects/${project.id}`, { token: reader.token, body: { recording: { enabled: false } } })).status, 403);
+  assert.equal((await call('PATCH', `/api/v1/projects/${project.id}`, { token: reader.token, body: { recording: { enabled: false } } })).status, 403);
 });
 
 test('un enregistrement est stocké, résumé et relu tel quel', async () => {
@@ -72,7 +89,7 @@ test('un enregistrement est stocké, résumé et relu tel quel', async () => {
   assert.equal((await send(project.public_key, id, first)).status, 204);
   assert.equal((await send(project.public_key, id, second, { gzip: true })).status, 204, 'morceau compressé');
 
-  const list = await call('GET', `/api/projects/${project.id}/recordings`, { cookie });
+  const list = await call('GET', `/api/v1/projects/${project.id}/recordings`, { cookie });
   assert.equal(list.body.total, 1);
   const [rec] = list.body.recordings;
   assert.equal(rec.id, id);
@@ -83,21 +100,21 @@ test('un enregistrement est stocké, résumé et relu tel quel', async () => {
   assert.ok(rec.bytes > 0 && rec.bytes === list.body.stored_bytes);
   assert.match(rec.visitor, /^\d+$/);
 
-  const one = await call('GET', `/api/projects/${project.id}/recordings/${id}`, { cookie });
+  const one = await call('GET', `/api/v1/projects/${project.id}/recordings/${id}`, { cookie });
   assert.equal(one.body.id, id);
 
-  const res = await fetch(`${BASE}/api/projects/${project.id}/recordings/${id}/events`, { headers: { cookie } });
+  const res = await fetch(`${BASE}/api/v1/projects/${project.id}/recordings/${id}/events`, { headers: { cookie } });
   assert.equal(res.status, 200);
   assert.match(res.headers.get('content-type'), /ndjson/);
   const lines = (await res.text()).split('\n').filter(Boolean).map((line) => JSON.parse(line));
   assert.deepEqual(lines, [first, second], 'les événements reviennent intacts, un morceau par ligne');
 
   // Filtres de la liste.
-  const active = await call('GET', `/api/projects/${project.id}/recordings?min_active=10`, { cookie });
+  const active = await call('GET', `/api/v1/projects/${project.id}/recordings?min_active=10`, { cookie });
   assert.equal(active.body.recordings.length, 0);
-  const mine = await call('GET', `/api/projects/${project.id}/recordings?visitor=${rec.visitor}`, { cookie });
+  const mine = await call('GET', `/api/v1/projects/${project.id}/recordings?visitor=${rec.visitor}`, { cookie });
   assert.equal(mine.body.recordings.length, 1);
-  const other = await call('GET', `/api/projects/${project.id}/recordings?visitor=12345`, { cookie });
+  const other = await call('GET', `/api/v1/projects/${project.id}/recordings?visitor=12345`, { cookie });
   assert.equal(other.body.recordings.length, 0);
 });
 
@@ -117,7 +134,13 @@ test('rien n\'est enregistré sans consentement, pour un robot, un autre site ou
   assert.equal((await send(key, rid(), [{ type: 42, timestamp: now }])).status, 400);
   assert.equal((await send(key, rid(), 'pas du json')).status, 400);
   assert.equal((await fetch(`${BASE}/r?k=${key}&rid=${rid()}&z=1`, { method: 'POST', headers: { 'user-agent': BROWSER }, body: 'pas du gzip' })).status, 400);
-  assert.equal((await send(key, rid(), 'x'.repeat(3 << 20))).status, 413);
+  // Corps trop gros : le serveur le lit et le jette avant de répondre 413, à chaque essai ; il ne
+  // ferme plus la connexion sous un envoi en cours (le client voyait alors ECONNRESET).
+  for (let i = 0; i < 5; i += 1) {
+    const big = await send(key, rid(), 'x'.repeat(3 << 20));
+    assert.equal(big.status, 413);
+    assert.equal((await big.json()).error.code, 'payload_too_large');
+  }
   assert.equal((await send(key, rid(), [{ type: 4, timestamp: now, data: { width: 10, height: 10 } }])).status, 400, 'page sans adresse');
   // Site inconnu : écarté avant toute lecture du corps, même illisible.
   assert.equal((await send('cle-inconnue', rid(), 'pas du json')).status, 410);
@@ -127,18 +150,43 @@ test('rien n\'est enregistré sans consentement, pour un robot, un autre site ou
   assert.equal((await send(key, id, sample(now))).status, 204);
   assert.equal((await send(key, id, sample(now), { distinct: 'un-autre-visiteur' })).status, 410);
 
-  const list = await call('GET', `/api/projects/${project.id}/recordings`, { cookie });
+  const list = await call('GET', `/api/v1/projects/${project.id}/recordings`, { cookie });
   assert.equal(list.body.total, 1);
   assert.equal(list.body.recordings[0].events, 4);
+});
+
+test('la liste des enregistrements se lit par pages, sans perte ni doublon à instant égal', async () => {
+  const cookie = await login();
+  const project = await newProject(cookie);
+  await enable(cookie, project);
+  const now = Date.now();
+  const ids = [rid(), rid(), rid(), rid(), rid()];
+  for (const id of ids) assert.equal((await send(project.public_key, id, sample(now))).status, 204);
+  // Même instant pour tous (le serveur les date à la microseconde) : l'identifiant départage.
+  if (PSQL) await sql(`UPDATE recordings SET started_at = date_trunc('second', now()) WHERE project_id = ${project.id}`);
+  const seen = [];
+  let cursor = null;
+  for (let page = 0; page < 10; page += 1) {
+    const res = await call('GET', `/api/v1/projects/${project.id}/recordings?limit=2${cursor ? `&cursor=${cursor}` : ''}`, { cookie });
+    assert.equal(res.status, 200);
+    assert.ok(res.body.recordings.length <= 2);
+    seen.push(...res.body.recordings.map((r) => r.id));
+    cursor = res.body.next_cursor;
+    if (!cursor) break;
+  }
+  assert.deepEqual([...seen].sort(), [...ids].sort(), 'chaque enregistrement une fois');
+  if (PSQL) assert.deepEqual(seen, [...ids].sort(), 'à instant égal, dans l\'ordre des identifiants');
+  const bad = await call('GET', `/api/v1/projects/${project.id}/recordings?cursor=pas-un-curseur`, { cookie });
+  assert.deepEqual([bad.status, bad.body.error.code], [400, 'bad_request']);
 });
 
 test('un réglage modifié seul laisse les autres en place', async () => {
   const cookie = await login();
   const project = await newProject(cookie);
   await enable(cookie, project, { mask_text: true, retention_days: 365, max_mb: 2000, sample: 40 });
-  const res = await call('PATCH', `/api/projects/${project.id}`, { cookie, body: { recording: { enabled: false } } });
+  const res = await call('PATCH', `/api/v1/projects/${project.id}`, { cookie, body: { recording: { enabled: false } } });
   assert.deepEqual(res.body.recording, { enabled: false, sample: 40, retention_days: 365, mask_text: true, max_mb: 2000 });
-  const renamed = await call('PATCH', `/api/projects/${project.id}`, { cookie, body: { name: 'Autre nom' } });
+  const renamed = await call('PATCH', `/api/v1/projects/${project.id}`, { cookie, body: { name: 'Autre nom' } });
   assert.deepEqual(renamed.body.recording, res.body.recording);
 });
 
@@ -150,7 +198,7 @@ test('un utilisateur connecté à identifiant court est enregistré, et un envoi
   const events = sample(Date.now());
   const pretty = JSON.stringify({ d: 'u:42', e: events }, null, 2);
   assert.equal((await send(project.public_key, id, pretty)).status, 204);
-  const res = await fetch(`${BASE}/api/projects/${project.id}/recordings/${id}/events`, { headers: { cookie } });
+  const res = await fetch(`${BASE}/api/v1/projects/${project.id}/recordings/${id}/events`, { headers: { cookie } });
   const lines = (await res.text()).split('\n').filter(Boolean);
   assert.equal(lines.length, 1, 'un morceau, une ligne');
   assert.deepEqual(JSON.parse(lines[0]), events);
@@ -170,10 +218,10 @@ test('le plafond de stockage du site arrête les nouveaux envois', async () => {
     if (status === 410) stopped = i; else assert.equal(status, 204);
   }
   assert.ok(stopped >= 7 && stopped <= 9, `arrêt autour de 10 Mo, obtenu après ${stopped} envois`);
-  const list = await call('GET', `/api/projects/${project.id}/recordings`, { cookie });
+  const list = await call('GET', `/api/v1/projects/${project.id}/recordings`, { cookie });
   assert.ok(list.body.stored_bytes >= 10 << 20 && list.body.stored_bytes < 12 << 20);
   // Supprimer libère de la place : les envois reprennent.
-  for (const rec of list.body.recordings.slice(0, 3)) await call('DELETE', `/api/projects/${project.id}/recordings/${rec.id}`, { cookie });
+  for (const rec of list.body.recordings.slice(0, 3)) await call('DELETE', `/api/v1/projects/${project.id}/recordings/${rec.id}`, { cookie });
   assert.equal((await send(key, rid(), sample(Date.now()))).status, 204);
 });
 
@@ -187,28 +235,28 @@ test('les enregistrements d\'un site ne sont visibles que de son organisation', 
   const stranger = await login('autre@synalyse.test');
   const foreign = await newProject(stranger);
   for (const path of ['', `/${id}`, `/${id}/events`]) {
-    assert.equal((await call('GET', `/api/projects/${project.id}/recordings${path}`, { cookie: stranger })).status, 404, path);
-    assert.equal((await call('GET', `/api/projects/${project.id}/recordings${path}`)).status, 401, path);
+    assert.equal((await call('GET', `/api/v1/projects/${project.id}/recordings${path}`, { cookie: stranger })).status, 404, path);
+    assert.equal((await call('GET', `/api/v1/projects/${project.id}/recordings${path}`)).status, 401, path);
   }
   // Le bon identifiant demandé à travers un autre projet ne donne rien.
-  assert.equal((await call('GET', `/api/projects/${foreign.id}/recordings/${id}`, { cookie: stranger })).status, 404);
-  assert.equal((await call('GET', `/api/projects/${foreign.id}/recordings/${id}/events`, { cookie: stranger })).status, 404);
-  assert.equal((await call('DELETE', `/api/projects/${project.id}/recordings/${id}`, { cookie: stranger })).status, 404);
+  assert.equal((await call('GET', `/api/v1/projects/${foreign.id}/recordings/${id}`, { cookie: stranger })).status, 404);
+  assert.equal((await call('GET', `/api/v1/projects/${foreign.id}/recordings/${id}/events`, { cookie: stranger })).status, 404);
+  assert.equal((await call('DELETE', `/api/v1/projects/${project.id}/recordings/${id}`, { cookie: stranger })).status, 404);
 
   const reader = await newToken(cookie, project.id, 'read');
-  assert.equal((await call('GET', `/api/projects/${project.id}/recordings/${id}`, { token: reader.token })).status, 403, 'les analyses seulement');
+  assert.equal((await call('GET', `/api/v1/projects/${project.id}/recordings/${id}`, { token: reader.token })).status, 403, 'les analyses seulement');
   const personal = await newToken(cookie, project.id, 'read_personal');
-  assert.equal((await call('GET', `/api/projects/${project.id}/recordings/${id}`, { token: personal.token })).status, 200);
-  assert.equal((await call('DELETE', `/api/projects/${project.id}/recordings/${id}`, { token: personal.token })).status, 403);
+  assert.equal((await call('GET', `/api/v1/projects/${project.id}/recordings/${id}`, { token: personal.token })).status, 200);
+  assert.equal((await call('DELETE', `/api/v1/projects/${project.id}/recordings/${id}`, { token: personal.token })).status, 403);
 
   // Deux suppressions simultanées : une seule aboutit, une seule entrée au journal.
-  const both = await Promise.all([1, 2].map(() => call('DELETE', `/api/projects/${project.id}/recordings/${id}`, { cookie })));
+  const both = await Promise.all([1, 2].map(() => call('DELETE', `/api/v1/projects/${project.id}/recordings/${id}`, { cookie })));
   assert.deepEqual(both.map((r) => r.status).sort(), [200, 404]);
-  const audit = await call('GET', `/api/orgs/${project.org_id}/audit?action=recording.delete&limit=200`, { cookie });
+  const audit = await call('GET', `/api/v1/orgs/${project.org_id}/audit?action=recording.delete&limit=200`, { cookie });
   assert.equal(audit.body.entries.filter((e) => e.target.id === id).length, 1);
-  assert.equal((await call('GET', `/api/projects/${project.id}/recordings/${id}`, { cookie })).status, 404);
-  assert.equal((await call('GET', `/api/projects/${project.id}/recordings/${id}/events`, { cookie })).status, 404);
-  assert.equal((await call('GET', `/api/projects/${project.id}/recordings`, { cookie })).body.total, 0);
+  assert.equal((await call('GET', `/api/v1/projects/${project.id}/recordings/${id}`, { cookie })).status, 404);
+  assert.equal((await call('GET', `/api/v1/projects/${project.id}/recordings/${id}/events`, { cookie })).status, 404);
+  assert.equal((await call('GET', `/api/v1/projects/${project.id}/recordings`, { cookie })).body.total, 0);
 });
 
 test('le lecteur est une page à part, seule à pouvoir charger des contenus du site rejoué', async () => {

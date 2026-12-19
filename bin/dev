@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Outils de développement de Synalyse. La compilation tourne dans un conteneur
 # plafonné en mémoire : le VPS ne doit jamais geler à cause d'un build.
-# Usage : bin/dev cargo <args> | build | check | unit | db [--fresh] | run | cli <args> | psql | stop | logs | test | reprise | sh
+# Usage : bin/dev cargo <args> | build | check | unit | db [--fresh] | run | cli <args> | psql | stop | logs | test | reprise
+#         | openapi | deny | sbom | backup [dossier] | restore <archive> | restauration | sh
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 IMAGE=synalyse-build
@@ -14,6 +15,12 @@ DB=synalyse_dev_db
 NET=synalyse_dev
 # Base visée (SYNALYSE_DEV_DB_NAME pour une base d'essai, par exemple celle de la tâche « reprise »).
 DBNAME="${SYNALYSE_DEV_DB_NAME:-synalyse}"
+# Volume du dossier de données (SYNALYSE_DATA_DIR) du serveur et de la CLI de dev ; un autre pour
+# une base restaurée (tâche « restauration »).
+DATAVOL="${SYNALYSE_DEV_DATA_VOLUME:-synalyse_devdata}"
+# Base et volume neufs où « bin/dev restore » restaure une sauvegarde.
+RESTORE_DB=synalyse_restauration
+RESTORE_VOL=synalyse_devdata_restauration
 # Deux rôles, comme en production : le propriétaire du schéma (migrations, partitions) et
 # l'application (lecture et écriture des données, sans DDL). Mots de passe de développement seulement.
 # SYNALYSE_DEV_DB_PARAMS ajoute des paramètres aux deux adresses (ex. sslmode=require, essais TLS).
@@ -39,7 +46,12 @@ heavy() {
 
 toolchain() {
   heavy
-  sudo -n docker image inspect "$IMAGE" >/dev/null 2>&1 || sudo -n docker build -q -t "$IMAGE" -f "$ROOT/dev/Dockerfile.build" "$ROOT/dev" >/dev/null
+  # L'image porte l'empreinte de sa recette : elle est reconstruite quand dev/Dockerfile.build change.
+  local recipe
+  recipe=$(sha256sum "$ROOT/dev/Dockerfile.build" | cut -c1-16)
+  if [ "$(sudo -n docker image inspect -f '{{index .Config.Labels "synalyse.recette"}}' "$IMAGE" 2>/dev/null)" != "$recipe" ]; then
+    sudo -n docker build -q --label "synalyse.recette=$recipe" -t "$IMAGE" -f "$ROOT/dev/Dockerfile.build" "$ROOT/dev" >/dev/null
+  fi
   sudo -n docker volume inspect "$CACHE" >/dev/null 2>&1 || {
     sudo -n docker volume create "$CACHE" >/dev/null
     sudo -n docker run --rm -v "$CACHE":/cache "$IMAGE" chown 1000:1000 /cache
@@ -56,6 +68,46 @@ case "$cmd" in
   check) toolchain cargo check "$@" ;;
   build) toolchain cargo build "$@" ;;
   unit)  toolchain cargo test "$@" ;;
+  openapi)
+    # Réécrit docs/openapi.json, la description que sert GET /api/v1/openapi.json (un test unitaire
+    # échoue tant qu'elle diffère de celle que génère le code).
+    out="$ROOT/docs/openapi.json"
+    trap 'rm -f "$out.tmp"' EXIT
+    toolchain sh -c 'cargo build -q && /cache/target/debug/synalyse openapi' > "$out.tmp"
+    mv "$out.tmp" "$out"; echo "docs/openapi.json" ;;
+  deny)
+    # cargo deny check (licences, avis RustSec, sources, doublons ; deny.toml) dans le conteneur. Le
+    # binaire publié de cargo-deny est téléchargé une fois et vérifié par son empreinte, jamais
+    # compilé ici ; même version que la CI (.github/workflows/ci.yml).
+    version=0.22.3
+    sum=f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+    tool="$ROOT/target/outils/cargo-deny-$version"
+    if [ ! -x "$tool/cargo-deny" ]; then
+      tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+      curl -fsSL --proto '=https' -o "$tmp/deny.tar.gz" \
+        "https://github.com/EmbarkStudios/cargo-deny/releases/download/$version/cargo-deny-$version-x86_64-unknown-linux-musl.tar.gz"
+      echo "$sum  $tmp/deny.tar.gz" | sha256sum -c --quiet
+      tar -xzf "$tmp/deny.tar.gz" -C "$tmp"
+      mkdir -p "$tool"; mv "$tmp/cargo-deny-$version-x86_64-unknown-linux-musl/cargo-deny" "$tool/"
+    fi
+    toolchain "/src/target/outils/cargo-deny-$version/cargo-deny" check "$@" ;;
+  sbom)
+    # Nomenclature CycloneDX (JSON) des dépendances, comme l'artefact de la CI : target/synalyse.cdx.json.
+    # Binaire publié de cargo-cyclonedx, vérifié par son empreinte ; même version que la CI.
+    version=0.5.10
+    sum=528be9dd99ae522c3ee14fb881fd0cbf51767e8f12b74248f437e6a66b1a3c1b
+    tool="$ROOT/target/outils/cargo-cyclonedx-$version"
+    if [ ! -x "$tool/cargo-cyclonedx" ]; then
+      tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+      curl -fsSL --proto '=https' -o "$tmp/cdx.tar.xz" \
+        "https://github.com/CycloneDX/cyclonedx-rust-cargo/releases/download/cargo-cyclonedx-$version/cargo-cyclonedx-x86_64-unknown-linux-musl.tar.xz"
+      echo "$sum  $tmp/cdx.tar.xz" | sha256sum -c --quiet
+      tar -xJf "$tmp/cdx.tar.xz" -C "$tmp"
+      mkdir -p "$tool"; mv "$tmp/cargo-cyclonedx-x86_64-unknown-linux-musl/cargo-cyclonedx" "$tool/"
+    fi
+    toolchain sh -c "/src/target/outils/cargo-cyclonedx-$version/cargo-cyclonedx cyclonedx --format json --spec-version 1.6 \
+      --override-filename synalyse.cdx && mv synalyse.cdx.json target/"
+    echo "target/synalyse.cdx.json" ;;
   db)
     # PostgreSQL de développement, joignable seulement depuis le réseau Docker synalyse_dev.
     sudo -n docker network inspect "$NET" >/dev/null 2>&1 || sudo -n docker network create "$NET" >/dev/null
@@ -113,7 +165,7 @@ SQL
       -e SYNALYSE_LISTEN=0.0.0.0:8292 -e SYNALYSE_DATABASE_URL="$DBURL" -e SYNALYSE_DATABASE_OWNER_URL="$OWNERURL" \
       -e SYNALYSE_BASE_URL="http://127.0.0.1:$PORT" \
       -e SYNALYSE_TRUSTED_PROXIES="${SYNALYSE_TRUSTED_PROXIES:-0}" ${SYNALYSE_ROLES:+-e SYNALYSE_ROLES="$SYNALYSE_ROLES"} \
-      -e SYNALYSE_WEB_DIR=/web -v "$ROOT/web":/web:ro -e SYNALYSE_DATA_DIR=/data -v synalyse_devdata:/data \
+      -e SYNALYSE_WEB_DIR=/web -v "$ROOT/web":/web:ro -e SYNALYSE_DATA_DIR=/data -v "$DATAVOL":/data \
       -v "$CACHE":/cache:ro "$IMAGE" /cache/target/debug/synalyse serve >/dev/null
     for _ in $(seq 1 40); do curl -sf "http://127.0.0.1:$PORT/healthz" >/dev/null && break; sleep 0.25; done
     echo "http://127.0.0.1:$PORT" ;;
@@ -135,13 +187,14 @@ SQL
       launch=(/cache/target/debug/synalyse)
     fi
     sudo -n docker run --rm -i --network "$NET" "${urls[@]}" \
-      -e SYNALYSE_DATA_DIR="${SYNALYSE_DATA_DIR:-/data}" -v synalyse_devdata:/data \
+      -e SYNALYSE_DATA_DIR="${SYNALYSE_DATA_DIR:-/data}" -v "$DATAVOL":/data \
       ${SYNALYSE_ADMIN_PASSWORD:+-e SYNALYSE_ADMIN_PASSWORD="$SYNALYSE_ADMIN_PASSWORD"} \
       ${SYNALYSE_DATABASE_CA_FILE:+-e SYNALYSE_DATABASE_CA_FILE="$SYNALYSE_DATABASE_CA_FILE"} \
       ${SYNALYSE_LISTEN:+-e SYNALYSE_LISTEN="$SYNALYSE_LISTEN"} ${SYNALYSE_ROLES:+-e SYNALYSE_ROLES="$SYNALYSE_ROLES"} \
       ${SYNALYSE_LOG_FORMAT:+-e SYNALYSE_LOG_FORMAT="$SYNALYSE_LOG_FORMAT"} \
       ${SYNALYSE_TEST_0009_STOP_AFTER:+-e SYNALYSE_TEST_0009_STOP_AFTER="$SYNALYSE_TEST_0009_STOP_AFTER"} \
       ${SYNALYSE_TEST_JOB_PAUSE_MS:+-e SYNALYSE_TEST_JOB_PAUSE_MS="$SYNALYSE_TEST_JOB_PAUSE_MS"} \
+      ${SYNALYSE_TEST_ORPHAN_AGE_S:+-e SYNALYSE_TEST_ORPHAN_AGE_S="$SYNALYSE_TEST_ORPHAN_AGE_S"} \
       -v "$CACHE":/cache:ro "$IMAGE" "${launch[@]}" "$@" ;;
   # Superutilisateur par défaut ; SYNALYSE_DEV_PSQL_USER=synalyse_app pour se mettre à la place de l'application.
   psql)  sudo -n docker exec -i "$DB" psql -U "${SYNALYSE_DEV_PSQL_USER:-synalyse}" -d "$DBNAME" "$@" ;;
@@ -162,18 +215,62 @@ SQL
     # migrée et vérifiée, les réponses de l'API comparées à celles d'avant la migration, puis la suite
     # complète, serveur sous le rôle application. Le serveur de dev revient ensuite sur sa base.
     "$0" db
-    trap 'SYNALYSE_DEV_DB_NAME= "$0" run >/dev/null' EXIT
+    trap 'SYNALYSE_DEV_DB_NAME= SYNALYSE_DEV_DATA_VOLUME= "$0" run >/dev/null' EXIT
     sudo -n docker stop -t 10 "$NAME" >/dev/null 2>&1 || true
     sudo -n docker rm -f "$NAME" >/dev/null 2>&1 || true
     sudo -n docker exec -i "$DB" psql -q -v ON_ERROR_STOP=1 -U synalyse -d synalyse \
       -c "DROP DATABASE IF EXISTS synalyse_reprise" -c "CREATE DATABASE synalyse_reprise OWNER synalyse_owner" >/dev/null
     sudo -n docker exec -i "$DB" psql -q -v ON_ERROR_STOP=1 -U synalyse_owner -d synalyse_reprise \
       < "$ROOT/tests/reprise/0008.sql" >/dev/null
-    export SYNALYSE_DEV_DB_NAME=synalyse_reprise
+    # Volume à part : la suite lancée sur cette base n'écrit pas dans le dossier de la base de dev.
+    export SYNALYSE_DEV_DB_NAME=synalyse_reprise SYNALYSE_DEV_DATA_VOLUME=synalyse_devdata_reprise
+    sudo -n docker volume rm -f "$SYNALYSE_DEV_DATA_VOLUME" >/dev/null 2>&1 || true
     "$0" cli migrate
     "$0" cli migrate verify 9
+    "$0" cli migrate verify
     "$0" run
     (cd "$ROOT" && node tests/reprise/reponses.mjs --comparer)
     "$0" test "$@" ;;
-  *) sed -n 2,4p "$0"; exit 1 ;;
+  backup)
+    # Sauvegarde de la base de dev et de son dossier de données par bin/backup, dans le conteneur
+    # PostgreSQL (qui a pg_dump), vers le dossier donné (target/sauvegardes par défaut).
+    dest="${1:-$ROOT/target/sauvegardes}"; mkdir -p "$dest"; dest=$(cd "$dest" && pwd)
+    "$0" db
+    sudo -n docker run --rm --network "$NET" -e SYNALYSE_DATABASE_OWNER_URL="$OWNERURL" \
+      -e SYNALYSE_DATA_DIR=/data -v "$DATAVOL":/data -v "$ROOT/bin":/opt/synalyse:ro -v "$dest":/sauvegardes \
+      postgres:17-alpine sh -c "/opt/synalyse/backup /sauvegardes && chown -R $(id -u):$(id -g) /sauvegardes/synalyse-*" ;;
+  restore)
+    # Restaure une sauvegarde de bin/backup dans une base neuve ($RESTORE_DB) et un volume de données
+    # neuf ($RESTORE_VOL), par bin/restore dans le conteneur PostgreSQL ; puis migrate et migrate verify.
+    archive=$(cd "${1:?bin/dev restore <dossier de la sauvegarde>}" && pwd)
+    "$0" db
+    sudo -n docker exec -i "$DB" psql -q -v ON_ERROR_STOP=1 -U synalyse -d synalyse \
+      -c "DROP DATABASE IF EXISTS $RESTORE_DB WITH (FORCE)" -c "CREATE DATABASE $RESTORE_DB OWNER synalyse_owner" >/dev/null
+    sudo -n docker volume rm -f "$RESTORE_VOL" >/dev/null
+    sudo -n docker volume create "$RESTORE_VOL" >/dev/null
+    sudo -n docker run --rm --network "$NET" \
+      -e SYNALYSE_DATABASE_OWNER_URL="postgres://synalyse_owner:synalyse-dev-owner@$DB/$RESTORE_DB" \
+      -e SYNALYSE_DATA_DIR=/data -v "$RESTORE_VOL":/data -v "$ROOT/bin":/opt/synalyse:ro -v "$archive":/sauvegarde:ro \
+      postgres:17-alpine /opt/synalyse/restore /sauvegarde
+    SYNALYSE_DEV_DB_NAME=$RESTORE_DB SYNALYSE_DEV_DATA_VOLUME=$RESTORE_VOL "$0" cli migrate
+    SYNALYSE_DEV_DB_NAME=$RESTORE_DB SYNALYSE_DEV_DATA_VOLUME=$RESTORE_VOL "$0" cli migrate verify ;;
+  restauration)
+    # Tâche « restauration », comme en CI : la base de dev (remplie par bin/dev test) et son dossier
+    # de données sauvegardés par bin/backup, restaurés dans une base et un volume neufs ; le serveur
+    # sur la base restaurée rend les mêmes réponses (tests/restauration/reponses.mjs), puis la suite
+    # complète y passe. Le serveur de dev revient ensuite sur sa base.
+    work=$(mktemp -d "${TMPDIR:-/tmp}/synalyse-restauration.XXXXXX")
+    trap 'rm -rf "$work"; SYNALYSE_DEV_DB_NAME= SYNALYSE_DEV_DATA_VOLUME= "$0" run >/dev/null' EXIT
+    "$0" run >/dev/null
+    (cd "$ROOT" && node tests/restauration/reponses.mjs --capturer "$work/avant.json")
+    # Serveur arrêté pendant la copie : la base ne bouge plus entre la capture et la sauvegarde.
+    sudo -n docker stop -t 10 "$NAME" >/dev/null 2>&1 || true
+    "$0" backup "$work"
+    "$0" restore "$work"/synalyse-*
+    # Sans le rôle worker pour la comparaison : aucune tâche de fond ne touche la base restaurée.
+    SYNALYSE_ROLES=web,ingest,query SYNALYSE_DEV_DB_NAME=$RESTORE_DB SYNALYSE_DEV_DATA_VOLUME=$RESTORE_VOL "$0" run
+    (cd "$ROOT" && node tests/restauration/reponses.mjs --comparer "$work/avant.json")
+    SYNALYSE_DEV_DB_NAME=$RESTORE_DB SYNALYSE_DEV_DATA_VOLUME=$RESTORE_VOL "$0" run
+    SYNALYSE_DEV_DB_NAME=$RESTORE_DB SYNALYSE_DEV_DATA_VOLUME=$RESTORE_VOL "$0" test "$@" ;;
+  *) sed -n 2,5p "$0"; exit 1 ;;
 esac

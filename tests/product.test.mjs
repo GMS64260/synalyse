@@ -19,7 +19,7 @@ const STEPS = [
 ];
 
 let cookie; let project; let other;
-const url = (path) => `/api/projects/${project.id}/${path}`;
+const url = (path) => `/api/v1/projects/${project.id}/${path}`;
 
 before(async () => {
   cookie = await login();
@@ -135,8 +135,8 @@ test('un entonnoir s\'enregistre, se relit, se modifie et se supprime par son id
   assert.equal((await call('DELETE', url(`funnels/${id}`), { cookie: other })).status, 404);
   // Un entonnoir ne s'adresse pas par un autre projet du même compte.
   const second = await newProject(cookie);
-  assert.equal((await call('GET', `/api/projects/${second.id}/funnels/${id}/report?${RANGE}`, { cookie })).status, 404);
-  assert.equal((await call('DELETE', `/api/projects/${second.id}/funnels/${id}`, { cookie })).status, 404);
+  assert.equal((await call('GET', `/api/v1/projects/${second.id}/funnels/${id}/report?${RANGE}`, { cookie })).status, 404);
+  assert.equal((await call('DELETE', `/api/v1/projects/${second.id}/funnels/${id}`, { cookie })).status, 404);
 
   // Un jeton de lecture lit le rapport mais ne modifie rien.
   const read = await newToken(cookie, project.id, 'read');

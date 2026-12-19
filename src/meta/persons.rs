@@ -210,26 +210,30 @@ fn person(row: &tokio_postgres::Row) -> Person {
 
 /// Personnes vues pour la dernière fois avant `before`, de la plus récente à la plus ancienne.
 /// `search` est un motif ILIKE déjà échappé, cherché dans les identifiants d'utilisateur.
+/// Personnes du projet, de la plus récemment vue à la plus ancienne, après `after` (dernière vue
+/// et identifiant de la dernière ligne de la page précédente) s'il est donné.
 pub async fn list(
     client: &impl GenericClient,
     project: i64,
-    before: Option<DateTime<Utc>>,
+    after: Option<(DateTime<Utc>, i64)>,
     users_only: bool,
     search: Option<&str>,
     limit: i64,
 ) -> Result<Vec<Person>, AppError> {
+    let (at, id) = after.unzip();
     Ok(client
         .query(
             &format!(
                 "SELECT {COLUMNS} FROM persons p
-                  WHERE p.project_id = $1 AND p.deleted_at IS NULL AND ($2::timestamptz IS NULL OR p.last_seen < $2)
+                  WHERE p.project_id = $1 AND p.deleted_at IS NULL
+                    AND ($2::timestamptz IS NULL OR (p.last_seen <= $2 AND (p.last_seen < $2 OR p.id > $6)))
                     AND (NOT $3 OR p.is_identified)
                     AND ($4::text IS NULL OR EXISTS (
                          SELECT 1 FROM person_distinct_ids m WHERE m.project_id = p.project_id AND m.person_id = p.id
                             AND m.distinct_id NOT LIKE 'u:%' AND m.distinct_id ILIKE $4))
                   ORDER BY p.last_seen DESC, p.id LIMIT $5"
             ),
-            &[&project, &before, &users_only, &search, &limit],
+            &[&project, &at, &users_only, &search, &limit, &id],
         )
         .await?
         .iter()

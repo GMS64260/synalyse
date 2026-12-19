@@ -87,6 +87,8 @@ pub async fn recent_sessions(
 #[derive(Debug, Clone)]
 pub struct FeedEvent {
     pub ts: DateTime<Utc>,
+    /// Identifiant de l'événement, en texte : il sert de curseur avec l'instant.
+    pub uuid: String,
     pub name: String,
     pub path: String,
     pub props: Option<Value>,
@@ -103,12 +105,13 @@ pub struct ActorSet {
     pub visits: Vec<(i64, i64)>,
 }
 
-/// Fil d'une personne, du plus récent au plus ancien, avant `before` s'il est donné.
+/// Fil d'une personne, du plus récent au plus ancien, après `after` (instant et uuid de la
+/// dernière ligne de la page précédente) s'il est donné.
 pub async fn feed(
     client: &impl GenericClient,
     project: i64,
     set: &ActorSet,
-    before: Option<DateTime<Utc>>,
+    after: Option<(DateTime<Utc>, String)>,
     limit: i64,
 ) -> Result<Vec<FeedEvent>, AppError> {
     let (old, session): (Vec<i64>, Vec<i64>) = set.visits.iter().copied().unzip();
@@ -118,27 +121,40 @@ pub async fn feed(
     // Lectures par l'index (project_id, actor_id, ts), une par identifiant, chacune arrêtée à
     // `limit` lignes : une personne très active n'est jamais relue en entier. Puis les visites
     // rattachées ; une ligne ne peut venir des deux, la seconde lecture écarte les premiers.
+    // La borne `ts <= instant` passe par l'index ; l'uuid départage les événements du même instant.
+    // Le tri final nomme `fil.uuid` (type uuid) : sans le préfixe, il prendrait la colonne de sortie
+    // `uuid::text`, dont l'ordre dépend de la collation.
+    let (before, last) = after.unzip();
     let rows = client
         .query(
-            "SELECT ts, uuid, name, path, props, session_id FROM (
+            "SELECT ts, uuid::text, name, path, props, session_id FROM (
                 (SELECT x.* FROM unnest($2::bigint[]) AS a(actor) CROSS JOIN LATERAL (
                      SELECT e.ts, e.uuid, e.name, e.path, e.props, e.session_id FROM events e
                       WHERE e.project_id = $1 AND e.actor_id = a.actor
-                        AND e.ts < COALESCE($3::timestamptz, 'infinity'::timestamptz)
+                        AND e.ts <= COALESCE($3::timestamptz, 'infinity'::timestamptz)
+                        AND ($3::timestamptz IS NULL OR e.ts < $3 OR e.uuid < $7::text::uuid)
                       ORDER BY e.ts DESC, e.uuid DESC LIMIT $6) x)
                 UNION ALL
                 (SELECT e.ts, e.uuid, e.name, e.path, e.props, e.session_id
                    FROM unnest($4::bigint[], $5::bigint[]) AS o(actor, session)
                    JOIN events e ON e.project_id = $1 AND e.actor_id = o.actor AND e.session_id = o.session
-                  WHERE e.actor_id <> ALL($2) AND e.ts < COALESCE($3::timestamptz, 'infinity'::timestamptz)
+                  WHERE e.actor_id <> ALL($2) AND e.ts <= COALESCE($3::timestamptz, 'infinity'::timestamptz)
+                    AND ($3::timestamptz IS NULL OR e.ts < $3 OR e.uuid < $7::text::uuid)
                   ORDER BY e.ts DESC, e.uuid DESC LIMIT $6)
-             ) fil ORDER BY ts DESC, uuid DESC LIMIT $6",
-            &[&project, &actors, &before, &old, &session, &limit],
+             ) fil ORDER BY fil.ts DESC, fil.uuid DESC LIMIT $6",
+            &[&project, &actors, &before, &old, &session, &limit, &last],
         )
         .await?;
     Ok(rows
         .iter()
-        .map(|r| FeedEvent { ts: r.get(0), name: r.get(2), path: r.get(3), props: r.get(4), session_id: r.get(5) })
+        .map(|r| FeedEvent {
+            ts: r.get(0),
+            uuid: r.get(1),
+            name: r.get(2),
+            path: r.get(3),
+            props: r.get(4),
+            session_id: r.get(5),
+        })
         .collect())
 }
 

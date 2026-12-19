@@ -14,7 +14,7 @@ const browserOf = (v) => (v.ua.includes('Firefox') ? 'Firefox' : v.ua.includes('
 const deviceOf = (v) => (/iPhone|Mobile/.test(v.ua) ? 2 : 1);
 
 let cookie; let project;
-const get = (path) => call('GET', `/api/projects/${project.id}/stats/${path}`, { cookie });
+const get = (path) => call('GET', `/api/v1/projects/${project.id}/stats/${path}`, { cookie });
 
 /** Regroupe les visites par libellé : { libellé: { visitors, sessions, pageviews } }. */
 function group(list, labelOf) {
@@ -36,7 +36,7 @@ before(async () => {
     ...(a.type === 'page' ? { ti: a.title } : { t: 'event', n: `${a.c} › ${a.a}` }),
   })));
   for (let i = 0; i < events.length; i += 2000) {
-    const res = await call('POST', `/api/projects/${project.id}/import`, { token, body: { events: events.slice(i, i + 2000) } });
+    const res = await call('POST', `/api/v1/projects/${project.id}/import`, { token, body: { events: events.slice(i, i + 2000) } });
     assert.equal(res.body.rejected, 0);
   }
 });

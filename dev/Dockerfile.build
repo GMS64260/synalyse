@@ -1,3 +1,7 @@
-# Image de compilation locale : la chaîne Rust officielle plus rustfmt et clippy.
-FROM rust:1-slim-trixie
+# Image de compilation locale : la chaîne Rust officielle plus rustfmt et clippy, et git, dont
+# cargo-deny se sert pour lire la base d'avis RustSec (bin/dev deny). Image de base fixée par son
+# empreinte ; Dependabot propose les mises à jour. bin/dev reconstruit l'image quand ce fichier change.
+FROM rust:1-slim-trixie@sha256:3b199fd6db7d709274df56565b8f4003f9e30d7bfcff9d53148c86053b7855e2
 RUN rustup component add rustfmt clippy
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
+    && rm -rf /var/lib/apt/lists/*

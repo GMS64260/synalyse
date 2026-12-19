@@ -299,6 +299,8 @@ pre.snippet { background: var(--surface); border: 1px solid var(--schiste); bord
 .settings .form > *, .settings .check > span { min-width: 0; }
 .settings .check small { font-size: 13px; overflow-wrap: anywhere; }
 .settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 14px; max-width: 760px; }
+.settings-grid > label { align-content: start; }
+.settings .field:disabled { background-color: var(--neve); color: var(--granit); cursor: not-allowed; }
 @media (max-width: 860px) {
   .rec { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
   .rec-place { grid-column: 1 / -1; }
@@ -438,6 +440,14 @@ div.rec:hover { background: none; }
 .settings select.field { max-width: 100%; }
 .settings .narrow { max-width: 760px; }
 .settings.ahead { margin: 0 0 16px; }
+/* Jetons d'API : la valeur d'un jeton créé, montrée une seule fois, se lit en entier, même sur un téléphone. */
+.settings .hint code { font-size: 13px; background: var(--neve); border: 1px solid var(--schiste); border-radius: 5px; padding: 1px 5px; white-space: nowrap; }
+.settings .hint a { color: var(--encre); text-decoration-color: var(--terre); text-underline-offset: 3px; }
+.settings .hint a:hover { color: var(--terre); }
+.token-reveal { margin: 6px 0 10px; padding: 14px 16px; background: var(--terre-fond); border-radius: var(--rayon); }
+.token-reveal pre.snippet { margin: 10px 0 0; white-space: pre-wrap; word-break: break-all; }
+.token-reveal .row-actions { margin-top: 12px; }
+.token-reveal .hint { color: var(--encre); }
 
 @media (max-width: 860px) {
   .gauges { grid-template-columns: repeat(2, minmax(0, 1fr)); }

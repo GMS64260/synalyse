@@ -8,12 +8,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio_postgres::Row;
+use utoipa::ToSchema;
 
+use super::doc;
 use crate::AppState;
 use crate::audit;
 use crate::auth::{self, Principal, Scope};
 use crate::authz::{self, On, Permission, Resource, Role};
-use crate::error::AppError;
+use crate::error::{AppError, ErrorBody};
 use crate::ids;
 use crate::ingest::{self, RawEvent, VisitorContext, writer::Msg};
 use crate::metrics;
@@ -70,6 +72,18 @@ fn clean_domains(domains: &[String]) -> Result<Vec<String>, AppError> {
 
 /// Projets de l'organisation que l'appelant peut ouvrir : un projet fermé par un rôle de projet
 /// « none » n'est pas listé.
+#[utoipa::path(
+    get,
+    path = "/orgs/{org_id}/projects",
+    operation_id = "projects_list",
+    tag = "projets",
+    summary = "Lister les projets d'une organisation",
+    description = "Projets que l'appelant peut ouvrir, par nom. Liste bornée par le nombre de sites d'une \
+                   organisation : elle n'est pas paginée.",
+    params(("org_id" = i64, Path, description = "Identifiant de l'organisation")),
+    responses((status = 200, description = "Projets ouverts à l'appelant.", body = doc::ProjectList)),
+    security(("session" = []))
+)]
 pub async fn list(
     State(state): State<AppState>,
     principal: Principal,
@@ -93,15 +107,33 @@ pub async fn list(
     Ok(Json(json!({ "projects": rows.iter().map(project_json).collect::<Vec<_>>() })))
 }
 
-#[derive(Deserialize)]
+/// Projet à créer.
+#[derive(Deserialize, ToSchema)]
 pub struct NewProject {
+    /// Nom (100 caractères au plus).
     name: String,
+    /// Fuseau IANA des jours locaux ; UTC par défaut.
     #[serde(default)]
     timezone: Option<String>,
+    /// Domaines autorisés à envoyer des événements (50 au plus).
     #[serde(default)]
     domains: Vec<String>,
 }
 
+#[utoipa::path(
+    post,
+    path = "/orgs/{org_id}/projects",
+    operation_id = "projects_create",
+    tag = "projets",
+    summary = "Créer un projet",
+    params(("org_id" = i64, Path, description = "Identifiant de l'organisation")),
+    request_body = NewProject,
+    responses(
+        (status = 200, description = "Le projet créé.", body = doc::Project),
+        (status = 400, description = "Nom vide, fuseau ou domaine invalide (`bad_request`).", body = ErrorBody),
+    ),
+    security(("session" = []))
+)]
 pub async fn create(
     State(state): State<AppState>,
     principal: Principal,
@@ -135,6 +167,16 @@ pub async fn create(
     Ok(Json(project_json(&row)))
 }
 
+#[utoipa::path(
+    get,
+    path = "/projects/{project_id}",
+    operation_id = "projects_get",
+    tag = "projets",
+    summary = "Lire un projet",
+    params(("project_id" = i64, Path, description = "Identifiant du projet")),
+    responses((status = 200, description = "Le projet et le rôle effectif de l'appelant.", body = doc::Project)),
+    security(("session" = []), ("jeton" = ["read"]), ("jeton" = ["read_personal"]), ("jeton" = ["admin"]))
+)]
 pub async fn get(
     State(state): State<AppState>,
     principal: Principal,
@@ -155,7 +197,8 @@ pub async fn get(
     Ok(Json(project))
 }
 
-#[derive(Deserialize)]
+/// Réglages du projet : un champ absent garde sa valeur.
+#[derive(Deserialize, ToSchema)]
 pub struct ProjectPatch {
     #[serde(default)]
     name: Option<String>,
@@ -165,8 +208,11 @@ pub struct ProjectPatch {
     domains: Option<Vec<String>>,
     #[serde(default)]
     recording: Option<RecordingPatch>,
+    /// Identifiant de site Matomo (entier positif) ; null retire l'association.
     #[serde(default, deserialize_with = "matomo_site_id_patch")]
+    #[schema(value_type = Option<i32>)]
     matomo_site_id: Option<Option<i32>>,
+    /// Conservation des visites détaillées, de 1 à 800 jours.
     #[serde(default)]
     audience_retention_days: Option<i32>,
 }
@@ -175,6 +221,21 @@ fn matomo_site_id_patch<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Op
     Option::deserialize(input).map(Some)
 }
 
+#[utoipa::path(
+    patch,
+    path = "/projects/{project_id}",
+    operation_id = "projects_update",
+    tag = "projets",
+    summary = "Régler un projet",
+    params(("project_id" = i64, Path, description = "Identifiant du projet")),
+    request_body = ProjectPatch,
+    responses(
+        (status = 200, description = "Le projet après modification.", body = doc::Project),
+        (status = 400, description = "Valeur refusée (`bad_request`).", body = ErrorBody),
+        (status = 409, description = "Identifiant Matomo déjà associé à un autre projet (`conflict`).", body = ErrorBody),
+    ),
+    security(("session" = []), ("jeton" = ["admin"]))
+)]
 pub async fn update(
     State(state): State<AppState>,
     principal: Principal,
@@ -243,6 +304,17 @@ pub async fn update(
     Ok(Json(after))
 }
 
+#[utoipa::path(
+    get,
+    path = "/projects/{project_id}/tokens",
+    operation_id = "projects_list_tokens",
+    tag = "jetons",
+    summary = "Lister les jetons d'un projet",
+    description = "Jetons non révoqués, par identifiant. Un projet en garde peu : la liste n'est pas paginée.",
+    params(("project_id" = i64, Path, description = "Identifiant du projet")),
+    responses((status = 200, description = "Jetons actifs du projet (jamais leur valeur).", body = doc::TokenList)),
+    security(("session" = []), ("jeton" = ["admin"]))
+)]
 pub async fn list_tokens(
     State(state): State<AppState>,
     principal: Principal,
@@ -266,15 +338,34 @@ pub async fn list_tokens(
     })).collect::<Vec<_>>() })))
 }
 
-#[derive(Deserialize)]
+/// Jeton à créer.
+#[derive(Deserialize, ToSchema)]
 pub struct NewToken {
     name: String,
+    #[schema(value_type = doc::Scope)]
     scope: String,
+    /// Jeton de lettres et de chiffres seulement (`synm…`), pour les clients hérités de Matomo ;
+    /// portée `read` seulement.
     #[serde(default)]
     matomo_compatible: bool,
 }
 
 /// Crée un jeton. Sa valeur n'est renvoyée qu'ici : seule son empreinte est conservée.
+#[utoipa::path(
+    post,
+    path = "/projects/{project_id}/tokens",
+    operation_id = "projects_create_token",
+    tag = "jetons",
+    summary = "Créer un jeton",
+    description = "La valeur du jeton n'est donnée que dans cette réponse : seule son empreinte est gardée.",
+    params(("project_id" = i64, Path, description = "Identifiant du projet")),
+    request_body = NewToken,
+    responses(
+        (status = 200, description = "Le jeton créé et sa valeur.", body = doc::CreatedToken),
+        (status = 400, description = "Nom vide ou portée inconnue (`bad_request`).", body = ErrorBody),
+    ),
+    security(("session" = []), ("jeton" = ["admin"]))
+)]
 pub async fn create_token(
     State(state): State<AppState>,
     principal: Principal,
@@ -312,6 +403,19 @@ pub async fn create_token(
     Ok(Json(json!({ "id": id, "name": name, "scope": body.scope, "token": token })))
 }
 
+#[utoipa::path(
+    delete,
+    path = "/projects/{project_id}/tokens/{token_id}",
+    operation_id = "projects_revoke_token",
+    tag = "jetons",
+    summary = "Révoquer un jeton",
+    params(
+        ("project_id" = i64, Path, description = "Identifiant du projet"),
+        ("token_id" = i64, Path, description = "Identifiant du jeton"),
+    ),
+    responses((status = 200, description = "Jeton révoqué.", body = doc::Revoked)),
+    security(("session" = []), ("jeton" = ["admin"]))
+)]
 pub async fn revoke_token(
     State(state): State<AppState>,
     principal: Principal,
@@ -344,7 +448,9 @@ pub async fn revoke_token(
     Ok(Json(json!({ "revoked": token_id })))
 }
 
-#[derive(Deserialize)]
+/// Événement daté à importer : les champs du traceur (`t`, `n`, `u`, `r`, `ti`, `p`), plus son
+/// instant et son visiteur.
+#[derive(Deserialize, ToSchema)]
 pub struct ImportEvent {
     /// Horodatage Unix en millisecondes.
     ts: i64,
@@ -384,8 +490,10 @@ fn import_uuid(project_id: i64, item: &ImportEvent, event: &ingest::IngestEvent)
     ])
 }
 
-#[derive(Deserialize)]
+/// Lot d'événements datés.
+#[derive(Deserialize, ToSchema)]
 pub struct Import {
+    /// 5 000 événements au plus.
     events: Vec<ImportEvent>,
 }
 
@@ -398,6 +506,26 @@ const IMPORT_EARLIEST: i64 = 946_684_800;
 /// envoyés dans l'ordre chronologique. Un mois sans partition donne 503 avec `Retry-After` :
 /// la tâche « partitions » le crée, l'appel se rejoue tel quel (les doublons sont comptés,
 /// pas réécrits).
+#[utoipa::path(
+    post,
+    path = "/projects/{project_id}/import",
+    operation_id = "projects_import",
+    tag = "projets",
+    summary = "Importer des événements datés",
+    description = "Reprise d'historique ou jeu d'essai. La réponse n'arrive qu'une fois les événements \
+                   écrits. Les événements d'un même visiteur s'envoient dans l'ordre chronologique. Un \
+                   appel se rejoue tel quel : un événement déjà présent (même uuid) est compté comme \
+                   doublon, pas réécrit.",
+    params(("project_id" = i64, Path, description = "Identifiant du projet")),
+    request_body = Import,
+    responses(
+        (status = 200, description = "Événements écrits, refusés et doublons.", body = doc::ImportResult),
+        (status = 400, description = "Plus de 5 000 événements (`bad_request`).", body = ErrorBody),
+        (status = 503, description = "Partition du mois en cours de création : réessayer après `Retry-After` \
+                                      (`unavailable`).", body = ErrorBody),
+    ),
+    security(("session" = []), ("jeton" = ["ingest"]), ("jeton" = ["admin"]))
+)]
 pub async fn import(
     State(state): State<AppState>,
     principal: Principal,

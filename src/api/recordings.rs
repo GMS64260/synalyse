@@ -10,12 +10,15 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_postgres::Row;
+use utoipa::IntoParams;
 
+use super::cursor::{self, Cursor, List};
+use super::doc;
 use crate::AppState;
 use crate::audit;
 use crate::auth::Principal;
 use crate::authz::{self, Access, On, Permission, Resource};
-use crate::error::AppError;
+use crate::error::{AppError, ErrorBody};
 use crate::recording;
 
 const COLUMNS: &str = "id, started_at, last_at, active_ms, events, bytes, clicks, pages, entry_host, entry_path, \
@@ -46,20 +49,37 @@ fn recording_json(row: &Row) -> Value {
     })
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct ListQuery {
+    /// Enregistrements par page, de 1 à 200 (50 par défaut).
     #[serde(default)]
     limit: Option<i64>,
-    /// Curseur : ne renvoie que les enregistrements commencés avant cet instant.
+    /// Curseur rendu par la page précédente (`next_cursor`) ; absent pour la première.
     #[serde(default)]
-    before: Option<DateTime<Utc>>,
+    cursor: Option<String>,
     /// Durée active minimale, en secondes.
     #[serde(default)]
     min_active: Option<i64>,
+    /// Enregistrements d'un seul visiteur (identifiant interne, en texte).
     #[serde(default)]
     visitor: Option<String>,
 }
 
+/// Enregistrements du projet, du plus récent au plus ancien, par pages.
+#[utoipa::path(
+    get,
+    path = "/projects/{project_id}/recordings",
+    operation_id = "recordings_list",
+    tag = "enregistrements",
+    summary = "Lister les enregistrements",
+    params(("project_id" = i64, Path, description = "Identifiant du projet"), ListQuery),
+    responses(
+        (status = 200, description = "Une page d'enregistrements et l'occupation du projet.", body = doc::RecordingList),
+        (status = 400, description = "Curseur ou visiteur illisible (`bad_request`).", body = ErrorBody),
+    ),
+    security(("session" = []), ("jeton" = ["read_personal"]), ("jeton" = ["admin"]))
+)]
 pub async fn list(
     State(state): State<AppState>,
     principal: Principal,
@@ -68,7 +88,12 @@ pub async fn list(
 ) -> Result<Json<Value>, AppError> {
     let client = state.pool.get().await?;
     authz::check(&**client, &principal, On::Project(project_id), Permission::ViewRecordings, Resource::None).await?;
-    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let limit = cursor::limit(query.limit, 50, 200);
+    let after = Cursor::decode(List::Recordings, query.cursor.as_deref())?;
+    if after.as_ref().is_some_and(|c| !recording::valid_id(&c.id)) {
+        return Err(AppError::bad("Curseur invalide : reprenez la valeur de next_cursor telle quelle."));
+    }
+    let (after_at, after_id) = after.map(|c| (c.at, c.id)).unzip();
     let min_active_ms = query.min_active.unwrap_or(0).clamp(0, 86_400) * 1000;
     let visitor = match query.visitor.as_deref() {
         Some(v) => Some(v.parse::<i64>().map_err(|_| AppError::bad("Visiteur invalide."))?),
@@ -78,26 +103,36 @@ pub async fn list(
         .query(
             &format!(
                 "SELECT {COLUMNS} FROM recordings
-                  WHERE project_id = $1 AND ($2::timestamptz IS NULL OR started_at < $2) AND active_ms >= $3
-                    AND ($5::bigint IS NULL OR actor_id = $5)
+                  WHERE project_id = $1 AND active_ms >= $3 AND ($5::bigint IS NULL OR actor_id = $5)
+                    AND ($2::timestamptz IS NULL OR (started_at <= $2 AND (started_at < $2 OR id > $6::text)))
                   ORDER BY started_at DESC, id LIMIT $4"
             ),
-            &[&project_id, &query.before, &min_active_ms, &(limit + 1), &visitor],
+            &[&project_id, &after_at, &min_active_ms, &(limit + 1), &visitor, &after_id],
         )
         .await?;
-    let total = client
-        .query_one(
-            "SELECT count(*)::bigint, COALESCE(SUM(bytes), 0)::bigint FROM recordings WHERE project_id = $1",
-            &[&project_id],
-        )
-        .await?;
-    let page: Vec<Value> = rows.iter().take(limit as usize).map(recording_json).collect();
-    let next = if rows.len() as i64 > limit { page.last().map(|r| r["started_at"].clone()) } else { None };
+    // Totaux sur la première page seulement, comme pour les personnes.
+    let totals = match after_at {
+        None => Some(
+            client
+                .query_one(
+                    "SELECT count(*)::bigint, COALESCE(SUM(bytes), 0)::bigint FROM recordings WHERE project_id = $1",
+                    &[&project_id],
+                )
+                .await?,
+        ),
+        Some(_) => None,
+    };
+    let shown = &rows[..rows.len().min(limit as usize)];
+    let next = shown
+        .last()
+        .filter(|_| rows.len() as i64 > limit)
+        .map(|r| Cursor::encode(List::Recordings, r.get::<_, DateTime<Utc>>(1), r.get::<_, String>(0)));
+    let page: Vec<Value> = shown.iter().map(recording_json).collect();
     Ok(Json(json!({
         "recordings": page,
-        "next_before": next,
-        "total": total.get::<_, i64>(0),
-        "stored_bytes": total.get::<_, i64>(1),
+        "next_cursor": next,
+        "total": totals.as_ref().map(|t| t.get::<_, i64>(0)),
+        "stored_bytes": totals.as_ref().map(|t| t.get::<_, i64>(1)),
     })))
 }
 
@@ -121,6 +156,16 @@ async fn find(
     Ok((client, row, access))
 }
 
+#[utoipa::path(
+    get,
+    path = "/projects/{project_id}/recordings/{recording_id}",
+    operation_id = "recordings_get",
+    tag = "enregistrements",
+    summary = "Lire un enregistrement",
+    params(("project_id" = i64, Path, description = "Identifiant du projet"), ("recording_id" = String, Path, description = "Identifiant de l'enregistrement")),
+    responses((status = 200, description = "Résumé de l'enregistrement.", body = doc::Recording)),
+    security(("session" = []), ("jeton" = ["read_personal"]), ("jeton" = ["admin"]))
+)]
 pub async fn get(
     State(state): State<AppState>,
     principal: Principal,
@@ -131,6 +176,19 @@ pub async fn get(
 }
 
 /// Événements de l'enregistrement : une ligne par morceau reçu, chaque ligne est un tableau JSON.
+#[utoipa::path(
+    get,
+    path = "/projects/{project_id}/recordings/{recording_id}/events",
+    operation_id = "recordings_events",
+    tag = "enregistrements",
+    summary = "Rejouer un enregistrement",
+    description = "Événements de l'enregistrement en NDJSON : une ligne par morceau reçu, chaque ligne \
+                   est un tableau JSON d'événements rrweb. Un dernier morceau abîmé termine le flux.",
+    params(("project_id" = i64, Path, description = "Identifiant du projet"), ("recording_id" = String, Path, description = "Identifiant de l'enregistrement")),
+    responses((status = 200, description = "Flux NDJSON des événements.", content_type = "application/x-ndjson",
+               body = String)),
+    security(("session" = []), ("jeton" = ["read_personal"]), ("jeton" = ["admin"]))
+)]
 pub async fn events(
     State(state): State<AppState>,
     principal: Principal,
@@ -159,6 +217,17 @@ pub async fn events(
     Ok(response)
 }
 
+#[utoipa::path(
+    delete,
+    path = "/projects/{project_id}/recordings/{recording_id}",
+    operation_id = "recordings_delete",
+    tag = "enregistrements",
+    summary = "Supprimer un enregistrement",
+    params(("project_id" = i64, Path, description = "Identifiant du projet"),
+           ("recording_id" = String, Path, description = "Identifiant de l'enregistrement")),
+    responses((status = 200, description = "Enregistrement supprimé.", body = doc::RecordingDeleted)),
+    security(("session" = []), ("jeton" = ["admin"]))
+)]
 pub async fn delete(
     State(state): State<AppState>,
     principal: Principal,

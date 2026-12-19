@@ -1,5 +1,11 @@
 // Outils communs aux tests d'intégration, lancés contre le serveur de développement.
+import { description, validate } from './openapi.mjs';
+
 export const BASE = process.env.SYNALYSE_DEV_URL || 'http://127.0.0.1:8292';
+/** Préfixe de l'API. `SYNALYSE_API_PREFIX=/api` pour un binaire d'avant la version 1 (jeu de reprise). */
+export const API = process.env.SYNALYSE_API_PREFIX || '/api/v1';
+/** Chaque réponse JSON de l'API est validée contre sa description OpenAPI (tests/openapi.mjs). */
+const VALIDATE = API === '/api/v1';
 export const PASSWORD = 'dev-password-local-1234'; // comptes d'essai de la base de dev, voir bin/dev test
 export const BROWSER = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
 
@@ -13,6 +19,9 @@ export async function call(method, path, { cookie, token, body, headers = {} } =
   const text = await res.text();
   let parsed = null;
   try { parsed = text ? JSON.parse(text) : null; } catch { parsed = text; }
+  if (VALIDATE && path.startsWith(`${API}/`)) {
+    validate(await description(BASE, API), method, path, res.status, res.headers.get('content-type'), parsed);
+  }
   return { status: res.status, body: parsed, headers: res.headers };
 }
 
@@ -26,22 +35,22 @@ export async function probe(url, init) {
 
 /** Ouvre une session et renvoie la valeur d'en-tête Cookie à réutiliser. */
 export async function login(email = 'dev@synalyse.test', password = PASSWORD) {
-  const res = await call('POST', '/api/auth/login', { body: { email, password } });
+  const res = await call('POST', `${API}/auth/login`, { body: { email, password } });
   if (res.status !== 200) throw new Error(`connexion refusée pour ${email} : ${res.status}`);
   return res.headers.get('set-cookie').split(';')[0];
 }
 
 /** Crée un projet neuf dans l'organisation du compte : chaque test travaille sur ses propres données. */
 export async function newProject(cookie, { name = `Essai ${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, timezone = 'Europe/Paris', domains = ['demo.test'] } = {}) {
-  const me = await call('GET', '/api/me', { cookie });
+  const me = await call('GET', `${API}/me`, { cookie });
   const org = me.body.organizations[0].id;
-  const res = await call('POST', `/api/orgs/${org}/projects`, { cookie, body: { name, timezone, domains } });
+  const res = await call('POST', `${API}/orgs/${org}/projects`, { cookie, body: { name, timezone, domains } });
   if (res.status !== 200) throw new Error(`création de projet refusée : ${res.status} ${JSON.stringify(res.body)}`);
   return res.body;
 }
 
 export async function newToken(cookie, projectId, scope) {
-  const res = await call('POST', `/api/projects/${projectId}/tokens`, { cookie, body: { name: `test ${scope}`, scope } });
+  const res = await call('POST', `${API}/projects/${projectId}/tokens`, { cookie, body: { name: `test ${scope}`, scope } });
   if (res.status !== 200) throw new Error(`création de jeton refusée : ${res.status}`);
   return res.body;
 }

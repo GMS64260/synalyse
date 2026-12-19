@@ -5,7 +5,7 @@ import { call, login, newProject, newToken } from './helpers.mjs';
 test('les objectifs distinguent les déclenchements des visites converties et appliquent les filtres', async () => {
   const cookie = await login();
   const project = await newProject(cookie, { timezone: 'UTC' });
-  const base = `/api/projects/${project.id}`;
+  const base = `/api/v1/projects/${project.id}`;
   const today = '2026-10-12';
   const range = `from=${today}&to=${today}`;
   const add = (kind, value, name = kind) => call('POST', `${base}/goals`, { cookie, body: { kind, value, name } });

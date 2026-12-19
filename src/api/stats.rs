@@ -12,10 +12,11 @@ use chrono::NaiveDate;
 use serde_json::{Value, json};
 use tokio_postgres::{GenericClient, IsolationLevel};
 
+use super::doc;
 use crate::AppState;
 use crate::auth::Principal;
 use crate::authz::{self, On, Permission, Resource};
-use crate::error::AppError;
+use crate::error::{AppError, ErrorBody};
 use crate::store::pg::audience::{self, Dimension, Rank, Totals};
 use crate::store::{DayRange, Filters, ProjectScope, QueryContext};
 
@@ -72,6 +73,26 @@ fn point(totals: &Totals) -> Value {
 
 /// `GET stats/summary` : totaux de la période et série par jour (ou par heure avec `interval=hour`
 /// sur une seule journée).
+#[utoipa::path(
+    get,
+    path = "/projects/{project_id}/stats/summary",
+    operation_id = "stats_summary",
+    tag = "audience",
+    summary = "Résumé d'audience",
+    description = "Totaux de la période et série par jour, ou par heure (`interval=hour`, une seule \
+                   journée). Sans filtre, les journées archivées comptent par leurs agrégats.",
+    params(
+        ("project_id" = i64, Path, description = "Identifiant du projet"),
+        doc::PeriodParams,
+        ("interval" = Option<String>, Query, description = "`hour` : série par heure d'une seule journée."),
+        doc::FilterParams,
+    ),
+    responses(
+        (status = 200, description = "Totaux et série.", body = doc::Summary),
+        (status = 400, description = "Période ou filtre invalide (`bad_request`).", body = ErrorBody),
+    ),
+    security(("session" = []), ("jeton" = ["read"]), ("jeton" = ["read_personal"]), ("jeton" = ["admin"]))
+)]
 pub async fn summary(
     State(state): State<AppState>,
     principal: Principal,
@@ -149,6 +170,29 @@ pub async fn summary(
 
 /// `GET stats/breakdown?dim=…` : répartition des visites selon une dimension.
 /// `page` et `event` comptent des événements ; les autres dimensions comptent des visites.
+#[utoipa::path(
+    get,
+    path = "/projects/{project_id}/stats/breakdown",
+    operation_id = "stats_breakdown",
+    tag = "audience",
+    summary = "Répartition d'audience",
+    description = "Répartition des visites selon une dimension, par visiteurs décroissants. `page` et \
+                   `event` comptent des événements ; les autres dimensions, des visites.",
+    params(
+        ("project_id" = i64, Path, description = "Identifiant du projet"),
+        doc::PeriodParams,
+        ("dim" = String, Query, description = "Dimension : `channel`, `referrer`, `utm_source`, `utm_medium`, \
+                                               `utm_campaign`, `device`, `browser`, `os`, `lang`, `entry`, \
+                                               `exit`, `page` ou `event`."),
+        ("limit" = Option<i64>, Query, description = "Lignes rendues, de 1 à 500 (10 par défaut)."),
+        doc::FilterParams,
+    ),
+    responses(
+        (status = 200, description = "Lignes de la répartition.", body = doc::Breakdown),
+        (status = 400, description = "Période, dimension ou filtre invalide (`bad_request`).", body = ErrorBody),
+    ),
+    security(("session" = []), ("jeton" = ["read"]), ("jeton" = ["read_personal"]), ("jeton" = ["admin"]))
+)]
 pub async fn breakdown(
     State(state): State<AppState>,
     principal: Principal,
@@ -196,6 +240,16 @@ pub(super) async fn audience_rank(
 }
 
 /// `GET stats/realtime` : visiteurs actifs sur les cinq et trente dernières minutes.
+#[utoipa::path(
+    get,
+    path = "/projects/{project_id}/stats/realtime",
+    operation_id = "stats_realtime",
+    tag = "audience",
+    summary = "Visiteurs actifs",
+    params(("project_id" = i64, Path, description = "Identifiant du projet")),
+    responses((status = 200, description = "Visiteurs actifs sur cinq et trente minutes.", body = doc::Realtime)),
+    security(("session" = []), ("jeton" = ["read"]), ("jeton" = ["read_personal"]), ("jeton" = ["admin"]))
+)]
 pub async fn realtime(
     State(state): State<AppState>,
     principal: Principal,

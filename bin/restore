@@ -1,0 +1,68 @@
+#!/bin/sh
+# Restauration d'une sauvegarde de Synalyse (bin/backup) dans une base neuve et un dossier neuf.
+#
+# Usage : bin/restore <dossier de la sauvegarde>
+#
+# La base cible est celle de SYNALYSE_DATABASE_OWNER_URL (ou SYNALYSE_DATABASE_URL), lue comme le
+# serveur la lit. Elle doit exister et être vide, créée par l'exploitant au nom du propriétaire :
+#   CREATE DATABASE synalyse_restauree OWNER synalyse_owner;
+# Le dossier SYNALYSE_DATA_DIR doit être vide ou absent. Le script :
+# 1. vérifie les empreintes de la sauvegarde (SHA256SUMS) ;
+# 2. refuse une base qui a déjà des tables, ou un dossier de données qui a déjà des fichiers ;
+# 3. restaure la base en une transaction (pg_restore --single-transaction), objets au nom du
+#    propriétaire qui se connecte, sans les droits d'origine ;
+# 4. met à jour les statistiques du planificateur (ANALYZE), que pg_restore ne recalcule pas ;
+# 5. restaure le dossier des données, propriétaires numériques compris.
+# À lancer sous le compte du serveur (uid 10001 dans l'image Docker) ou root : sous un autre compte,
+# le serveur ne pourrait plus lire les enregistrements restaurés (0600).
+# Ensuite, avec le binaire de la même version, ou plus récent :
+#   synalyse migrate          donne ses droits au rôle application, crée les partitions à venir ;
+#   synalyse migrate verify   schéma, sel du jour UNLOGGED, partitions, fichiers des enregistrements ;
+# puis démarrez les serveurs. Le sel du jour n'est pas sauvegardé : il se recrée à la première
+# visite, et les visiteurs du jour en cours comptent alors deux fois.
+#
+# Demande pg_restore et psql (version majeure de la sauvegarde ou plus récente), tar et sha256sum.
+set -eu
+umask 077
+. "$(dirname "$0")/synalyse-db.sh"
+
+[ $# -eq 1 ] || { sed -n '4p' "$0" | sed 's/^# //' >&2; exit 2; }
+backup=$1
+data_dir=${SYNALYSE_DATA_DIR:-./data}
+[ -f "$backup/base.dump" ] && [ -f "$backup/donnees.tar" ] || die "$backup n'est pas une sauvegarde (base.dump, donnees.tar)"
+command -v pg_restore >/dev/null || die "pg_restore introuvable"
+command -v psql >/dev/null || die "psql introuvable"
+
+if [ -f "$backup/SHA256SUMS" ]; then
+  (cd "$backup" && sha256sum -c SHA256SUMS >/dev/null) || die "empreintes différentes : sauvegarde abîmée ($backup/SHA256SUMS)"
+else
+  warn "pas d'empreintes (SHA256SUMS) : la sauvegarde n'est pas vérifiée"
+fi
+
+if [ -d "$data_dir" ] && [ -n "$(ls -A "$data_dir" | grep -v '^lost+found$' || true)" ]; then
+  die "SYNALYSE_DATA_DIR n'est pas vide : $data_dir"
+fi
+
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+connect_setup
+
+tables=$(psql --no-psqlrc --quiet --tuples-only --no-align --dbname="$CONNINFO" -c \
+  "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'S')") || die "connexion à la base cible impossible"
+[ "$tables" = 0 ] || die "la base cible n'est pas vide ($tables objets dans le schéma public) : créez-en une neuve"
+
+t0=$(date +%s)
+pg_restore --no-owner --no-acl --single-transaction --exit-on-error --dbname="$CONNINFO" "$backup/base.dump" \
+  || die "pg_restore a échoué : rien n'a été écrit dans la base"
+# Sans superutilisateur, ANALYZE saute les catalogues partagés avec un avertissement chacun : sans objet ici.
+psql --no-psqlrc --quiet --dbname="$CONNINFO" -c 'SET client_min_messages TO error' -c ANALYZE \
+  || warn "ANALYZE a échoué : lancez-le avant de rouvrir le service (requêtes lentes sinon)"
+t1=$(date +%s)
+mkdir -p "$data_dir"
+tar -C "$data_dir" --numeric-owner -xf "$backup/donnees.tar" \
+  || die "restauration de $data_dir impossible (droits ?) ; la base est restaurée : pour recommencer, videz $data_dir et repartez d'une base neuve"
+t2=$(date +%s)
+
+printf 'Restauration : base en %s s, données en %s s. Lancez maintenant « synalyse migrate » puis « synalyse migrate verify ».\n' \
+  "$((t1 - t0))" "$((t2 - t1))"

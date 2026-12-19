@@ -1,0 +1,136 @@
+#!/bin/sh
+# Sauvegarde de Synalyse : la base, puis le dossier des données, dans un dossier daté.
+#
+# Usage : bin/backup <dossier de destination>
+#
+# 1. pg_dump, format personnalisé, sans les données des tables UNLOGGED (le sel du jour des
+#    visiteurs, qui ne doit jamais quitter le serveur ; vérifié dans la copie), par la connexion du
+#    propriétaire du schéma ;
+# 2. copie de SYNALYSE_DATA_DIR (enregistrements de session) en archive tar, après la base : chaque
+#    enregistrement de la base a son fichier, au moins aussi long que ce que la base en dit. Le
+#    dossier est d'abord figé par des liens durs (SYNALYSE_DATA_DIR/.sauvegarde-en-cours), pour
+#    qu'un fichier effacé par la purge pendant la copie n'interrompe pas tar ; ce dossier sert aussi
+#    de verrou contre deux sauvegardes simultanées ;
+# 3. empreintes SHA-256 des deux fichiers, puis le dossier prend son nom définitif
+#    (synalyse-AAAAMMJJTHHMMSSZ). Une sauvegarde qui échoue est effacée : elle contient des données
+#    personnelles et aucune purge ne la verrait ;
+# 4. $SYNALYSE_DATA_DIR/last-backup reçoit l'instant du début de la copie de la base (RFC 3339),
+#    que lisent la page « État » et « synalyse status ».
+#
+# À lancer sous le compte du serveur (uid 10001 dans l'image Docker) ou root : il faut lire les
+# enregistrements (0600) et écrire dans SYNALYSE_DATA_DIR. Connexion lue comme le serveur la lit
+# (voir bin/synalyse-db.sh) ; le mot de passe ne passe jamais sur une ligne de commande. Demande
+# pg_dump et pg_restore (version majeure du serveur PostgreSQL ou plus récente), tar, cp et, pour les
+# empreintes, sha256sum. Restauration : bin/restore.
+set -eu
+umask 077
+. "$(dirname "$0")/synalyse-db.sh"
+
+[ $# -eq 1 ] || { sed -n '4p' "$0" | sed 's/^# //' >&2; exit 2; }
+destination=$1
+data_dir=${SYNALYSE_DATA_DIR:-./data}
+[ -d "$destination" ] || die "dossier de destination absent : $destination"
+[ -d "$data_dir" ] || die "SYNALYSE_DATA_DIR absent : $data_dir"
+account="lancez la sauvegarde sous le compte du serveur (uid 10001 dans l'image Docker) ou root"
+[ -r "$data_dir" ] && [ -w "$data_dir" ] && [ -x "$data_dir" ] || die "$data_dir : lecture ou écriture refusée ; $account"
+destination_abs=$(cd "$destination" && pwd -P)
+data_abs=$(cd "$data_dir" && pwd -P)
+case "$destination_abs/" in
+  "$data_abs"/*) die "la destination est dans SYNALYSE_DATA_DIR : chaque sauvegarde contiendrait les précédentes" ;;
+esac
+command -v pg_dump >/dev/null || die "pg_dump introuvable"
+command -v pg_restore >/dev/null || die "pg_restore introuvable (contrôle du sel dans la copie)"
+
+snapshot="$data_dir/.sauvegarde-en-cours"
+work=
+finished=0
+on_exit() {
+  cleanup
+  [ -z "$snapshot" ] || rm -rf -- "$snapshot"
+  [ "$finished" = 1 ] || [ -z "$work" ] || rm -rf -- "$work"
+}
+# Verrou : le dossier de l'instantané. Laissé par une sauvegarde tuée (kill -9, coupure), il bloque
+# les suivantes, et l'alerte des 48 heures finit par le signaler.
+if ! mkdir "$snapshot" 2>/dev/null; then
+  snapshot=
+  die "une sauvegarde est déjà en cours sur $data_dir (ou a été interrompue : supprimez $data_dir/.sauvegarde-en-cours)"
+fi
+trap on_exit EXIT
+trap 'exit 130' INT TERM
+# L'entrée « ./ » de l'archive porte le propriétaire et le mode de l'instantané : ceux du dossier
+# de données, pour qu'une restauration sous root le rende au compte du serveur.
+chown "$(stat -c %u:%g "$data_dir")" "$snapshot" 2>/dev/null || true
+chmod "$(stat -c %a "$data_dir")" "$snapshot"
+connect_setup
+
+started=$(now_rfc3339)
+name="synalyse-$(printf '%s' "$started" | tr -d ':-')"
+work="$destination/.$name.partiel"
+final="$destination/$name"
+[ ! -e "$final" ] || die "la sauvegarde $final existe déjà"
+mkdir "$work"
+
+t0=$(date +%s)
+pg_dump --format=custom --no-unlogged-table-data --file="$work/base.dump" --dbname="$CONNINFO" \
+  || die "pg_dump a échoué ; sauvegarde incomplète effacée"
+# Le sel du jour ne doit jamais entrer dans une copie : sa table doit rester UNLOGGED.
+if pg_restore --list "$work/base.dump" | grep -q 'TABLE DATA public visitor_salts '; then
+  die "la copie contient le sel du jour (visitor_salts n'est plus UNLOGGED ?) ; sauvegarde effacée"
+fi
+t1=$(date +%s)
+
+# Instantané par liens durs : rapide (aucune donnée copiée) et insensible à la purge qui efface un
+# fichier pendant tar. Un fichier effacé entre la lecture d'un dossier et son lien fait échouer cp :
+# on recommence, trois fois au plus. Ni last-backup, ni lost+found, ni l'instantané lui-même.
+attempt=1
+while :; do
+  linked=1
+  for entry in "$data_dir"/* "$data_dir"/.[!.]* "$data_dir"/..?*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    case "${entry##*/}" in
+      last-backup|.last-backup.tmp|lost+found|.sauvegarde-en-cours) continue ;;
+    esac
+    cp -al -- "$entry" "$snapshot/" 2>/dev/null || { linked=0; break; }
+  done
+  [ "$linked" = 0 ] || break
+  [ "$attempt" -lt 3 ] || die "instantané de $data_dir impossible (droits ? autre système de fichiers ?) ; $account"
+  attempt=$((attempt + 1))
+  find "$snapshot" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+done
+
+# Un enregistrement peut encore grandir pendant la copie (même fichier, par le lien) : GNU tar le
+# signale (code 1), et le format des enregistrements tolère un dernier bloc incomplet.
+tar_status=0
+if tar --version 2>/dev/null | grep -q 'GNU tar'; then
+  tar -C "$snapshot" --numeric-owner --warning=no-file-changed -cf "$work/donnees.tar" . || tar_status=$?
+  [ "$tar_status" -le 1 ] || die "copie de $data_dir impossible ; sauvegarde incomplète effacée"
+else
+  tar -C "$snapshot" --numeric-owner -cf "$work/donnees.tar" . || die "copie de $data_dir impossible ; sauvegarde incomplète effacée"
+fi
+rm -rf -- "$snapshot"
+t2=$(date +%s)
+
+if command -v sha256sum >/dev/null; then
+  (cd "$work" && sha256sum base.dump donnees.tar > SHA256SUMS)
+else
+  warn "sha256sum introuvable : pas d'empreintes"
+fi
+{
+  printf 'debut: %s\n' "$started"
+  printf 'pg_dump: %s\n' "$(pg_dump --version)"
+  printf 'duree_base_s: %s\n' "$((t1 - t0))"
+  printf 'duree_donnees_s: %s\n' "$((t2 - t1))"
+} > "$work/sauvegarde.txt"
+sync
+mv "$work" "$final"
+finished=1
+
+# Lisible du serveur, qui ne tourne pas forcément sous le compte de la sauvegarde ; rien de secret.
+(umask 022 && printf '%s\n' "$started" > "$data_dir/.last-backup.tmp")
+mv "$data_dir/.last-backup.tmp" "$data_dir/last-backup"
+sync
+snapshot=
+
+size() { wc -c < "$1" | tr -d ' '; }
+printf 'Sauvegarde : %s (base %s octets en %s s, données %s octets en %s s)\n' \
+  "$final" "$(size "$final/base.dump")" "$((t1 - t0))" "$(size "$final/donnees.tar")" "$((t2 - t1))"

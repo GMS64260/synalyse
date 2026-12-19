@@ -250,7 +250,7 @@ test('serve sans rôle worker se passe de la connexion propriétaire ; le rôle 
 test('deux exécuteurs ne lancent jamais la même tâche en même temps', { skip }, async () => {
   const cookie = await login();
   const project = await newProject(cookie, { timezone: 'UTC' });
-  const root = `/api/projects/${project.id}`;
+  const root = `/api/v1/projects/${project.id}`;
   await quiet(project.id);
   // Une visite d'hier, expirée seulement pour l'heure injectée : le serveur, à l'heure réelle, n'y touche pas.
   const ts = Date.parse(`${dayIn('UTC', new Date(Date.now() - DAY))}T12:00:00Z`);
@@ -280,7 +280,7 @@ test('deux exécuteurs ne lancent jamais la même tâche en même temps', { skip
   assert.match(first.stdout, /1 journée\(s\) archivée\(s\)/);
   assert.equal(await sql(`SELECT count(*) || ' ' || sum(sessions) FROM audience_archive_days WHERE project_id = ${project.id}`), '1 1');
   // Une suppression avancée par l'exploitant est écrite au journal de l'organisation du projet.
-  const audit = await call('GET', `/api/orgs/${project.org_id}/audit?action=jobs.retention&project=${project.id}`, { cookie });
+  const audit = await call('GET', `/api/v1/orgs/${project.org_id}/audit?action=jobs.retention&project=${project.id}`, { cookie });
   assert.equal(audit.status, 200);
   const entry = audit.body.entries.find((e) => e.after.archived_days === 1);
   assert.ok(entry, JSON.stringify(audit.body.entries));
@@ -328,7 +328,7 @@ test('deux exécuteurs ne lancent jamais la même tâche en même temps', { skip
 test('le rédacteur ne crée aucune partition : un import vers un mois absent reçoit 503, la tâche crée le mois', { skip }, async () => {
   const cookie = await login();
   const project = await newProject(cookie, { timezone: 'UTC' });
-  const root = `/api/projects/${project.id}`;
+  const root = `/api/v1/projects/${project.id}`;
   const { year, month } = await absentMonth();
   const ts = Date.UTC(year, month - 1, 15, 10);
   const events = [
@@ -389,7 +389,7 @@ test('le rédacteur ne crée aucune partition : un import vers un mois absent re
 test('une visite datée de deux ans s\'importe, par l\'API comme par l\'export Matomo', { skip }, async () => {
   const cookie = await login();
   const project = await newProject(cookie, { timezone: 'UTC' });
-  const root = `/api/projects/${project.id}`;
+  const root = `/api/v1/projects/${project.id}`;
   const day = dayIn('UTC', new Date(Date.now() - 730 * DAY));
   const ts = Date.parse(`${day}T09:00:00Z`);
   const [year, month] = day.split('-').map(Number);
@@ -445,12 +445,12 @@ test('la conservation purge aussi les événements sans visite, projet par proje
   const cookie = await login();
   const short = await newProject(cookie, { timezone: 'UTC' });
   const long = await newProject(cookie, { timezone: 'UTC' });
-  assert.equal((await call('PATCH', `/api/projects/${short.id}`, { cookie, body: { audience_retention_days: 2 } })).status, 200);
-  assert.equal((await call('PATCH', `/api/projects/${long.id}`, { cookie, body: { audience_retention_days: 30 } })).status, 200);
+  assert.equal((await call('PATCH', `/api/v1/projects/${short.id}`, { cookie, body: { audience_retention_days: 2 } })).status, 200);
+  assert.equal((await call('PATCH', `/api/v1/projects/${long.id}`, { cookie, body: { audience_retention_days: 30 } })).status, 200);
   const fiveDays = Date.parse(`${dayIn('UTC', new Date(Date.now() - 5 * DAY))}T08:00:00Z`);
   const sixDays = fiveDays - DAY;
   // Une visite et une personne il y a cinq jours, pour le projet court.
-  const imported = await call('POST', `/api/projects/${short.id}/import`, { cookie, body: { events: [
+  const imported = await call('POST', `/api/v1/projects/${short.id}/import`, { cookie, body: { events: [
     { ts: fiveDays, visitor: 'v', user: 'ancien-client', ua: BROWSER, u: 'https://demo.test/visite' },
   ] } });
   assert.equal(imported.body.accepted, 1);
@@ -493,7 +493,7 @@ function record(key, id, start) {
 test('les enregistrements expirés partent avec leurs fichiers ; sans le dossier des serveurs, rien n\'est supprimé', { skip }, async () => {
   const cookie = await login();
   const project = await newProject(cookie);
-  assert.equal((await call('PATCH', `/api/projects/${project.id}`, { cookie, body: { recording: { enabled: true } } })).status, 200);
+  assert.equal((await call('PATCH', `/api/v1/projects/${project.id}`, { cookie, body: { recording: { enabled: true } } })).status, 200);
   const received = rid();
   assert.equal((await record(project.public_key, received, Date.now() - 60_000)).status, 204);
   // Le serveur de rôle worker ne passe pas pendant l'essai.
@@ -532,10 +532,71 @@ test('les enregistrements expirés partent avec leurs fichiers ; sans le dossier
   }
 });
 
+test('un fichier d\'enregistrement sans ligne (restauration, écriture en base manquée) est effacé par la purge', { skip }, async () => {
+  const cookie = await login();
+  const project = await newProject(cookie);
+  const root = `/api/v1/projects/${project.id}`;
+  assert.equal((await call('PATCH', root, { cookie, body: { recording: { enabled: true } } })).status, 200);
+  const orphan = rid(), kept = rid();
+  assert.equal((await record(project.public_key, orphan, Date.now() - 60_000)).status, 204);
+  assert.equal((await record(project.public_key, kept, Date.now() - 60_000)).status, 204);
+  const saved = await sql(`SELECT actor_id FROM recordings WHERE project_id = ${project.id} AND id = '${orphan}'`);
+  const purge = async (env = { SYNALYSE_TEST_ORPHAN_AGE_S: '2' }) => {
+    let out;
+    for (let attempt = 0; attempt < 10; attempt++) {
+      out = await cli(['jobs', 'run', '--now', 'recordings_purge'], { env });
+      assert.equal(out.code, 0, out.stderr);
+      if (!/occupée/.test(out.stdout)) break;
+      await pause(1000);
+    }
+    return out.stdout;
+  };
+  const restore = () => sql(`INSERT INTO recordings (project_id, id, actor_id, started_at, last_at)
+                              VALUES (${project.id}, '${orphan}', ${saved}, now(), now())`);
+  const drop = () => sql(`DELETE FROM recordings WHERE project_id = ${project.id} AND id = '${orphan}'`);
+  // Un passage ordinaire (un jour d'âge, rien d'effacé ici) pose la marque de la base dans le
+  // dossier de données s'il n'en a pas.
+  assert.doesNotMatch(await purge({}), /non examinés/);
+  const identity = await sql('SELECT id FROM instance');
+
+  // Comme après une restauration : le fichier est là, la ligne non. Âge réduit à 2 s pour l'essai
+  // (un jour sinon) : les fichiers des autres essais, toujours écrits juste avant leur ligne, ne
+  // sont jamais aussi vieux sans ligne.
+  await drop();
+  await pause(2500);
+  // Une autre base (identité changée le temps d'un passage) n'efface rien dans ce dossier.
+  await sql("UPDATE instance SET id = '00000000-0000-4000-8000-00000000abcd'");
+  let foreign;
+  try {
+    foreign = await purge();
+  } finally {
+    await sql(`UPDATE instance SET id = '${identity}'`);
+  }
+  assert.match(foreign, /marqué pour une autre base \(.+\) : fichiers orphelins non examinés/);
+  assert.ok(foreign.includes(identity), 'le message donne de quoi rattacher le dossier');
+  await restore();
+  const keptFile = await fetch(`${BASE}${root}/recordings/${orphan}/events`, { headers: { cookie } });
+  assert.equal(keptFile.status, 200, 'fichier gardé');
+  await keptFile.arrayBuffer();
+  await drop();
+
+  assert.match(await purge(), /recordings_purge : .*\d+ fichier\(s\) orphelin\(s\) effacé\(s\)/);
+  // La ligne remise, le fichier manque : il a bien été effacé ; l'autre enregistrement est intact.
+  await restore();
+  try {
+    assert.equal((await call('GET', `${root}/recordings/${orphan}/events`, { cookie })).status, 404);
+    const intact = await fetch(`${BASE}${root}/recordings/${kept}/events`, { headers: { cookie } });
+    assert.equal(intact.status, 200);
+    assert.ok((await intact.arrayBuffer()).byteLength > 0);
+  } finally {
+    await drop();
+  }
+});
+
 test('une journée déjà archivée qui revient après un changement de fuseau s\'ajoute à son archive', { skip }, async () => {
   const cookie = await login();
   const project = await newProject(cookie, { timezone: 'Europe/Paris' });
-  const root = `/api/projects/${project.id}`;
+  const root = `/api/v1/projects/${project.id}`;
   await quiet(project.id);
   assert.equal((await call('PATCH', root, { cookie, body: { audience_retention_days: 2 } })).status, 200);
   const day = dayIn('UTC', new Date(Date.now() - 10 * DAY));
@@ -610,7 +671,7 @@ test('un détachement que bloque une transaction longue n\'empêche pas de crée
 test('un import et la suppression d\'un mois ne se croisent pas', { skip }, async () => {
   const cookie = await login();
   const project = await newProject(cookie, { timezone: 'UTC' });
-  const root = `/api/projects/${project.id}`;
+  const root = `/api/v1/projects/${project.id}`;
   const month = await absentMonth();
   await requestMonth(month);
   assert.equal(await createRequested(month.year, month.month), 2);

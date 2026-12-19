@@ -1,5 +1,6 @@
 # Image de production de Synalyse : un binaire, aucune autre dépendance que PostgreSQL.
-FROM rust:1-slim-trixie AS build
+# Images de base épinglées par leur empreinte (index multi-architecture) ; Dependabot les met à jour.
+FROM rust:1-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
@@ -9,7 +10,7 @@ COPY web ./web
 COPY vendor ./vendor
 RUN cargo build --release --locked
 
-FROM debian:trixie-slim
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 RUN useradd --system --uid 10001 --no-create-home synalyse \
     && install -d -o synalyse -g synalyse /var/lib/synalyse
 COPY --from=build /src/target/release/synalyse /usr/local/bin/synalyse

@@ -17,6 +17,7 @@ Contexte, décisions, lots et pièges : vault, `/var/www/vault/Projets/synalyse/
     bin/dev unit             # tests unitaires Rust
     bin/dev run              # serveur de dev sur 127.0.0.1:8292 et son PostgreSQL
     bin/dev test             # tests d'intégration (node --test) contre le serveur de dev
+    bin/dev petit            # palier S (deploy/petit) en release : suite, bornes, banc strict, pointe par conteneur
     bin/dev cargo fmt        # format ; bin/dev cargo clippy --all-targets -- -D warnings
     bin/dev stop             # arrête les conteneurs de dev
 

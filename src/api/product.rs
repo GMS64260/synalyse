@@ -109,7 +109,7 @@ pub async fn create_funnel(
     State(state): State<AppState>,
     principal: Principal,
     Path(project_id): Path<i64>,
-    Json(body): Json<FunnelBody>,
+    super::JsonBody(body): super::JsonBody<FunnelBody>,
 ) -> Result<Json<Value>, AppError> {
     let mut client = state.pool.get().await?;
     let access =
@@ -148,7 +148,7 @@ pub async fn update_funnel(
     State(state): State<AppState>,
     principal: Principal,
     Path((project_id, funnel_id)): Path<(i64, i64)>,
-    Json(body): Json<FunnelBody>,
+    super::JsonBody(body): super::JsonBody<FunnelBody>,
 ) -> Result<Json<Value>, AppError> {
     let mut client = state.pool.get().await?;
     let access = authz::check(
@@ -339,7 +339,7 @@ pub async fn preview_funnel(
     principal: Principal,
     Path(project_id): Path<i64>,
     Query(query): Query<HashMap<String, String>>,
-    Json(body): Json<Preview>,
+    super::JsonBody(body): super::JsonBody<Preview>,
 ) -> Result<Json<Value>, AppError> {
     let client = state.pool.get().await?;
     authz::check(&**client, &principal, On::Project(project_id), Permission::ReadAnalytics, Resource::None).await?;

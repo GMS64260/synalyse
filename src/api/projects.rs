@@ -8,6 +8,7 @@ use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use tokio_postgres::Row;
 use utoipa::ToSchema;
@@ -140,7 +141,7 @@ pub async fn create(
     State(state): State<AppState>,
     principal: Principal,
     Path(org_id): Path<i64>,
-    Json(body): Json<NewProject>,
+    super::JsonBody(body): super::JsonBody<NewProject>,
 ) -> Result<Json<Value>, AppError> {
     let mut client = state.pool.get().await?;
     let access =
@@ -242,7 +243,7 @@ pub async fn update(
     State(state): State<AppState>,
     principal: Principal,
     Path(project_id): Path<i64>,
-    Json(body): Json<ProjectPatch>,
+    super::JsonBody(body): super::JsonBody<ProjectPatch>,
 ) -> Result<Json<Value>, AppError> {
     let mut client = state.pool.get().await?;
     let access =
@@ -372,7 +373,7 @@ pub async fn create_token(
     State(state): State<AppState>,
     principal: Principal,
     Path(project_id): Path<i64>,
-    Json(body): Json<NewToken>,
+    super::JsonBody(body): super::JsonBody<NewToken>,
 ) -> Result<Json<Value>, AppError> {
     let mut client = state.pool.get().await?;
     let access =
@@ -451,9 +452,12 @@ pub async fn revoke_token(
 }
 
 /// Événement daté à importer : les champs du traceur (`t`, `n`, `u`, `r`, `ti`, `p`), plus son
-/// instant et son visiteur.
+/// instant et son visiteur. Des propriétés (`p`) ou des traits de plus de 64 Kio de JSON sont
+/// abandonnés, l'événement est gardé.
+// `p` et `traits` restent du texte emprunté au corps jusqu'à la construction de leur événement
+// (`raw_object`) : l'arbre JSON d'un objet coûte plusieurs fois sa taille, hors du budget.
 #[derive(Deserialize, ToSchema)]
-pub struct ImportEvent {
+pub struct ImportEvent<'a> {
     /// Horodatage Unix en millisecondes.
     ts: i64,
     /// Identifiant du visiteur dans le système d'origine ; il est haché, jamais stocké.
@@ -461,8 +465,9 @@ pub struct ImportEvent {
     /// Identifiant d'utilisateur connu du site : le visiteur est alors un utilisateur identifié.
     #[serde(default)]
     user: Option<String>,
-    #[serde(default)]
-    traits: Option<Value>,
+    #[serde(default, borrow)]
+    #[schema(value_type = Option<Object>)]
+    traits: Option<&'a RawValue>,
     #[serde(default)]
     ua: Option<String>,
     #[serde(default)]
@@ -473,19 +478,77 @@ pub struct ImportEvent {
     /// déterministe est calculé. Rejouer un import ne double pas ses événements.
     #[serde(default)]
     uuid: Option<String>,
-    #[serde(flatten)]
-    event: RawEvent,
+    /// Type : « pageview » (défaut) ou « event ».
+    #[serde(default)]
+    t: Option<String>,
+    /// Nom de l'événement personnalisé.
+    #[serde(default)]
+    n: Option<String>,
+    /// URL complète de la page.
+    u: String,
+    /// Référent.
+    #[serde(default)]
+    r: Option<String>,
+    /// Titre de la page.
+    #[serde(default)]
+    ti: Option<String>,
+    /// Propriétés libres.
+    #[serde(default, borrow)]
+    #[schema(value_type = Option<Object>)]
+    p: Option<&'a RawValue>,
+    /// Ancienneté de l'événement en millisecondes au moment de l'envoi (sans effet à l'import).
+    #[serde(default)]
+    o: Option<u64>,
+}
+
+/// Texte JSON d'un objet emprunté au corps, analysé s'il ne dépasse pas la taille lue au plus ;
+/// vrai en second s'il a été abandonné : trop long, ou refusé par l'analyse (nombre hors bornes,
+/// imbrication de plus de 128 niveaux).
+fn raw_object(raw: Option<&RawValue>) -> (Option<Value>, bool) {
+    match raw {
+        None => (None, false),
+        Some(raw) if raw.get().len() > ingest::normalize::MAX_RAW_PROPS_BYTES => (None, true),
+        Some(raw) => match serde_json::from_str(raw.get()) {
+            Ok(value) => (Some(value), false),
+            Err(_) => (None, true),
+        },
+    }
+}
+
+/// Longueur au plus du message de serde repris dans un refus : il peut citer la valeur fautive en
+/// entier, et la réponse ne doit pas être une copie amplifiée du corps.
+const REFUSAL_DETAIL_CHARS: usize = 200;
+
+/// Refus d'un JSON d'import : illisible (400) ou de forme inattendue (422), comme les refus des
+/// autres routes ; avec le rang de l'événement fautif (à partir de 1) quand il est connu. La ligne
+/// et la colonne citées sont alors celles du texte de cet événement.
+fn json_refusal(error: &serde_json::Error, rank: Option<usize>) -> AppError {
+    let mut detail: String = error.to_string().chars().take(REFUSAL_DETAIL_CHARS).collect();
+    if detail.len() < error.to_string().len() {
+        detail.push('…');
+    }
+    let at = rank.map(|rank| format!("événement n° {rank} : ")).unwrap_or_default();
+    match error.classify() {
+        serde_json::error::Category::Data => AppError::InvalidBody(format!("JSON de forme inattendue, {at}{detail}")),
+        _ => AppError::bad(format!("JSON illisible, {at}{detail}")),
+    }
 }
 
 /// Identifiant déterministe d'un événement importé : même visiteur, même utilisateur, même
 /// instant, même nom et même adresse donnent le même uuid.
-fn import_uuid(project_id: i64, item: &ImportEvent, event: &ingest::CanonicalEvent) -> ids::Uuid {
+fn import_uuid(
+    project_id: i64,
+    visitor: &str,
+    user: Option<&str>,
+    ts: i64,
+    event: &ingest::CanonicalEvent,
+) -> ids::Uuid {
     ids::uuid_v8(&[
         b"synalyse:import",
         &project_id.to_be_bytes(),
-        item.visitor.as_bytes(),
-        item.user.as_deref().unwrap_or("").as_bytes(),
-        &item.ts.to_be_bytes(),
+        visitor.as_bytes(),
+        user.unwrap_or("").as_bytes(),
+        &ts.to_be_bytes(),
         event.name.as_bytes(),
         event.host.as_bytes(),
         event.path.as_bytes(),
@@ -493,13 +556,53 @@ fn import_uuid(project_id: i64, item: &ImportEvent, event: &ingest::CanonicalEve
 }
 
 /// Lot d'événements datés.
+// La liste est lue d'abord comme des morceaux du corps, puis chaque événement à son tour : aucun
+// arbre JSON de tout l'appel n'est construit.
 #[derive(Deserialize, ToSchema)]
-pub struct Import {
+pub struct Import<'a> {
     /// 5 000 événements au plus.
-    events: Vec<ImportEvent>,
+    #[serde(borrow)]
+    #[schema(value_type = Vec<ImportEvent>)]
+    events: Events<'a>,
+}
+
+/// Événements d'un appel, empruntés au corps : `IMPORT_MAX` gardés au plus, les suivants seulement
+/// comptés (une liste de millions de petits éléments ne construit pas un vecteur à leur mesure).
+struct Events<'a> {
+    kept: Vec<&'a RawValue>,
+    total: usize,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for Events<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Bounded<'a>(std::marker::PhantomData<&'a ()>);
+        impl<'de: 'a, 'a> serde::de::Visitor<'de> for Bounded<'a> {
+            type Value = Events<'a>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("une liste d'événements")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Events<'a>, A::Error> {
+                let mut kept = Vec::new();
+                while kept.len() < IMPORT_MAX {
+                    match seq.next_element::<&'de RawValue>()? {
+                        Some(raw) => kept.push(raw),
+                        None => return Ok(Events { total: kept.len(), kept }),
+                    }
+                }
+                let mut total = kept.len();
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    total += 1;
+                }
+                Ok(Events { kept, total })
+            }
+        }
+        deserializer.deserialize_seq(Bounded(std::marker::PhantomData))
+    }
 }
 
 const IMPORT_MAX: usize = 5000;
+/// Pas de réservation des événements d'un import pendant leur construction.
+const IMPORT_RESERVE_STEP: usize = 256 << 10;
 /// Premier instant accepté par l'import : le 1er janvier 2000 à minuit UTC.
 const IMPORT_EARLIEST: i64 = 946_684_800;
 /// Attente au plus du tour d'un import (un appel à la fois au palier S), avant de lire le corps.
@@ -615,12 +718,21 @@ async fn import_inner(
             }));
         }
     };
-    let Json(body) =
-        Json::<Import>::from_bytes(&bytes).map_err(|rejection| Box::new((rejection.into_response(), None)))?;
-    drop(bytes);
-    if body.events.len() > IMPORT_MAX {
+    // La liste, puis la forme de chaque événement, avant d'en construire un seul : un appel refusé
+    // (400, 422) ne compte rien.
+    let list = serde_json::from_slice::<Import<'_>>(&bytes).map_err(|e| fail(json_refusal(&e, None)))?;
+    if list.events.total > IMPORT_MAX {
         return Err(fail(AppError::bad(format!("Au plus {IMPORT_MAX} événements par appel."))));
     }
+    let items = list
+        .events
+        .kept
+        .iter()
+        .enumerate()
+        .map(|(i, raw)| serde_json::from_str::<ImportEvent<'_>>(raw.get()).map_err(|e| (i, e)))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|(i, e)| fail(json_refusal(&e, Some(i + 1))))?;
+    drop(list);
     let timezone: String = row.get(0);
     let project = std::sync::Arc::new(ingest::Project {
         id: project_id,
@@ -632,63 +744,102 @@ async fn import_inner(
     // Dates plausibles seulement : un mois absent est demandé à la tâche « partitions », et un
     // instant libre (an 1, an 9999) en ferait demander à volonté. Un événement hors bornes, ou dont
     // l'uuid est illisible, compte comme refusé. Envoi serveur authentifié : jamais d'empreinte,
-    // le visiteur est un identifiant stable.
+    // le visiteur est un identifiant stable. Des événements qui ne tiendraient jamais dans le
+    // budget : 413 dès qu'ils le dépassent, un nouvel essai n'y changerait rien.
     let earliest = DateTime::<Utc>::from_timestamp(IMPORT_EARLIEST, 0).expect("1er janvier 2000");
     let latest = Utc::now() + chrono::Duration::days(1);
-    let total = body.events.len();
+    let budget = crate::admission::budget();
+    let ceiling = budget.ceiling(crate::admission::Class::Bulk);
+    let total = items.len();
+    // Tenus ensemble jusqu'à la fin de la boucle : le corps, la liste des événements lus (leurs
+    // textes restent dans le corps, sauf ceux qui ont des échappements), la liste des événements
+    // construits, allouée d'emblée, et ce que chacun possède. Un appel dont le tout dépasserait
+    // la part des envois en gros : 413.
+    let slots = total * std::mem::size_of::<ingest::CanonicalEvent>();
+    let base = bytes.len() + total * std::mem::size_of::<ImportEvent<'_>>() + slots;
+    let (mut need, mut refused, mut dropped) = (0usize, 0u64, 0u64);
+    let mut saturated = false;
     let mut events = Vec::with_capacity(total);
-    for item in &body.events {
+    for item in items {
         let agent = ua::parse(item.ua.as_deref().unwrap_or(""));
         let ts = DateTime::<Utc>::from_timestamp_millis(item.ts).filter(|ts| (earliest..=latest).contains(ts));
         // Un uuid donné et illisible : refusé avant de construire l'événement (compté une fois).
         let given = match item.uuid.as_deref().map(|text| ids::Uuid::parse(text.trim())) {
             Some(None) => {
-                metrics::reject(metrics::Rejection::Import, 1);
+                refused += 1;
                 continue;
             }
             Some(Some(uuid)) => Some(uuid),
             None => None,
         };
-        let built = ts.and_then(|ts| {
-            let ctx = ingest::normalize::import_context(
-                project.clone(),
-                item.user.as_deref(),
-                &item.visitor,
-                item.traits.clone(),
-                agent,
-                item.lang.as_deref(),
-                item.screen_w,
-            );
-            let mut event = ingest::build_event(&ctx, ts, &item.event)?;
-            event.uuid = Some(given.unwrap_or_else(|| import_uuid(project_id, item, &event)));
-            Some(event)
-        });
-        match built {
-            Some(event) => events.push(event),
-            None => metrics::reject(metrics::Rejection::Import, 1),
+        let Some(ts) = ts else {
+            refused += 1;
+            continue;
+        };
+        // Des traits abandonnés ne sont pas comptés, comme `tr` en direct : seules les propriétés
+        // le sont.
+        let (traits, _) = raw_object(item.traits);
+        let (p, props_dropped) = raw_object(item.p);
+        let ctx = ingest::normalize::import_context(
+            project.clone(),
+            item.user.as_deref(),
+            &item.visitor,
+            traits,
+            agent,
+            item.lang.as_deref(),
+            item.screen_w,
+        );
+        let raw = RawEvent { t: item.t, n: item.n, u: item.u, r: item.r, ti: item.ti, p, o: item.o };
+        let Some((mut event, cleaned_away)) = ingest::normalize::build_event_uncounted(&ctx, ts, raw) else {
+            refused += 1;
+            continue;
+        };
+        dropped += u64::from(props_dropped || cleaned_away);
+        event.uuid = Some(
+            given.unwrap_or_else(|| import_uuid(project_id, &item.visitor, item.user.as_deref(), item.ts, &event)),
+        );
+        need += metrics::event_bytes(&event) - std::mem::size_of::<ingest::CanonicalEvent>();
+        if base + need > ceiling {
+            return Err(fail(AppError::TooLarge(
+                "Événements trop lourds pour un appel : coupez l'import en appels plus petits.".into(),
+            )));
         }
+        // Budget plein en route : les événements construits sont lâchés, la suite est seulement
+        // mesurée, pour répondre 413 plutôt que 503 à un appel qui ne tiendrait jamais.
+        if saturated {
+            continue;
+        }
+        // Réservé au fil de la construction, par pas qui ne dépassent pas le plafond : près de
+        // lui, seul le manque est demandé.
+        if base + need > held.bytes() {
+            let step = (base + need - held.bytes()).max(IMPORT_RESERVE_STEP.min(ceiling.saturating_sub(held.bytes())));
+            match budget.try_reserve_for(step, crate::admission::Class::Bulk) {
+                Some(more) => held.merge(more),
+                None => {
+                    saturated = true;
+                    events = Vec::new();
+                    continue;
+                }
+            }
+        }
+        events.push(event);
     }
-    drop(body);
-    // La place réservée suit désormais les événements, pas le corps lu. Des événements qui ne
-    // tiendraient jamais dans le budget : 413, un nouvel essai n'y changerait rien.
-    let need: usize = events.iter().map(metrics::event_bytes).sum();
-    let budget = crate::admission::budget();
-    if need > budget.ceiling(crate::admission::Class::Bulk) {
-        return Err(fail(AppError::TooLarge(
-            "Événements trop lourds pour un appel : coupez l'import en appels plus petits.".into(),
-        )));
+    if saturated {
+        metrics::reject(metrics::Rejection::Saturated, 1);
+        return Err(fail(crate::admission::full()));
     }
-    if need > held.bytes() {
-        let more = budget.try_reserve_for(need - held.bytes(), crate::admission::Class::Bulk).ok_or_else(|| {
-            metrics::reject(metrics::Rejection::Saturated, 1);
-            fail(crate::admission::full())
-        })?;
-        held.merge(more);
-    } else {
-        held.shrink_to(need);
-    }
+    drop(bytes);
+    // La place réservée suit désormais les événements, pas le corps lu.
+    held.shrink_to(slots + need);
     let written = state.writer.import(project_id, events, held).await.map_err(fail)?;
     drop(slot);
+    // Comptés une fois l'appel écrit : un appel refusé (413, 503) puis rejoué ne compte qu'une fois.
+    if refused > 0 {
+        metrics::reject(metrics::Rejection::Import, refused);
+    }
+    if dropped > 0 {
+        metrics::reject(metrics::Rejection::Properties, dropped);
+    }
     let rejected = total - written.events - written.duplicates;
     Ok(Json(json!({ "accepted": written.events, "rejected": rejected, "duplicates": written.duplicates }))
         .into_response())
@@ -697,6 +848,65 @@ async fn import_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Propriétés et traits d'un import : analysés jusqu'à 64 Kio de JSON, abandonnés au-delà
+    /// sans être lus, ou quand l'analyse les refuse.
+    #[test]
+    fn import_objects_are_read_within_a_bound() {
+        let small = RawValue::from_string(r#"{"a":1}"#.into()).unwrap();
+        assert_eq!(raw_object(Some(&*small)), (Some(json!({ "a": 1 })), false));
+        let big = RawValue::from_string(format!(r#"{{"t":"{}"}}"#, "x".repeat(70 * 1024))).unwrap();
+        assert_eq!(raw_object(Some(&*big)), (None, true));
+        let huge_number = RawValue::from_string(r#"{"n":1e999}"#.into()).unwrap();
+        assert_eq!(raw_object(Some(&*huge_number)), (None, true));
+        assert_eq!(raw_object(None), (None, false));
+    }
+
+    /// Un JSON d'import illisible donne 400, de forme inattendue 422, que le défaut soit dans la
+    /// liste ou dans un événement ; le refus nomme l'événement et ne recopie pas la valeur.
+    #[test]
+    fn import_json_refusals() {
+        let syntax = serde_json::from_str::<Import<'_>>(r#"{"events":["#).err().unwrap();
+        assert!(matches!(json_refusal(&syntax, None), AppError::BadRequest(_)));
+        let shape = serde_json::from_str::<Import<'_>>(r#"{"evenements":[]}"#).err().unwrap();
+        assert!(matches!(json_refusal(&shape, None), AppError::InvalidBody(_)));
+        let event = serde_json::from_str::<ImportEvent<'_>>(r#"{"ts":"hier","visitor":"v","u":"https://a.test/"}"#)
+            .err()
+            .unwrap();
+        let AppError::InvalidBody(message) = json_refusal(&event, Some(3412)) else { panic!("422 attendu") };
+        assert!(message.contains("événement n° 3412"), "{message}");
+        let long = format!(r#"{{"ts":"{}","visitor":"v","u":"https://a.test/"}}"#, "\u{85}".repeat(100_000));
+        let event = serde_json::from_str::<ImportEvent<'_>>(&long).err().unwrap();
+        let AppError::InvalidBody(message) = json_refusal(&event, Some(1)) else { panic!("422 attendu") };
+        assert!(message.chars().count() < REFUSAL_DETAIL_CHARS + 60, "{} caractères", message.chars().count());
+    }
+
+    /// Une liste de plus de 5 000 éléments est comptée sans être gardée.
+    #[test]
+    fn import_lists_are_bounded() {
+        let body = format!(r#"{{"events":[{}]}}"#, vec!["0"; IMPORT_MAX + 1000].join(","));
+        let list = serde_json::from_str::<Import<'_>>(&body).unwrap();
+        assert_eq!((list.events.kept.len(), list.events.total), (IMPORT_MAX, IMPORT_MAX + 1000));
+        let list = serde_json::from_str::<Import<'_>>(r#"{"events":[{},{}]}"#).unwrap();
+        assert_eq!((list.events.kept.len(), list.events.total), (2, 2));
+    }
+
+    /// Chaque champ d'un événement du traceur est aussi un champ de l'import : un champ ajouté au
+    /// traceur sans l'être à l'import y serait ignoré sans erreur.
+    #[test]
+    fn import_events_carry_every_tracker_field() {
+        use utoipa::PartialSchema;
+        let fields = |schema: utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>| match schema {
+            utoipa::openapi::RefOr::T(utoipa::openapi::schema::Schema::Object(object)) => {
+                object.properties.keys().cloned().collect::<Vec<_>>()
+            }
+            _ => panic!("objet attendu"),
+        };
+        let import = fields(ImportEvent::schema());
+        for field in fields(RawEvent::schema()) {
+            assert!(import.contains(&field), "champ « {field} » absent de l'import");
+        }
+    }
 
     #[test]
     fn normalises_domains() {

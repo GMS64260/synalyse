@@ -12,6 +12,7 @@ pub use salts::SaltStore;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -57,48 +58,108 @@ impl Project {
 /// Instant de la lecture en base et projet trouvé (None : clé inconnue).
 type CachedProject = (Instant, Option<Arc<Project>>);
 
-/// Projets connus par clé publique, gardés une minute en mémoire (absences comprises).
+/// Projets connus par clé publique et par site Matomo, gardés une minute en mémoire (absences
+/// comprises) : un envoi ne prend pas de connexion à la base pour trouver son projet. Un projet
+/// modifié sur ce serveur vide le cache ; sur les autres serveurs, l'ancienne valeur sert encore
+/// une minute au plus.
 #[derive(Default)]
 pub struct ProjectCache {
     entries: RwLock<HashMap<String, CachedProject>>,
+    matomo: RwLock<HashMap<i32, CachedProject>>,
+    /// Augmenté par `invalidate` : une lecture commencée avant ne remet pas l'ancienne valeur.
+    generation: AtomicU64,
 }
 
 const PROJECT_TTL: Duration = Duration::from_secs(60);
+/// Entrées au plus par index : au-delà, les entrées échues sont retirées, puis tout l'index s'il
+/// reste plein. Les clés ayant une forme bornée (`plausible_key`), le cache tient en quelques Mio.
+const PROJECT_CACHE_MAX: usize = 10_000;
+/// Longueur maximale d'une clé publique cherchée : les clés tirées par le serveur en font 24.
+const KEY_MAX: usize = 64;
+
+/// Clé publique de forme possible : sinon le projet est inconnu, sans lecture de la base ni place
+/// dans le cache (une clé inventée de 60 Kio n'y entre pas).
+fn plausible_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= KEY_MAX && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+const PROJECT_COLUMNS: &str = "id, timezone, domains, settings";
+
+fn cached<K: std::hash::Hash + Eq>(map: &RwLock<HashMap<K, CachedProject>>, key: &K) -> Option<Option<Arc<Project>>> {
+    match map.read().expect("verrou du cache").get(key) {
+        Some((at, project)) if at.elapsed() < PROJECT_TTL => Some(project.clone()),
+        _ => None,
+    }
+}
+
+/// Garde le résultat d'une lecture, sauf si le cache a été vidé depuis son début (`generation`).
+fn remember<K: std::hash::Hash + Eq>(
+    map: &RwLock<HashMap<K, CachedProject>>,
+    generation: (&AtomicU64, u64),
+    key: K,
+    project: &Option<Arc<Project>>,
+) {
+    let mut entries = map.write().expect("verrou du cache");
+    if generation.0.load(Ordering::Acquire) != generation.1 {
+        return;
+    }
+    if entries.len() >= PROJECT_CACHE_MAX {
+        entries.retain(|_, (at, _)| at.elapsed() < PROJECT_TTL);
+        if entries.len() >= PROJECT_CACHE_MAX {
+            entries.clear();
+        }
+    }
+    entries.insert(key, (Instant::now(), project.clone()));
+}
+
+fn project_of(row: &tokio_postgres::Row) -> Arc<Project> {
+    let tz: String = row.get(1);
+    Arc::new(Project {
+        id: row.get(0),
+        tz: tz.parse().unwrap_or(chrono_tz::UTC),
+        domains: row.get(2),
+        recording: RecordingSettings::from_settings(&row.get::<_, serde_json::Value>(3)),
+    })
+}
 
 impl ProjectCache {
     pub async fn by_key(&self, pool: &Pool, key: &str) -> Result<Option<Arc<Project>>, AppError> {
-        if let Some((at, project)) = self.entries.read().expect("verrou du cache").get(key)
-            && at.elapsed() < PROJECT_TTL
-        {
-            return Ok(project.clone());
+        if !plausible_key(key) {
+            return Ok(None);
         }
+        if let Some(project) = cached(&self.entries, &key.to_string()) {
+            return Ok(project);
+        }
+        let generation = self.generation.load(Ordering::Acquire);
         let client = pool.get().await?;
-        let row = client
-            .query_opt(
-                "SELECT id, timezone, domains, settings FROM projects WHERE public_key = $1 AND archived_at IS NULL",
-                &[&key],
-            )
-            .await?;
-        let project = row.map(|row| {
-            let tz: String = row.get(1);
-            Arc::new(Project {
-                id: row.get(0),
-                tz: tz.parse().unwrap_or(chrono_tz::UTC),
-                domains: row.get(2),
-                recording: RecordingSettings::from_settings(&row.get::<_, serde_json::Value>(3)),
-            })
-        });
-        let mut entries = self.entries.write().expect("verrou du cache");
-        if entries.len() > 10_000 {
-            entries.clear(); // des clés inventées ne doivent pas faire grossir le cache sans fin
+        let sql = format!("SELECT {PROJECT_COLUMNS} FROM projects WHERE public_key = $1 AND archived_at IS NULL");
+        let project = client.query_opt(&sql, &[&key]).await?.as_ref().map(project_of);
+        remember(&self.entries, (&self.generation, generation), key.to_string(), &project);
+        Ok(project)
+    }
+
+    /// Projet associé à un site Matomo (`idsite`), s'il a au moins un domaine autorisé : un hit
+    /// de `matomo.js` n'a pas de clé à vérifier, seul le domaine du site l'authentifie.
+    pub async fn by_matomo_site(&self, pool: &Pool, site_id: i32) -> Result<Option<Arc<Project>>, AppError> {
+        if let Some(project) = cached(&self.matomo, &site_id) {
+            return Ok(project);
         }
-        entries.insert(key.to_string(), (Instant::now(), project.clone()));
+        let generation = self.generation.load(Ordering::Acquire);
+        let client = pool.get().await?;
+        let sql = format!(
+            "SELECT {PROJECT_COLUMNS} FROM projects
+              WHERE matomo_site_id = $1 AND archived_at IS NULL AND cardinality(domains) > 0"
+        );
+        let project = client.query_opt(&sql, &[&site_id]).await?.as_ref().map(project_of);
+        remember(&self.matomo, (&self.generation, generation), site_id, &project);
         Ok(project)
     }
 
     /// À appeler quand un projet est modifié sur ce serveur.
     pub fn invalidate(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
         self.entries.write().expect("verrou du cache").clear();
+        self.matomo.write().expect("verrou du cache").clear();
     }
 }
 
@@ -156,6 +217,18 @@ pub fn client_ip(headers: &HeaderMap, peer: SocketAddr, trusted_proxies: usize) 
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .collect();
+    // Un mandataire déclaré qui ne transmet pas l'adresse : toutes les requêtes portent la
+    // sienne. Dit une fois, sans aucune adresse.
+    if forwarded.is_empty() {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "requête sans X-Forwarded-For alors que SYNALYSE_TRUSTED_PROXIES vaut {trusted_proxies} : \
+                 le mandataire doit écrire l'adresse du visiteur (nginx : proxy_set_header \
+                 X-Forwarded-For $remote_addr)"
+            );
+        }
+    }
     // Chaque mandataire de confiance ajoute une adresse à droite : celle du visiteur
     // est la n-ième en partant de la fin. Tout ce qui est plus à gauche est falsifiable.
     forwarded
@@ -296,7 +369,7 @@ async fn write_live(
         screen_w: hit.sw.filter(|w| (1..=20_000).contains(w)),
     };
     let mut events = Vec::with_capacity(hit.e.len());
-    for raw in &hit.e {
+    for raw in hit.e {
         let delay = raw.o.unwrap_or(0).min(MAX_CLIENT_DELAY_MS);
         let ts = now - chrono::Duration::milliseconds(delay as i64);
         match build_event(&ctx, ts, raw) {
@@ -310,6 +383,17 @@ async fn write_live(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Une clé de forme impossible n'est ni cherchée ni gardée.
+    #[test]
+    fn keys_have_a_bounded_shape() {
+        assert!(plausible_key("0123456789abcdef01234567"));
+        assert!(plausible_key("cle_de-demo"));
+        assert!(!plausible_key(""));
+        assert!(!plausible_key(&"a".repeat(65)));
+        assert!(!plausible_key("clé"));
+        assert!(!plausible_key("a b"));
+    }
 
     fn headers(xff: &[&str]) -> HeaderMap {
         let mut h = HeaderMap::new();

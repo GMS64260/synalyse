@@ -35,6 +35,7 @@
 //! n'est qu'un accélérateur. Les visites ouvertes des acteurs absents du cache sont lues en
 //! une seule requête pour tout le lot.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -50,7 +51,7 @@ use crate::error::AppError;
 use crate::jobs::retention::sealed_days;
 use crate::meta::persons::{self, Override, Seen};
 use crate::store::pg::{archive, partitions, write};
-use crate::store::{EventRow, EventStore, NewSession, PreparedBatch, SessionDelta, SessionKey, with_title};
+use crate::store::{EventRow, EventStore, NewSession, PreparedBatch, SessionDelta, SessionKey};
 use crate::{db, ids, metrics};
 
 /// Message de la file du direct.
@@ -152,10 +153,41 @@ const RETRY_AFTER_SECONDS: u64 = 15;
 const BUSY_RETRY_SECONDS: u64 = 5;
 /// Durée maximale d'une instruction dans la transaction d'un lot, attente des verrous comprise.
 const STATEMENT_TIMEOUT: &str = "5s";
-/// Événements d'un import écrits par transaction : autant de verrous d'identité au plus (avec
-/// leurs empreintes de repli), pour que plusieurs serveurs tiennent dans la table des verrous de
-/// PostgreSQL (`max_locks_per_transaction` × connexions).
-const IMPORT_TRANSACTION_MAX: usize = 1000;
+/// Événements d'un import écrits par transaction, au moins et au plus. Une tranche prend un verrou
+/// d'identité par visiteur et par personne (le double de ses événements au pire), dans la table
+/// des verrous de PostgreSQL, commune à tout le serveur. Une tranche par transaction plutôt qu'un
+/// appel entier : moins de verrous tenus à la fois ; des tranches plus grandes : moins de coût
+/// fixe par transaction (mesuré en release, 39 000 événements par seconde en tranches de 5 000
+/// contre 16 000 en tranches de 1 000).
+const IMPORT_TRANSACTION_MIN: usize = 1000;
+const IMPORT_TRANSACTION_MAX: usize = 5000;
+/// Événements d'une tranche par place de `max_locks_per_transaction`. Avec 30 connexions, la table
+/// tient environ 80 fois ce réglage (mesuré : 5 600 verrous pour 64, 20 300 pour 256). Une tranche
+/// en prend au plus 40 fois, un lot en direct 2 000 au plus (500 événements, quatre identités
+/// chacun) : 1 280 événements avec la valeur par défaut (64), 5 000 avec `deploy/petit` (256),
+/// soit un appel entier par transaction.
+const IMPORT_EVENTS_PER_LOCK_SLOT: usize = 20;
+
+/// Taille des tranches d'un import, d'après `max_locks_per_transaction` ; le minimum si la base ne
+/// répond pas (l'écriture dira pourquoi).
+async fn import_transaction_size(pool: &Pool) -> usize {
+    let locks = match pool.get().await {
+        Ok(client) => client
+            .query_one("SELECT current_setting('max_locks_per_transaction')::int", &[])
+            .await
+            .ok()
+            .map(|row| row.get::<_, i32>(0)),
+        Err(_) => None,
+    };
+    tranche_size(locks)
+}
+
+fn tranche_size(max_locks_per_transaction: Option<i32>) -> usize {
+    max_locks_per_transaction.map_or(IMPORT_TRANSACTION_MIN, |locks| {
+        (usize::try_from(locks).unwrap_or(0) * IMPORT_EVENTS_PER_LOCK_SLOT)
+            .clamp(IMPORT_TRANSACTION_MIN, IMPORT_TRANSACTION_MAX)
+    })
+}
 
 /// Événements en direct écartés faute de partition depuis le démarrage du processus.
 pub static DROPPED: AtomicU64 = AtomicU64::new(0);
@@ -221,14 +253,14 @@ impl State {
 
 /// Ce que le lot en cours prépare avant de l'écrire.
 #[derive(Default)]
-struct Pending {
+struct Pending<'a> {
     /// Visites créées par le lot, écrites d'un bloc avec leurs compteurs.
     created: HashMap<SessionKey, NewSession>,
     deltas: HashMap<SessionKey, SessionDelta>,
     seen: HashMap<(i64, i64), Seen>,
     links: Vec<(i64, String, i64)>,
     overrides: Vec<Override>,
-    events: Vec<EventRow>,
+    events: Vec<EventRow<'a>>,
 }
 
 async fn run(pool: Pool, mut rx: mpsc::UnboundedReceiver<Msg>) {
@@ -355,11 +387,18 @@ async fn write_resilient(
     }
     let mut total = Written::default();
     // Parties à écrire, la prochaine en dernier : l'ordre chronologique est gardé. Un import s'écrit
-    // par transactions de `IMPORT_TRANSACTION_MAX` au plus : ses verrous d'identité restent en
-    // nombre borné et ne sont tenus que le temps d'une partie.
+    // par tranches (`import_transaction_size`) : ses verrous d'identité restent en nombre borné et
+    // ne sont tenus que le temps d'une partie. Un lot en direct (500 événements au plus) n'est pas
+    // coupé.
+    let tranche = match imported_project {
+        Some(_) => import_transaction_size(pool).await,
+        None => usize::MAX,
+    };
+    // Tranches égales : 5 000 événements en tranches de 4 096 au plus font deux tranches de 2 500.
+    let tranche = batch.len().div_ceil(batch.len().div_ceil(tranche).max(1)).max(1);
     let mut parts = Vec::new();
-    while batch.len() > IMPORT_TRANSACTION_MAX {
-        let rest = batch.split_off(IMPORT_TRANSACTION_MAX);
+    while batch.len() > tranche {
+        let rest = batch.split_off(tranche);
         parts.push(std::mem::replace(&mut batch, rest));
     }
     parts.push(batch);
@@ -701,18 +740,18 @@ async fn write_batch(
         }
         let key = session.key(event.project_id);
         lot.deltas.entry(key).or_default().add(event.ts, &event.name, &event.path);
-        // Copiés : un lot refusé se réécrit, en entier ou par moitiés.
+        // Empruntés au lot : un lot refusé se réécrit, en entier ou par moitiés, sans copie.
         lot.events.push(EventRow {
             project_id: event.project_id,
             ts: event.ts,
             uuid: event.uuid.unwrap_or_else(ids::uuid_v7),
-            name: event.name.clone(),
+            name: Cow::Borrowed(&event.name),
             actor_id: session.actor_id,
-            distinct_id: event.distinct.clone(),
+            distinct_id: event.distinct.as_deref().map(Cow::Borrowed),
             session_id: Some(session.id),
-            host: if poisoned(&event.path) { "\0".into() } else { event.host.clone() },
-            path: event.path.clone(),
-            props: with_title(event.props.clone(), event.title.clone()),
+            host: if poisoned(&event.path) { Cow::Borrowed("\0") } else { Cow::Borrowed(&event.host) },
+            path: Cow::Borrowed(&event.path),
+            props: event.props.as_ref().map(Cow::Borrowed),
         });
     }
 
@@ -780,7 +819,7 @@ async fn resolve_session(
     tx: &Transaction<'_>,
     state: &mut State,
     open: &mut Open,
-    lot: &mut Pending,
+    lot: &mut Pending<'_>,
     event: &CanonicalEvent,
     actor: i64,
 ) -> Result<Session, AppError> {
@@ -871,6 +910,17 @@ async fn resolve_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tranches d'import : 20 événements par place de la table des verrous, de 1 000 à 5 000.
+    #[test]
+    fn tranches_follow_the_lock_table() {
+        assert_eq!(tranche_size(None), 1000);
+        assert_eq!(tranche_size(Some(10)), 1000);
+        assert_eq!(tranche_size(Some(-1)), 1000);
+        assert_eq!(tranche_size(Some(64)), 1280);
+        assert_eq!(tranche_size(Some(256)), 5000);
+        assert_eq!(tranche_size(Some(10_000)), 5000);
+    }
 
     #[test]
     fn session_window() {

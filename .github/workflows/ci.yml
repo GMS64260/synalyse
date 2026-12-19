@@ -27,12 +27,23 @@ concurrency:
 jobs:
   test:
     if: github.event_name != 'schedule'
-    name: Format, lint, tests
+    # PostgreSQL 16 (version minimale) et 19 (la plus récente, § 11) : la suite d'intégration sur
+    # les deux ; format, lint et tests unitaires une fois. La 17 (développement, deploy/petit) passe
+    # par les autres jobs.
+    name: Format, lint, tests (PostgreSQL ${{ matrix.postgres.version }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres:
+          - version: "16"
+            image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+          - version: "19"
+            image: postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8
     services:
       postgres:
-        image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+        image: ${{ matrix.postgres.image }}
         env:
           POSTGRES_USER: synalyse
           POSTGRES_PASSWORD: synalyse-ci
@@ -65,10 +76,13 @@ jobs:
           key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-
       - name: Format
+        if: matrix.postgres.version == '19'
         run: cargo fmt --check
       - name: Clippy
+        if: matrix.postgres.version == '19'
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Tests unitaires
+        if: matrix.postgres.version == '19'
         # Dont : chaque route du routeur décrite dans OpenAPI et l'inverse, docs/openapi.json à jour.
         run: cargo test --locked
       - name: Compilation
@@ -395,7 +409,11 @@ jobs:
 
   image:
     if: github.event_name != 'schedule'
-    name: Image Docker
+    # L'image de production, puis la tâche « petit » (architecture § 11, tests/petit/petit.sh) : la
+    # pile de deploy/petit (PostgreSQL 176 Mio, Synalyse 124 Mio, sans swap) sous la suite, les
+    # tests en série (phase « bornes » comprise) et le banc strict en charge de référence ; échec
+    # au-delà du seuil d'un conteneur, sur une mise à mort faute de mémoire ou un redémarrage.
+    name: Image Docker et palier S
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -403,3 +421,10 @@ jobs:
         with:
           persist-credentials: false
       - run: docker build -t synalyse:ci .
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Tâche « petit »
+        env:
+          SYNALYSE_IMAGE: synalyse:ci
+        run: tests/petit/petit.sh

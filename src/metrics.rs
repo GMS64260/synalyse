@@ -202,31 +202,59 @@ pub fn bytes_in_flight() -> i64 {
     i64::try_from(crate::admission::bytes_in_flight()).unwrap_or(i64::MAX)
 }
 
-/// Taille approchée d'un événement en mémoire : la structure et ses textes.
-pub fn event_bytes(event: &CanonicalEvent) -> usize {
-    fn json(value: &serde_json::Value) -> usize {
-        match value {
-            serde_json::Value::String(s) => s.len() + 24,
-            serde_json::Value::Array(items) => 24 + items.iter().map(json).sum::<usize>(),
-            serde_json::Value::Object(map) => 48 + map.iter().map(|(k, v)| k.len() + 24 + json(v)).sum::<usize>(),
-            _ => 16,
-        }
+/// Octets que glibc prend pour une allocation de `size` octets : un en-tête de 8 octets, un
+/// alignement de 16, 32 au moins.
+const fn chunk(size: usize) -> usize {
+    if size == 0 {
+        return 0;
     }
-    let text = |s: &Option<String>| s.as_ref().map_or(0, String::len);
+    let bytes = (size + 8 + 15) & !15;
+    if bytes < 32 { 32 } else { bytes }
+}
+
+/// Nœud d'un objet JSON (`BTreeMap<String, Value>`) : 11 clés, 11 valeurs, le lien au parent et,
+/// pour un nœud interne, 12 liens vers ses enfants.
+const MAP_NODE: usize =
+    chunk(11 * (std::mem::size_of::<String>() + std::mem::size_of::<serde_json::Value>()) + 16 + 12 * 8);
+/// Entrées par nœud au pire : un nœud plein se coupe en deux.
+const MAP_FILL: usize = 5;
+
+/// Mémoire tenue par une valeur JSON hors de sa place dans son parent : ses textes, ses listes
+/// et les nœuds de ses objets, comptés comme l'allocateur les prend. Une entrée `"k": 1` coûte
+/// environ 180 octets, pas les 30 de son texte.
+fn json_bytes(value: &serde_json::Value) -> usize {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => chunk(s.capacity()),
+        Value::Array(items) => {
+            chunk(items.capacity() * std::mem::size_of::<Value>()) + items.iter().map(json_bytes).sum::<usize>()
+        }
+        Value::Object(map) => {
+            map.len().div_ceil(MAP_FILL) * MAP_NODE
+                + map.iter().map(|(k, v)| chunk(k.capacity()) + json_bytes(v)).sum::<usize>()
+        }
+        _ => 0,
+    }
+}
+
+/// Mémoire d'un événement : sa structure et tout ce qu'elle possède, comptés comme l'allocateur
+/// les prend (vérifié par un allocateur compteur, voir les tests). La file d'écriture et le
+/// budget de l'import s'en servent : ce qu'ils bornent est la mémoire réelle.
+pub fn event_bytes(event: &CanonicalEvent) -> usize {
+    let text = |s: &Option<String>| s.as_ref().map_or(0, |s| chunk(s.capacity()));
     let acq = &event.acquisition;
     std::mem::size_of::<CanonicalEvent>()
-        + event.name.len()
-        + event.host.len()
-        + event.path.len()
-        + text(&event.title)
+        + chunk(event.name.capacity())
+        + chunk(event.host.capacity())
+        + chunk(event.path.capacity())
         + text(&event.distinct)
         + text(&event.lang)
         + text(&acq.referrer_host)
         + text(&acq.utm_source)
         + text(&acq.utm_medium)
         + text(&acq.utm_campaign)
-        + event.props.as_ref().map_or(0, json)
-        + event.traits.as_ref().map_or(0, json)
+        + event.props.as_ref().map_or(0, json_bytes)
+        + event.traits.as_ref().map_or(0, json_bytes)
 }
 
 /// Pertes et refus de ce processus depuis son démarrage : (genre, raison, nombre).
@@ -514,6 +542,66 @@ pub fn router(state: AppState) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Allocateur des tests unitaires : glibc, plus le compte, par fil, des octets qu'il tient,
+    /// comptés comme `chunk`. Un fil par test : les tests voisins ne s'y mêlent pas.
+    struct Counting;
+
+    std::thread_local! {
+        static HELD: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn count(delta: isize) {
+        let _ = HELD.try_with(|held| held.set(held.get() + delta));
+    }
+
+    // SAFETY : tout est délégué à l'allocateur du système, sans rien changer aux blocs.
+    unsafe impl std::alloc::GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            count(chunk(layout.size()) as isize);
+            unsafe { std::alloc::System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+            count(-(chunk(layout.size()) as isize));
+            unsafe { std::alloc::System.dealloc(ptr, layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+            count(chunk(new_size) as isize - chunk(layout.size()) as isize);
+            unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+
+    /// Octets alloués par `make` et encore tenus par ce qu'il rend.
+    fn measured<T>(make: impl FnOnce() -> T) -> (T, usize) {
+        let before = HELD.with(std::cell::Cell::get);
+        let value = make();
+        (value, (HELD.with(std::cell::Cell::get) - before).max(0) as usize)
+    }
+
+    #[test]
+    fn event_sizes_cover_what_the_allocator_holds() {
+        use serde_json::{Value, json};
+        let many_small = Value::Object((0..200).map(|i| (format!("k{i}"), json!(i))).collect());
+        let sorted_small = Value::Object((0..200).map(|i| (format!("k{i:03}"), json!(true))).collect());
+        let strings = Value::Object((0..20).map(|i| (format!("champ_{i}"), json!("v".repeat(60)))).collect());
+        let big = json!({ "a": "a".repeat(1000), "b": "b".repeat(900) });
+        let nested = json!({ "liste": [1, "deux", { "trois": [3.0, null] }], "objet": { "x": { "y": "z" } } });
+        for shape in [many_small, sorted_small, strings, big, nested] {
+            let text = shape.to_string();
+            let (value, held) = measured(|| serde_json::from_str::<Value>(&text).unwrap());
+            let counted = json_bytes(&value);
+            assert!(counted >= held, "{counted} < {held} : {text:.60}");
+            assert!(counted <= held * 3 / 2 + 64, "{counted} trop loin de {held} : {text:.60}");
+        }
+        // Un événement entier : sa copie tient ce que tient l'original.
+        let event = crate::ingest::normalize::test_event(json!({ "plan": "pro", "n": 3, "texte": "x".repeat(300) }));
+        let (copy, held) = measured(|| event.clone());
+        let counted = event_bytes(&copy) - std::mem::size_of::<CanonicalEvent>();
+        assert!(counted >= held && counted <= held * 3 / 2 + 64, "{counted} pour {held}");
+    }
 
     #[test]
     fn counters_add_up_by_reason() {

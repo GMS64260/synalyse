@@ -165,11 +165,36 @@ test('un import dont les événements ne tiendraient jamais dans le budget reço
   const props = Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`k${i}`, i]));
   const base = Date.now() - 3600 * 1000;
   const events = Array.from({ length: 2000 }, (_, i) => ({ ts: base + i, visitor: `lourd-${i}`, ua: BROWSER, u: 'https://demo.test/', t: 'event', n: 'lourd', p: props }));
-  const r = await call('POST', `${API}/projects/${p.id}/import`, { cookie, body: { events } });
+  // Un 503 n'est possible que si d'autres envois tiennent une part du budget au même moment.
+  let r = await call('POST', `${API}/projects/${p.id}/import`, { cookie, body: { events } });
+  for (let i = 0; i < 5 && r.status === 503; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    r = await call('POST', `${API}/projects/${p.id}/import`, { cookie, body: { events } });
+  }
   assert.equal(r.status, 413, JSON.stringify(r.body));
   assert.equal(r.body.error.code, 'payload_too_large');
   assert.match(r.body.error.message, /coupez/);
   assert.equal(await sql(`SELECT count(*) FROM events WHERE project_id = ${p.id}`), '0');
+});
+
+test('à l\'import, des propriétés de plus de 64 Kio sont abandonnées sans être analysées, l\'événement est gardé', {
+  skip: PSQL && METRICS ? false : 'SYNALYSE_TEST_PSQL et SYNALYSE_TEST_METRICS requis',
+}, async () => {
+  const cookie = await login();
+  const p = await newProject(cookie);
+  const dropped = 'synalyse_ingest_rejected_total{reason="properties"}';
+  const before = await counter(dropped);
+  // Une chaîne de 70 Kio serait sinon tronquée à 1 024 caractères et gardée : ici, rien n'est lu.
+  const ts = Date.now() - 60000;
+  const events = [
+    { ts, visitor: 'gros-1', ua: BROWSER, u: 'https://demo.test/gros', t: 'event', n: 'gros', p: { texte: 'x'.repeat(70 * 1024) } },
+    { ts: ts + 1, visitor: 'gros-2', ua: BROWSER, u: 'https://demo.test/petit', t: 'event', n: 'petit', p: { a: 1 } },
+  ];
+  const r = await call('POST', `${API}/projects/${p.id}/import`, { cookie, body: { events } });
+  assert.deepEqual(r.body, { accepted: 2, rejected: 0, duplicates: 0 });
+  const rows = await sql(`SELECT string_agg(name || ':' || coalesce(props::text, '-'), ',' ORDER BY ts) FROM events WHERE project_id = ${p.id}`);
+  assert.equal(rows, 'gros:-,petit:{"a": 1}');
+  assert.equal(await counter(dropped), before + 1, 'les propriétés abandonnées sont comptées');
 });
 
 test('un texte que PostgreSQL refuserait (octet nul) est nettoyé, pas perdu', {

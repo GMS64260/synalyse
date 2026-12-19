@@ -265,7 +265,8 @@ async fn save(
     for (rank, (time, hit, url)) in hits.into_iter().enumerate() {
         // Mêmes règles et même ordre qu'en direct (`normalize::build_event`) : les propriétés
         // d'abord, titre compris dans le plafond, puis le pont Matomo sur les propriétés gardées.
-        let title = hit.ti.map(|title| clip(&title, 300));
+        // Un titre vide n'est pas écrit, comme en direct (`clip_opt`).
+        let title = normalize::clip_opt(hit.ti.as_deref(), 300);
         let normalize::Properties { props, dropped, .. } =
             normalize::properties(hit.p, None, normalize::title_bytes(title.as_deref()));
         if dropped {
@@ -291,13 +292,13 @@ async fn save(
                 &visit.id.to_be_bytes(),
                 &(rank as u64).to_be_bytes(),
             ]),
-            name,
+            name: name.into(),
             actor_id: visitor_id,
             distinct_id: None,
             session_id: Some(session_id),
-            host: clip(&url.host, 255),
-            path,
-            props: with_title(props, title),
+            host: clip(&url.host, 255).into(),
+            path: path.into(),
+            props: with_title(props, title).map(Cow::Owned),
         });
     }
     let count = counts.events;

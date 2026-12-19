@@ -52,6 +52,8 @@ docker run --rm --network <réseau de la base> --user 10001:10001 \
   postgres:17-alpine /opt/synalyse/backup /sauvegardes
 ```
 
+Avec la pile du palier S (`deploy/petit`), le service `sauvegarde` fait la même chose, sous root : `docker compose run --rm sauvegarde` (voir son README). La tâche « petit » de la CI le lance à chaque modification.
+
 Le dossier prend son nom définitif une fois complet ; une sauvegarde qui échoue est effacée. Deux sauvegardes ne tournent jamais en même temps sur un même dossier de données : `.sauvegarde-en-cours` sert de verrou. Si une sauvegarde est tuée sans pouvoir le retirer (`kill -9`, coupure), les suivantes refusent de partir et le disent : supprimez-le, ainsi que le dossier `.synalyse-….partiel` qu'elle a laissé dans la destination. En cas de succès seulement, le script écrit l'heure du début dans `$SYNALYSE_DATA_DIR/last-backup`. La page **État**, `synalyse status` et la métrique `synalyse_last_backup_timestamp_seconds` la lisent : une alerte se lève quand la dernière sauvegarde date de plus de 48 heures.
 
 ### Fréquence et garde

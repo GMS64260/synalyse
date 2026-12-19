@@ -18,6 +18,8 @@ USER synalyse
 ENV SYNALYSE_LISTEN=0.0.0.0:8292 SYNALYSE_DATA_DIR=/var/lib/synalyse
 VOLUME /var/lib/synalyse
 EXPOSE 8292
+# Sonde sans curl : `synalyse healthcheck` demande /readyz au serveur de SYNALYSE_LISTEN.
+HEALTHCHECK --interval=10s --timeout=5s --start-period=30s --retries=3 CMD ["synalyse", "healthcheck"]
 ENTRYPOINT ["synalyse"]
 # Le serveur refuse de démarrer sur un schéma en retard. Appliquez d'abord les migrations avec
 # la même image : `docker run --rm -e SYNALYSE_DATABASE_URL=… -e SYNALYSE_DATABASE_OWNER_URL=… <image> migrate`,

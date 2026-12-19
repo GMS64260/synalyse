@@ -23,8 +23,41 @@ use axum::middleware::Next;
 use axum::response::Response;
 use axum::routing::{delete, get, post, put};
 
-use crate::error::{ErrorCode, error_response};
+use crate::error::{AppError, ErrorCode, error_response};
 use crate::{AppState, authz};
+
+/// Corps JSON d'une requête de l'API : comme `axum::Json`, mais un refus de forme (422) ou de
+/// syntaxe (400) est une erreur documentée (`invalid_body`, `bad_request`) au message borné. Le
+/// message de serde peut citer la valeur fautive en entier : recopié, il ferait d'un corps de
+/// 64 Kio une réponse plusieurs fois plus grosse.
+pub struct JsonBody<T>(pub T);
+
+/// Longueur au plus du détail d'un refus.
+const REFUSAL_DETAIL_CHARS: usize = 200;
+
+impl<S: Send + Sync, T: serde::de::DeserializeOwned> axum::extract::FromRequest<S> for JsonBody<T> {
+    type Rejection = Response;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Response> {
+        use axum::extract::rejection::JsonRejection;
+        use axum::response::IntoResponse;
+        match axum::Json::<T>::from_request(request, state).await {
+            Ok(axum::Json(value)) => Ok(Self(value)),
+            Err(rejection) => {
+                let text = rejection.body_text();
+                let mut detail: String = text.chars().take(REFUSAL_DETAIL_CHARS).collect();
+                if detail.len() < text.len() {
+                    detail.push('…');
+                }
+                Err(match rejection {
+                    JsonRejection::JsonDataError(_) => AppError::InvalidBody(detail).into_response(),
+                    JsonRejection::JsonSyntaxError(_) => AppError::bad(detail).into_response(),
+                    other => other.into_response(),
+                })
+            }
+        }
+    }
+}
 
 /// Routes de l'API. Chacune passe par `authz::check` (ou `authz::public` pour la connexion et la
 /// déconnexion) : le garde posé en dernier refuse une réponse réussie qui ne l'aurait pas fait.

@@ -92,7 +92,7 @@ pub async fn update_org(
     State(state): State<AppState>,
     principal: Principal,
     Path(org_id): Path<i64>,
-    Json(body): Json<OrgPatch>,
+    super::JsonBody(body): super::JsonBody<OrgPatch>,
 ) -> Result<Json<Value>, AppError> {
     let mut client = state.pool.get().await?;
     let access =
@@ -283,7 +283,7 @@ pub async fn open_support(
     State(state): State<AppState>,
     principal: Principal,
     Path(org_id): Path<i64>,
-    Json(body): Json<NewGrant>,
+    super::JsonBody(body): super::JsonBody<NewGrant>,
 ) -> Result<Json<Value>, AppError> {
     let mut client = state.pool.get().await?;
     let access =
@@ -477,7 +477,7 @@ pub async fn set_member(
     State(state): State<AppState>,
     principal: Principal,
     Path((project_id, user_id)): Path<(i64, i64)>,
-    Json(body): Json<MemberRole>,
+    super::JsonBody(body): super::JsonBody<MemberRole>,
 ) -> Result<Json<Value>, AppError> {
     let mut client = state.pool.get().await?;
     let access = authz::check(

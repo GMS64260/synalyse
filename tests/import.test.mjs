@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateVisits, siteDay, FIRST_DAY, DAYS } from '../dev/fixtures.mjs';
-import { call, login, newProject, newToken } from './helpers.mjs';
+import { BASE, call, login, newProject, newToken } from './helpers.mjs';
 
 const visits = generateVisits();
 const toEvents = (v) => v.actions.map((a) => ({
@@ -95,4 +95,24 @@ test('l\'import écarte les événements invalides et les domaines non autorisé
     { ...base, u: 'https://demo.test/', t: 'event' },
   ] } });
   assert.deepEqual(res.body, { accepted: 1, rejected: 3, duplicates: 0 });
+});
+
+test('un import de forme inattendue est refusé entier, avec le rang de l\'événement fautif et un message borné', async () => {
+  const cookie = await login();
+  const project = await newProject(cookie);
+  const { token } = await newToken(cookie, project.id, 'ingest');
+  const base = { ts: Date.parse('2026-11-10T09:00:00Z'), visitor: 'a', ua: 'Mozilla/5.0 Chrome/130', u: 'https://demo.test/' };
+  const events = [base, base, { ...base, ts: 'x'.repeat(5000) }, base];
+  const res = await call('POST', `/api/v1/projects/${project.id}/import`, { token, body: { events } });
+  assert.equal(res.status, 422, JSON.stringify(res.body));
+  assert.equal(res.body.error.code, 'invalid_body');
+  assert.match(res.body.error.message, /événement n° 3 : /);
+  assert.ok(res.body.error.message.length < 300, res.body.error.message);
+  const unreadable = await fetch(`${BASE}/api/v1/projects/${project.id}/import`, {
+    method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: '{"events": [{"ts": 1,',
+  });
+  assert.equal(unreadable.status, 400);
+  assert.equal((await unreadable.json()).error.code, 'bad_request');
+  const summary = await call('GET', `/api/v1/projects/${project.id}/stats/summary?from=2026-11-10&to=2026-11-10`, { cookie });
+  assert.equal(summary.body.events, 0, 'rien n\'est écrit');
 });

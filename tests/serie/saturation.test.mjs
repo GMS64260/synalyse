@@ -74,14 +74,26 @@ test('budget d\'admission : les envois lents ne tiennent que ce qu\'ils ont envo
     assert.ok(bulk >= budget - FLOOR - 2 * MIB, `part des envois en gros remplie : ${bulk}`);
     assert.equal((await track(p.public_key, [{ u: 'https://demo.test/part' }])).status, 204, 'les traceurs passent');
 
-    // Des envois publics lents prennent le reste : budget plein.
-    for (let i = 0; i < 90; i += 1) held.push(slow('/i', 64 * KIB, 60 * KIB));
-    const full = await settled();
-    assert.ok(full >= budget - 256 * KIB, `budget rempli : ${full} sur ${budget}`);
+    // Des envois publics lents prennent le reste, quelques-uns de plus que la place : budget
+    // presque plein. Juste assez de connexions pour rester loin du plafond du palier S (128).
+    // Ceux qui arrivent les derniers sont refusés en cours de lecture et rendent leur part :
+    // la place qu'ils laissent est reprise juste après.
+    const wave = Math.ceil((budget - bulk) / (64 * KIB)) + 8;
+    for (let i = 0; i < wave; i += 1) held.push(slow('/i', 64 * KIB, 60 * KIB));
+    let full = await settled();
+    assert.ok(full >= budget - 1 * MIB, `budget presque rempli : ${full} sur ${budget}`);
+    // Le reste, par des envois de plus en plus petits (chacun tient ce qu'il a envoyé plus un pas
+    // de 16 Kio), jusqu'à moins de 48 Kio libres : une sonde de 60 Ko ne peut plus tenir, même
+    // seule. Avec plus de place, des sondes servies l'une après l'autre passeraient toutes.
+    for (let i = 0; i < 20 && budget - full >= 48 * KIB; i += 1) {
+      held.push(slow('/i', 64 * KIB, Math.min(60 * KIB, Math.floor((budget - full) / 2))));
+      full = await settled();
+    }
+    assert.ok(budget - full < 48 * KIB, `budget rempli : ${full} sur ${budget}`);
     assert.ok(await gauge('synalyse_ingest_bytes_in_flight') >= full, 'les octets en vol comptent le budget');
 
-    // La place restante, quelques dizaines de Kio au plus, ne suffit pas à huit envois de 40 Ko.
-    const pad = 'x'.repeat(40 * KIB);
+    // La place restante ne suffit à aucun envoi de 60 Ko.
+    const pad = 'x'.repeat(60 * KIB);
     const probes = await Promise.all(Array.from({ length: 8 }, (_, i) => track(p.public_key, [{ u: `https://demo.test/plein/${i}`, p: { pad } }])));
     const refused = probes.find((r) => r.status === 503);
     assert.ok(refused, `statuts : ${probes.map((r) => r.status)}`);

@@ -1,0 +1,24 @@
+# bin/dev petit : le binaire de release compilé par bin/dev dans son conteneur plafonné, monté
+# dans la base de l'image de production (Dockerfile), au lieu de construire l'image : sur cette
+# machine, aucune compilation ne tourne hors du conteneur plafonné. SYNALYSE_IMAGE vaut alors
+# l'image debian de cette base, et SYNALYSE_PETIT_BIN le chemin du binaire.
+services:
+  donnees-init:
+    image: ${SYNALYSE_IMAGE}
+    command: ["chown", "10001:10001", "/var/lib/synalyse"]
+    volumes:
+      - donnees:/var/lib/synalyse
+  migrate:
+    user: "10001:10001"
+    entrypoint: ["/usr/local/bin/synalyse"]
+    volumes:
+      - ${SYNALYSE_PETIT_BIN:?}:/usr/local/bin/synalyse:ro
+  synalyse:
+    user: "10001:10001"
+    entrypoint: ["/usr/local/bin/synalyse"]
+    environment:
+      SYNALYSE_DATA_DIR: /var/lib/synalyse
+    volumes:
+      - ${SYNALYSE_PETIT_BIN:?}:/usr/local/bin/synalyse:ro
+    depends_on:
+      donnees-init: { condition: service_completed_successfully }

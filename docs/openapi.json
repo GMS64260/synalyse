@@ -6623,64 +6623,111 @@
         }
       },
       "ImportEvent": {
-        "allOf": [
-          {
-            "$ref": "#/components/schemas/RawEvent"
-          },
-          {
-            "type": "object",
-            "required": [
-              "ts",
-              "visitor"
-            ],
-            "properties": {
-              "ts": {
-                "type": "integer",
-                "format": "int64",
-                "description": "Horodatage Unix en millisecondes."
-              },
-              "visitor": {
-                "type": "string",
-                "description": "Identifiant du visiteur dans le système d'origine ; il est haché, jamais stocké."
-              },
-              "user": {
-                "type": [
-                  "string",
-                  "null"
-                ],
-                "description": "Identifiant d'utilisateur connu du site : le visiteur est alors un utilisateur identifié."
-              },
-              "traits": {},
-              "ua": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "lang": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "screen_w": {
-                "type": [
-                  "integer",
-                  "null"
-                ],
-                "format": "int32"
-              },
-              "uuid": {
-                "type": [
-                  "string",
-                  "null"
-                ],
-                "description": "Identifiant de l'événement (UUID), pour un import qui a les siens ; sinon un identifiant\ndéterministe est calculé. Rejouer un import ne double pas ses événements."
-              }
-            }
-          }
+        "type": "object",
+        "description": "Événement daté à importer : les champs du traceur (`t`, `n`, `u`, `r`, `ti`, `p`), plus son\ninstant et son visiteur. Des propriétés (`p`) ou des traits de plus de 64 Kio de JSON sont\nabandonnés, l'événement est gardé.",
+        "required": [
+          "ts",
+          "visitor",
+          "u"
         ],
-        "description": "Événement daté à importer : les champs du traceur (`t`, `n`, `u`, `r`, `ti`, `p`), plus son\ninstant et son visiteur."
+        "properties": {
+          "ts": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Horodatage Unix en millisecondes."
+          },
+          "visitor": {
+            "type": "string",
+            "description": "Identifiant du visiteur dans le système d'origine ; il est haché, jamais stocké."
+          },
+          "user": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Identifiant d'utilisateur connu du site : le visiteur est alors un utilisateur identifié."
+          },
+          "traits": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "ua": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lang": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "screen_w": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "uuid": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Identifiant de l'événement (UUID), pour un import qui a les siens ; sinon un identifiant\ndéterministe est calculé. Rejouer un import ne double pas ses événements."
+          },
+          "t": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Type : « pageview » (défaut) ou « event »."
+          },
+          "n": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Nom de l'événement personnalisé."
+          },
+          "u": {
+            "type": "string",
+            "description": "URL complète de la page."
+          },
+          "r": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Référent."
+          },
+          "ti": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Titre de la page."
+          },
+          "p": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Propriétés libres."
+          },
+          "o": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Ancienneté de l'événement en millisecondes au moment de l'envoi (sans effet à l'import).",
+            "minimum": 0
+          }
+        }
       },
       "ImportResult": {
         "type": "object",
@@ -7463,58 +7510,6 @@
           "owner",
           "support"
         ]
-      },
-      "RawEvent": {
-        "type": "object",
-        "required": [
-          "u"
-        ],
-        "properties": {
-          "t": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Type : « pageview » (défaut) ou « event »."
-          },
-          "n": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Nom de l'événement personnalisé."
-          },
-          "u": {
-            "type": "string",
-            "description": "URL complète de la page."
-          },
-          "r": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Référent."
-          },
-          "ti": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Titre de la page."
-          },
-          "p": {
-            "description": "Propriétés libres."
-          },
-          "o": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64",
-            "description": "Ancienneté de l'événement en millisecondes au moment de l'envoi.",
-            "minimum": 0
-          }
-        }
       },
       "Realtime": {
         "type": "object",

@@ -30,12 +30,18 @@ use super::{Project, RawEvent, SaltStore, client_ip};
 use crate::error::AppError;
 use crate::metrics::{self, Rejection};
 use crate::referrer::{self, Acquisition};
-use crate::store::{PAGEVIEW, bridge_name};
+use crate::store::{PAGEVIEW, bridge_name, with_title};
 use crate::ua::{self, Agent};
 use crate::{ids, ingest};
 
 /// Plafond des propriétés d'un événement, une fois nettoyées (palier S).
 pub const MAX_PROPS_BYTES: usize = 2048;
+/// Texte JSON des propriétés (ou des traits) d'un import lu au plus : au-delà, il est abandonné
+/// sans être analysé (l'analyse d'un objet en `Value` coûte plusieurs fois sa taille). Le traceur
+/// n'en envoie jamais plus, son corps étant borné à 64 Kio. Tout est perdu, même ce qui aurait
+/// tenu après nettoyage (chaînes tronquées, clés retirées) : `$set`, et les propriétés qui
+/// nomment un événement de pont Matomo (`$outlink` redevient `outlink`).
+pub const MAX_RAW_PROPS_BYTES: usize = 64 << 10;
 /// Plafond des propriétés d'un visiteur identifié (`tr`, `traits`, `$set`).
 const MAX_TRAITS_BYTES: usize = 2048;
 /// Longueur maximale d'une chaîne, en caractères, et d'un nom de propriété.
@@ -88,7 +94,7 @@ pub struct CanonicalEvent {
     pub name: String,
     pub host: String,
     pub path: String,
-    pub title: Option<String>,
+    /// Propriétés nettoyées, titre de la page compris (`$title`) : elles sont écrites telles quelles.
     pub props: Option<Value>,
     pub acquisition: Acquisition,
     pub agent: Agent,
@@ -369,15 +375,25 @@ pub(crate) fn clean_traits(traits: Option<Value>) -> Option<Value> {
     (size > 2 && size <= MAX_TRAITS_BYTES).then_some(value)
 }
 
-/// Transforme un événement brut en événement canonique, ou None s'il est à ignorer.
-pub fn build_event(ctx: &VisitorContext, ts: DateTime<Utc>, raw: &RawEvent) -> Option<CanonicalEvent> {
+/// Transforme un événement brut en événement canonique, ou None s'il est à ignorer. Des propriétés
+/// abandonnées (trop lourdes après nettoyage) sont comptées, une fois l'événement gardé.
+pub fn build_event(ctx: &VisitorContext, ts: DateTime<Utc>, raw: RawEvent) -> Option<CanonicalEvent> {
+    let (event, dropped) = build_event_uncounted(ctx, ts, raw)?;
+    if dropped {
+        metrics::reject(Rejection::Properties, 1);
+    }
+    Some(event)
+}
+
+/// Comme `build_event`, sans compter : vrai en second si des propriétés ont été abandonnées.
+/// L'import compte lui-même, une fois l'appel écrit.
+pub fn build_event_uncounted(ctx: &VisitorContext, ts: DateTime<Utc>, raw: RawEvent) -> Option<(CanonicalEvent, bool)> {
     let url = referrer::parse_url(&raw.u)?;
     if !ctx.project.accepts_host(&url.host) {
         return None;
     }
     let title = clip_opt(raw.ti.as_deref(), 300);
-    let Properties { props, set, dropped } =
-        properties(raw.p.clone(), ctx.distinct.as_deref(), title_bytes(title.as_deref()));
+    let Properties { props, set, dropped } = properties(raw.p, ctx.distinct.as_deref(), title_bytes(title.as_deref()));
     let name = match raw.t.as_deref().unwrap_or("pageview") {
         "pageview" => PAGEVIEW.to_string(),
         "event" => {
@@ -400,11 +416,7 @@ pub fn build_event(ctx: &VisitorContext, ts: DateTime<Utc>, raw: &RawEvent) -> O
         }
         (traits, set) => traits.or(set),
     };
-    // Compté une fois l'événement gardé : un événement refusé ensuite ne l'est pas deux fois.
-    if dropped {
-        metrics::reject(Rejection::Properties, 1);
-    }
-    Some(CanonicalEvent {
+    let event = CanonicalEvent {
         project_id: ctx.project.id,
         tz: ctx.project.tz,
         ts,
@@ -418,13 +430,24 @@ pub fn build_event(ctx: &VisitorContext, ts: DateTime<Utc>, raw: &RawEvent) -> O
         acquisition: referrer::classify(&url, raw.r.as_deref()),
         host: clip(&url.host, 255),
         path: clip(&url.path, 1024),
-        title,
-        props,
+        props: with_title(props, title),
         agent: ctx.agent,
         lang: ctx.lang.clone(),
         screen_w: ctx.screen_w,
         uuid: None,
-    })
+    };
+    Some((event, dropped))
+}
+
+/// Un événement de page complet, pour les tests d'autres modules.
+#[cfg(test)]
+pub fn test_event(props: Value) -> CanonicalEvent {
+    let ctx = tests::ctx(&["demo.test"]);
+    let raw = RawEvent {
+        p: Some(props),
+        ..serde_json::from_str(r#"{"u":"https://demo.test/a?utm_source=lettre"}"#).unwrap()
+    };
+    build_event(&ctx, Utc::now(), raw).expect("événement d'essai")
 }
 
 #[cfg(test)]
@@ -554,7 +577,7 @@ mod tests {
         assert_eq!(clean_traits(None), None);
     }
 
-    fn ctx(domains: &[&str]) -> VisitorContext {
+    pub(super) fn ctx(domains: &[&str]) -> VisitorContext {
         VisitorContext {
             project: Arc::new(Project {
                 id: 1,
@@ -581,16 +604,17 @@ mod tests {
     #[test]
     fn builds_and_filters_events() {
         let now = Utc::now();
-        let pv = build_event(&ctx(&[]), now, &raw(r#"{"u":"https://demo.test/a?x=1","ti":"  Titre\n "}"#)).unwrap();
-        assert_eq!((pv.name.as_str(), pv.path.as_str(), pv.title.as_deref()), (PAGEVIEW, "/a", Some("Titre")));
+        let pv = build_event(&ctx(&[]), now, raw(r#"{"u":"https://demo.test/a?x=1","ti":"  Titre\n "}"#)).unwrap();
+        assert_eq!((pv.name.as_str(), pv.path.as_str()), (PAGEVIEW, "/a"));
+        assert_eq!(pv.props, Some(json!({ "$title": "Titre" })), "le titre est rangé dans les propriétés");
 
         let ev =
-            build_event(&ctx(&[]), now, &raw(r#"{"t":"event","n":"Ajout","u":"https://demo.test/a","p":{"sku":"x"}}"#))
+            build_event(&ctx(&[]), now, raw(r#"{"t":"event","n":"Ajout","u":"https://demo.test/a","p":{"sku":"x"}}"#))
                 .unwrap();
         assert_eq!(ev.name, "Ajout");
         assert!(ev.props.is_some());
 
-        let event = |json: &str| build_event(&ctx(&[]), now, &raw(json)).map(|e| e.name);
+        let event = |json: &str| build_event(&ctx(&[]), now, raw(json)).map(|e| e.name);
         assert_eq!(
             event(r#"{"t":"event","n":"outlink","u":"https://demo.test/","p":{"target_host":"autre.test"}}"#)
                 .as_deref(),
@@ -600,7 +624,7 @@ mod tests {
         let to_ip = build_event(
             &ctx(&[]),
             now,
-            &raw(r#"{"t":"event","n":"outlink","u":"https://demo.test/","p":{"target_host":"192.0.2.20"}}"#),
+            raw(r#"{"t":"event","n":"outlink","u":"https://demo.test/","p":{"target_host":"192.0.2.20"}}"#),
         )
         .unwrap();
         assert_eq!(to_ip.name, "$outlink", "l'hôte de destination n'est pas l'adresse du visiteur");
@@ -613,20 +637,20 @@ mod tests {
         assert_eq!(event(r#"{"t":"event","n":"$pageview","u":"https://demo.test/"}"#), None, "préfixe réservé");
 
         assert!(
-            build_event(&ctx(&[]), now, &raw(r#"{"t":"event","u":"https://demo.test/a"}"#)).is_none(),
+            build_event(&ctx(&[]), now, raw(r#"{"t":"event","u":"https://demo.test/a"}"#)).is_none(),
             "événement sans nom"
         );
-        assert!(build_event(&ctx(&[]), now, &raw(r#"{"t":"autre","u":"https://demo.test/a"}"#)).is_none());
-        assert!(build_event(&ctx(&[]), now, &raw(r#"{"u":"javascript:alert(1)"}"#)).is_none());
+        assert!(build_event(&ctx(&[]), now, raw(r#"{"t":"autre","u":"https://demo.test/a"}"#)).is_none());
+        assert!(build_event(&ctx(&[]), now, raw(r#"{"u":"javascript:alert(1)"}"#)).is_none());
         let long = "a".repeat(1000);
         let big = format!(r#"{{"u":"https://demo.test/","p":{{"a":"{long}","b":"{long}","c":"{long}"}}}}"#);
-        assert!(build_event(&ctx(&[]), now, &raw(&big)).unwrap().props.is_none(), "propriétés trop lourdes écartées");
-        let not_object = build_event(&ctx(&[]), now, &raw(r#"{"u":"https://demo.test/","p":[1,2]}"#)).unwrap();
+        assert!(build_event(&ctx(&[]), now, raw(&big)).unwrap().props.is_none(), "propriétés trop lourdes écartées");
+        let not_object = build_event(&ctx(&[]), now, raw(r#"{"u":"https://demo.test/","p":[1,2]}"#)).unwrap();
         assert!(not_object.props.is_none());
         let nul = build_event(
             &ctx(&[]),
             now,
-            &raw(r#"{"t":"event","n":"a\u0000b","u":"https://demo.test/","p":{"k":"\u0000"}}"#),
+            raw(r#"{"t":"event","n":"a\u0000b","u":"https://demo.test/","p":{"k":"\u0000"}}"#),
         )
         .unwrap();
         assert_eq!((nul.name.as_str(), nul.props), ("ab", Some(serde_json::json!({"k": ""}))), "octets nuls retirés");
@@ -636,9 +660,9 @@ mod tests {
     fn domain_allow_list() {
         let now = Utc::now();
         let allowed = ctx(&["demo.test"]);
-        assert!(build_event(&allowed, now, &raw(r#"{"u":"https://www.demo.test/"}"#)).is_some());
-        assert!(build_event(&allowed, now, &raw(r#"{"u":"https://app.demo.test/"}"#)).is_some());
-        assert!(build_event(&allowed, now, &raw(r#"{"u":"https://evildemo.test/"}"#)).is_none());
-        assert!(build_event(&allowed, now, &raw(r#"{"u":"https://autre.test/"}"#)).is_none());
+        assert!(build_event(&allowed, now, raw(r#"{"u":"https://www.demo.test/"}"#)).is_some());
+        assert!(build_event(&allowed, now, raw(r#"{"u":"https://app.demo.test/"}"#)).is_some());
+        assert!(build_event(&allowed, now, raw(r#"{"u":"https://evildemo.test/"}"#)).is_none());
+        assert!(build_event(&allowed, now, raw(r#"{"u":"https://autre.test/"}"#)).is_none());
     }
 }

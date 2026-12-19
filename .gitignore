@@ -5,3 +5,5 @@ target/
 node_modules/
 *.log
 .dev.env
+/deploy/*/secrets/
+/deploy/*/sauvegardes/

@@ -70,7 +70,7 @@ pub async fn event_present(
 }
 
 /// Écrit les événements d'un lot en une seule instruction. Le titre de page est déjà dans `props`.
-pub async fn insert_events(tx: &Transaction<'_>, events: &[EventRow]) -> Result<u64, AppError> {
+pub async fn insert_events(tx: &Transaction<'_>, events: &[EventRow<'_>]) -> Result<u64, AppError> {
     if events.is_empty() {
         return Ok(0);
     }
@@ -93,13 +93,13 @@ pub async fn insert_events(tx: &Transaction<'_>, events: &[EventRow]) -> Result<
         project.push(e.project_id);
         ts.push(e.ts);
         uuid.push(e.uuid);
-        name.push(e.name.as_str());
+        name.push(e.name.as_ref());
         actor.push(e.actor_id);
         distinct.push(e.distinct_id.as_deref());
         session.push(e.session_id);
-        host.push(e.host.as_str());
-        path.push(e.path.as_str());
-        props.push(e.props.as_ref());
+        host.push(e.host.as_ref());
+        path.push(e.path.as_ref());
+        props.push(e.props.as_deref());
     }
     let insert = tx
         .prepare_cached(

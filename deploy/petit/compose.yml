@@ -1,0 +1,138 @@
+# Palier S de Synalyse : un serveur et son PostgreSQL sur une petite machine, 300 Mio en tout,
+# sans swap (architecture § 2.2). Mode d'emploi, mesures et sauvegarde : README.md de ce dossier.
+#
+#   ./secrets.sh                                    # une fois : mots de passe et adresses
+#   SYNALYSE_IMAGE=ghcr.io/<dépôt>:<version> SYNALYSE_BASE_URL=https://stats.exemple.fr \
+#     docker compose up -d
+#
+# Le serveur écoute sur 127.0.0.1:8292 (SYNALYSE_PORT) : un mandataire (nginx, Caddy) le publie
+# en https. /metrics n'est pas servi : voir le README pour l'ouvrir à un collecteur.
+name: synalyse
+
+services:
+  postgres:
+    image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+    command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: synalyse
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets: [postgres_password, owner_password, app_password]
+    volumes:
+      - ./postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - ./initdb:/docker-entrypoint-initdb.d:ro
+      - base:/var/lib/postgresql/data
+    mem_limit: 176m
+    memswap_limit: 176m
+    # Le point d'entrée de l'image ne fait que corriger les droits du dossier de données et
+    # changer de compte.
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "synalyse"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  # Migrations, par la connexion propriétaire, avant chaque démarrage du serveur. Une migration
+  # lourde refuse de commencer tant qu'un serveur est connecté : voir le README du dépôt.
+  migrate:
+    image: ${SYNALYSE_IMAGE:?SYNALYSE_IMAGE donne l'image de Synalyse, par exemple ghcr.io/<dépôt>:<version>}
+    command: ["migrate"]
+    environment:
+      SYNALYSE_DATABASE_URL_FILE: /run/secrets/app_url
+      SYNALYSE_DATABASE_OWNER_URL_FILE: /run/secrets/owner_url
+    secrets: [app_url, owner_url]
+    depends_on:
+      postgres: { condition: service_healthy }
+    mem_limit: 124m
+    memswap_limit: 124m
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # La sonde de l'image interroge un serveur : une migration n'en a pas.
+    healthcheck:
+      disable: true
+    restart: "no"
+
+  synalyse:
+    image: ${SYNALYSE_IMAGE:?SYNALYSE_IMAGE donne l'image de Synalyse, par exemple ghcr.io/<dépôt>:<version>}
+    command: ["serve"]
+    environment:
+      SYNALYSE_DATABASE_URL_FILE: /run/secrets/app_url
+      SYNALYSE_DATABASE_OWNER_URL_FILE: /run/secrets/owner_url
+      SYNALYSE_BASE_URL: ${SYNALYSE_BASE_URL:?SYNALYSE_BASE_URL donne l'adresse publique, par exemple https://stats.exemple.fr}
+      SYNALYSE_LISTEN: 0.0.0.0:8292
+      # Nombre de mandataires devant le serveur (1 : nginx ou Caddy sur la machine).
+      SYNALYSE_TRUSTED_PROXIES: ${SYNALYSE_TRUSTED_PROXIES:-1}
+      SYNALYSE_SECURITY_CONTACT: ${SYNALYSE_SECURITY_CONTACT:-}
+      SYNALYSE_LOG_FORMAT: json
+      # Runtime, pools et bornes du palier S (README) : 2 fils de travail, 4 fils pour les
+      # opérations bloquantes, 5 connexions partagées à la base (plus 2 pour le rédacteur et 2 pour
+      # la connexion propriétaire), 128 connexions HTTP à la fois, une vérification de mot de
+      # passe à la fois (19 Mio).
+      SYNALYSE_WORKER_THREADS: "2"
+      SYNALYSE_BLOCKING_THREADS: "4"
+      SYNALYSE_DATABASE_POOL_SIZE: "5"
+      SYNALYSE_MAX_CONNECTIONS: "128"
+      SYNALYSE_PASSWORD_CHECKS: "1"
+    secrets: [app_url, owner_url]
+    volumes:
+      - donnees:/var/lib/synalyse
+    ports:
+      - "127.0.0.1:${SYNALYSE_PORT:-8292}:8292"
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    mem_limit: 124m
+    memswap_limit: 124m
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "synalyse", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    # Le serveur finit d'écrire la file avant de s'arrêter (10 s au plus).
+    stop_grace_period: 20s
+    restart: unless-stopped
+
+  # Sauvegarde à la demande (README) : bin/backup du dépôt, lancé dans l'image de PostgreSQL, qui a
+  # pg_dump, pg_restore, tar et sha256sum. « docker compose run --rm sauvegarde ». Même image que
+  # le service postgres : pg_dump refuse un serveur d'une version majeure plus récente.
+  sauvegarde:
+    profiles: [outils]
+    image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+    entrypoint: ["/outils/backup", "/sauvegardes"]
+    # root : les enregistrements ne sont lisibles que du compte du serveur.
+    user: root
+    environment:
+      SYNALYSE_DATABASE_OWNER_URL_FILE: /run/secrets/owner_url
+      SYNALYSE_DATA_DIR: /var/lib/synalyse
+    secrets: [owner_url]
+    volumes:
+      - ${SYNALYSE_OUTILS:-../../bin}:/outils:ro
+      - donnees:/var/lib/synalyse
+      - ${SYNALYSE_SAUVEGARDES:-./sauvegardes}:/sauvegardes
+    depends_on:
+      postgres: { condition: service_healthy }
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    security_opt: ["no-new-privileges:true"]
+    restart: "no"
+
+# Fichiers écrits par secrets.sh, dans un dossier fermé aux autres comptes de la machine.
+secrets:
+  postgres_password: { file: ./secrets/postgres_password }
+  owner_password: { file: ./secrets/owner_password }
+  app_password: { file: ./secrets/app_password }
+  owner_url: { file: ./secrets/owner_url }
+  app_url: { file: ./secrets/app_url }
+
+volumes:
+  base:
+  donnees:

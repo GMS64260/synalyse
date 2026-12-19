@@ -1,0 +1,9 @@
+# Tâche « petit » (petit.sh) : réglages d'essai par-dessus deploy/petit/compose.yml. Pas de
+# mandataire devant le serveur, et /metrics servi puis publié sur la machine pour les tests.
+services:
+  synalyse:
+    environment:
+      SYNALYSE_TRUSTED_PROXIES: "0"
+      SYNALYSE_METRICS_LISTEN: 0.0.0.0:9292
+    ports:
+      - "127.0.0.1:${SYNALYSE_PETIT_METRICS_PORT:-9392}:9292"

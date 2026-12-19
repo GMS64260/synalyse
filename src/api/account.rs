@@ -29,8 +29,9 @@ pub struct Login {
     password: String,
 }
 
-/// Vérifications de mot de passe en cours à la fois (palier S), et attente d'un tour au plus.
-static PASSWORD_TURNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+/// Vérifications de mot de passe en cours à la fois (`SYNALYSE_PASSWORD_CHECKS`, 19 Mio chacune),
+/// fixées au premier appel, et attente d'un tour au plus.
+static PASSWORD_TURNS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
 const PASSWORD_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn session_cookie(state: &AppState, value: &str, max_age: i64) -> HeaderValue {
@@ -67,7 +68,7 @@ pub async fn login(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(body): Json<Login>,
+    super::JsonBody(body): super::JsonBody<Login>,
 ) -> Result<Response, AppError> {
     authz::public();
     let email = body.email.trim().to_lowercase();
@@ -78,15 +79,18 @@ pub async fn login(
     let salt = state.salts.today(&state.pool, chrono::Utc::now()).await?;
     let (by_email, by_address) = (limiter::email_key(&salt, &email), limiter::address_key(&salt, ip));
     // Le tour de vérification d'abord, le limiteur ensuite : des essais simultanés passent un à
-    // un (deux au plus) entre la lecture du compteur et l'échec compté, et la mémoire d'Argon2
-    // reste bornée.
-    let _turn = tokio::time::timeout(PASSWORD_WAIT, PASSWORD_TURNS.acquire())
-        .await
-        .map_err(|_| AppError::Unavailable {
-            message: "Trop de connexions en cours : réessayez.".into(),
-            retry_after: PASSWORD_WAIT.as_secs(),
-        })?
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+    // un (`SYNALYSE_PASSWORD_CHECKS` au plus) entre la lecture du compteur et l'échec compté, et
+    // la mémoire d'Argon2 reste bornée.
+    let _turn = tokio::time::timeout(
+        PASSWORD_WAIT,
+        PASSWORD_TURNS.get_or_init(|| tokio::sync::Semaphore::new(state.config.password_checks)).acquire(),
+    )
+    .await
+    .map_err(|_| AppError::Unavailable {
+        message: "Trop de connexions en cours : réessayez.".into(),
+        retry_after: PASSWORD_WAIT.as_secs(),
+    })?
+    .map_err(|e| AppError::Internal(e.to_string()))?;
     let mut client = state.pool.get().await?;
     let blocked = if limiter::blocked(&**client, &by_email, limiter::MAX_FAILURES).await? {
         Some((&by_email, "account"))

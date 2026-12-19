@@ -125,7 +125,7 @@ pub async fn create(
     State(state): State<AppState>,
     principal: Principal,
     Path(project): Path<i64>,
-    Json(rule): Json<Rule>,
+    super::JsonBody(rule): super::JsonBody<Rule>,
 ) -> Result<Json<Value>, AppError> {
     let mut client = state.pool.get().await?;
     let access =
@@ -163,7 +163,7 @@ pub async fn update(
     State(state): State<AppState>,
     principal: Principal,
     Path((project, id)): Path<(i64, i64)>,
-    Json(rule): Json<Rule>,
+    super::JsonBody(rule): super::JsonBody<Rule>,
 ) -> Result<Json<Value>, AppError> {
     let mut client = state.pool.get().await?;
     let access =

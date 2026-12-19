@@ -863,7 +863,13 @@ pub struct Beat {
     pub prefix: String,
     pub roles: String,
     pub data_dir: PathBuf,
+    /// Pools dont les connexions inutilisées depuis `IDLE_CONNECTION` sont fermées.
+    pub idle: Vec<Pool>,
 }
+
+/// Une connexion inutilisée depuis ce délai est fermée : chaque processus de PostgreSQL garde
+/// plusieurs Mo (caches du catalogue, mémoire des dernières requêtes) tant qu'elle reste ouverte.
+const IDLE_CONNECTION: Duration = Duration::from_secs(300);
 
 /// Pertes et refus à ajouter à `ingest_counters` : ce qui a été compté depuis le dernier envoi.
 fn deltas(
@@ -905,10 +911,14 @@ pub async fn heartbeat(beat: Beat, mut stop: tokio::sync::watch::Receiver<bool>)
             _ = tick.tick() => false,
             _ = stop.changed() => true,
         };
-        // Toutes les minutes, la place libre au milieu des tas de glibc retourne au système : un
-        // gros import laisse sinon des dizaines de Mo de petits blocs libérés mais retenus.
+        // Toutes les minutes, la place libre au milieu des tas de glibc retourne au système (un
+        // gros import laisse sinon des dizaines de Mo de petits blocs libérés mais retenus), et
+        // les connexions restées inutilisées depuis cinq minutes sont fermées.
         if beats.is_multiple_of(4) {
             release_free_memory();
+            for pool in &beat.idle {
+                pool.retain(|_, metrics| metrics.last_used() < IDLE_CONNECTION);
+            }
         }
         let mut stats = metrics::snapshot();
         stats["disk"] =

@@ -3,16 +3,14 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use chrono_tz::Tz;
 use serde_json::json;
 
-use super::{Browser, LiveHit, Project, RawEvent, clip, write_live};
+use super::{Browser, LiveHit, RawEvent, clip, write_live};
 use crate::metrics::{self, Rejection};
 use crate::{AppState, error::AppError, referrer};
 
@@ -82,26 +80,10 @@ async fn receive(state: &AppState, peer: SocketAddr, headers: &HeaderMap, fields
         metrics::reject(Rejection::InvalidEvent, 1);
         return Ok(());
     };
-    let client = state.pool.get().await?;
-    let Some(row) = client
-        .query_opt(
-            "SELECT id, timezone, domains FROM projects
-              WHERE matomo_site_id = $1 AND archived_at IS NULL AND cardinality(domains) > 0",
-            &[&site_id],
-        )
-        .await?
-    else {
+    let Some(project) = state.projects.by_matomo_site(&state.pool, site_id).await? else {
         metrics::reject(Rejection::UnknownProject, 1);
         return Ok(());
     };
-    drop(client);
-    let timezone: String = row.get(1);
-    let project = Arc::new(Project {
-        id: row.get(0),
-        tz: timezone.parse::<Tz>().unwrap_or(chrono_tz::UTC),
-        domains: row.get(2),
-        recording: Default::default(),
-    });
     let hit = LiveHit {
         d: None,
         tr: None,

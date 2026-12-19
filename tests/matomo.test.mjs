@@ -55,3 +55,26 @@ test('le pont reçoit pages, clics et objectifs sans importer les identifiants d
   assert.match(optOut.headers.get('content-type'), /javascript/);
   assert.equal((await probe('/index.php?module=API')).status, 404);
 });
+
+test('un identifiant Matomo déplacé d\'un projet à l\'autre vaut aussitôt pour les visites suivantes', async () => {
+  const cookie = await login();
+  const a = await newProject(cookie, { timezone: 'UTC' });
+  const b = await newProject(cookie, { timezone: 'UTC' });
+  const site = a.id + 200_000;
+  const update = (project, matomo_site_id) => call('PATCH', `/api/v1/projects/${project.id}`, { cookie, body: { matomo_site_id } });
+  const hit = (path) => probe(`${BASE}/matomo.php?${new URLSearchParams({ idsite: site, rec: '1', url: `https://demo.test/${path}` })}`, { headers: { 'user-agent': BROWSER } });
+  const date = dayIn('UTC');
+  const events = async (project) => (await call('GET', `/api/v1/projects/${project.id}/stats/summary?from=${date}&to=${date}`, { cookie })).body.events;
+  assert.equal((await update(a, site)).status, 200);
+  await hit('a');
+  await eventually(() => events(a), (n) => n === 1);
+  // Retiré, l'identifiant ne mène plus nulle part, même si le projet était déjà en cache.
+  assert.equal((await update(a, null)).status, 200);
+  await hit('orpheline');
+  // Associé à B : la visite suivante y est écrite. Le rédacteur écrit dans l'ordre reçu, donc
+  // quand elle est là, la visite orpheline aurait déjà été écrite dans A.
+  assert.equal((await update(b, site)).status, 200);
+  await hit('b');
+  await eventually(() => events(b), (n) => n === 1);
+  assert.equal(await events(a), 1);
+});

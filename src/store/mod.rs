@@ -7,6 +7,7 @@
 
 pub mod pg;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use chrono::{DateTime, Days, NaiveDate, NaiveTime, TimeZone, Utc};
@@ -242,21 +243,23 @@ impl Filters {
     }
 }
 
-/// Événement prêt à être rendu durable.
+/// Événement prêt à être rendu durable. Il emprunte ses textes et ses propriétés à l'événement
+/// normalisé (le rédacteur réécrit un lot refusé sans recopier ses lignes) ; l'import Matomo
+/// historique les possède.
 #[derive(Debug, Clone)]
-pub struct EventRow {
+pub struct EventRow<'a> {
     pub project_id: i64,
     pub ts: DateTime<Utc>,
     pub uuid: Uuid,
-    pub name: String,
+    pub name: Cow<'a, str>,
     /// Personne résolue à l'ingestion, jamais réécrite.
     pub actor_id: i64,
     /// Identifiant tel qu'envoyé (sans le préfixe « u: ») ; None pour un anonyme.
-    pub distinct_id: Option<String>,
+    pub distinct_id: Option<Cow<'a, str>>,
     pub session_id: Option<i64>,
-    pub host: String,
-    pub path: String,
-    pub props: Option<Value>,
+    pub host: Cow<'a, str>,
+    pub path: Cow<'a, str>,
+    pub props: Option<Cow<'a, Value>>,
 }
 
 /// Clé d'une visite : (projet, instant d'ancrage, identifiant).
@@ -351,8 +354,8 @@ impl SessionDelta {
 
 /// Lot préparé par le rédacteur (identité et visites déjà traitées dans la transaction).
 #[derive(Debug, Default)]
-pub struct PreparedBatch {
-    pub events: Vec<EventRow>,
+pub struct PreparedBatch<'a> {
+    pub events: Vec<EventRow<'a>>,
 }
 
 /// Moment où un lot devient durable.
@@ -371,7 +374,7 @@ pub enum EventStore {
 
 impl EventStore {
     /// Rend le lot durable dans la transaction du rédacteur.
-    pub async fn persist(&self, tx: &Transaction<'_>, batch: &PreparedBatch) -> Result<Durability, AppError> {
+    pub async fn persist(&self, tx: &Transaction<'_>, batch: &PreparedBatch<'_>) -> Result<Durability, AppError> {
         match self {
             Self::Postgres => {
                 pg::write::insert_events(tx, &batch.events).await?;

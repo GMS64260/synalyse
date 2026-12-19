@@ -2,7 +2,7 @@
 # Outils de développement de Synalyse. La compilation tourne dans un conteneur
 # plafonné en mémoire : le VPS ne doit jamais geler à cause d'un build.
 # Usage : bin/dev cargo <args> | build | check | unit | db [--fresh] | run | cli <args> | psql | stop | logs | test | reprise
-#         | openapi | deny | sbom | backup [dossier] | restore <archive> | restauration | sh
+#         | openapi | deny | sbom | backup [dossier] | restore <archive> | restauration | banc | petit | sh
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 IMAGE=synalyse-build
@@ -219,6 +219,20 @@ SQL
       SYNALYSE_TEST_METRICS="http://127.0.0.1:$METRICS_PORT" SYNALYSE_TEST_POISON_PATH="$POISON" \
       SYNALYSE_TEST_PSQL="sudo -n docker exec -i $DB psql" && node --test "$@" tests/*.test.mjs \
       && node --test --test-concurrency=1 "$@" tests/serie/*.test.mjs ;;
+  petit)
+    # Tâche « petit » (tests/petit/petit.sh), comme en CI, avec le binaire de release : compilé ici
+    # dans le conteneur plafonné, puis monté dans la base de l'image de production, sans construire
+    # l'image. Le verrou de la machine reste pris jusqu'à la fin (pile de 300 Mio et suite).
+    # Options : celles du banc (tests/banc/rafale.mjs), joué après la suite.
+    toolchain cargo build --release --locked
+    mkdir -p "$ROOT/target/petit"
+    # Écrit à côté puis renommé : un binaire encore monté par une pile gardée n'est pas écrasé.
+    sudo -n docker run --rm -v "$CACHE":/cache:ro "$IMAGE" cat /cache/target/release/synalyse > "$ROOT/target/petit/synalyse.neuf"
+    chmod 755 "$ROOT/target/petit/synalyse.neuf"
+    mv -f "$ROOT/target/petit/synalyse.neuf" "$ROOT/target/petit/synalyse"
+    base=$(sed -n 's/^FROM \(debian:[^ ]*\).*/\1/p' "$ROOT/Dockerfile")
+    DOCKER="sudo -n docker" SYNALYSE_PETIT_LOCAL=1 SYNALYSE_IMAGE="$base" \
+      SYNALYSE_PETIT_BIN="$ROOT/target/petit/synalyse" "$ROOT/tests/petit/petit.sh" "$@" ;;
   banc)
     # Banc de débit de bout en bout du rédacteur (tests/banc/rafale.mjs) contre le serveur de dev :
     # rafale du traceur, puis rafale d'import. Options : --evenements, --paralleles, --imports,

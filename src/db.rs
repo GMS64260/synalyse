@@ -191,8 +191,12 @@ pub fn connect(database_url: &str, ca_file: Option<&Path>, max_size: usize, appl
         }
     };
     // Délai d'attente d'une connexion : une base saturée donne une erreur, pas un serveur figé.
+    // La connexion rendue le plus récemment sert la première : en régime calme, les autres
+    // vieillissent, et le battement ferme celles qui n'ont pas servi depuis cinq minutes (en file
+    // FIFO, elles serviraient toutes à tour de rôle et resteraient ouvertes).
     Pool::builder(manager)
         .max_size(max_size)
+        .queue_mode(deadpool_postgres::QueueMode::Lifo)
         .runtime(deadpool_postgres::Runtime::Tokio1)
         .wait_timeout(Some(std::time::Duration::from_secs(5)))
         .build()

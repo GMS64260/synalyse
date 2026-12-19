@@ -35,7 +35,25 @@ pub struct Config {
     pub ingest_budget_bytes: usize,
     /// Taille de la file d'écriture, en octets (`SYNALYSE_INGEST_QUEUE_BYTES`, 16 Mio).
     pub ingest_queue_bytes: usize,
+    /// Connexions du pool partagé de `serve` (`SYNALYSE_DATABASE_POOL_SIZE`, 10) : API, tâches de
+    /// fond, battement. Le rédacteur a les siennes en plus (`WRITER_CONNECTIONS`).
+    pub database_pool_size: usize,
+    /// Connexions HTTP servies à la fois sur l'écoute publique (`SYNALYSE_MAX_CONNECTIONS`).
+    pub max_connections: usize,
+    /// Vérifications de mot de passe (Argon2, 19 Mio chacune) à la fois
+    /// (`SYNALYSE_PASSWORD_CHECKS`).
+    pub password_checks: usize,
 }
+
+/// Écoute par défaut (`SYNALYSE_LISTEN`).
+pub const DEFAULT_LISTEN: &str = "127.0.0.1:8292";
+
+/// Connexions réservées au rédacteur, hors du pool partagé : une pour la file en direct, une pour
+/// la file d'import. Une API chargée ne fait pas attendre l'écriture des événements.
+pub const WRITER_CONNECTIONS: usize = 2;
+/// Connexions de la connexion propriétaire d'un serveur de rôle worker (partitions, purge du
+/// journal d'audit).
+pub const OWNER_CONNECTIONS: usize = 2;
 
 /// Rôles d'un processus `serve` (architecture, principe P1) : `web`, `ingest` et `query`
 /// répondent en HTTP ; `worker` lance les tâches de fond et tient seul la connexion propriétaire.
@@ -91,7 +109,7 @@ impl Roles {
 
 impl Config {
     pub fn from_env() -> Result<Self, String> {
-        let listen = env_or("SYNALYSE_LISTEN", "127.0.0.1:8292");
+        let listen = env_or("SYNALYSE_LISTEN", DEFAULT_LISTEN);
         let listen = listen.parse().map_err(|_| format!("SYNALYSE_LISTEN invalide : {listen}"))?;
         let metrics_listen = match std::env::var("SYNALYSE_METRICS_LISTEN").ok().filter(|v| !v.is_empty()) {
             Some(text) => Some(text.parse().map_err(|_| format!("SYNALYSE_METRICS_LISTEN invalide : {text}"))?),
@@ -119,6 +137,9 @@ impl Config {
         let ingest_budget_bytes =
             bytes("SYNALYSE_INGEST_BUDGET_BYTES", crate::admission::DEFAULT_BUDGET, crate::admission::MIN_BUDGET)?;
         let ingest_queue_bytes = bytes("SYNALYSE_INGEST_QUEUE_BYTES", crate::admission::DEFAULT_QUEUE, 1 << 20)?;
+        let database_pool_size = count("SYNALYSE_DATABASE_POOL_SIZE", 10, 2, 200)?;
+        let max_connections = count("SYNALYSE_MAX_CONNECTIONS", 1024, 16, 65_536)?;
+        let password_checks = count("SYNALYSE_PASSWORD_CHECKS", 2, 1, 16)?;
         Ok(Self {
             listen,
             metrics_listen,
@@ -132,11 +153,31 @@ impl Config {
             security_contacts,
             ingest_budget_bytes,
             ingest_queue_bytes,
+            database_pool_size,
+            max_connections,
+            password_checks,
         })
     }
 
     pub fn secure_cookies(&self) -> bool {
         self.base_url.starts_with("https://")
+    }
+}
+
+/// Nombre lu dans `name`, de `min` à `max` ; `default` si la variable est absente ou vide.
+pub fn count(name: &str, default: usize, min: usize, max: usize) -> Result<usize, String> {
+    parse_count(name, std::env::var(name).ok().as_deref(), default, min, max)
+}
+
+fn parse_count(name: &str, text: Option<&str>, default: usize, min: usize, max: usize) -> Result<usize, String> {
+    match text.filter(|v| !v.trim().is_empty()) {
+        None => Ok(default),
+        Some(text) => text
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (min..=max).contains(n))
+            .ok_or_else(|| format!("{name} invalide : {text} (de {min} à {max})")),
     }
 }
 
@@ -227,6 +268,20 @@ fn secret_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Nombre de fils ou de connexions : absent ou vide, la valeur par défaut ; hors bornes ou
+    /// illisible, une erreur qui nomme la variable.
+    #[test]
+    fn counts_are_bounded() {
+        assert_eq!(parse_count("N", None, 10, 2, 200), Ok(10));
+        assert_eq!(parse_count("N", Some("  "), 10, 2, 200), Ok(10));
+        assert_eq!(parse_count("N", Some(" 5 "), 10, 2, 200), Ok(5));
+        assert_eq!(parse_count("N", Some("200"), 10, 2, 200), Ok(200));
+        for wrong in ["1", "201", "-3", "deux", "5.0"] {
+            let error = parse_count("SYNALYSE_X", Some(wrong), 10, 2, 200).unwrap_err();
+            assert!(error.starts_with("SYNALYSE_X invalide"), "{wrong} : {error}");
+        }
+    }
 
     #[test]
     fn security_contacts_are_uris() {

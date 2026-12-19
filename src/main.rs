@@ -54,6 +54,9 @@ pub struct AppState {
     pub readiness: Arc<status::ReadyCache>,
 }
 
+/// Connexions servies à la fois sur l'écoute interne de /metrics.
+const METRICS_CONNECTIONS: usize = 16;
+
 const USAGE: &str = "Usage :
   synalyse serve [--migrate]             démarre le serveur ; refuse si le schéma est en retard.
                                         --migrate applique d'abord les migrations légères
@@ -77,6 +80,8 @@ const USAGE: &str = "Usage :
                                         retention ; partitions et audit_purge demandent la connexion
                                         propriétaire. Les tâches voient le même SYNALYSE_DATA_DIR que
                                         les serveurs
+  synalyse healthcheck                   sonde de santé de l'image : demande /readyz au serveur de
+                                        SYNALYSE_LISTEN sur la même machine ; sort en erreur sans 200
   synalyse status [--json]               état du service : serveurs, file d'écriture, pertes, refus,
                                         tâches de fond, partitions, sauvegarde, disque et alertes ;
                                         sort en erreur s'il y a une alerte de niveau erreur
@@ -107,12 +112,21 @@ Configuration (variables d'environnement) :
   SYNALYSE_ROLES            rôles de « serve », séparés par des virgules : web, ingest, query
                             (routes HTTP) et worker (tâches de fond, partitions) ; tous par défaut
   SYNALYSE_LISTEN           adresse d'écoute, 127.0.0.1:8292 par défaut
+  SYNALYSE_MAX_CONNECTIONS  connexions HTTP servies à la fois sur cette écoute, 1 024 par défaut
+                            (jusqu'à 96 Kio chacune : en-têtes et corps de l'API)
   SYNALYSE_METRICS_LISTEN   écoute interne de /metrics (Prometheus), /readyz et /healthz ; aucune
                             par défaut. À ne pas exposer publiquement
   SYNALYSE_LOG_FORMAT       text (par défaut) ou json : une ligne JSON par événement de journal
   SYNALYSE_BASE_URL         adresse publique du service
   SYNALYSE_TRUSTED_PROXIES  nombre de mandataires de confiance devant le service (0 par défaut)
   SYNALYSE_DATA_DIR         dossier des enregistrements de session, ./data par défaut
+  SYNALYSE_WORKER_THREADS   fils de travail, un par cœur par défaut
+  SYNALYSE_BLOCKING_THREADS fils des opérations bloquantes (Argon2, gzip, fichiers), 16 par défaut
+  SYNALYSE_DATABASE_POOL_SIZE  connexions partagées de « serve », 10 par défaut ; le rédacteur en
+                            a 2 à lui, et un serveur de rôle worker 2 de plus (propriétaire)
+  SYNALYSE_PASSWORD_CHECKS  vérifications de mot de passe à la fois (19 Mio chacune), 2 par défaut
+  SYNALYSE_INGEST_BUDGET_BYTES, SYNALYSE_INGEST_QUEUE_BYTES  mémoire de la collecte : corps reçus
+                            (24 Mio par défaut) et file d'écriture (16 Mio)
   SYNALYSE_SECURITY_CONTACT contacts de sécurité de l'exploitant, séparés par des virgules
                             (adresse électronique, mailto:, https: ou tel:) : sert
                             /.well-known/security.txt ; sans eux, cette adresse donne 404";
@@ -152,9 +166,41 @@ fn fix_mmap_threshold() {
     }
 }
 
-#[tokio::main]
-async fn main() {
+/// Runtime de tokio aux fils comptés (architecture § 2.2) : `SYNALYSE_WORKER_THREADS` fils de
+/// travail (un par cœur par défaut, 2 au palier S) et au plus `SYNALYSE_BLOCKING_THREADS` fils pour
+/// les opérations bloquantes (Argon2, gzip, fichiers des enregistrements ; 16 par défaut, 4 au
+/// palier S). Chaque fil peut tenir sa propre arène de glibc : leur nombre pèse sur la mémoire.
+fn runtime() -> Result<tokio::runtime::Runtime, String> {
+    // La sonde de santé, lancée toutes les dix secondes, se contente d'un fil.
+    if std::env::args().nth(1).as_deref() == Some("healthcheck") {
+        return tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("runtime : {e}"));
+    }
+    let cores = std::thread::available_parallelism().map_or(2, std::num::NonZero::get);
+    let workers = config::count("SYNALYSE_WORKER_THREADS", cores, 1, 256)?;
+    let blocking = config::count("SYNALYSE_BLOCKING_THREADS", 16, 1, 512)?;
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(blocking)
+        .enable_all()
+        .build()
+        .map_err(|e| format!("runtime : {e}"))
+}
+
+fn main() {
     fix_mmap_threshold();
+    match runtime() {
+        Ok(runtime) => runtime.block_on(run()),
+        Err(message) => {
+            eprintln!("synalyse : {message}");
+            std::process::exit(2);
+        }
+    }
+}
+
+async fn run() {
     if let Err(message) = init_logging() {
         eprintln!("synalyse : {message}");
         std::process::exit(2);
@@ -187,6 +233,7 @@ async fn main() {
         },
         ["matomo", "import", project] => matomo_import(project).await,
         ["audience", "archive"] => archive_audience().await,
+        ["healthcheck"] => healthcheck().await,
         ["status"] => show_status(false).await,
         ["status", "--json"] => show_status(true).await,
         ["admin", "create", rest @ ..] => admin_create(rest).await,
@@ -206,6 +253,41 @@ async fn main() {
     }
 }
 
+/// Sonde de santé de l'image (`HEALTHCHECK` de Docker, qui n'a pas curl) : `GET /readyz` sur
+/// l'écoute du serveur, une adresse non précisée (`0.0.0.0`) remplacée par la boucle locale.
+async fn healthcheck() -> Result<(), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listen = std::env::var("SYNALYSE_LISTEN").unwrap_or_else(|_| config::DEFAULT_LISTEN.into());
+    let mut address: std::net::SocketAddr =
+        listen.parse().map_err(|_| format!("SYNALYSE_LISTEN invalide : {listen}"))?;
+    if address.ip().is_unspecified() {
+        let local: std::net::IpAddr =
+            if address.is_ipv4() { std::net::Ipv4Addr::LOCALHOST.into() } else { std::net::Ipv6Addr::LOCALHOST.into() };
+        address.set_ip(local);
+    }
+    let probe = async {
+        let mut stream = tokio::net::TcpStream::connect(address).await?;
+        stream.write_all(b"GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await?;
+        let mut head = Vec::with_capacity(64);
+        let mut buffer = [0u8; 64];
+        while !head.contains(&b'\n') && head.len() < 256 {
+            let read = stream.read(&mut buffer).await?;
+            if read == 0 {
+                break;
+            }
+            head.extend_from_slice(&buffer[..read]);
+        }
+        Ok::<_, std::io::Error>(head)
+    };
+    let head = tokio::time::timeout(Duration::from_secs(3), probe)
+        .await
+        .map_err(|_| format!("{address} : pas de réponse en 3 s"))?
+        .map_err(|e| format!("{address} : {e}"))?;
+    let status =
+        String::from_utf8_lossy(head.split(|b| *b == b'\r' || *b == b'\n').next().unwrap_or_default()).into_owned();
+    if status.starts_with("HTTP/1.1 200") { Ok(()) } else { Err(format!("{address}/readyz : {status}")) }
+}
+
 /// Pool du rôle application, après avoir vérifié que le schéma est à jour. Aucune commande
 /// autre que `migrate` ne modifie le schéma.
 async fn open(application: &str) -> Result<(Config, Pool), String> {
@@ -222,7 +304,7 @@ fn app_pool(config: &Config, size: usize, application: &str) -> Result<Pool, Str
 
 /// Pool de la connexion propriétaire : migrations, partitions, purge du journal d'audit.
 fn owner_pool(config: &Config, application: &str) -> Result<Pool, String> {
-    db::connect(&config.owner_database_url, config.database_ca_file.as_deref(), 2, application)
+    db::connect(&config.owner_database_url, config.database_ca_file.as_deref(), config::OWNER_CONNECTIONS, application)
 }
 
 /// Rôle de la connexion application, s'il diffère de celui du propriétaire. Quand l'adresse ne
@@ -707,7 +789,7 @@ async fn serve(migrate: bool) -> Result<(), String> {
         apply_migrations(&config, &owner, maint::Options { allow_heavy: false, force: false }).await?;
     }
     tracing::info!(version = env!("CARGO_PKG_VERSION"), roles = %roles.names(), "démarrage du serveur");
-    let pool = app_pool(&config, 16, maint::SERVE_APPLICATION)?;
+    let pool = app_pool(&config, config.database_pool_size, maint::SERVE_APPLICATION)?;
     maint::check(&pool).await?;
     // Seul le rôle worker tient la connexion propriétaire : les tâches de fond, dont les partitions.
     let runner = if roles.worker {
@@ -747,7 +829,8 @@ async fn serve(migrate: bool) -> Result<(), String> {
         }
     }
     admission::configure(config.ingest_budget_bytes, config.ingest_queue_bytes);
-    let (writer, writer_task) = ingest::writer::start(pool.clone());
+    let writer_pool = app_pool(&config, config::WRITER_CONNECTIONS, maint::SERVE_APPLICATION)?;
+    let (writer, writer_task) = ingest::writer::start(writer_pool.clone());
     let listen = config.listen;
     let metrics_listen = config.metrics_listen;
     if let Some(runner) = runner {
@@ -776,11 +859,9 @@ async fn serve(migrate: bool) -> Result<(), String> {
     let metrics_task = metrics_listener.map(|metrics_listener| {
         let router = metrics::router(state.clone());
         tracing::info!(listen = ?metrics_listen, "métriques sur /metrics");
-        tokio::spawn(async move {
-            if let Err(error) = axum::serve(metrics_listener, router).with_graceful_shutdown(shutdown_signal()).await {
-                tracing::error!(%error, "écoute des métriques arrêtée");
-            }
-        })
+        // Mêmes bornes que l'écoute publique (délai des en-têtes, tampon, réponses non lues),
+        // avec peu de connexions : un collecteur, une sonde.
+        tokio::spawn(serve::serve(metrics_listener, router, METRICS_CONNECTIONS, shutdown_signal()))
     });
     // Battement du serveur et surveillance des alertes, arrêtés par `stop`. Ni l'un ni l'autre ne
     // tient la file d'écriture : à l'arrêt, le canal se ferme avec le routeur.
@@ -792,14 +873,16 @@ async fn serve(migrate: bool) -> Result<(), String> {
         prefix: jobs::instance_prefix(maint::SERVE_APPLICATION),
         roles: roles.names(),
         data_dir: state.config.data_dir.clone(),
+        idle: vec![state.pool.clone(), writer_pool],
     };
     let heartbeat = tokio::spawn(status::heartbeat(beat, stopped.clone()));
     tokio::spawn(status::watch(state.pool.clone(), state.config.data_dir.clone(), stopped));
     let heartbeat_pool = state.pool.clone();
+    let max_connections = state.config.max_connections;
     // Un processus de rôle worker seul ne répond qu'aux sondes.
     let router = if roles.http() { app(state) } else { probes(state) };
     tracing::info!(%listen, ?roles, "synalyse écoute");
-    serve::serve(listener, router, shutdown_signal()).await;
+    serve::serve(listener, router, max_connections, shutdown_signal()).await;
     // Le battement envoie ses derniers compteurs et s'arrête ; sa ligne disparaît ensuite, sans
     // qu'un battement en vol la recrée : la page « État » ne montre plus ce serveur.
     let _ = stop.send(true);

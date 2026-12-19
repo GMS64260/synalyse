@@ -28,6 +28,17 @@ async function gauge(name) {
   return Number(text.split('\n').find((l) => l.startsWith(`${name} `))?.split(' ')[1]);
 }
 
+/** Attend que la jauge des octets admis se stabilise, et la rend. */
+async function settled() {
+  let last = -1;
+  let value = await gauge('synalyse_ingest_admitted_bytes');
+  for (let i = 0; i < 50 && value !== last; i += 1) {
+    await new Promise((r) => setTimeout(r, 200));
+    [last, value] = [value, await gauge('synalyse_ingest_admitted_bytes')];
+  }
+  return value;
+}
+
 function psql(input, onStderr) {
   const child = spawn(PSQL[0], [...PSQL.slice(1), '-U', SUPER, '-d', DB, '-qAt', '-f', '-'], { stdio: ['pipe', 'pipe', 'pipe'] });
   let out = '', err = '';
@@ -88,19 +99,33 @@ test('bornes : file pleine, budget plein, connexions lentes et mots de passe en 
     queued = await gauge('synalyse_ingest_queue_bytes');
     assert.ok(queued >= queueCapacity - 256 * KIB, `file remplie : ${queued} sur ${queueCapacity}`);
 
-    // 2. Le budget d'admission : morceaux d'enregistrement presque entiers, puis envois publics.
+    // 2. Le budget d'admission : morceaux d'enregistrement presque entiers, un à la fois jusqu'au
+    //    premier refusé (partis ensemble, ceux qui sont refusés en cours de lecture rendraient une
+    //    part que plus personne ne reprend), puis envois publics lents, autant que la place, et
+    //    de plus en plus petits pour le reste. Peu de connexions : le palier S en sert 128.
     const rid = () => crypto.randomUUID().replaceAll('-', '');
-    for (let i = 0; i < 9; i += 1) held.push(slow(`/r?k=${p.public_key}&rid=${rid()}`, 2 * MIB, 2 * MIB - 4 * KIB));
-    for (let i = 0; i < 68; i += 1) held.push(slow('/i', 64 * KIB, 60 * KIB));
+    const room = (await gauge('synalyse_ingest_admission_capacity_bytes')) - 8 * MIB;
+    let admitted = await settled();
+    for (let i = 0; i < 9; i += 1) {
+      held.push(slow(`/r?k=${p.public_key}&rid=${rid()}`, 2 * MIB, 2 * MIB - 4 * KIB));
+      const now = await settled();
+      if (now <= admitted + 64 * KIB) break;
+      admitted = now;
+    }
+    const wave = Math.ceil((room - admitted) / (64 * KIB)) + 4;
+    for (let i = 0; i < wave; i += 1) held.push(slow('/i', 64 * KIB, 60 * KIB));
+    admitted = await settled();
+    for (let i = 0; i < 10 && room - admitted >= 256 * KIB; i += 1) {
+      held.push(slow('/i', 64 * KIB, Math.min(60 * KIB, Math.floor((room - admitted) / 2))));
+      admitted = await settled();
+    }
+    assert.ok(admitted >= room - 256 * KIB, `budget rempli : ${admitted} sur ${room} (hors décompression)`);
     // 3. Connexions lentes vers l'API : 24 Kio d'en-têtes et 60 Kio de corps chacune, avant toute
     //    authentification.
-    for (let i = 0; i < 30; i += 1) {
+    for (let i = 0; i < 20; i += 1) {
       held.push(slow('/api/v1/auth/login', 64 * KIB, 60 * KIB, { pad: 24 * KIB, type: 'application/json' }));
     }
-    await new Promise((r) => setTimeout(r, 1500));
-    const admitted = await gauge('synalyse_ingest_admitted_bytes');
-    const capacity = await gauge('synalyse_ingest_admission_capacity_bytes');
-    assert.ok(admitted >= capacity - 8 * MIB - 512 * KIB, `budget rempli : ${admitted} sur ${capacity} (dont 8 Mio de décompression)`);
+    await new Promise((r) => setTimeout(r, 1000));
 
     // 4. Pendant ce temps : des connexions au compte (Argon2), autant que de tours, deux fois.
     for (let round = 0; round < 2; round += 1) {

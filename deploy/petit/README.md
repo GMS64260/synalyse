@@ -4,19 +4,19 @@ Un serveur Synalyse et son PostgreSQL dans 300 Mio de mémoire en tout, sans swa
 
 | Conteneur | Plafond | Pointe mesurée | Dont |
 |---|---|---|---|
-| PostgreSQL 17 | 176 Mio | 123 Mio | 72 Mio de mémoire partagée, 51 Mio des processus |
-| Synalyse | 124 Mio | 49 Mio | 23 Mio au repos |
-| **Ensemble** | **300 Mio** | **158 Mio** | au même instant |
+| PostgreSQL 17 | 176 Mio | 124 Mio | 72 Mio de mémoire partagée, 52 Mio des processus |
+| Synalyse | 124 Mio | 45 Mio | 23 Mio au repos |
+| **Ensemble** | **300 Mio** | **159 Mio** | au même instant |
 
 | Phase | PostgreSQL | Synalyse |
 |---|---|---|
 | Démarrage, cache de PostgreSQL rempli | 83 Mio | 2 Mio |
-| Suite d'intégration | 101 Mio | 28 Mio |
-| Tests en série, phase « bornes » comprise | 107 Mio | 49 Mio |
-| Banc de référence | 117 Mio | 39 Mio |
-| Tâches de fond, VACUUM | 109 Mio | 36 Mio |
-| ANALYZE | 123 Mio | 34 Mio |
-| Sauvegarde | 109 Mio | 35 Mio |
+| Suite d'intégration | 103 Mio | 30 Mio |
+| Tests en série, phase « bornes » comprise | 109 Mio | 45 Mio |
+| Banc de référence | 116 Mio | 37 Mio |
+| Tâches de fond, VACUUM | 110 Mio | 37 Mio |
+| ANALYZE | 124 Mio | 35 Mio |
+| Sauvegarde | 110 Mio | 35 Mio |
 
 Ces pointes viennent de la tâche « petit » (voir « Vérifier »), lancée le 19 décembre 2026 sur la machine de développement avec le binaire de release, PostgreSQL 17 et les plafonds de ce dossier. Elles comptent la mémoire anonyme, la mémoire partagée et le swap ; le cache de pages, que le noyau reprend à la demande, n'y est pas. Le cache de PostgreSQL est rempli avant la charge : sa mémoire partagée compte entière, comme sur un serveur qui tourne depuis longtemps. La base, elle, reste petite (environ 70 Mo) : le régime établi d'une base de plusieurs millions d'événements n'est pas encore mesuré. PostgreSQL 19 réserve 5 Mio de mémoire partagée de plus (81 Mio).
 

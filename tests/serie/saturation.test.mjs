@@ -67,9 +67,16 @@ test('budget d\'admission : les envois lents ne tiennent que ce qu\'ils ont envo
     assert.deepEqual(await Promise.all(unknown), [410, 410, 410, 410]);
 
     // Des morceaux presque entiers, puis bloqués, remplissent la part des envois en gros : la
-    // part des traceurs reste libre.
-    for (let i = 0; i < 9; i += 1) held.push(slow(`/r?k=${p.public_key}&rid=${rid()}`, 2 * MIB, 2 * MIB - 4 * KIB));
-    const bulk = await settled();
+    // part des traceurs reste libre. Un à la fois, jusqu'au premier refusé : partis ensemble, ils
+    // se disputeraient la place, et ceux qui sont refusés en cours de lecture rendraient une part
+    // que plus personne ne reprend.
+    let bulk = await settled();
+    for (let i = 0; i < 9; i += 1) {
+      held.push(slow(`/r?k=${p.public_key}&rid=${rid()}`, 2 * MIB, 2 * MIB - 4 * KIB));
+      const now = await settled();
+      if (now <= bulk + 64 * KIB) break;
+      bulk = now;
+    }
     assert.ok(bulk <= budget - FLOOR + 64 * KIB, `les morceaux laissent la part des traceurs : ${bulk} sur ${budget}`);
     assert.ok(bulk >= budget - FLOOR - 2 * MIB, `part des envois en gros remplie : ${bulk}`);
     assert.equal((await track(p.public_key, [{ u: 'https://demo.test/part' }])).status, 204, 'les traceurs passent');

@@ -417,6 +417,14 @@ async fn decide(
     }
 }
 
+/// Fenêtre de regroupement des consultations identiques du support au journal.
+const SUPPORT_ACCESS_GROUP_MINUTES: i32 = 10;
+
+/// Route de la requête en cours, pour le journal : « GET /api/v1/projects/{project_id}/… ».
+fn route() -> String {
+    crate::request::current().map(|r| format!("{} {}", r.method, r.route.as_deref().unwrap_or("?"))).unwrap_or_default()
+}
+
 /// Accès d'un compte du support à un projet d'une organisation dont il n'est pas membre.
 async fn support(
     client: &impl GenericClient,
@@ -443,6 +451,13 @@ async fn support(
         .map(|r| Grant { id: r.get(0), write: r.get(1), personal_data: r.get(2) })
         .collect();
     let Some(first) = grants.first() else {
+        // Aucun accès ouvert (ou plus) : l'essai est inscrit au journal de l'organisation visée,
+        // au nom du compte du support, puis la route répond comme pour un projet inconnu.
+        let entry = Access { org_id: Some(org), project_id: Some(project), actor: Actor::User(user), role: None }
+            .audit("support.denied")
+            .after(serde_json::json!({ "permission": permission.name(), "route": route(), "reason": "no_grant" }))
+            .target("route", route());
+        audit::record(client, entry).await?;
         return Err(AppError::NotFound);
     };
     let actor = Actor::Support { user, grant: first.id };
@@ -454,18 +469,23 @@ async fn support(
         role: None,
     };
     // Chaque action du support est écrite au journal de l'organisation, refus compris, avec ce
-    // qu'elle visait : la personne ou l'enregistrement consulté, sinon la route.
-    let request = crate::request::current();
-    let route =
-        request.as_ref().map(|r| format!("{} {}", r.method, r.route.as_deref().unwrap_or("?"))).unwrap_or_default();
-    let mut entry = access
-        .audit(if granted.is_some() { "support.access" } else { "support.denied" })
-        .after(serde_json::json!({ "permission": permission.name(), "route": route }));
+    // qu'elle visait (la personne ou l'enregistrement consulté, sinon la route) et l'accès qui
+    // l'a permise. Une lecture d'analyses identique (même accès, même cible, même route) n'est
+    // écrite qu'une fois par dix minutes : une page ouverte se recharge toutes les 30 secondes.
+    // Les personnes, les enregistrements, les modifications et les refus sont tous écrits : une
+    // liste parcourue page à page laisse une entrée par page.
+    let route = route();
+    let mut entry = access.audit(if granted.is_some() { "support.access" } else { "support.denied" }).after(
+        serde_json::json!({ "permission": permission.name(), "route": route, "grant": granted.map_or(first.id, |g| g.id) }),
+    );
     entry = match resource.target() {
         Some((kind, id)) => entry.target(kind, id),
         None => entry.target("route", route),
     };
-    audit::record(client, entry).await?;
+    let grouped = granted.is_some() && matches!(permission, Permission::ReadProject | Permission::ReadAnalytics);
+    if !grouped || !audit::written_recently(client, &entry, SUPPORT_ACCESS_GROUP_MINUTES).await? {
+        audit::record(client, entry).await?;
+    }
     if granted.is_none() {
         return Err(AppError::Forbidden);
     }

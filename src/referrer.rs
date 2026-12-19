@@ -149,13 +149,17 @@ fn host_matches(host: &str, patterns: &[&str]) -> bool {
     })
 }
 
-fn truncate(value: String, max: usize) -> String {
-    if value.chars().count() <= max { value } else { value.chars().take(max).collect() }
+/// Texte d'une colonne d'acquisition : sans caractère de contrôle (un `%00` décodé, que
+/// PostgreSQL refuse dans un texte, ferait échouer l'écriture du lot), rogné et borné ; None s'il
+/// ne reste rien.
+fn column_text(value: &str, max: usize) -> Option<String> {
+    let text: String = value.trim().chars().filter(|c| !c.is_control()).take(max).collect();
+    (!text.is_empty()).then_some(text)
 }
 
 /// Classe l'origine d'une visite d'après l'URL d'arrivée et le référent.
 pub fn classify(page: &ParsedUrl, referrer: Option<&str>) -> Acquisition {
-    let utm = |key: &str| query_param(&page.query, key).map(|v| truncate(v, 200));
+    let utm = |key: &str| query_param(&page.query, key).and_then(|v| column_text(&v, 200));
     let mut acq = Acquisition {
         utm_source: utm("utm_source"),
         utm_medium: utm("utm_medium"),
@@ -180,7 +184,7 @@ pub fn classify(page: &ParsedUrl, referrer: Option<&str>) -> Acquisition {
             Some(_) => CHANNEL_REFERRAL,
         }
     };
-    acq.referrer_host = external.map(|h| truncate(h, 200));
+    acq.referrer_host = external.and_then(|h| column_text(&h, 200));
     acq
 }
 
@@ -206,6 +210,16 @@ mod tests {
         assert!(parse_url("file:///etc/passwd").is_none());
         assert!(parse_url("https://").is_none());
         assert!(parse_url("").is_none());
+    }
+
+    #[test]
+    fn campaign_texts_never_carry_control_characters() {
+        let page = url("https://demo.test/?utm_source=%00&utm_medium=a%00b%01&utm_campaign=%20%0A");
+        let acq = classify(&page, Some("https://ex\u{0}ample.test/"));
+        assert_eq!(acq.utm_source, None, "rien ne reste");
+        assert_eq!(acq.utm_medium.as_deref(), Some("ab"));
+        assert_eq!(acq.utm_campaign, None);
+        assert!(acq.referrer_host.is_none_or(|h| !h.contains('\0')));
     }
 
     #[test]

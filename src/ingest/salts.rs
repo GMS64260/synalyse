@@ -37,9 +37,16 @@ pub fn next_purge(now: DateTime<Utc>) -> DateTime<Utc> {
     if now < today { today } else { today + chrono::Duration::days(1) }
 }
 
-/// Efface les sels qui ne servent plus.
+/// Efface les sels qui ne servent plus, et les fenêtres échues du limiteur de connexions (dont
+/// les clés sont salées par le sel du jour).
 pub async fn purge(client: &impl GenericClient, now: DateTime<Utc>) -> Result<u64, AppError> {
-    Ok(client.execute("DELETE FROM visitor_salts WHERE day < $1", &[&oldest_kept(now)]).await?)
+    // Les sels d'abord : leur effacement tient la promesse faite aux visiteurs, et ne dépend pas
+    // du limiteur.
+    let purged = client.execute("DELETE FROM visitor_salts WHERE day < $1", &[&oldest_kept(now)]).await?;
+    if let Err(error) = crate::auth::limiter::purge(client).await {
+        tracing::warn!(%error, "fenêtres échues du limiteur de connexions non effacées");
+    }
+    Ok(purged)
 }
 
 /// Sels lus ou tirés par ce serveur, gardés en mémoire tant qu'ils servent. None : pas de sel

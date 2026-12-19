@@ -24,6 +24,8 @@ pub enum ErrorCode {
     NotFound,
     /// 405 : méthode non permise sur cette adresse (l'en-tête `Allow` donne les autres).
     MethodNotAllowed,
+    /// 408 : corps de requête reçu trop lentement.
+    RequestTimeout,
     /// 409 : conflit avec l'état courant (identifiant déjà pris).
     Conflict,
     /// 410 : adresse retirée (ancien préfixe `/api/` sans version).
@@ -43,12 +45,13 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
-    pub const ALL: [ErrorCode; 13] = [
+    pub const ALL: [ErrorCode; 14] = [
         Self::BadRequest,
         Self::Unauthorized,
         Self::Forbidden,
         Self::NotFound,
         Self::MethodNotAllowed,
+        Self::RequestTimeout,
         Self::Conflict,
         Self::Gone,
         Self::PayloadTooLarge,
@@ -66,6 +69,7 @@ impl ErrorCode {
             Self::Forbidden => "forbidden",
             Self::NotFound => "not_found",
             Self::MethodNotAllowed => "method_not_allowed",
+            Self::RequestTimeout => "request_timeout",
             Self::Conflict => "conflict",
             Self::Gone => "gone",
             Self::PayloadTooLarge => "payload_too_large",
@@ -84,6 +88,7 @@ impl ErrorCode {
             Self::Forbidden => StatusCode::FORBIDDEN,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
+            Self::RequestTimeout => StatusCode::REQUEST_TIMEOUT,
             Self::Conflict => StatusCode::CONFLICT,
             Self::Gone => StatusCode::GONE,
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
@@ -112,6 +117,7 @@ impl ErrorCode {
             Self::Forbidden => "Vous n'avez pas accès à cette ressource.",
             Self::NotFound => "Ressource introuvable.",
             Self::MethodNotAllowed => "Méthode non permise sur cette adresse.",
+            Self::RequestTimeout => "Corps de requête reçu trop lentement : renvoyez-le.",
             Self::Conflict => "Conflit avec l'état actuel de la ressource.",
             Self::Gone => "Cette adresse n'est plus servie.",
             Self::PayloadTooLarge => "Corps de requête trop gros.",
@@ -157,6 +163,12 @@ pub enum AppError {
     Gone(String),
     /// Corps de requête au-delà de la limite de la route.
     PayloadTooLarge,
+    /// Requête trop lourde pour être jamais servie : le message dit comment la couper.
+    TooLarge(String),
+    /// Corps de requête reçu trop lentement.
+    RequestTimeout,
+    /// Corps JSON lisible mais de forme inattendue : le message dit ce qui ne va pas.
+    InvalidBody(String),
     /// Service momentanément indisponible (partition en cours de création…) : 503 avec
     /// `Retry-After`, le client réessaie.
     Unavailable {
@@ -165,6 +177,12 @@ pub enum AppError {
     },
     /// Erreur interne : journalisée, jamais renvoyée telle quelle.
     Internal(String),
+    /// Erreur de la base, journalisée comme une erreur interne. Son code SQLSTATE dit au
+    /// rédacteur si elle est passagère (nouvel essai) ou propre aux données (bissection du lot).
+    Database {
+        message: String,
+        state: Option<tokio_postgres::error::SqlState>,
+    },
 }
 
 impl AppError {
@@ -181,9 +199,11 @@ impl AppError {
             Self::TooManyRequests => ErrorCode::TooManyRequests,
             Self::Conflict(_) => ErrorCode::Conflict,
             Self::Gone(_) => ErrorCode::Gone,
-            Self::PayloadTooLarge => ErrorCode::PayloadTooLarge,
+            Self::PayloadTooLarge | Self::TooLarge(_) => ErrorCode::PayloadTooLarge,
+            Self::RequestTimeout => ErrorCode::RequestTimeout,
+            Self::InvalidBody(_) => ErrorCode::InvalidBody,
             Self::Unavailable { .. } => ErrorCode::Unavailable,
-            Self::Internal(_) => ErrorCode::Internal,
+            Self::Internal(_) | Self::Database { .. } => ErrorCode::Internal,
         }
     }
 }
@@ -191,8 +211,14 @@ impl AppError {
 impl std::fmt::Display for AppError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::BadRequest(m) | Self::Conflict(m) | Self::Gone(m) | Self::Internal(m) => write!(f, "{m}"),
-            Self::Unavailable { message, .. } => write!(f, "{message}"),
+            Self::BadRequest(m)
+            | Self::Conflict(m)
+            | Self::Gone(m)
+            | Self::Internal(m)
+            | Self::InvalidBody(m)
+            | Self::TooLarge(m) => write!(f, "{m}"),
+            Self::RequestTimeout => write!(f, "corps reçu trop lentement"),
+            Self::Unavailable { message, .. } | Self::Database { message, .. } => write!(f, "{message}"),
             Self::Unauthorized => write!(f, "authentification requise"),
             Self::Forbidden => write!(f, "accès refusé"),
             Self::NotFound => write!(f, "introuvable"),
@@ -206,19 +232,24 @@ impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let code = self.code();
         match self {
-            Self::BadRequest(m) | Self::Conflict(m) | Self::Gone(m) => error_response(code, m),
+            Self::BadRequest(m) | Self::Conflict(m) | Self::Gone(m) | Self::InvalidBody(m) | Self::TooLarge(m) => {
+                error_response(code, m)
+            }
             Self::Unavailable { message, retry_after } => {
                 let mut response = error_response(code, message);
                 response.headers_mut().insert(header::RETRY_AFTER, retry_after.into());
                 response
             }
-            Self::Internal(m) => {
+            Self::Internal(m) | Self::Database { message: m, .. } => {
                 tracing::error!(error = %m, "erreur interne");
                 error_response(code, code.message())
             }
-            Self::Unauthorized | Self::Forbidden | Self::NotFound | Self::TooManyRequests | Self::PayloadTooLarge => {
-                error_response(code, code.message())
-            }
+            Self::Unauthorized
+            | Self::Forbidden
+            | Self::NotFound
+            | Self::TooManyRequests
+            | Self::PayloadTooLarge
+            | Self::RequestTimeout => error_response(code, code.message()),
         }
     }
 }
@@ -227,15 +258,20 @@ impl From<tokio_postgres::Error> for AppError {
     fn from(e: tokio_postgres::Error) -> Self {
         // « db error » seul ne dit rien : le message et le code de PostgreSQL sont dans la source.
         match e.as_db_error() {
-            Some(db) => Self::Internal(format!("postgres : {} ({})", db.message(), db.code().code())),
-            None => Self::Internal(format!("postgres : {e}")),
+            Some(db) => Self::Database {
+                message: format!("postgres : {} ({})", db.message(), db.code().code()),
+                state: Some(db.code().clone()),
+            },
+            None => Self::Database { message: format!("postgres : {e}"), state: e.code().cloned() },
         }
     }
 }
 
 impl From<deadpool_postgres::PoolError> for AppError {
     fn from(e: deadpool_postgres::PoolError) -> Self {
-        Self::Internal(format!("pool postgres : {e}"))
+        // Pas de connexion à temps, ou la base refuse d'en ouvrir : comme une connexion perdue,
+        // passagère pour le rédacteur (un nouvel essai).
+        Self::Database { message: format!("pool postgres : {e}"), state: None }
     }
 }
 

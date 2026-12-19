@@ -15,7 +15,7 @@ use deadpool_postgres::{Client, Pool};
 use serde::Deserialize;
 
 use super::matomo::{self, Fields};
-use super::{Project, clip};
+use super::{Project, clip, normalize};
 use crate::jobs::retention::sealed_days;
 use crate::store::pg::{partitions, write};
 use crate::store::{EventRow, EventStore, NewSession, PAGEVIEW, PreparedBatch, SessionDelta, bridge_name, with_title};
@@ -263,11 +263,19 @@ async fn save(
     let mut counts = SessionDelta::default();
     let mut events = Vec::with_capacity(hits.len());
     for (rank, (time, hit, url)) in hits.into_iter().enumerate() {
+        // Mêmes règles et même ordre qu'en direct (`normalize::build_event`) : les propriétés
+        // d'abord, titre compris dans le plafond, puis le pont Matomo sur les propriétés gardées.
+        let title = hit.ti.map(|title| clip(&title, 300));
+        let normalize::Properties { props, dropped, .. } =
+            normalize::properties(hit.p, None, normalize::title_bytes(title.as_deref()));
+        if dropped {
+            crate::metrics::reject(crate::metrics::Rejection::Properties, 1);
+        }
         let name = match hit.n {
             None => PAGEVIEW.to_string(),
             Some(name) => {
                 let name = clip(&name, 100);
-                bridge_name(&name, hit.p.as_ref()).map_or(name, str::to_string)
+                bridge_name(&name, props.as_ref()).map_or(name, str::to_string)
             }
         };
         let path = clip(&url.path, 1024);
@@ -289,7 +297,7 @@ async fn save(
             session_id: Some(session_id),
             host: clip(&url.host, 255),
             path,
-            props: with_title(hit.p, hit.ti.map(|title| clip(&title, 300))),
+            props: with_title(props, title),
         });
     }
     let count = counts.events;

@@ -1,0 +1,644 @@
+//! Normalisation (architecture § 5.3) : les entrées en direct (traceur `/i`, `/matomo.php`) et
+//! l'import de l'API produisent ici leur `CanonicalEvent`, prêt à écrire : `build_event`, avec
+//! l'identité du navigateur (`identify`) ou celle d'un envoi serveur (`import_context`). L'import
+//! Matomo historique écrit ses journées archivées et ses visites par son propre chemin
+//! (`matomo_import`), mais ses actions passent par les mêmes règles, dans le même ordre :
+//! `properties` (titre compris dans le plafond), puis le pont Matomo (`bridge_name`).
+//!
+//! - **L'adresse IP du visiteur n'est vue qu'ici** (principe P6) : `Browser` la lit dans la
+//!   requête, `identify` en calcule l'empreinte du jour, puis elle est oubliée. Un envoi serveur
+//!   authentifié (import) n'a jamais d'empreinte : son visiteur est un identifiant stable.
+//! - **Politique de propriétés** (§ 3.2), appliquée par `properties` à toutes les entrées :
+//!   adresses IP et géolocalisation retirées, chaîne de requête ôtée des URL, propriétés de
+//!   transport et celles recopiées en colonnes retirées, `$set` envoyé à la fiche de la personne,
+//!   octets nuls retirés, chaînes tronquées, profondeur bornée, et plafond de 2 Kio par événement :
+//!   au-delà, les propriétés sont abandonnées et l'abandon compté (`rejected{reason="properties"}`).
+//!   Aucun texte ne peut ainsi faire échouer le lot qui le porte (§ 5.4).
+//! - Le contexte typé des SDK PostHog (`$browser`, `$os`, `$screen_*`…), `$set_once`, `$unset`, les
+//!   groupes et `$anon_distinct_id` viennent avec leurs routes (lot 5b) : ces clés ne sont pas
+//!   produites par les entrées actuelles, qui tirent leur contexte de l'agent et des champs du hit.
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+
+use axum::http::{HeaderMap, header};
+use chrono::{DateTime, Utc};
+use chrono_tz::Tz;
+use serde_json::{Map, Value};
+
+use super::{Project, RawEvent, SaltStore, client_ip};
+use crate::error::AppError;
+use crate::metrics::{self, Rejection};
+use crate::referrer::{self, Acquisition};
+use crate::store::{PAGEVIEW, bridge_name};
+use crate::ua::{self, Agent};
+use crate::{ids, ingest};
+
+/// Plafond des propriétés d'un événement, une fois nettoyées (palier S).
+pub const MAX_PROPS_BYTES: usize = 2048;
+/// Plafond des propriétés d'un visiteur identifié (`tr`, `traits`, `$set`).
+const MAX_TRAITS_BYTES: usize = 2048;
+/// Longueur maximale d'une chaîne, en caractères, et d'un nom de propriété.
+const MAX_STRING_CHARS: usize = 1024;
+const MAX_KEY_CHARS: usize = 200;
+/// Profondeur maximale d'imbrication des propriétés : au-delà, la valeur est retirée.
+const MAX_DEPTH: usize = 5;
+
+/// Propriétés retirées toujours : transport, recalculées, ou recopiées en colonnes (§ 3.2).
+const DROPPED: [&str; 16] = [
+    "$ip",
+    "token",
+    "distinct_id",
+    "$session_id",
+    "$current_url",
+    "$host",
+    "$pathname",
+    "$raw_user_agent",
+    "$insert_id",
+    "$time",
+    "$lib_custom_api_host",
+    "$config_defaults",
+    "$is_identified",
+    "$process_person_profile",
+    "$groups",
+    "$set_once",
+];
+/// Propriétés dont la valeur est une URL : la chaîne de requête et l'ancre en sont ôtées.
+const URLS: [&str; 3] = ["$referrer", "$session_entry_url", "$session_entry_referrer"];
+
+/// Événement prêt à être écrit, quelle que soit son entrée.
+#[derive(Debug, Clone)]
+pub struct CanonicalEvent {
+    pub project_id: i64,
+    pub tz: Tz,
+    pub ts: DateTime<Utc>,
+    pub visitor: i64,
+    /// Autres identités sous lesquelles une session en cours peut exister : l'empreinte
+    /// calculée avec le sel de la veille (la session ne se coupe pas à minuit UTC) et, pour
+    /// un visiteur qui vient d'être identifié, son empreinte anonyme (sa visite continue).
+    pub fallbacks: [Option<i64>; 2],
+    pub identified: bool,
+    /// Identifiant d'utilisateur donné par le site (« u:… ») : la personne est identifiée.
+    pub user: bool,
+    /// Identifiant stable sous sa forme canonique (sans « u: »), pour la fiche. None pour un anonyme.
+    pub distinct: Option<String>,
+    /// Propriétés de la personne (`$set`) : traits transmis avec identify.
+    pub traits: Option<Value>,
+    /// Nom de l'événement : « $pageview » pour une page vue, « $outlink »… pour le pont Matomo.
+    pub name: String,
+    pub host: String,
+    pub path: String,
+    pub title: Option<String>,
+    pub props: Option<Value>,
+    pub acquisition: Acquisition,
+    pub agent: Agent,
+    pub lang: Option<String>,
+    pub screen_w: Option<i32>,
+    /// Identifiant fixé par l'import (déterministe, ou donné par le client) : un import rejoué
+    /// ne double pas ses événements. None en direct : le rédacteur tire un uuid v7.
+    pub uuid: Option<ids::Uuid>,
+}
+
+/// Navigateur d'un envoi public : son adresse, lue ici et oubliée après `identify`.
+pub struct Browser<'a> {
+    ip: IpAddr,
+    user_agent: &'a str,
+    pub agent: Agent,
+}
+
+impl<'a> Browser<'a> {
+    /// None pour un robot reconnu.
+    pub fn from_request(headers: &'a HeaderMap, peer: SocketAddr, trusted_proxies: usize) -> Option<Self> {
+        let user_agent = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
+        let agent = ua::parse(user_agent);
+        if agent.bot {
+            return None;
+        }
+        Some(Self { ip: client_ip(headers, peer, trusted_proxies), user_agent, agent })
+    }
+}
+
+/// Identité d'un visiteur.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    pub visitor: i64,
+    pub fallbacks: [Option<i64>; 2],
+    /// Identifiant stable canonique, et vrai si c'est un identifiant d'utilisateur (« u:… »).
+    pub distinct: Option<(String, bool)>,
+}
+
+/// Empreinte d'un visiteur sans consentement : dépend du jour, du projet, de l'adresse
+/// et du navigateur. L'adresse IP n'est ni stockée ni journalisée.
+pub fn fingerprint(salt: &[u8; 32], project_id: i64, ip: IpAddr, user_agent: &str) -> i64 {
+    ids::hash_to_id(&[salt, &project_id.to_be_bytes(), ip.to_string().as_bytes(), user_agent.as_bytes()])
+}
+
+/// Identité d'un visiteur du navigateur. L'empreinte anonyme est calculée dans tous les cas :
+/// pour un visiteur identifié, elle sert à retrouver la visite qu'il avait commencée avant de
+/// l'être. Le sel de la veille ne sert que jusqu'à 2 h UTC : une visite commencée avant minuit continue.
+pub async fn identify(
+    salts: &SaltStore,
+    pool: &deadpool_postgres::Pool,
+    project_id: i64,
+    browser: &Browser<'_>,
+    distinct: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<Identity, AppError> {
+    let salt = salts.today(pool, now).await?;
+    let previous = salts.previous(pool, now).await?;
+    let anonymous = fingerprint(&salt, project_id, browser.ip, browser.user_agent);
+    let anonymous_prev = previous.map(|previous| fingerprint(&previous, project_id, browser.ip, browser.user_agent));
+    let distinct = ingest::stable_id(distinct).map(|d| ingest::canonical(&d));
+    Ok(match distinct {
+        Some(distinct) => Identity {
+            visitor: ingest::stable_visitor(project_id, &distinct.0),
+            fallbacks: [Some(anonymous), anonymous_prev],
+            distinct: Some(distinct),
+        },
+        None => Identity { visitor: anonymous, fallbacks: [anonymous_prev, None], distinct: None },
+    })
+}
+
+/// Contexte d'un événement importé par l'API (envoi serveur authentifié) : jamais d'empreinte.
+/// Avec un identifiant d'utilisateur, le visiteur est celui de cet identifiant, comme en direct ;
+/// sans, un identifiant stable tiré de l'identifiant de visiteur fourni.
+pub fn import_context(
+    project: Arc<Project>,
+    user: Option<&str>,
+    visitor: &str,
+    traits: Option<Value>,
+    agent: Agent,
+    lang: Option<&str>,
+    screen_w: Option<i32>,
+) -> VisitorContext {
+    let identity = ingest::stable_id(user.map(|u| format!("u:{u}")).as_deref()).map(|d| ingest::canonical(&d));
+    let project_id = project.id;
+    VisitorContext {
+        project,
+        visitor: match &identity {
+            Some((d, _)) => ingest::stable_visitor(project_id, d),
+            None => ingest::stable_visitor(project_id, &format!("import:{visitor}")),
+        },
+        fallbacks: [None, None],
+        identified: identity.is_some(),
+        user: identity.is_some(),
+        traits: identity.as_ref().and(clean_traits(traits)),
+        distinct: identity.map(|(d, _)| d),
+        agent,
+        lang: clip_opt(lang, 16),
+        screen_w: screen_w.filter(|w| (1..=20_000).contains(w)),
+    }
+}
+
+/// Contexte commun aux événements d'un envoi.
+pub struct VisitorContext {
+    pub project: Arc<Project>,
+    pub visitor: i64,
+    pub fallbacks: [Option<i64>; 2],
+    pub identified: bool,
+    pub user: bool,
+    pub distinct: Option<String>,
+    pub traits: Option<Value>,
+    pub agent: Agent,
+    pub lang: Option<String>,
+    pub screen_w: Option<i32>,
+}
+
+/// Texte d'une colonne : sans caractères de contrôle (octets nuls compris), borné.
+pub(crate) fn clip(text: &str, max: usize) -> String {
+    text.trim().chars().filter(|c| !c.is_control()).take(max).collect()
+}
+
+pub(crate) fn clip_opt(text: Option<&str>, max: usize) -> Option<String> {
+    text.map(|t| clip(t, max)).filter(|t| !t.is_empty())
+}
+
+/// Chaîne d'une propriété : sans octet nul, que PostgreSQL refuse dans un `jsonb`, bornée.
+fn clean_string(text: &str) -> String {
+    text.chars().filter(|c| *c != '\0').take(MAX_STRING_CHARS).collect()
+}
+
+/// Vrai pour une adresse IP, nue ou habillée : avec un port, entre crochets, avec une zone
+/// (`fe80::1%eth0`) ou un préfixe (`203.0.113.0/24`). Une adresse au milieu d'un texte libre
+/// n'est pas cherchée. Une version en quatre nombres (`1.0.0.1`) se lit comme une adresse, et
+/// est retirée comme elle.
+pub(crate) fn is_ip(text: &str) -> bool {
+    let text = text.trim();
+    if text.parse::<IpAddr>().is_ok() || text.parse::<SocketAddr>().is_ok() {
+        return true;
+    }
+    if let Some(inner) = text.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
+        return inner.parse::<IpAddr>().is_ok();
+    }
+    let head = text.split(['/', '%']).next().unwrap_or(text);
+    head.len() < text.len() && head.parse::<IpAddr>().is_ok()
+}
+
+/// URL sans sa chaîne de requête ni son ancre : elles portent souvent des données personnelles.
+fn without_query(url: &str) -> &str {
+    url.split(['?', '#']).next().unwrap_or(url)
+}
+
+/// Valeur d'une propriété d'URL (`$referrer`, `$initial_*`…) : une URL web perd sa chaîne de
+/// requête et son ancre ; un autre texte (`$initial_utm_campaign`) reste entier.
+fn url_value(key: &str, value: Value) -> Value {
+    match value {
+        Value::String(text) if URLS.contains(&key) || key.starts_with("$initial_") => {
+            let lower = text.get(..8).unwrap_or(&text).to_ascii_lowercase();
+            if lower.starts_with("http://") || lower.starts_with("https://") {
+                Value::String(without_query(&text).to_string())
+            } else {
+                Value::String(text)
+            }
+        }
+        other => other,
+    }
+}
+
+/// Clé retirée toujours, à toute profondeur et dans les propriétés de la personne : l'adresse
+/// du visiteur et sa géolocalisation.
+fn private_key(key: &str) -> bool {
+    key == "$ip" || key.starts_with("$geoip_")
+}
+
+fn clean_value(value: Value, depth: usize) -> Option<Value> {
+    match value {
+        Value::String(text) => {
+            let text = clean_string(&text);
+            (!is_ip(&text)).then_some(Value::String(text))
+        }
+        Value::Array(items) if depth < MAX_DEPTH => {
+            Some(Value::Array(items.into_iter().filter_map(|item| clean_value(item, depth + 1)).collect()))
+        }
+        Value::Object(map) if depth < MAX_DEPTH => Some(Value::Object(clean_map(map, depth + 1))),
+        Value::Array(_) | Value::Object(_) => None,
+        // Les nombres de serde_json sont toujours finis et tiennent dans un `numeric`.
+        other => Some(other),
+    }
+}
+
+fn clean_map(map: Map<String, Value>, depth: usize) -> Map<String, Value> {
+    map.into_iter()
+        .filter_map(|(key, value)| {
+            let key = clip(&key, MAX_KEY_CHARS);
+            if key.is_empty() || private_key(&key) {
+                return None;
+            }
+            // L'hôte de destination d'un lien sortant ou d'un téléchargement (pont Matomo) peut
+            // être une adresse : c'est celle d'un site, pas celle du visiteur.
+            if depth == 1
+                && key == "target_host"
+                && let Value::String(host) = value
+            {
+                return Some((key, Value::String(clean_string(&host))));
+            }
+            Some((key, clean_value(value, depth)?))
+        })
+        .collect()
+}
+
+/// Propriétés d'un événement et de sa personne, après la politique du § 3.2.
+#[derive(Debug, Default, PartialEq)]
+pub struct Properties {
+    pub props: Option<Value>,
+    /// `$set` : propriétés de la personne, pour un événement avec profil seulement.
+    pub set: Option<Value>,
+    /// Vrai si les propriétés ont été abandonnées au-delà du plafond : à compter par l'appelant
+    /// (`rejected{reason="properties"}`) s'il garde l'événement.
+    pub dropped: bool,
+}
+
+/// Place qu'un titre de page prend dans les propriétés écrites (`"$title":"…",`).
+pub fn title_bytes(title: Option<&str>) -> usize {
+    title.map_or(0, |t| serde_json::to_string(t).map_or(usize::MAX / 2, |s| s.len()) + 10)
+}
+
+/// Applique la politique de propriétés à des propriétés reçues. Un objet seulement ; au-delà du
+/// plafond, `reserved` octets compris (le titre de la page, écrit avec elles), les propriétés sont
+/// abandonnées.
+pub fn properties(raw: Option<Value>, distinct: Option<&str>, reserved: usize) -> Properties {
+    let Some(Value::Object(map)) = raw else { return Properties::default() };
+    let mut set = None;
+    let mut kept = Map::new();
+    for (key, value) in clean_map(map, 1) {
+        if DROPPED.contains(&key.as_str()) || key == "$unset" {
+            continue;
+        }
+        if key == "$set" {
+            set = distinct.and(clean_traits(Some(value)));
+            continue;
+        }
+        // Un identifiant d'appareil égal à l'identifiant de la personne ne dit rien de plus.
+        if key == "$device_id" && value.as_str().is_some_and(|v| Some(v) == distinct) {
+            continue;
+        }
+        let value = url_value(&key, value);
+        kept.insert(key, value);
+    }
+    let props = Value::Object(kept);
+    let size = serde_json::to_string(&props).map_or(usize::MAX, |s| s.len());
+    if size.saturating_add(reserved) > MAX_PROPS_BYTES {
+        return Properties { props: None, set, dropped: true };
+    }
+    Properties { props: Some(props), set, dropped: false }
+}
+
+/// Propriétés d'un visiteur : un objet de valeurs simples, de taille bornée.
+pub(crate) fn clean_traits(traits: Option<Value>) -> Option<Value> {
+    let Value::Object(object) = traits? else { return None };
+    let kept: Map<String, Value> = object
+        .into_iter()
+        .filter(|(key, value)| {
+            key.chars().count() <= 60
+                && !key.chars().any(char::is_control)
+                && !private_key(key)
+                && (value.is_string() || value.is_number() || value.is_boolean())
+        })
+        .map(|(key, value)| match value {
+            Value::String(text) => {
+                let value = url_value(&key, Value::String(clean_string(&text)));
+                (key, value)
+            }
+            other => (key, other),
+        })
+        .filter(|(_, value)| !value.as_str().is_some_and(is_ip))
+        .take(30)
+        .collect();
+    let value = Value::Object(kept);
+    let size = serde_json::to_string(&value).map(|s| s.len()).unwrap_or(usize::MAX);
+    (size > 2 && size <= MAX_TRAITS_BYTES).then_some(value)
+}
+
+/// Transforme un événement brut en événement canonique, ou None s'il est à ignorer.
+pub fn build_event(ctx: &VisitorContext, ts: DateTime<Utc>, raw: &RawEvent) -> Option<CanonicalEvent> {
+    let url = referrer::parse_url(&raw.u)?;
+    if !ctx.project.accepts_host(&url.host) {
+        return None;
+    }
+    let title = clip_opt(raw.ti.as_deref(), 300);
+    let Properties { props, set, dropped } =
+        properties(raw.p.clone(), ctx.distinct.as_deref(), title_bytes(title.as_deref()));
+    let name = match raw.t.as_deref().unwrap_or("pageview") {
+        "pageview" => PAGEVIEW.to_string(),
+        "event" => {
+            let name = clip_opt(raw.n.as_deref(), 100)?;
+            // Le préfixe « $ » est réservé aux événements système.
+            if name.starts_with('$') {
+                return None;
+            }
+            // Liens sortants, téléchargements et objectifs du pont Matomo : nom système, avec le
+            // même prédicat que la migration 0009, quelle que soit la source.
+            bridge_name(&name, props.as_ref()).map_or(name, str::to_string)
+        }
+        _ => return None,
+    };
+    // `$set` d'un événement complète les traits de l'envoi.
+    let traits = match (ctx.traits.clone(), set) {
+        (Some(Value::Object(mut traits)), Some(Value::Object(set))) => {
+            traits.extend(set);
+            clean_traits(Some(Value::Object(traits)))
+        }
+        (traits, set) => traits.or(set),
+    };
+    // Compté une fois l'événement gardé : un événement refusé ensuite ne l'est pas deux fois.
+    if dropped {
+        metrics::reject(Rejection::Properties, 1);
+    }
+    Some(CanonicalEvent {
+        project_id: ctx.project.id,
+        tz: ctx.project.tz,
+        ts,
+        visitor: ctx.visitor,
+        fallbacks: ctx.fallbacks,
+        identified: ctx.identified,
+        user: ctx.user,
+        distinct: ctx.distinct.clone(),
+        traits,
+        name,
+        acquisition: referrer::classify(&url, raw.r.as_deref()),
+        host: clip(&url.host, 255),
+        path: clip(&url.path, 1024),
+        title,
+        props,
+        agent: ctx.agent,
+        lang: ctx.lang.clone(),
+        screen_w: ctx.screen_w,
+        uuid: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::recording::RecordingSettings;
+
+    #[test]
+    fn fingerprints_depend_on_every_input() {
+        let (s1, s2) = ([1u8; 32], [2u8; 32]);
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        let base = fingerprint(&s1, 1, ip, "UA");
+        assert_eq!(base, fingerprint(&s1, 1, ip, "UA"));
+        assert_ne!(base, fingerprint(&s2, 1, ip, "UA"), "autre jour");
+        assert_ne!(base, fingerprint(&s1, 2, ip, "UA"), "autre projet : pas de suivi entre sites");
+        assert_ne!(base, fingerprint(&s1, 1, "203.0.113.8".parse().unwrap(), "UA"));
+        assert_ne!(base, fingerprint(&s1, 1, ip, "UB"));
+    }
+
+    #[test]
+    fn the_property_policy_strips_what_must_not_be_kept() {
+        let raw = json!({
+            "$ip": "203.0.113.7",
+            "$geoip_city_name": "Pau",
+            "adresse": "2001:db8::1",
+            "token": "phc_x", "$current_url": "https://demo.test/a?b=1", "$insert_id": "x", "$set_once": {"a": 1},
+            "$unset": ["a"],
+            "$referrer": "https://ailleurs.test/p?email=a@b.test#x",
+            "$initial_referrer": "https://ailleurs.test/?q=1",
+            "$initial_utm_campaign": "soldes?printemps#2",
+            "$device_id": "abcdefgh",
+            "port": "203.0.113.7:443",
+            "crochets": "[2001:db8::1]:80",
+            "nu": "[2001:db8::1]",
+            "reseau": "203.0.113.0/24",
+            "zone": "fe80::1%eth0",
+            "target_host": "192.0.2.20",
+            "texte": "client 203.0.113.7",
+            "sku": "s\u{0}1",
+            "liste": [1, "10.0.0.1", {"a\u{0}": "b"}],
+            "": 1,
+            "profond": {"a": {"b": {"c": {"d": {"e": 1}}}}},
+        });
+        let Properties { props, set, dropped } = properties(Some(raw), Some("abcdefgh"), 0);
+        assert_eq!((set, dropped), (None, false), "aucun $set");
+        assert_eq!(
+            props,
+            Some(json!({
+                "$referrer": "https://ailleurs.test/p",
+                "$initial_referrer": "https://ailleurs.test/",
+                "$initial_utm_campaign": "soldes?printemps#2",
+                "target_host": "192.0.2.20",
+                "texte": "client 203.0.113.7",
+                "sku": "s1",
+                "liste": [1, {"a": "b"}],
+                "profond": {"a": {"b": {"c": {}}}},
+            }))
+        );
+    }
+
+    #[test]
+    fn set_goes_to_the_person_only_with_a_profile() {
+        let raw = json!({"$set": {"offre": "pro", "nul": "a\u{0}b"}, "x": 1});
+        let with = properties(Some(raw.clone()), Some("u-42"), 0);
+        assert_eq!(with.set, Some(json!({"offre": "pro", "nul": "ab"})));
+        assert_eq!(with.props, Some(json!({"x": 1})));
+        let without = properties(Some(raw), None, 0);
+        assert_eq!((without.set, without.props), (None, Some(json!({"x": 1}))), "anonyme : pas de fiche");
+    }
+
+    #[test]
+    fn oversized_properties_are_dropped() {
+        let big = properties(Some(json!({"x": "a".repeat(3000)})), None, 0);
+        assert_eq!(big.props, Some(json!({"x": "a".repeat(MAX_STRING_CHARS)})), "chaîne tronquée d'abord");
+        let many: Map<String, Value> = (0..200).map(|i| (format!("clé{i}"), json!("valeur"))).collect();
+        let many = properties(Some(Value::Object(many)), None, 0);
+        assert_eq!((many.props, many.dropped), (None, true));
+        assert_eq!(properties(Some(json!([1, 2])), None, 0), Properties::default(), "un objet seulement");
+        // Le titre de la page est écrit avec les propriétés : il compte dans le plafond.
+        let fits = json!({"x": "a".repeat(750), "y": "a".repeat(750)});
+        assert!(!properties(Some(fits.clone()), None, title_bytes(Some("court"))).dropped);
+        assert!(properties(Some(fits), None, title_bytes(Some(&"é".repeat(300)))).dropped);
+    }
+
+    #[test]
+    fn addresses_are_recognised_dressed_up() {
+        for ip in [
+            "203.0.113.7",
+            " ::1 ",
+            "203.0.113.7:443",
+            "[2001:db8::1]:80",
+            "[2001:db8::1]",
+            "203.0.113.0/24",
+            "fe80::1%eth0",
+        ] {
+            assert!(is_ip(ip), "{ip}");
+        }
+        for text in ["client 203.0.113.7", "demo.test", "12h30", "a/b", "[x]", "%"] {
+            assert!(!is_ip(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn traits_are_small_flat_objects() {
+        let ok = clean_traits(Some(json!({
+            "offre": "pro", "sièges": 4, "essai": false, "liste": [1], "o": {}, "ip": "::1",
+            "$ip": "inconnue", "$geoip_city_name": "Pau", "a\u{1}": "x", "hôte": "203.0.113.7:8080",
+            "$initial_referrer": "https://ailleurs.test/p?email=a@b.test",
+        })));
+        assert_eq!(
+            ok,
+            Some(
+                json!({ "offre": "pro", "sièges": 4, "essai": false, "$initial_referrer": "https://ailleurs.test/p" })
+            )
+        );
+        assert_eq!(clean_traits(Some(json!(["a"]))), None);
+        assert_eq!(clean_traits(Some(json!({}))), None);
+        assert_eq!(
+            clean_traits(Some(json!({ "x": "a".repeat(3000) }))),
+            Some(json!({ "x": "a".repeat(MAX_STRING_CHARS) })),
+            "chaîne tronquée"
+        );
+        let many: Map<String, Value> = (0..30).map(|i| (format!("clé{i}"), json!("v".repeat(100)))).collect();
+        assert_eq!(clean_traits(Some(Value::Object(many))), None, "au-delà de 2 Kio");
+        assert_eq!(clean_traits(None), None);
+    }
+
+    fn ctx(domains: &[&str]) -> VisitorContext {
+        VisitorContext {
+            project: Arc::new(Project {
+                id: 1,
+                tz: chrono_tz::Europe::Paris,
+                domains: domains.iter().map(|d| d.to_string()).collect(),
+                recording: RecordingSettings::default(),
+            }),
+            visitor: 1,
+            fallbacks: [None, None],
+            identified: false,
+            user: false,
+            distinct: None,
+            traits: None,
+            agent: ua::parse("Mozilla/5.0 (Windows NT 10.0) Chrome/130.0 Safari/537.36"),
+            lang: None,
+            screen_w: None,
+        }
+    }
+
+    fn raw(json: &str) -> RawEvent {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn builds_and_filters_events() {
+        let now = Utc::now();
+        let pv = build_event(&ctx(&[]), now, &raw(r#"{"u":"https://demo.test/a?x=1","ti":"  Titre\n "}"#)).unwrap();
+        assert_eq!((pv.name.as_str(), pv.path.as_str(), pv.title.as_deref()), (PAGEVIEW, "/a", Some("Titre")));
+
+        let ev =
+            build_event(&ctx(&[]), now, &raw(r#"{"t":"event","n":"Ajout","u":"https://demo.test/a","p":{"sku":"x"}}"#))
+                .unwrap();
+        assert_eq!(ev.name, "Ajout");
+        assert!(ev.props.is_some());
+
+        let event = |json: &str| build_event(&ctx(&[]), now, &raw(json)).map(|e| e.name);
+        assert_eq!(
+            event(r#"{"t":"event","n":"outlink","u":"https://demo.test/","p":{"target_host":"autre.test"}}"#)
+                .as_deref(),
+            Some("$outlink"),
+            "lien sortant du pont Matomo"
+        );
+        let to_ip = build_event(
+            &ctx(&[]),
+            now,
+            &raw(r#"{"t":"event","n":"outlink","u":"https://demo.test/","p":{"target_host":"192.0.2.20"}}"#),
+        )
+        .unwrap();
+        assert_eq!(to_ip.name, "$outlink", "l'hôte de destination n'est pas l'adresse du visiteur");
+        assert_eq!(to_ip.props, Some(json!({"target_host": "192.0.2.20"})));
+        assert_eq!(
+            event(r#"{"t":"event","n":"download","u":"https://demo.test/","p":{"version":"2"}}"#).as_deref(),
+            Some("download"),
+            "téléchargement d'application : nom inchangé"
+        );
+        assert_eq!(event(r#"{"t":"event","n":"$pageview","u":"https://demo.test/"}"#), None, "préfixe réservé");
+
+        assert!(
+            build_event(&ctx(&[]), now, &raw(r#"{"t":"event","u":"https://demo.test/a"}"#)).is_none(),
+            "événement sans nom"
+        );
+        assert!(build_event(&ctx(&[]), now, &raw(r#"{"t":"autre","u":"https://demo.test/a"}"#)).is_none());
+        assert!(build_event(&ctx(&[]), now, &raw(r#"{"u":"javascript:alert(1)"}"#)).is_none());
+        let long = "a".repeat(1000);
+        let big = format!(r#"{{"u":"https://demo.test/","p":{{"a":"{long}","b":"{long}","c":"{long}"}}}}"#);
+        assert!(build_event(&ctx(&[]), now, &raw(&big)).unwrap().props.is_none(), "propriétés trop lourdes écartées");
+        let not_object = build_event(&ctx(&[]), now, &raw(r#"{"u":"https://demo.test/","p":[1,2]}"#)).unwrap();
+        assert!(not_object.props.is_none());
+        let nul = build_event(
+            &ctx(&[]),
+            now,
+            &raw(r#"{"t":"event","n":"a\u0000b","u":"https://demo.test/","p":{"k":"\u0000"}}"#),
+        )
+        .unwrap();
+        assert_eq!((nul.name.as_str(), nul.props), ("ab", Some(serde_json::json!({"k": ""}))), "octets nuls retirés");
+    }
+
+    #[test]
+    fn domain_allow_list() {
+        let now = Utc::now();
+        let allowed = ctx(&["demo.test"]);
+        assert!(build_event(&allowed, now, &raw(r#"{"u":"https://www.demo.test/"}"#)).is_some());
+        assert!(build_event(&allowed, now, &raw(r#"{"u":"https://app.demo.test/"}"#)).is_some());
+        assert!(build_event(&allowed, now, &raw(r#"{"u":"https://evildemo.test/"}"#)).is_none());
+        assert!(build_event(&allowed, now, &raw(r#"{"u":"https://autre.test/"}"#)).is_none());
+    }
+}

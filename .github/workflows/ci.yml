@@ -15,6 +15,11 @@ on:
 permissions:
   contents: read
 
+env:
+  # Réglage d'essai du test du lot « poison » (tests/redacteur.test.mjs), lu par les serveurs de
+  # debug et par le test ; sans effet dans un binaire de release.
+  SYNALYSE_TEST_POISON_PATH: /synalyse-essai-poison
+
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
@@ -106,7 +111,9 @@ jobs:
           SYNALYSE_TEST_DB: synalyse
           SYNALYSE_TEST_PSQL: docker exec -i ${{ job.services.postgres.id }} psql
           SYNALYSE_TEST_METRICS: http://127.0.0.1:9292
-        run: node --test tests/*.test.mjs
+        # Puis, seuls et un à un, les tests qui gênent leurs voisins (budget d'admission rempli,
+        # adresse des tests bloquée par le limiteur de connexions).
+        run: node --test tests/*.test.mjs && node --test --test-concurrency=1 tests/serie/*.test.mjs
       - name: Journaux des serveurs
         if: failure()
         run: cat server.log worker.log
@@ -187,7 +194,9 @@ jobs:
           SYNALYSE_TEST_DB: synalyse
           SYNALYSE_TEST_PSQL: docker exec -i ${{ job.services.postgres.id }} psql
           SYNALYSE_TEST_METRICS: http://127.0.0.1:9292
-        run: node --test tests/*.test.mjs
+        # Puis, seuls et un à un, les tests qui gênent leurs voisins (budget d'admission rempli,
+        # adresse des tests bloquée par le limiteur de connexions).
+        run: node --test tests/*.test.mjs && node --test --test-concurrency=1 tests/serie/*.test.mjs
       - name: Journaux des serveurs
         if: failure()
         run: cat server.log worker.log
@@ -272,7 +281,9 @@ jobs:
           SYNALYSE_TEST_DB: synalyse
           SYNALYSE_TEST_PSQL: docker exec -i ${{ job.services.postgres.id }} psql
           SYNALYSE_TEST_METRICS: http://127.0.0.1:9292
-        run: node --test tests/*.test.mjs
+        # Puis, seuls et un à un, les tests qui gênent leurs voisins (budget d'admission rempli,
+        # adresse des tests bloquée par le limiteur de connexions).
+        run: node --test tests/*.test.mjs && node --test --test-concurrency=1 tests/serie/*.test.mjs
       - name: Réponses avant la sauvegarde
         run: node tests/restauration/reponses.mjs --capturer "$RUNNER_TEMP/avant.json"
       - name: Sauvegarde (bin/backup)

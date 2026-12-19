@@ -33,17 +33,15 @@ use crate::AppState;
 use crate::error::AppError;
 use crate::{ingest, referrer, ua};
 
-/// Taille maximale d'un morceau sur le réseau, puis une fois décompressé.
-pub const MAX_WIRE_BYTES: usize = 2 << 20;
-/// Corps trop gros : lus et jetés jusqu'à cette taille, en ce temps au plus, avant la réponse 413
-/// (`read_body`).
-const DRAIN_MAX_BYTES: u64 = 8 << 20;
-const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_CHUNK_BYTES: u64 = 16 << 20;
+/// Taille maximale d'un morceau décompressé (palier S) : réservée dans le budget d'admission
+/// avant la décompression.
+const MAX_CHUNK_BYTES: usize = 8 << 20;
 const MAX_EVENTS_PER_CHUNK: usize = 50_000;
-/// Morceaux décompressés et lus en même temps : chacun peut occuper quelques dizaines de mégaoctets.
-const PARALLEL_CHUNKS: usize = 4;
+/// Morceaux décompressés et lus en même temps (palier S : un seul).
+const PARALLEL_CHUNKS: usize = 1;
 static CHUNK_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(PARALLEL_CHUNKS);
+/// Attente au plus de la place d'un morceau (tour de décompression, budget d'admission).
+const CHUNK_WAIT: Duration = Duration::from_secs(5);
 /// Au-delà, l'enregistrement est clos : le navigateur reçoit 410 et s'arrête.
 const MAX_RECORDING_BYTES: i64 = 64 << 20;
 const MAX_RECORDING_MINUTES: i64 = 120;
@@ -342,10 +340,10 @@ fn analyse(events_json: &str) -> Result<ChunkStats, &'static str> {
 fn gunzip_limited(body: &[u8]) -> Result<Vec<u8>, AppError> {
     let mut out = Vec::new();
     GzDecoder::new(body)
-        .take(MAX_CHUNK_BYTES + 1)
+        .take(MAX_CHUNK_BYTES as u64 + 1)
         .read_to_end(&mut out)
         .map_err(|_| AppError::bad("Corps compressé illisible."))?;
-    if out.len() as u64 > MAX_CHUNK_BYTES {
+    if out.len() > MAX_CHUNK_BYTES {
         return Err(AppError::bad("Morceau trop volumineux."));
     }
     Ok(out)
@@ -446,6 +444,7 @@ impl Usage {
 fn public(mut response: Response, cache: &'static str) -> Response {
     let headers = response.headers_mut();
     headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    headers.insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("retry-after"));
     headers.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, OPTIONS"));
     headers.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("content-type"));
     headers.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("86400"));
@@ -493,86 +492,66 @@ pub async fn collect(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let body = match read_body(&headers, body, Limits::WIRE).await {
+    let limits = crate::body::Limits::RECORDING;
+    let announced = crate::body::announced(&body);
+    // Tout ce qui ne coûte rien d'abord, avant de réserver ni de lire : un envoi pour un site
+    // inconnu ou qui n'enregistre pas ne prend aucune place. Son corps est lu à vide, pour que la
+    // réponse arrive.
+    let checked = match check(&state, &headers, &options).await {
+        Ok(Some(project)) => Ok(project),
+        Ok(None) => Err(StatusCode::GONE.into_response()),
+        Err(e) => Err(refusal(e)),
+    };
+    let project = match checked {
+        Ok(project) => project,
+        Err(response) => {
+            crate::body::discard(announced, body, limits).await;
+            return public(response, "no-store");
+        }
+    };
+    let mut admitted = match crate::body::admit(announced, limits, 0, crate::admission::Class::Bulk) {
+        Ok(admitted) => admitted,
+        Err(e) => {
+            crate::body::discard(announced, body, limits).await;
+            return public(e.into_response(), "no-store");
+        }
+    };
+    let body = match crate::body::read(announced, body, limits, Some(&mut admitted)).await {
         Ok(body) => body,
         Err(e) => return public(e.into_response(), "no-store"),
     };
-    let _held = crate::metrics::InFlight::new(body.len());
-    let response = match collect_inner(&state, &headers, &options, body).await {
+    let held = admitted.into_reserved(body.len());
+    let response = match collect_inner(&state, &headers, &options, project, body, held).await {
         Ok(Outcome::Stored | Outcome::Ignored) => StatusCode::NO_CONTENT.into_response(),
         Ok(Outcome::Stop) => StatusCode::GONE.into_response(),
-        Err(e) => {
-            if matches!(e, AppError::BadRequest(_)) {
-                crate::metrics::reject(crate::metrics::Rejection::Recording, 1);
-            }
-            e.into_response()
-        }
+        Err(e) => refusal(e),
     };
     public(response, "no-store")
 }
 
-/// Bornes de lecture d'un corps.
-#[derive(Debug, Clone, Copy)]
-struct Limits {
-    /// Corps gardé au plus.
-    keep: usize,
-    /// Au-delà de `keep`, octets lus et jetés au plus avant de répondre.
-    drain: u64,
-    /// Temps accordé à cette lecture à vide.
-    drain_time: Duration,
+/// Réponse d'erreur d'un morceau ; un morceau illisible est compté.
+fn refusal(e: AppError) -> Response {
+    if matches!(e, AppError::BadRequest(_)) {
+        crate::metrics::reject(crate::metrics::Rejection::Recording, 1);
+    }
+    e.into_response()
 }
 
-/// Mémoire réservée d'avance pour un corps, au plus, quelle que soit sa taille annoncée.
-const PREALLOC_MAX: usize = 64 * 1024;
-
-impl Limits {
-    const WIRE: Self = Self { keep: MAX_WIRE_BYTES, drain: DRAIN_MAX_BYTES, drain_time: DRAIN_TIMEOUT };
-}
-
-/// Lit le corps d'un envoi, `limits.keep` octets au plus. Un corps plus gros est lu jusqu'au bout
-/// et jeté au fil de l'eau (la mémoire ne tient qu'un fragment), dans les bornes `drain` et
-/// `drain_time`, avant la réponse 413 : sans cela, le serveur répondait avant d'avoir tout reçu,
-/// fermait la connexion, et le navigateur qui envoyait encore voyait une connexion coupée au lieu
-/// du 413. Un corps annoncé (`Content-Length`) au-delà de `drain` est refusé sans être lu.
-async fn read_body(headers: &HeaderMap, body: Body, limits: Limits) -> Result<Bytes, AppError> {
-    use futures_util::StreamExt;
-
-    let announced =
-        headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
-    if announced.is_some_and(|n| n > limits.drain) {
-        return Err(AppError::PayloadTooLarge);
+/// Contrôles sans lecture du corps : robot, identifiant d'enregistrement, clé du site, réglage.
+/// None : le navigateur doit s'arrêter.
+async fn check(
+    state: &AppState,
+    headers: &HeaderMap,
+    options: &WireOptions,
+) -> Result<Option<std::sync::Arc<crate::ingest::Project>>, AppError> {
+    let user_agent = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
+    if ua::parse(user_agent).bot {
+        return Ok(None);
     }
-    let mut stream = body.into_data_stream();
-    // Préallocation plafonnée : un en-tête Content-Length ne coûte rien à annoncer, la mémoire ne
-    // suit que les octets reçus.
-    let mut kept = Vec::with_capacity(announced.map_or(0, |n| n.min(PREALLOC_MAX.min(limits.keep) as u64) as usize));
-    let mut seen: u64 = 0;
-    // Taille annoncée déjà trop grande : rien n'est gardé, le corps est lu à vide tout de suite.
-    let mut deadline =
-        announced.is_some_and(|n| n > limits.keep as u64).then(|| tokio::time::Instant::now() + limits.drain_time);
-    loop {
-        let next = match deadline {
-            None => stream.next().await,
-            Some(deadline) => match tokio::time::timeout_at(deadline, stream.next()).await {
-                Ok(next) => next,
-                Err(_) => return Err(AppError::PayloadTooLarge),
-            },
-        };
-        let Some(chunk) = next else { break };
-        let chunk = chunk.map_err(|_| AppError::bad("Corps de requête interrompu."))?;
-        seen += chunk.len() as u64;
-        if seen > limits.drain {
-            return Err(AppError::PayloadTooLarge);
-        }
-        if deadline.is_none() && kept.len() + chunk.len() <= limits.keep {
-            kept.extend_from_slice(&chunk);
-        } else if deadline.is_none() {
-            // Trop gros : la suite est lue à vide.
-            kept = Vec::new();
-            deadline = Some(tokio::time::Instant::now() + limits.drain_time);
-        }
+    if !valid_id(&options.rid) {
+        return Err(AppError::bad("Identifiant d'enregistrement invalide."));
     }
-    if deadline.is_some() { Err(AppError::PayloadTooLarge) } else { Ok(Bytes::from(kept)) }
+    Ok(state.projects.by_key(&state.pool, &options.k).await?.filter(|p| p.recording.enabled))
 }
 
 fn blocking_failed(e: impl std::fmt::Display) -> AppError {
@@ -583,43 +562,59 @@ async fn collect_inner(
     state: &AppState,
     headers: &HeaderMap,
     options: &WireOptions,
+    project: std::sync::Arc<crate::ingest::Project>,
     body: Bytes,
+    held: crate::admission::Reserved,
 ) -> Result<Outcome, AppError> {
     let user_agent = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
     let agent = ua::parse(user_agent);
-    if agent.bot {
-        return Ok(Outcome::Stop);
-    }
-    // Tout ce qui ne coûte rien d'abord : un envoi pour un site inconnu ou qui n'enregistre
-    // pas est écarté sans que son corps soit décompressé ni lu.
     let rid = options.rid.as_str();
-    if !valid_id(rid) {
-        return Err(AppError::bad("Identifiant d'enregistrement invalide."));
-    }
-    let Some(project) = state.projects.by_key(&state.pool, &options.k).await? else {
-        return Ok(Outcome::Stop);
-    };
-    if !project.recording.enabled {
-        return Ok(Outcome::Stop);
-    }
 
-    let _slot = tokio::time::timeout(Duration::from_secs(5), CHUNK_SLOTS.acquire())
+    let _slot = tokio::time::timeout(CHUNK_WAIT, CHUNK_SLOTS.acquire())
         .await
-        .map_err(|_| AppError::TooManyRequests)?
+        .map_err(|_| {
+            crate::metrics::reject(crate::metrics::Rejection::Saturated, 1);
+            crate::admission::full()
+        })?
         .map_err(blocking_failed)?;
     let compressed = options.z.as_deref() == Some("1");
-    // Le texte décompressé (16 Mio au plus) et sa copie à écrire sont comptés dans les octets en
-    // vol, en plus du corps reçu. Réserver la place avant de décompresser revient à l'admission
-    // par octets (5a-4).
-    let (distinct, events_json, events, _events_held) = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
-        let text = if compressed { gunzip_limited(&body)? } else { body.to_vec() };
-        let _text_held = crate::metrics::InFlight::new(text.len());
-        let chunk: Chunk = serde_json::from_slice(&text).map_err(|_| AppError::bad("Corps de requête illisible."))?;
-        let events = parse_events(chunk.e.get()).map_err(AppError::bad)?;
-        // Hors des chaînes, un saut de ligne n'est qu'une espace : on l'ôte, le fichier compte un morceau par ligne.
-        let events_json: String = chunk.e.get().chars().filter(|c| *c != '\n' && *c != '\r').collect();
-        let held = crate::metrics::InFlight::new(events_json.len());
-        Ok((chunk.d, events_json, events, held))
+    // Le texte décompressé prend la part de décompression, réservée d'avance à un morceau à la
+    // fois (le créneau ci-dessus) : son plafond, ramené à sa taille réelle ensuite. Non
+    // compressé, le corps admis devient le texte.
+    let text_held = if compressed {
+        Some(crate::admission::unpack().try_reserve(MAX_CHUNK_BYTES).ok_or_else(|| {
+            crate::metrics::reject(crate::metrics::Rejection::Saturated, 1);
+            crate::admission::full()
+        })?)
+    } else {
+        None
+    };
+    let (distinct, events_json, events, _held) = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
+        let text = if compressed { gunzip_limited(&body)? } else { Vec::from(body) };
+        // Le corps compressé n'est plus lu : sa place est rendue avec lui.
+        let held = match text_held {
+            Some(mut text_held) => {
+                text_held.shrink_to(text.len());
+                drop(held);
+                text_held
+            }
+            None => held,
+        };
+        let (distinct, events, range) = {
+            let chunk: Chunk =
+                serde_json::from_slice(&text).map_err(|_| AppError::bad("Corps de requête illisible."))?;
+            let events = parse_events(chunk.e.get()).map_err(AppError::bad)?;
+            let start = chunk.e.get().as_ptr() as usize - text.as_ptr() as usize;
+            (chunk.d, events, start..start + chunk.e.get().len())
+        };
+        // Le tableau des événements est gardé en place, sans copie. Hors des chaînes, un saut de
+        // ligne n'est qu'une espace : on l'ôte, le fichier compte un morceau par ligne.
+        let mut text = text;
+        text.truncate(range.end);
+        text.drain(..range.start);
+        text.retain(|b| *b != b'\n' && *b != b'\r');
+        let events_json = String::from_utf8(text).map_err(|_| AppError::bad("Corps de requête illisible."))?;
+        Ok((distinct, events_json, events, held))
     })
     .await
     .map_err(blocking_failed)??;
@@ -936,51 +931,7 @@ pub async fn orphans(client: &impl GenericClient, data_dir: &Path) -> Result<Vec
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
     use super::*;
-
-    const SMALL: Limits = Limits { keep: 10, drain: 100, drain_time: Duration::from_millis(200) };
-
-    /// Corps en fragments de `size` octets, `count` fois, qui compte ce qui en a été lu ; puis,
-    /// avec `hang`, ne finit jamais.
-    fn chunked(size: usize, count: usize, hang: bool, read: Arc<AtomicU64>) -> Body {
-        let chunks = futures_util::stream::iter((0..count).map(move |_| {
-            read.fetch_add(size as u64, Ordering::SeqCst);
-            Ok::<_, std::io::Error>(Bytes::from(vec![b'x'; size]))
-        }));
-        if hang {
-            use futures_util::StreamExt;
-            Body::from_stream(chunks.chain(futures_util::stream::pending()))
-        } else {
-            Body::from_stream(chunks)
-        }
-    }
-
-    fn length(n: u64) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        headers.insert(header::CONTENT_LENGTH, n.into());
-        headers
-    }
-
-    #[tokio::test]
-    async fn a_body_within_the_limit_is_kept() {
-        let body = read_body(&HeaderMap::new(), Body::from("0123456789"), SMALL).await.unwrap();
-        assert_eq!(&body[..], b"0123456789");
-        let read = Arc::new(AtomicU64::new(0));
-        let body = read_body(&HeaderMap::new(), chunked(5, 2, false, read), SMALL).await.unwrap();
-        assert_eq!(body.len(), 10);
-    }
-
-    /// Un corps trop gros est lu jusqu'au bout avant le 413 : le client reçoit la réponse.
-    #[tokio::test]
-    async fn a_body_too_large_is_drained_before_the_refusal() {
-        let read = Arc::new(AtomicU64::new(0));
-        let error = read_body(&HeaderMap::new(), chunked(7, 12, false, read.clone()), SMALL).await.unwrap_err();
-        assert!(matches!(error, AppError::PayloadTooLarge));
-        assert_eq!(read.load(Ordering::SeqCst), 84, "tout le corps a été lu");
-    }
 
     #[test]
     fn the_data_dir_mark_is_written_once() {
@@ -1001,41 +952,6 @@ mod tests {
         assert!(may_claim(10, 0) && may_claim(10, 5), "au moins la moitié des fichiers connus");
         assert!(!may_claim(10, 6), "surtout des fichiers inconnus");
         assert!(!may_claim(10, 10), "aucun fichier connu : le dossier d'une autre base");
-    }
-
-    /// Lecture à vide bornée : en taille, en temps, et sans lecture pour une taille annoncée trop grande.
-    #[tokio::test]
-    async fn draining_is_bounded() {
-        let read = Arc::new(AtomicU64::new(0));
-        let error = read_body(&HeaderMap::new(), chunked(30, 10, false, read.clone()), SMALL).await.unwrap_err();
-        assert!(matches!(error, AppError::PayloadTooLarge));
-        assert!(read.load(Ordering::SeqCst) <= 120, "lecture arrêtée après la borne : {}", read.load(Ordering::SeqCst));
-
-        let read = Arc::new(AtomicU64::new(0));
-        let started = std::time::Instant::now();
-        let error = read_body(&HeaderMap::new(), chunked(20, 1, true, read), SMALL).await.unwrap_err();
-        assert!(matches!(error, AppError::PayloadTooLarge));
-        assert!(started.elapsed() < Duration::from_secs(5), "un envoi qui traîne n'est pas attendu sans fin");
-
-        let read = Arc::new(AtomicU64::new(0));
-        let error = read_body(&length(101), chunked(1, 1, true, read.clone()), SMALL).await.unwrap_err();
-        assert!(matches!(error, AppError::PayloadTooLarge));
-        assert_eq!(read.load(Ordering::SeqCst), 0, "rien n'est lu");
-        // Taille annoncée au-delà de ce qui est gardé : lecture à vide dès le premier octet, donc
-        // bornée dans le temps même si le corps traîne.
-        let read = Arc::new(AtomicU64::new(0));
-        let started = std::time::Instant::now();
-        let error = read_body(&length(50), chunked(1, 1, true, read), SMALL).await.unwrap_err();
-        assert!(matches!(error, AppError::PayloadTooLarge));
-        assert!(started.elapsed() < Duration::from_secs(2));
-        // Un corps dans la limite qui traîne n'est pas coupé par la borne de la lecture à vide.
-        let read = Arc::new(AtomicU64::new(0));
-        let slow = tokio::time::timeout(
-            Duration::from_millis(400),
-            read_body(&HeaderMap::new(), chunked(5, 1, true, read), SMALL),
-        )
-        .await;
-        assert!(slow.is_err(), "seul un corps déjà trop gros a un délai");
     }
 
     #[test]

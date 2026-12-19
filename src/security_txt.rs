@@ -70,6 +70,8 @@ mod tests {
             data_dir: "./data".into(),
             roles: Roles::default(),
             security_contacts: contacts.iter().map(|c| c.to_string()).collect(),
+            ingest_budget_bytes: crate::admission::DEFAULT_BUDGET,
+            ingest_queue_bytes: crate::admission::DEFAULT_QUEUE,
         }
     }
 

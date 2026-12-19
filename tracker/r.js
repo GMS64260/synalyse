@@ -51,7 +51,7 @@
     else { state.on = false; session(state); }
   }
 
-  function post(body, compressed, leaving) {
+  function post(body, compressed, leaving, tries) {
     var url = ctx.url + '?k=' + encodeURIComponent(ctx.key) + '&rid=' + state.id + (compressed ? '&z=1' : '');
     // text/plain : requête simple, sans vérification CORS préalable.
     var blob = new Blob([body], { type: 'text/plain' });
@@ -59,7 +59,16 @@
     try {
       fetch(url, { method: 'POST', body: blob, keepalive: blob.size < 60000 }).then(function (res) {
         // 410 : le serveur n'en veut plus (enregistrements coupés, plafond atteint).
-        if (res.status === 410) halt(false);
+        if (res.status === 410) return halt(false);
+        // 503, 429 : serveur momentanément plein. Le morceau repart après le délai qu'il donne,
+        // deux fois au plus, tant que l'enregistrement continue (le lecteur range par instant).
+        tries = tries || 0;
+        if ((res.status === 503 || res.status === 429) && tries < 2 && stopRrweb) {
+          var wait = parseInt(res.headers.get('retry-after'), 10);
+          setTimeout(function () {
+            if (stopRrweb) post(body, compressed, false, tries + 1);
+          }, Math.min(wait > 0 ? wait : 5, 60) * 1000);
+        }
       }).catch(function () {});
     } catch (e) {}
   }

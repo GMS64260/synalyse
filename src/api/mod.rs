@@ -17,7 +17,7 @@ mod recordings;
 mod stats;
 
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, Request};
+use axum::extract::Request;
 use axum::http::header;
 use axum::middleware::Next;
 use axum::response::Response;
@@ -44,7 +44,6 @@ pub fn router() -> Router<AppState> {
         .route("/projects/{project_id}/tokens/{token_id}", delete(projects::revoke_token))
         .route("/projects/{project_id}/members", get(admin::list_members))
         .route("/projects/{project_id}/members/{user_id}", put(admin::set_member))
-        .route("/projects/{project_id}/import", post(projects::import).layer(DefaultBodyLimit::max(8 << 20)))
         .route("/projects/{project_id}/stats/summary", get(stats::summary))
         .route("/projects/{project_id}/stats/breakdown", get(stats::breakdown))
         .route("/projects/{project_id}/stats/realtime", get(stats::realtime))
@@ -64,6 +63,10 @@ pub fn router() -> Router<AppState> {
         .route("/projects/{project_id}/recordings/{recording_id}", get(recordings::get).delete(recordings::delete))
         .route("/projects/{project_id}/recordings/{recording_id}/events", get(recordings::events))
         .route("/openapi.json", get(doc::openapi))
+        // Corps de 64 Kio au plus, lus avant le gestionnaire : un 413 arrive au client.
+        .layer(axum::middleware::from_fn(crate::body::api))
+        // L'import lit son corps lui-même (8 Mio), après la vérification de la permission.
+        .route("/projects/{project_id}/import", post(projects::import))
         .layer(axum::middleware::from_fn(normalize_errors))
         .layer(axum::middleware::from_fn(authz::guard))
 }
@@ -111,6 +114,7 @@ async fn normalize_errors(request: Request, next: Next) -> Response {
 #[cfg(test)]
 mod tests {
     use axum::body::Body;
+    use axum::extract::DefaultBodyLimit;
     use axum::http::{Method, StatusCode};
     use axum::routing::post;
     use serde_json::Value;

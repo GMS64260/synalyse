@@ -7,7 +7,7 @@
 //! sauvegarde et du disque est lu à chaque collecte (`status`).
 
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::Router;
 use axum::extract::State;
@@ -15,7 +15,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 
-use crate::ingest::IngestEvent;
+use crate::ingest::CanonicalEvent;
 use crate::{AppState, status};
 
 /// Raison d'un refus à l'entrée : la requête ou l'événement n'est pas pris, sans être une perte.
@@ -35,10 +35,14 @@ pub enum Rejection {
     Import,
     /// Morceau d'enregistrement refusé.
     Recording,
+    /// Envoi refusé faute de place : budget d'admission plein, créneau des enregistrements pris (503).
+    Saturated,
+    /// Propriétés d'un événement abandonnées au-delà du plafond (l'événement, lui, est gardé).
+    Properties,
 }
 
 impl Rejection {
-    const ALL: [Rejection; 7] = [
+    const ALL: [Rejection; 9] = [
         Self::Payload,
         Self::Robot,
         Self::UnknownProject,
@@ -46,6 +50,8 @@ impl Rejection {
         Self::DoNotTrack,
         Self::Import,
         Self::Recording,
+        Self::Saturated,
+        Self::Properties,
     ];
 
     pub fn name(self) -> &'static str {
@@ -57,6 +63,8 @@ impl Rejection {
             Self::DoNotTrack => "do_not_track",
             Self::Import => "import",
             Self::Recording => "recording",
+            Self::Saturated => "saturated",
+            Self::Properties => "properties",
         }
     }
 }
@@ -70,28 +78,31 @@ pub enum Loss {
     QueueFull,
     /// Lot non écrit (erreur de la base).
     WriteError,
+    /// Événement isolé par la bissection d'un lot : la base le refuse (« lot poison »).
+    DataError,
 }
 
 impl Loss {
-    const ALL: [Loss; 3] = [Self::Partition, Self::QueueFull, Self::WriteError];
+    const ALL: [Loss; 4] = [Self::Partition, Self::QueueFull, Self::WriteError, Self::DataError];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Partition => "partition",
             Self::QueueFull => "queue_full",
             Self::WriteError => "write_error",
+            Self::DataError => "data_error",
         }
     }
 }
 
 static REJECTED: [AtomicU64; Rejection::ALL.len()] = [const { AtomicU64::new(0) }; Rejection::ALL.len()];
-/// Pertes tenues ici : file pleine, lot non écrit (la partition absente est comptée par le rédacteur).
-static LOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Pertes tenues ici : file pleine, lot non écrit, événement refusé par la base (la partition
+/// absente est comptée par le rédacteur).
+static LOST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static IMPORTED: AtomicU64 = AtomicU64::new(0);
 /// Réponses HTTP par classe : 1xx à 5xx.
 static HTTP: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-static IN_FLIGHT: AtomicI64 = AtomicI64::new(0);
 
 pub fn reject(reason: Rejection, count: u64) {
     let index = Rejection::ALL.iter().position(|r| *r == reason).unwrap_or(0);
@@ -110,6 +121,9 @@ pub fn lose(reason: Loss, count: u64) {
         Loss::WriteError => {
             LOST[1].fetch_add(count, Ordering::Relaxed);
         }
+        Loss::DataError => {
+            LOST[2].fetch_add(count, Ordering::Relaxed);
+        }
     }
 }
 
@@ -118,6 +132,7 @@ pub fn lost(reason: Loss) -> u64 {
         Loss::Partition => crate::ingest::writer::DROPPED.load(Ordering::Relaxed),
         Loss::QueueFull => LOST[0].load(Ordering::Relaxed),
         Loss::WriteError => LOST[1].load(Ordering::Relaxed),
+        Loss::DataError => LOST[2].load(Ordering::Relaxed),
     }
 }
 
@@ -131,42 +146,64 @@ pub fn written(count: u64, imported: bool) {
     counter.fetch_add(count, Ordering::Relaxed);
 }
 
+/// Transactions du rédacteur et leur durée, par file : [direct, import]. Le débit propre au
+/// rédacteur se lit en événements écrits par seconde d'écriture, quel que soit le client.
+static WRITES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static WRITE_MICROS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Nouveaux essais après une erreur passagère.
+static RETRIES: AtomicU64 = AtomicU64::new(0);
+
+/// Une transaction d'écriture finie, réussie ou non.
+pub fn write_time(elapsed: std::time::Duration, imported: bool) {
+    let i = usize::from(imported);
+    WRITES[i].fetch_add(1, Ordering::Relaxed);
+    WRITE_MICROS[i].fetch_add(u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX), Ordering::Relaxed);
+}
+
+pub fn retried() {
+    RETRIES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Bride d'un journal que des envois pourraient multiplier : une ligne par minute au plus. Les
+/// lignes tues sont comptées et dites par la suivante.
+pub struct Throttle {
+    /// Minute (depuis le démarrage) de la dernière ligne écrite, plus un ; 0 : jamais.
+    last: AtomicU64,
+    skipped: AtomicU64,
+}
+
+impl Throttle {
+    pub const fn new() -> Self {
+        Self { last: AtomicU64::new(0), skipped: AtomicU64::new(0) }
+    }
+
+    /// Some(lignes tues depuis la dernière) si une ligne peut être écrite maintenant.
+    pub fn allow(&self) -> Option<u64> {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let minute = START.get_or_init(std::time::Instant::now).elapsed().as_secs() / 60 + 1;
+        let last = self.last.load(Ordering::Relaxed);
+        if last != minute && self.last.compare_exchange(last, minute, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            Some(self.skipped.swap(0, Ordering::Relaxed))
+        } else {
+            self.skipped.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+}
+
 pub fn http_response(status: u16) {
     if let Some(counter) = HTTP.get(usize::from(status / 100).wrapping_sub(1)) {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 }
 
-/// Octets en vol : corps reçus en cours de traitement et événements en file d'écriture. Compté
-/// tant que la garde vit.
-#[derive(Debug)]
-pub struct InFlight(i64);
-
-impl InFlight {
-    pub fn new(bytes: usize) -> Self {
-        let bytes = i64::try_from(bytes).unwrap_or(i64::MAX);
-        IN_FLIGHT.fetch_add(bytes, Ordering::Relaxed);
-        Self(bytes)
-    }
-
-    /// Garde d'un événement mis en file : sa taille approchée en mémoire.
-    pub fn event(event: &IngestEvent) -> Self {
-        Self::new(event_bytes(event))
-    }
-}
-
-impl Drop for InFlight {
-    fn drop(&mut self) {
-        IN_FLIGHT.fetch_sub(self.0, Ordering::Relaxed);
-    }
-}
-
+/// Octets en vol : corps admis et événements en file ou en cours d'écriture (`admission`).
 pub fn bytes_in_flight() -> i64 {
-    IN_FLIGHT.load(Ordering::Relaxed).max(0)
+    i64::try_from(crate::admission::bytes_in_flight()).unwrap_or(i64::MAX)
 }
 
 /// Taille approchée d'un événement en mémoire : la structure et ses textes.
-pub fn event_bytes(event: &IngestEvent) -> usize {
+pub fn event_bytes(event: &CanonicalEvent) -> usize {
     fn json(value: &serde_json::Value) -> usize {
         match value {
             serde_json::Value::String(s) => s.len() + 24,
@@ -175,12 +212,19 @@ pub fn event_bytes(event: &IngestEvent) -> usize {
             _ => 16,
         }
     }
-    std::mem::size_of::<IngestEvent>()
+    let text = |s: &Option<String>| s.as_ref().map_or(0, String::len);
+    let acq = &event.acquisition;
+    std::mem::size_of::<CanonicalEvent>()
         + event.name.len()
         + event.host.len()
         + event.path.len()
-        + event.title.as_ref().map_or(0, String::len)
-        + event.distinct.as_ref().map_or(0, String::len)
+        + text(&event.title)
+        + text(&event.distinct)
+        + text(&event.lang)
+        + text(&acq.referrer_host)
+        + text(&acq.utm_source)
+        + text(&acq.utm_medium)
+        + text(&acq.utm_campaign)
         + event.props.as_ref().map_or(0, json)
         + event.traits.as_ref().map_or(0, json)
 }
@@ -195,9 +239,11 @@ pub fn totals() -> Vec<(&'static str, &'static str, u64)> {
 }
 
 /// Compteurs de ce processus, écrits dans son battement (`server_heartbeats.stats`) : la page
-/// « État » et `synalyse status` les lisent pour chaque serveur. `queue` et `capacity` : la file
-/// d'écriture.
-pub fn snapshot(queue: usize, capacity: usize) -> serde_json::Value {
+/// « État » et `synalyse status` les lisent pour chaque serveur. `queue` et `queue_capacity` :
+/// octets de la file d'écriture ; `admitted` et `admission_capacity` : budget d'admission.
+pub fn snapshot() -> serde_json::Value {
+    let (queue, capacity) = (crate::admission::queue().used(), crate::admission::queue().capacity());
+    let (admitted, admission_capacity) = crate::admission::admitted();
     let lost: serde_json::Map<String, serde_json::Value> =
         Loss::ALL.iter().map(|l| (l.name().to_string(), lost(*l).into())).collect();
     let rejected: serde_json::Map<String, serde_json::Value> =
@@ -205,6 +251,8 @@ pub fn snapshot(queue: usize, capacity: usize) -> serde_json::Value {
     serde_json::json!({
         "queue": queue,
         "queue_capacity": capacity,
+        "admitted": admitted,
+        "admission_capacity": admission_capacity,
         "bytes_in_flight": bytes_in_flight(),
         "written": WRITTEN.load(Ordering::Relaxed),
         "imported": IMPORTED.load(Ordering::Relaxed),
@@ -236,9 +284,8 @@ fn label(key: &str, value: &str) -> String {
 }
 
 /// Texte de `/metrics`.
-pub fn render(state: &AppState, snapshot: &status::Snapshot) -> String {
+pub fn render(snapshot: &status::Snapshot) -> String {
     let mut out = String::with_capacity(4096);
-    let capacity = state.writer.max_capacity();
     family(
         &mut out,
         "synalyse_build_info",
@@ -260,24 +307,39 @@ pub fn render(state: &AppState, snapshot: &status::Snapshot) -> String {
         "gauge",
         &one(f64::from(u8::from(snapshot.database && snapshot.schema.is_none()))),
     );
+    let (queue, (admitted, admission_capacity)) = (crate::admission::queue(), crate::admission::admitted());
     family(
         &mut out,
-        "synalyse_ingest_queue_events",
-        "Événements en file d'écriture.",
+        "synalyse_ingest_queue_bytes",
+        "Octets des événements en file d'écriture ou en cours d'écriture.",
         "gauge",
-        &one((capacity - state.writer.capacity()) as f64),
+        &one(queue.used() as f64),
     );
     family(
         &mut out,
-        "synalyse_ingest_queue_capacity",
-        "Capacité de la file d'écriture.",
+        "synalyse_ingest_queue_capacity_bytes",
+        "Capacité de la file d'écriture, en octets.",
         "gauge",
-        &one(capacity as f64),
+        &one(queue.capacity() as f64),
+    );
+    family(
+        &mut out,
+        "synalyse_ingest_admitted_bytes",
+        "Octets réservés dans le budget d'admission : corps reçus et texte décompressé.",
+        "gauge",
+        &one(admitted as f64),
+    );
+    family(
+        &mut out,
+        "synalyse_ingest_admission_capacity_bytes",
+        "Budget d'admission des corps reçus, en octets.",
+        "gauge",
+        &one(admission_capacity as f64),
     );
     family(
         &mut out,
         "synalyse_ingest_bytes_in_flight",
-        "Octets en vol : corps en traitement et événements en file.",
+        "Octets en vol : corps admis et événements en file ou en cours d'écriture.",
         "gauge",
         &one(bytes_in_flight() as f64),
     );
@@ -290,6 +352,32 @@ pub fn render(state: &AppState, snapshot: &status::Snapshot) -> String {
             (label("source", "live"), WRITTEN.load(Ordering::Relaxed) as f64),
             (label("source", "import"), IMPORTED.load(Ordering::Relaxed) as f64),
         ],
+    );
+    let queues = [label("queue", "live"), label("queue", "import")];
+    family(
+        &mut out,
+        "synalyse_ingest_writes_total",
+        "Transactions d'écriture du rédacteur depuis le démarrage, par file.",
+        "counter",
+        &queues.iter().zip(&WRITES).map(|(l, c)| (l.clone(), c.load(Ordering::Relaxed) as f64)).collect::<Vec<_>>(),
+    );
+    family(
+        &mut out,
+        "synalyse_ingest_write_seconds_total",
+        "Durée cumulée des transactions d'écriture du rédacteur, par file.",
+        "counter",
+        &queues
+            .iter()
+            .zip(&WRITE_MICROS)
+            .map(|(l, c)| (l.clone(), c.load(Ordering::Relaxed) as f64 / 1e6))
+            .collect::<Vec<_>>(),
+    );
+    family(
+        &mut out,
+        "synalyse_ingest_retries_total",
+        "Nouveaux essais d'écriture après une erreur passagère.",
+        "counter",
+        &one(RETRIES.load(Ordering::Relaxed) as f64),
     );
     family(
         &mut out,
@@ -402,7 +490,7 @@ pub fn render(state: &AppState, snapshot: &status::Snapshot) -> String {
 
 async fn metrics(State(state): State<AppState>) -> Response {
     let snapshot = status::collect(&state.pool, &state.config.data_dir, status::View::Instance).await;
-    let mut response = render(&state, &snapshot).into_response();
+    let mut response = render(&snapshot).into_response();
     response
         .headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"));
@@ -438,15 +526,6 @@ mod tests {
         let names: Vec<&str> =
             Rejection::ALL.iter().map(|r| r.name()).chain(Loss::ALL.iter().map(|l| l.name())).collect();
         assert!(names.iter().all(|n| n.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')), "{names:?}");
-    }
-
-    #[test]
-    fn bytes_in_flight_follow_their_guards() {
-        let before = IN_FLIGHT.load(Ordering::Relaxed);
-        let guard = InFlight::new(1000);
-        assert_eq!(IN_FLIGHT.load(Ordering::Relaxed), before + 1000);
-        drop(guard);
-        assert_eq!(IN_FLIGHT.load(Ordering::Relaxed), before);
     }
 
     #[test]

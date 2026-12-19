@@ -74,7 +74,7 @@ async fn receive(state: &AppState, peer: SocketAddr, headers: &HeaderMap, fields
         metrics::reject(Rejection::UnknownProject, 1);
         return Ok(());
     };
-    let Some(browser) = Browser::from_request(state, peer, headers) else {
+    let Some(browser) = Browser::from_request(headers, peer, state.config.trusted_proxies) else {
         metrics::reject(Rejection::Robot, 1);
         return Ok(());
     };
@@ -120,7 +120,6 @@ pub async fn collect(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let _held = metrics::InFlight::new(body.len() + query.as_ref().map_or(0, String::len));
     let mut fields: Fields<'_> = form_urlencoded::parse(query.as_deref().unwrap_or("").as_bytes()).collect();
     fields.extend(form_urlencoded::parse(&body));
     let result = if method == Method::HEAD { Ok(()) } else { receive(&state, peer, &headers, &fields).await };
@@ -135,6 +134,7 @@ pub async fn collect(
 fn cors(mut response: Response) -> Response {
     let headers = response.headers_mut();
     headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    headers.insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("retry-after"));
     headers.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, OPTIONS"));
     headers.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("content-type"));
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));

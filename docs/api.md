@@ -50,14 +50,15 @@ Le `code` est stable : un client décide d'après lui (ou d'après le statut HTT
 | 403 | `forbidden` | La ressource est visible, mais la permission manque (rôle, portée du jeton). |
 | 404 | `not_found` | Ressource inconnue, ou hors de portée de l'appelant (une organisation dont il n'est pas membre répond 404, pas 403). |
 | 405 | `method_not_allowed` | Méthode non permise sur cette adresse ; l'en-tête `Allow` donne les autres. |
+| 408 | `request_timeout` | Corps de requête reçu trop lentement (connexion lente ou interrompue) : renvoyez-le. |
 | 409 | `conflict` | Conflit avec l'état actuel (identifiant Matomo déjà associé à un autre projet). |
 | 410 | `gone` | Adresse retirée : l'ancien préfixe `/api/` sans version. |
-| 413 | `payload_too_large` | Corps de requête trop gros. |
+| 413 | `payload_too_large` | Corps de requête trop gros : 64 Kio pour l'API, 8 Mio pour l'import ; ou import dont les événements ne tiendraient jamais dans le budget de mémoire (coupez-le). Le reste du corps est lu à vide avant la réponse, pour qu'elle arrive au client, jusqu'à 8 Mio (16 Mio pour l'import) ; un corps annoncé au-delà n'est pas lu. |
 | 415 | `unsupported_media_type` | Type de contenu non pris en charge : envoyez `Content-Type: application/json`. |
 | 422 | `invalid_body` | Corps JSON lisible mais de forme inattendue (champ manquant, mauvais type). |
-| 429 | `too_many_requests` | Trop de tentatives (connexion) : réessayez plus tard. |
+| 429 | `too_many_requests` | Trop de tentatives (connexion, par adresse électronique ou par adresse IP) : réessayez plus tard. |
 | 500 | `internal` | Erreur interne, journalisée par le serveur avec l'identifiant de la requête (`X-Request-Id`). |
-| 503 | `unavailable` | Service momentanément indisponible (partition du mois en cours de création pendant un import) ; `Retry-After` dit quand réessayer. |
+| 503 | `unavailable` | Service momentanément indisponible : partition du mois en cours de création pendant un import, serveur saturé (budget d'octets en vol plein), import déjà en cours, trop de connexions en cours de vérification. `Retry-After` dit quand réessayer. |
 
 Un code nouveau n'apparaît qu'avec un statut nouveau ; un client qui reçoit un code qu'il ne connaît pas se fie au statut HTTP.
 
@@ -85,7 +86,8 @@ Les autres listes (projets, jetons, membres, objectifs, entonnoirs, accès du su
 
 - Instants : RFC 3339 en UTC (`2026-12-05T10:11:12.123456Z`). Jours : `AAAA-MM-JJ`, dans le fuseau du projet.
 - Identifiants des visiteurs et des visites : entiers de 63 bits, transmis en texte (la précision des nombres JavaScript ne suffit pas).
-- Corps de requête : JSON, `Content-Type: application/json`, 64 Kio au plus (8 Mio pour l'import).
+- Corps de requête : JSON, `Content-Type: application/json`, 64 Kio au plus (8 Mio pour l'import), reçu en 10 secondes au plus (60 pour l'import) : au-delà, `408`.
+- Import (`POST /api/v1/projects/{project_id}/import`) : la permission est vérifiée avant la lecture du corps, puis le corps est lu ; un appel est analysé et écrit à la fois, les autres attendent leur tour jusqu'à 15 secondes, puis reçoivent `503` avec `Retry-After`. Un événement que la base refuse est écarté seul et compté dans `rejected` ; les autres sont écrits. Un appel est écrit par transactions de 1 000 événements : interrompu, ses premières transactions restent écrites, et un nouvel envoi les compte dans `duplicates`.
 
 ## Versions et dépréciation
 

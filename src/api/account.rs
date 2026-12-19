@@ -17,7 +17,7 @@ use utoipa::ToSchema;
 
 use crate::AppState;
 use crate::audit;
-use crate::auth::{self, Principal, SESSION_COOKIE, SESSION_DAYS};
+use crate::auth::{self, Principal, SESSION_COOKIE, SESSION_DAYS, limiter};
 use crate::authz::{self, On, Permission, Resource};
 use crate::error::{AppError, ErrorBody};
 use crate::{ids, ingest};
@@ -29,6 +29,10 @@ pub struct Login {
     password: String,
 }
 
+/// Vérifications de mot de passe en cours à la fois (palier S), et attente d'un tour au plus.
+static PASSWORD_TURNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+const PASSWORD_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 fn session_cookie(state: &AppState, value: &str, max_age: i64) -> HeaderValue {
     let secure = if state.config.secure_cookies() { "; Secure" } else { "" };
     HeaderValue::from_str(&format!(
@@ -38,7 +42,10 @@ fn session_cookie(state: &AppState, value: &str, max_age: i64) -> HeaderValue {
 }
 
 /// Ouvre une session : la réponse pose le cookie `synalyse_session` (HttpOnly, 30 jours). Huit
-/// échecs en quinze minutes pour une même adresse bloquent les essais suivants (429).
+/// échecs en quinze minutes pour une même adresse électronique, ou cinquante depuis une même
+/// adresse IP (son /64 en IPv6), bloquent les essais suivants (429), sur tous les serveurs. Deux
+/// mots de passe au plus sont vérifiés à la fois par serveur (Argon2 prend 19 Mio chacun) ; au-delà
+/// de deux secondes d'attente, 503.
 #[utoipa::path(
     post,
     path = "/auth/login",
@@ -49,7 +56,10 @@ fn session_cookie(state: &AppState, value: &str, max_age: i64) -> HeaderValue {
     responses(
         (status = 200, description = "Session ouverte ; cookie `synalyse_session` posé.", body = super::doc::Done),
         (status = 400, description = "Adresse ou mot de passe manquant ou incorrect (`bad_request`).", body = ErrorBody),
-        (status = 429, description = "Trop d'échecs récents pour cette adresse (`too_many_requests`).", body = ErrorBody),
+        (status = 429, description = "Trop d'échecs récents pour cette adresse électronique ou IP \
+                                      (`too_many_requests`).", body = ErrorBody),
+        (status = 503, description = "Trop de connexions en cours de vérification : réessayer après \
+                                      `Retry-After` (`unavailable`).", body = ErrorBody),
     ),
     security(())
 )]
@@ -65,15 +75,35 @@ pub async fn login(
         return Err(AppError::bad("Adresse e-mail et mot de passe requis."));
     }
     let ip = ingest::client_ip(&headers, peer, state.config.trusted_proxies);
+    let salt = state.salts.today(&state.pool, chrono::Utc::now()).await?;
+    let (by_email, by_address) = (limiter::email_key(&salt, &email), limiter::address_key(&salt, ip));
+    // Le tour de vérification d'abord, le limiteur ensuite : des essais simultanés passent un à
+    // un (deux au plus) entre la lecture du compteur et l'échec compté, et la mémoire d'Argon2
+    // reste bornée.
+    let _turn = tokio::time::timeout(PASSWORD_WAIT, PASSWORD_TURNS.acquire())
+        .await
+        .map_err(|_| AppError::Unavailable {
+            message: "Trop de connexions en cours : réessayez.".into(),
+            retry_after: PASSWORD_WAIT.as_secs(),
+        })?
+        .map_err(|e| AppError::Internal(e.to_string()))?;
     let mut client = state.pool.get().await?;
-    if state.logins.blocked(&email) {
+    let blocked = if limiter::blocked(&**client, &by_email, limiter::MAX_FAILURES).await? {
+        Some((&by_email, "account"))
+    } else if limiter::blocked(&**client, &by_address, limiter::MAX_FAILURES_PER_ADDRESS).await? {
+        Some((&by_address, "address"))
+    } else {
+        None
+    };
+    if let Some((key, limit)) = blocked {
         // Une entrée par fenêtre de blocage : les essais suivants ne remplissent pas le journal.
-        if state.logins.first_block(&email) {
+        if limiter::first_block(&**client, key).await? {
             let user = client
                 .query_opt("SELECT id FROM users WHERE lower(email) = $1", &[&email])
                 .await?
                 .map(|r| r.get::<_, i64>(0));
-            audit::record_auth(&**client, "auth.login_blocked", user, ip, None).await?;
+            let after = (limit == "address").then(|| json!({ "limit": limit }));
+            audit::record_auth(&**client, "auth.login_blocked", user, ip, after).await?;
         }
         return Err(AppError::TooManyRequests);
     }
@@ -97,12 +127,14 @@ pub async fn login(
     .await
     .map_err(|e| AppError::Internal(e.to_string()))?;
     let Some(user_id) = user_id.filter(|_| valid) else {
-        state.logins.record_failure(&email);
+        limiter::record_failure(&**client, &by_email).await?;
+        limiter::record_failure(&**client, &by_address).await?;
         let reason = if user_id.is_some() { "password" } else { "unknown_account" };
         audit::record_auth(&**client, "auth.login_failed", user_id, ip, Some(json!({ "reason": reason }))).await?;
         return Err(AppError::bad("Adresse e-mail ou mot de passe incorrect."));
     };
-    state.logins.reset(&email);
+    limiter::reset(&**client, &by_email).await?;
+    drop(_turn);
 
     let token = ids::random_token();
     let hash = auth::token_hash(&token);

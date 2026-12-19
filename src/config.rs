@@ -31,6 +31,10 @@ pub struct Config {
     /// Contacts de sécurité de l'exploitant (`SYNALYSE_SECURITY_CONTACT`), sous forme d'URI
     /// (`mailto:`, `https:`, `tel:`) : `/.well-known/security.txt` n'est servi que s'il y en a.
     pub security_contacts: Vec<String>,
+    /// Budget d'admission des corps reçus, en octets (`SYNALYSE_INGEST_BUDGET_BYTES`, 24 Mio).
+    pub ingest_budget_bytes: usize,
+    /// Taille de la file d'écriture, en octets (`SYNALYSE_INGEST_QUEUE_BYTES`, 16 Mio).
+    pub ingest_queue_bytes: usize,
 }
 
 /// Rôles d'un processus `serve` (architecture, principe P1) : `web`, `ingest` et `query`
@@ -110,6 +114,11 @@ impl Config {
             Err(_) => Roles::default(),
         };
         let security_contacts = security_contacts(&std::env::var("SYNALYSE_SECURITY_CONTACT").unwrap_or_default())?;
+        // Le budget d'admission tient au moins la part de décompression, un import de 8 Mio et la
+        // part des envois publics (`admission::MIN_BUDGET`) ; la file, au moins 1 Mio.
+        let ingest_budget_bytes =
+            bytes("SYNALYSE_INGEST_BUDGET_BYTES", crate::admission::DEFAULT_BUDGET, crate::admission::MIN_BUDGET)?;
+        let ingest_queue_bytes = bytes("SYNALYSE_INGEST_QUEUE_BYTES", crate::admission::DEFAULT_QUEUE, 1 << 20)?;
         Ok(Self {
             listen,
             metrics_listen,
@@ -121,11 +130,26 @@ impl Config {
             data_dir,
             roles,
             security_contacts,
+            ingest_budget_bytes,
+            ingest_queue_bytes,
         })
     }
 
     pub fn secure_cookies(&self) -> bool {
         self.base_url.starts_with("https://")
+    }
+}
+
+/// Taille en octets lue dans `name` : un entier, de `min` à 4 Gio.
+fn bytes(name: &str, default: usize, min: usize) -> Result<usize, String> {
+    match std::env::var(name).ok().filter(|v| !v.trim().is_empty()) {
+        None => Ok(default),
+        Some(text) => text
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (min..=4 << 30).contains(n))
+            .ok_or_else(|| format!("{name} invalide : {text} (octets, de {min} à 4294967296)")),
     }
 }
 

@@ -38,11 +38,10 @@ use chrono::{DateTime, NaiveDate, Utc};
 use deadpool_postgres::Pool;
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::Mutex;
 use tokio_postgres::GenericClient;
 
 use crate::error::AppError;
-use crate::ingest::writer::Msg;
 use crate::{AppState, db, jobs, maint, metrics, store};
 
 /// Intervalle des battements.
@@ -129,6 +128,10 @@ pub struct IngestCounts {
     /// Refus (vue de l'instance seulement) : ils concernent surtout les sites des autres.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rejected_7d: Option<BTreeMap<String, i64>>,
+    /// Envois refusés faute de place dans les 24 dernières heures (vue de l'instance) : c.js et
+    /// `/matomo.php` ne rejouent pas, leurs événements sont perdus.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saturated_24h: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
@@ -358,9 +361,13 @@ async fn read(client: &impl GenericClient, snapshot: &mut Snapshot, view: View) 
             snapshot.ingest.lost_24h.insert(reason.clone(), r.get(2));
             snapshot.ingest.lost_7d.insert(reason, r.get(3));
         } else {
+            if reason == metrics::Rejection::Saturated.name() {
+                snapshot.ingest.saturated_24h = Some(r.get(2));
+            }
             rejected.insert(reason, r.get(3));
         }
     }
+    snapshot.ingest.saturated_24h.get_or_insert(0);
     snapshot.ingest.rejected_7d = Some(rejected);
     // Vue réduite : la ligne de `retention` ne compte que les projets de l'organisation.
     let rows = client
@@ -471,9 +478,10 @@ pub async fn audit_writable(client: &impl GenericClient) -> Result<bool, AppErro
         .get(0))
 }
 
-/// Compteurs d'un serveur montrés à une organisation : la file, les octets en vol, les pertes,
-/// le disque et la sauvegarde ; ni volume écrit ou importé, ni refus.
-const SHARED_STATS: [&str; 6] = ["queue", "queue_capacity", "bytes_in_flight", "lost", "disk", "backup_at"];
+/// Compteurs d'un serveur montrés à une organisation : la file, le budget d'admission, les octets
+/// en vol, les pertes, le disque et la sauvegarde ; ni volume écrit ou importé, ni refus.
+const SHARED_STATS: [&str; 8] =
+    ["queue", "queue_capacity", "admitted", "admission_capacity", "bytes_in_flight", "lost", "disk", "backup_at"];
 
 /// Vue d'une organisation sur une instance qui en porte d'autres : ce qui appartient aux autres
 /// ou à l'exploitant est retiré.
@@ -491,6 +499,7 @@ fn reduce(s: &mut Snapshot) {
         task.holder = None;
     }
     s.ingest.rejected_7d = None;
+    s.ingest.saturated_24h = None;
     s.database_size_bytes = None;
     s.disk = None;
 }
@@ -544,9 +553,11 @@ pub fn alerts(s: &Snapshot) -> Vec<Alert> {
                     "warning",
                     "queue",
                     format!(
-                        "file d'écriture de « {} » pleine à {} % ({queue} sur {capacity})",
+                        "file d'écriture de « {} » pleine à {} % ({} sur {})",
                         srv.name,
-                        queue * 100 / capacity
+                        queue * 100 / capacity,
+                        megabytes(queue),
+                        megabytes(capacity)
                     ),
                 )
                 .about(&srv.name),
@@ -560,6 +571,16 @@ pub fn alerts(s: &Snapshot) -> Vec<Alert> {
             "warning",
             "losses",
             format!("événements perdus dans les dernières 24 heures : {}", lost.join(", ")),
+        ));
+    }
+    if let Some(n) = s.ingest.saturated_24h.filter(|n| *n > 0) {
+        out.push(alert(
+            "warning",
+            "saturated",
+            format!(
+                "{n} envoi(s) refusé(s) faute de place dans les dernières 24 heures (budget d'admission ou \
+                 file pleins) : les traceurs ne rejouent pas, leurs événements sont perdus"
+            ),
         ));
     }
     for task in &s.tasks {
@@ -749,25 +770,66 @@ pub async fn readiness(pool: &Pool) -> Readiness {
 }
 
 /// Dernière disponibilité calculée : une seule évaluation à la fois par processus, gardée deux
-/// secondes. Une rafale de sondes attend le résultat en cours sans prendre de connexion.
-#[derive(Default)]
+/// secondes. Sur l'écoute interne, une rafale de sondes attend le résultat en cours sans prendre
+/// de connexion ; sur l'écoute publique, elle reçoit le dernier résultat sans attendre.
 pub struct ReadyCache {
-    last: Mutex<Option<(Instant, Readiness)>>,
+    /// Un seul calcul à la fois.
+    computing: Mutex<()>,
+    /// Dernier résultat et son instant.
+    last: std::sync::Mutex<Option<(Instant, Readiness)>>,
 }
 
 impl ReadyCache {
-    pub async fn get(&self, pool: &Pool) -> Readiness {
-        let mut last = self.last.lock().await;
-        if let Some((at, readiness)) = last.as_ref()
-            && at.elapsed() < READY_CACHE
-        {
-            return readiness.clone();
-        }
+    /// Dernier résultat ; seulement s'il a moins de `READY_CACHE` avec `fresh`.
+    fn last(&self, fresh: bool) -> Option<Readiness> {
+        let last = self.last.lock().expect("verrou de l'état de disponibilité");
+        last.as_ref().filter(|(at, _)| !fresh || at.elapsed() < READY_CACHE).map(|(_, readiness)| readiness.clone())
+    }
+
+    async fn compute(&self, pool: &Pool) -> Readiness {
         let readiness = tokio::time::timeout(READY_TIMEOUT, readiness(pool))
             .await
             .unwrap_or_else(|_| Readiness::problem(format!("base : pas de réponse en {} s", READY_TIMEOUT.as_secs())));
-        *last = Some((Instant::now(), readiness.clone()));
+        *self.last.lock().expect("verrou de l'état de disponibilité") = Some((Instant::now(), readiness.clone()));
         readiness
+    }
+
+    /// État récent, calculé au besoin ; les appels simultanés attendent le même calcul.
+    pub async fn get(&self, pool: &Pool) -> Readiness {
+        if let Some(readiness) = self.last(true) {
+            return readiness;
+        }
+        let _turn = self.computing.lock().await;
+        match self.last(true) {
+            Some(readiness) => readiness,
+            None => self.compute(pool).await,
+        }
+    }
+
+    /// Pour l'écoute publique : pas d'attente derrière un calcul en cours. Pendant un calcul, le
+    /// dernier résultat connu est rendu : un afflux de sondes ne fait ni file d'attente ni
+    /// requêtes en base. Seules les sondes du démarrage, avant tout résultat, attendent le premier.
+    pub async fn get_public(&self, pool: &Pool) -> Readiness {
+        if let Some(readiness) = self.last(true) {
+            return readiness;
+        }
+        match self.computing.try_lock() {
+            Ok(_turn) => match self.last(true) {
+                Some(readiness) => readiness,
+                None => self.compute(pool).await,
+            },
+            // Rien encore de calculé (démarrage) : la sonde attend le premier résultat.
+            Err(_) => match self.last(false) {
+                Some(readiness) => readiness,
+                None => self.get(pool).await,
+            },
+        }
+    }
+}
+
+impl Default for ReadyCache {
+    fn default() -> Self {
+        Self { computing: Mutex::new(()), last: std::sync::Mutex::new(None) }
     }
 }
 
@@ -779,7 +841,7 @@ fn ready_response(readiness: &Readiness, body: Value) -> Response {
 /// `GET /readyz` de l'écoute publique : 200 ou 503, avec le seul `{"ready": …}`. Le détail ne
 /// sort que sur l'écoute interne et dans `synalyse status`.
 pub async fn readyz(State(state): State<AppState>) -> Response {
-    let readiness = state.readiness.get(&state.pool).await;
+    let readiness = state.readiness.get_public(&state.pool).await;
     ready_response(&readiness, json!({ "ready": readiness.ready() }))
 }
 
@@ -801,8 +863,6 @@ pub struct Beat {
     pub prefix: String,
     pub roles: String,
     pub data_dir: PathBuf,
-    /// File d'écriture, sans la tenir ouverte : à l'arrêt, le rédacteur doit voir le canal se fermer.
-    pub writer: mpsc::WeakSender<Msg>,
 }
 
 /// Pertes et refus à ajouter à `ingest_counters` : ce qui a été compté depuis le dernier envoi.
@@ -824,6 +884,15 @@ fn deltas(
 /// lignes muettes d'une incarnation précédente du même processus (même pid, même machine :
 /// conteneur redémarré) sont retirées ; une fois par heure, les lignes muettes depuis un jour et
 /// les compteurs de plus de trente jours.
+/// Rend au système les pages libres des tas de l'allocateur (glibc seulement).
+fn release_free_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim ne prend ni ne rend aucun pointeur ; il parcourt les arènes sous leurs verrous.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 pub async fn heartbeat(beat: Beat, mut stop: tokio::sync::watch::Receiver<bool>) {
     let started = Utc::now();
     let mut tick = tokio::time::interval(HEARTBEAT);
@@ -836,11 +905,12 @@ pub async fn heartbeat(beat: Beat, mut stop: tokio::sync::watch::Receiver<bool>)
             _ = tick.tick() => false,
             _ = stop.changed() => true,
         };
-        let (queue, capacity) = match beat.writer.upgrade() {
-            Some(writer) => (writer.max_capacity() - writer.capacity(), writer.max_capacity()),
-            None => (0, 0),
-        };
-        let mut stats = metrics::snapshot(queue, capacity);
+        // Toutes les minutes, la place libre au milieu des tas de glibc retourne au système : un
+        // gros import laisse sinon des dizaines de Mo de petits blocs libérés mais retenus.
+        if beats.is_multiple_of(4) {
+            release_free_memory();
+        }
+        let mut stats = metrics::snapshot();
         stats["disk"] =
             json!(disk(&beat.data_dir).map(|d| json!({ "total_bytes": d.total_bytes, "free_bytes": d.free_bytes })));
         stats["backup_at"] = json!(backup(&beat.data_dir, Utc::now()).map(|b| b.at));
@@ -948,6 +1018,11 @@ fn sum_of(value: Option<&Value>) -> u64 {
     value.and_then(Value::as_object).map_or(0, |m| m.values().filter_map(Value::as_u64).sum())
 }
 
+/// Taille lisible, en Mo avec une décimale.
+fn megabytes(bytes: u64) -> String {
+    format!("{:.1} Mo", bytes as f64 / 1_048_576.0).replace('.', ",")
+}
+
 /// Compteurs par raison, lisibles : « 3 (partition), 1 (queue_full) », ou « aucun ».
 fn by_reason(counts: &BTreeMap<String, i64>) -> String {
     let parts: Vec<String> =
@@ -998,12 +1073,14 @@ pub fn render_text(s: &Snapshot) -> String {
                 format!(", disque {} Go libres sur {} Go", gigabytes(b("free_bytes")), gigabytes(b("total_bytes")))
             })
             .unwrap_or_default();
+        let mb = |key: &str| megabytes(u64::try_from(n(key)).unwrap_or(0));
         let _ = writeln!(
             out,
-            "    file {}/{}, {} octet(s) en vol ; depuis son démarrage : {} écrit(s), {} importé(s), {} perdu(s), {} refus{disk}",
-            n("queue"),
-            n("queue_capacity"),
-            n("bytes_in_flight"),
+            "    file {} sur {}, admission {} sur {} ; depuis son démarrage : {} écrit(s), {} importé(s), {} perdu(s), {} refus{disk}",
+            mb("queue"),
+            mb("queue_capacity"),
+            mb("admitted"),
+            mb("admission_capacity"),
             n("written"),
             n("imported"),
             sum_of(srv.stats.get("lost")),
@@ -1172,6 +1249,7 @@ mod tests {
             "queue": 90, "queue_capacity": 100, "disk": {"total_bytes": 100, "free_bytes": 4},
         });
         s.ingest.lost_24h = BTreeMap::from([("partition".into(), 3), ("queue_full".into(), 0)]);
+        s.ingest.saturated_24h = Some(2);
         s.partitions[0].present = false;
         s.backup = None;
         s.audit_writable = true;
@@ -1179,7 +1257,16 @@ mod tests {
         let raised: Vec<&str> = found.iter().map(|a| a.code).collect();
         assert_eq!(
             raised,
-            ["no_worker", "queue", "losses", "partition_current", "audit_writable", "backup_unknown", "disk"]
+            [
+                "no_worker",
+                "queue",
+                "losses",
+                "saturated",
+                "partition_current",
+                "audit_writable",
+                "backup_unknown",
+                "disk"
+            ]
         );
         let losses = found.iter().find(|a| a.code == "losses").unwrap();
         assert!(losses.message.contains("3 (partition)") && !losses.message.contains("queue_full"));

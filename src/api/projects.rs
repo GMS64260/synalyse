@@ -1,12 +1,14 @@
 //! Projets, jetons d'API et import d'événements datés.
 
 use axum::Json;
+use axum::body::Body;
 use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::oneshot;
 use tokio_postgres::Row;
 use utoipa::ToSchema;
 
@@ -17,7 +19,7 @@ use crate::auth::{self, Principal, Scope};
 use crate::authz::{self, On, Permission, Resource, Role};
 use crate::error::{AppError, ErrorBody};
 use crate::ids;
-use crate::ingest::{self, RawEvent, VisitorContext, writer::Msg};
+use crate::ingest::{self, RawEvent};
 use crate::metrics;
 use crate::recording::{RecordingPatch, RecordingSettings};
 use crate::ua;
@@ -477,7 +479,7 @@ pub struct ImportEvent {
 
 /// Identifiant déterministe d'un événement importé : même visiteur, même utilisateur, même
 /// instant, même nom et même adresse donnent le même uuid.
-fn import_uuid(project_id: i64, item: &ImportEvent, event: &ingest::IngestEvent) -> ids::Uuid {
+fn import_uuid(project_id: i64, item: &ImportEvent, event: &ingest::CanonicalEvent) -> ids::Uuid {
     ids::uuid_v8(&[
         b"synalyse:import",
         &project_id.to_be_bytes(),
@@ -500,12 +502,25 @@ pub struct Import {
 const IMPORT_MAX: usize = 5000;
 /// Premier instant accepté par l'import : le 1er janvier 2000 à minuit UTC.
 const IMPORT_EARLIEST: i64 = 946_684_800;
+/// Attente au plus du tour d'un import (un appel à la fois au palier S), avant de lire le corps.
+const IMPORT_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Vrai pour un type de contenu JSON (`application/json`, `application/…+json`).
+fn json_content(headers: &HeaderMap) -> bool {
+    let Some(value) = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) else { return false };
+    let mime = value.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    mime == "application/json" || (mime.starts_with("application/") && mime.ends_with("+json"))
+}
 
 /// Import d'événements datés (reprise d'historique, jeux d'essai). La réponse n'arrive
 /// qu'une fois les événements écrits. Les événements d'un même visiteur doivent être
 /// envoyés dans l'ordre chronologique. Un mois sans partition donne 503 avec `Retry-After` :
 /// la tâche « partitions » le crée, l'appel se rejoue tel quel (les doublons sont comptés,
 /// pas réécrits).
+///
+/// La permission est vérifiée avant la lecture du corps ; un appel à la fois est écrit, les
+/// autres attendent leur tour sans rien réserver ; le corps (8 Mio au plus) et les événements
+/// tiennent leur place dans le budget d'admission jusqu'à la fin de l'écriture.
 #[utoipa::path(
     post,
     path = "/projects/{project_id}/import",
@@ -515,30 +530,97 @@ const IMPORT_EARLIEST: i64 = 946_684_800;
     description = "Reprise d'historique ou jeu d'essai. La réponse n'arrive qu'une fois les événements \
                    écrits. Les événements d'un même visiteur s'envoient dans l'ordre chronologique. Un \
                    appel se rejoue tel quel : un événement déjà présent (même uuid) est compté comme \
-                   doublon, pas réécrit.",
+                   doublon, pas réécrit. Un appel est écrit à la fois ; corps de 8 Mio au plus.",
     params(("project_id" = i64, Path, description = "Identifiant du projet")),
     request_body = Import,
     responses(
         (status = 200, description = "Événements écrits, refusés et doublons.", body = doc::ImportResult),
-        (status = 400, description = "Plus de 5 000 événements (`bad_request`).", body = ErrorBody),
-        (status = 503, description = "Partition du mois en cours de création : réessayer après `Retry-After` \
-                                      (`unavailable`).", body = ErrorBody),
+        (status = 400, description = "Plus de 5 000 événements, ou JSON illisible (`bad_request`).", body = ErrorBody),
+        (status = 413, description = "Corps de plus de 8 Mio (`payload_too_large`).", body = ErrorBody),
+        (status = 422, description = "JSON de forme inattendue (`invalid_body`).", body = ErrorBody),
+        (status = 503, description = "Partition du mois en cours de création, import déjà en cours ou serveur \
+                                      saturé : réessayer après `Retry-After` (`unavailable`).", body = ErrorBody),
     ),
     security(("session" = []), ("jeton" = ["ingest"]), ("jeton" = ["admin"]))
 )]
 pub async fn import(
     State(state): State<AppState>,
-    principal: Principal,
+    principal: Result<Principal, AppError>,
     Path(project_id): Path<i64>,
-    Json(body): Json<Import>,
-) -> Result<Json<Value>, AppError> {
-    let client = state.pool.get().await?;
-    authz::check(&**client, &principal, On::Project(project_id), Permission::Ingest, Resource::None).await?;
-    if body.events.len() > IMPORT_MAX {
-        return Err(AppError::bad(format!("Au plus {IMPORT_MAX} événements par appel.")));
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let announced = crate::body::announced(&body);
+    let result = match principal {
+        Ok(principal) => import_inner(&state, &principal, project_id, &headers, announced, body).await,
+        Err(error) => Err(Box::new((error.into_response(), Some(body)))),
+    };
+    match result.map_err(|refusal| *refusal) {
+        Ok(response) => response,
+        Err((error, Some(body))) => {
+            // Refus avant lecture : le corps est lu à vide, borné, pour que la réponse arrive.
+            crate::body::discard(announced, body, crate::body::Limits::IMPORT).await;
+            error
+        }
+        Err((error, None)) => error,
     }
-    let row = client.query_one("SELECT timezone, domains FROM projects WHERE id = $1", &[&project_id]).await?;
-    drop(client);
+}
+
+/// Réponse d'erreur, et le corps de la requête s'il n'a pas encore été lu.
+type Refusal = Box<(Response, Option<Body>)>;
+
+async fn import_inner(
+    state: &AppState,
+    principal: &Principal,
+    project_id: i64,
+    headers: &HeaderMap,
+    announced: Option<u64>,
+    body: Body,
+) -> Result<Response, Refusal> {
+    let unread = |body: Body| move |error: AppError| Box::new((error.into_response(), Some(body)));
+    let row = async {
+        let client = state.pool.get().await?;
+        authz::check(&**client, principal, On::Project(project_id), Permission::Ingest, Resource::None).await?;
+        let row = client.query_one("SELECT timezone, domains FROM projects WHERE id = $1", &[&project_id]).await?;
+        Ok::<_, AppError>(row)
+    }
+    .await;
+    let row = match row {
+        Ok(row) => row,
+        Err(error) => return Err(unread(body)(error)),
+    };
+    if !json_content(headers) {
+        let refusal = (StatusCode::UNSUPPORTED_MEDIA_TYPE, "Expected request with `Content-Type: application/json`");
+        return Err(Box::new((refusal.into_response(), Some(body))));
+    }
+    // Le corps est lu, réservé au fil de la lecture, avant le tour d'import : un envoi lent ne
+    // tient pas le tour des autres. Le budget borne les corps lus en même temps.
+    let limits = crate::body::Limits::IMPORT;
+    let mut admitted = match crate::body::admit(announced, limits, 0, crate::admission::Class::Bulk) {
+        Ok(admitted) => admitted,
+        Err(error) => return Err(unread(body)(error)),
+    };
+    let fail = |error: AppError| Box::new((error.into_response(), None));
+    let bytes = crate::body::read(announced, body, limits, Some(&mut admitted)).await.map_err(fail)?;
+    let mut held = admitted.into_reserved(bytes.len());
+    // Un import à la fois est analysé et écrit (§ 5.2, palier S).
+    let slot = match tokio::time::timeout(IMPORT_WAIT, state.imports.clone().acquire_owned()).await {
+        Ok(Ok(slot)) => slot,
+        Ok(Err(_)) => return Err(fail(AppError::Internal("rédacteur arrêté".into()))),
+        Err(_) => {
+            metrics::reject(metrics::Rejection::Saturated, 1);
+            return Err(fail(AppError::Unavailable {
+                message: "Un import est déjà en cours d'écriture : réessayez.".into(),
+                retry_after: crate::admission::RETRY_AFTER_SECONDS,
+            }));
+        }
+    };
+    let Json(body) =
+        Json::<Import>::from_bytes(&bytes).map_err(|rejection| Box::new((rejection.into_response(), None)))?;
+    drop(bytes);
+    if body.events.len() > IMPORT_MAX {
+        return Err(fail(AppError::bad(format!("Au plus {IMPORT_MAX} événements par appel."))));
+    }
     let timezone: String = row.get(0);
     let project = std::sync::Arc::new(ingest::Project {
         id: project_id,
@@ -549,36 +631,36 @@ pub async fn import(
 
     // Dates plausibles seulement : un mois absent est demandé à la tâche « partitions », et un
     // instant libre (an 1, an 9999) en ferait demander à volonté. Un événement hors bornes, ou dont
-    // l'uuid est illisible, compte comme refusé.
+    // l'uuid est illisible, compte comme refusé. Envoi serveur authentifié : jamais d'empreinte,
+    // le visiteur est un identifiant stable.
     let earliest = DateTime::<Utc>::from_timestamp(IMPORT_EARLIEST, 0).expect("1er janvier 2000");
     let latest = Utc::now() + chrono::Duration::days(1);
-    let mut events = Vec::with_capacity(body.events.len());
+    let total = body.events.len();
+    let mut events = Vec::with_capacity(total);
     for item in &body.events {
         let agent = ua::parse(item.ua.as_deref().unwrap_or(""));
         let ts = DateTime::<Utc>::from_timestamp_millis(item.ts).filter(|ts| (earliest..=latest).contains(ts));
+        // Un uuid donné et illisible : refusé avant de construire l'événement (compté une fois).
+        let given = match item.uuid.as_deref().map(|text| ids::Uuid::parse(text.trim())) {
+            Some(None) => {
+                metrics::reject(metrics::Rejection::Import, 1);
+                continue;
+            }
+            Some(Some(uuid)) => Some(uuid),
+            None => None,
+        };
         let built = ts.and_then(|ts| {
-            let identity = ingest::stable_id(item.user.as_ref().map(|u| format!("u:{u}")).as_deref())
-                .map(|d| ingest::canonical(&d));
-            let ctx = VisitorContext {
-                project: project.clone(),
-                visitor: match &identity {
-                    Some((d, _)) => ingest::stable_visitor(project_id, d),
-                    None => ingest::stable_visitor(project_id, &format!("import:{}", item.visitor)),
-                },
-                fallbacks: [None, None],
-                identified: identity.is_some(),
-                user: identity.is_some(),
-                traits: identity.as_ref().and(ingest::clean_traits(item.traits.clone())),
-                distinct: identity.map(|(d, _)| d),
+            let ctx = ingest::normalize::import_context(
+                project.clone(),
+                item.user.as_deref(),
+                &item.visitor,
+                item.traits.clone(),
                 agent,
-                lang: item.lang.clone().filter(|l| l.len() <= 16),
-                screen_w: item.screen_w.filter(|w| (1..=20_000).contains(w)),
-            };
+                item.lang.as_deref(),
+                item.screen_w,
+            );
             let mut event = ingest::build_event(&ctx, ts, &item.event)?;
-            event.uuid = Some(match &item.uuid {
-                Some(text) => ids::Uuid::parse(text.trim())?,
-                None => import_uuid(project_id, item, &event),
-            });
+            event.uuid = Some(given.unwrap_or_else(|| import_uuid(project_id, item, &event)));
             Some(event)
         });
         match built {
@@ -586,18 +668,30 @@ pub async fn import(
             None => metrics::reject(metrics::Rejection::Import, 1),
         }
     }
-    let held = metrics::InFlight::new(events.iter().map(metrics::event_bytes).sum());
-    let (reply, done) = oneshot::channel();
-    let slot =
-        state.imports.clone().acquire_owned().await.map_err(|_| AppError::Internal("rédacteur arrêté".into()))?;
-    state
-        .writer
-        .send(Msg::Import { project: project_id, events, reply, _slot: slot, _held: held })
-        .await
-        .map_err(|_| AppError::Internal("rédacteur arrêté".into()))?;
-    let written = done.await.map_err(|_| AppError::Internal("rédacteur arrêté".into()))??;
-    let rejected = body.events.len() - written.events - written.duplicates;
-    Ok(Json(json!({ "accepted": written.events, "rejected": rejected, "duplicates": written.duplicates })))
+    drop(body);
+    // La place réservée suit désormais les événements, pas le corps lu. Des événements qui ne
+    // tiendraient jamais dans le budget : 413, un nouvel essai n'y changerait rien.
+    let need: usize = events.iter().map(metrics::event_bytes).sum();
+    let budget = crate::admission::budget();
+    if need > budget.ceiling(crate::admission::Class::Bulk) {
+        return Err(fail(AppError::TooLarge(
+            "Événements trop lourds pour un appel : coupez l'import en appels plus petits.".into(),
+        )));
+    }
+    if need > held.bytes() {
+        let more = budget.try_reserve_for(need - held.bytes(), crate::admission::Class::Bulk).ok_or_else(|| {
+            metrics::reject(metrics::Rejection::Saturated, 1);
+            fail(crate::admission::full())
+        })?;
+        held.merge(more);
+    } else {
+        held.shrink_to(need);
+    }
+    let written = state.writer.import(project_id, events, held).await.map_err(fail)?;
+    drop(slot);
+    let rejected = total - written.events - written.duplicates;
+    Ok(Json(json!({ "accepted": written.events, "rejected": rejected, "duplicates": written.duplicates }))
+        .into_response())
 }
 
 #[cfg(test)]

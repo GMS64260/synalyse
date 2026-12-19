@@ -19,6 +19,18 @@ pub async fn try_lock_import(tx: &Transaction<'_>, project: i64) -> Result<bool,
     Ok(tx.query_one("SELECT pg_try_advisory_xact_lock($1)", &[&key]).await?.get(0))
 }
 
+/// Prend, jusqu'à la fin de la transaction, les verrous consultatifs des clés données, triées et
+/// sans doublon, en une seule instruction : `unnest` les rend dans l'ordre du tableau, donc deux
+/// transactions qui partagent des clés les prennent dans le même ordre et ne s'interbloquent pas
+/// (architecture § 3.3).
+pub async fn lock_actors(tx: &Transaction<'_>, sorted_keys: &[i64]) -> Result<(), AppError> {
+    debug_assert!(sorted_keys.windows(2).all(|w| w[0] < w[1]), "clés triées et distinctes");
+    if !sorted_keys.is_empty() {
+        tx.execute("SELECT pg_advisory_xact_lock(k) FROM unnest($1::bigint[]) AS u(k)", &[&sorted_keys]).await?;
+    }
+    Ok(())
+}
+
 /// Événements d'un import déjà présents : rangs (dans `keys`) de ceux dont la clé primaire
 /// `(project_id, ts, uuid)` existe.
 pub async fn existing(
@@ -39,6 +51,22 @@ pub async fn existing(
         )
         .await?;
     Ok(rows.iter().map(|row| row.get::<_, i64>(0) as usize - 1).collect())
+}
+
+/// Vrai si l'événement `(project_id, ts, uuid)` est en base.
+pub async fn event_present(
+    client: &impl tokio_postgres::GenericClient,
+    project: i64,
+    ts: DateTime<Utc>,
+    uuid: Uuid,
+) -> Result<bool, AppError> {
+    let row = client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE project_id = $1 AND ts = $2 AND uuid = $3)",
+            &[&project, &ts, &uuid],
+        )
+        .await?;
+    Ok(row.get(0))
 }
 
 /// Écrit les événements d'un lot en une seule instruction. Le titre de page est déjà dans `props`.

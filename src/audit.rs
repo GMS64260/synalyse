@@ -136,6 +136,35 @@ fn actor_columns(actor: Actor) -> (&'static str, Option<i64>) {
     }
 }
 
+/// Vrai si une entrée identique (même organisation, même site, même auteur, même action, même
+/// cible, même détail : pour le support, le détail nomme l'accès) a été écrite depuis moins de
+/// `minutes` : de quoi regrouper les consultations répétées d'une même page, le journal étant en
+/// ajout seul.
+pub async fn written_recently(client: &impl GenericClient, entry: &Entry, minutes: i32) -> Result<bool, AppError> {
+    let (kind, actor_id) = actor_columns(entry.actor);
+    let row = client
+        .query_opt(
+            "SELECT 1 FROM audit_log
+              WHERE org_id = $1 AND at > now() - make_interval(mins => $2)
+                AND project_id IS NOT DISTINCT FROM $3 AND actor_type = $4 AND actor_id IS NOT DISTINCT FROM $5
+                AND action = $6 AND target_type = $7 AND target_id = $8 AND after IS NOT DISTINCT FROM $9
+              LIMIT 1",
+            &[
+                &entry.org_id,
+                &minutes,
+                &entry.project_id,
+                &kind,
+                &actor_id,
+                &entry.action,
+                &entry.target_type,
+                &entry.target_id,
+                &entry.after,
+            ],
+        )
+        .await?;
+    Ok(row.is_some())
+}
+
 /// Écrit une entrée, dans la transaction de l'action si `client` en est une.
 pub async fn record(client: &impl GenericClient, entry: Entry) -> Result<(), AppError> {
     let (kind, actor_id) = actor_columns(entry.actor);

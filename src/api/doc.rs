@@ -150,8 +150,8 @@ impl Modify for Security {
 }
 
 /// Ajoute le préfixe versionné aux adresses, et les réponses d'erreur communes à chaque
-/// opération : 400 à celles qui ont des paramètres ou un corps (paramètre illisible), 413, 415 et
-/// 422 à celles qui ont un corps, 401 et 403 aux opérations authentifiées, 404 à celles qui
+/// opération : 400 à celles qui ont des paramètres ou un corps (paramètre illisible), 408, 413,
+/// 415 et 422 à celles qui ont un corps, 401 et 403 aux opérations authentifiées, 404 à celles qui
 /// nomment une ressource, 500 partout. Toutes de forme `ErrorBody`.
 struct Prefix;
 
@@ -188,6 +188,7 @@ impl Modify for Prefix {
                     add("400", "Paramètre ou corps illisible (`bad_request`).");
                 }
                 if body {
+                    add("408", "Corps reçu trop lentement (`request_timeout`).");
                     add("413", "Corps trop gros (`payload_too_large`).");
                     add("415", "Corps qui n'est pas du JSON (`unsupported_media_type`).");
                     add("422", "Corps JSON de forme inattendue (`invalid_body`).");

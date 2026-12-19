@@ -77,7 +77,14 @@ pub async fn layer(State(state): State<AppState>, request: Request, next: Next) 
     span.in_scope(|| {
         let route = route.as_deref().unwrap_or("(inconnue)");
         let ms = started.elapsed().as_millis() as u64;
-        if status.is_server_error() {
+        // Un 503 de saturation peut se compter par milliers à la seconde : une ligne par minute,
+        // qui dit combien elle en résume ; les autres erreurs serveur sont toutes écrites.
+        if status == axum::http::StatusCode::SERVICE_UNAVAILABLE {
+            static UNAVAILABLE: metrics::Throttle = metrics::Throttle::new();
+            if let Some(skipped) = UNAVAILABLE.allow() {
+                tracing::warn!(%method, route, status = 503, ms, autres = skipped, "requête en erreur");
+            }
+        } else if status.is_server_error() {
             tracing::warn!(%method, route, status = status.as_u16(), ms, "requête en erreur");
         } else {
             tracing::debug!(%method, route, status = status.as_u16(), ms, "requête");

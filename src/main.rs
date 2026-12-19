@@ -1,10 +1,12 @@
 //! Synalyse — mesure d'audience et analyse produit auto-hébergées.
 
+mod admission;
 mod analysis;
 mod api;
 mod audit;
 mod auth;
 mod authz;
+mod body;
 mod config;
 mod db;
 mod error;
@@ -18,22 +20,21 @@ mod recording;
 mod referrer;
 mod request;
 mod security_txt;
+mod serve;
 mod status;
 mod store;
 mod ua;
 mod web;
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use deadpool_postgres::Pool;
-use tokio::sync::mpsc;
 
 use crate::config::Config;
 use crate::error::AppError;
@@ -42,11 +43,12 @@ use crate::error::AppError;
 pub struct AppState {
     pub pool: Pool,
     pub config: Arc<Config>,
-    pub writer: mpsc::Sender<ingest::writer::Msg>,
+    /// Files du rédacteur : direct, bornée en octets, et import.
+    pub writer: ingest::writer::Queues,
+    /// Tour des imports de l'API : un appel à la fois (palier S).
     pub imports: Arc<tokio::sync::Semaphore>,
     pub projects: Arc<ingest::ProjectCache>,
     pub salts: Arc<ingest::SaltStore>,
-    pub logins: Arc<auth::LoginLimiter>,
     pub usage: Arc<recording::Usage>,
     /// Dernier résultat de `/readyz`, calculé une fois à la fois.
     pub readiness: Arc<status::ReadyCache>,
@@ -134,8 +136,25 @@ fn init_logging() -> Result<(), String> {
     Ok(())
 }
 
+/// Seuil fixe au-delà duquel glibc rend au système chaque gros bloc libéré (128 Kio, sa valeur de
+/// départ). Sans lui, glibc relève son seuil après le premier gros bloc libéré, puis garde les
+/// suivants dans ses arènes, une par fil : les 19 Mio d'une vérification de mot de passe (Argon2),
+/// un corps d'import ou un lot restaient pris. Mesuré sur le serveur de dev : 110 Mo de mémoire
+/// anonyme retenue après 52 connexions, 9 Mo avec ce seuil. `MALLOC_MMAP_THRESHOLD_`, s'il est
+/// posé, garde la main.
+fn fix_mmap_threshold() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_none() {
+        // SAFETY: mallopt ne fait que régler l'allocateur de glibc, sans pointeur.
+        unsafe {
+            libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
+    fix_mmap_threshold();
     if let Err(message) = init_logging() {
         eprintln!("synalyse : {message}");
         std::process::exit(2);
@@ -630,23 +649,26 @@ fn app(state: AppState) -> Router {
         .route("/healthz", get(health))
         .route("/readyz", get(status::readyz))
         .route("/c.js", get(tracker))
-        .route("/i", post(ingest::collect).options(ingest::preflight))
         .route("/matomo.js", get(ingest::matomo::tracker))
-        .route(
-            "/matomo.php",
-            get(ingest::matomo::collect).post(ingest::matomo::collect).options(ingest::matomo::preflight),
-        )
-        .route("/index.php", get(ingest::matomo::opt_out).post(api::matomo::report))
         .route("/.well-known/security.txt", get(security_txt::serve))
-        .nest(api::doc::PREFIX, api::router())
-        .fallback(not_found)
-        .layer(DefaultBodyLimit::max(64 * 1024))
-        // Après la limite générale : ces routes gardent la leur.
         .route("/r.js", get(recorder))
         .route("/r/config", get(recording::config).options(recording::preflight))
-        // Le corps de /r est lu par `recording::collect` lui-même, borné (MAX_WIRE_BYTES).
-        .route("/r", post(recording::collect).options(recording::preflight))
         .route("/player", get(web::player))
+        // Envois publics : corps lus par `body::public`, bornés, dans le budget d'admission.
+        .merge(
+            Router::new()
+                .route("/i", post(ingest::collect).options(ingest::preflight))
+                .route(
+                    "/matomo.php",
+                    get(ingest::matomo::collect).post(ingest::matomo::collect).options(ingest::matomo::preflight),
+                )
+                .route("/index.php", get(ingest::matomo::opt_out).post(api::matomo::report))
+                .layer(axum::middleware::from_fn(body::public)),
+        )
+        // Le corps de /r est lu par `recording::collect` lui-même, dans le budget d'admission.
+        .route("/r", post(recording::collect).options(recording::preflight))
+        .nest(api::doc::PREFIX, api::router())
+        .fallback(not_found)
         // En dernier : la couche enveloppe toutes les routes, identifiant de requête et journal.
         .layer(axum::middleware::from_fn_with_state(state.clone(), request::layer))
         .with_state(state)
@@ -724,8 +746,8 @@ async fn serve(migrate: bool) -> Result<(), String> {
             );
         }
     }
-    let (writer, inbox) = mpsc::channel(20_000);
-    let writer_task = tokio::spawn(ingest::writer::run(pool.clone(), inbox));
+    admission::configure(config.ingest_budget_bytes, config.ingest_queue_bytes);
+    let (writer, writer_task) = ingest::writer::start(pool.clone());
     let listen = config.listen;
     let metrics_listen = config.metrics_listen;
     if let Some(runner) = runner {
@@ -735,10 +757,9 @@ async fn serve(migrate: bool) -> Result<(), String> {
         pool,
         config: Arc::new(config),
         writer,
-        imports: Arc::new(tokio::sync::Semaphore::new(2)),
+        imports: Arc::new(tokio::sync::Semaphore::new(1)),
         projects: Arc::default(),
         salts: Arc::default(),
-        logins: Arc::default(),
         usage: Arc::default(),
         readiness: Arc::default(),
     };
@@ -771,7 +792,6 @@ async fn serve(migrate: bool) -> Result<(), String> {
         prefix: jobs::instance_prefix(maint::SERVE_APPLICATION),
         roles: roles.names(),
         data_dir: state.config.data_dir.clone(),
-        writer: state.writer.downgrade(),
     };
     let heartbeat = tokio::spawn(status::heartbeat(beat, stopped.clone()));
     tokio::spawn(status::watch(state.pool.clone(), state.config.data_dir.clone(), stopped));
@@ -779,10 +799,7 @@ async fn serve(migrate: bool) -> Result<(), String> {
     // Un processus de rôle worker seul ne répond qu'aux sondes.
     let router = if roles.http() { app(state) } else { probes(state) };
     tracing::info!(%listen, ?roles, "synalyse écoute");
-    axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .map_err(|e| e.to_string())?;
+    serve::serve(listener, router, shutdown_signal()).await;
     // Le battement envoie ses derniers compteurs et s'arrête ; sa ligne disparaît ensuite, sans
     // qu'un battement en vol la recrée : la page « État » ne montre plus ce serveur.
     let _ = stop.send(true);

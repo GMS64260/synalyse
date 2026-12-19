@@ -1,12 +1,29 @@
-//! Rédacteur : reçoit les événements par un canal et les écrit par lots, une transaction par
-//! lot (architecture § 5.4) : identité, visites, puis `EventStore::persist`.
+//! Rédacteur : reçoit les événements par deux files et les écrit par lots, une transaction par
+//! lot (architecture § 5.4) : verrous, identité, visites, puis `EventStore::persist`.
+//!
+//! - **File du direct** (`/i`, `/matomo.php`) : bornée en octets (`admission::queue`, 16 Mio au
+//!   palier S), pas en messages. Un envoi y entre en entier ou pas du tout : sans place, il est
+//!   perdu, compté (`queue_full`) et reçoit 503. La place d'un événement est rendue quand son lot
+//!   est écrit : le lot en cours d'écriture reste compté.
+//! - **File d'import** (API) : une tâche à part, un appel à la fois, pour qu'un import de 5 000
+//!   événements ne retarde pas la collecte. Après un import, la tâche du direct oublie les visites
+//!   en cache du projet.
+//! - **Transaction d'un lot** : `statement_timeout` de 5 s ; verrous consultatifs de toutes les
+//!   identités du lot (visiteur, empreintes de repli), triés et pris en une seule instruction
+//!   (§ 3.3) : deux lots, de deux serveurs ou des deux files, ne s'interbloquent pas et n'ouvrent
+//!   pas deux visites pour la même personne. Ni `NOTIFY` ni DDL (P11) : un mois absent est demandé
+//!   à la tâche « partitions » hors de la transaction.
+//! - **Erreurs** : une erreur passagère (interblocage, sérialisation, connexion perdue) donne un
+//!   seul nouvel essai. Une erreur de données (classes SQLSTATE 22, 23 et 54) fait couper le lot en
+//!   deux, récursivement, jusqu'à isoler l'événement que la base refuse : il est écarté et compté
+//!   (`data_error`), le reste du lot est écrit. Une autre erreur perd le lot, compté (`write_error`).
 //!
 //! Il ne crée jamais de partition (§ 3.7) : un mois absent est demandé à la tâche « partitions ».
 //! En direct, les événements de ce mois sont écartés et comptés (le retard est borné : la tâche
 //! tient toujours le mois courant et le suivant) ; un import reçoit 503 et réessaie.
 //!
-//! Le rédacteur sert aussi le direct : un import n'y attend jamais un verrou. Si un autre import
-//! du même projet s'écrit, ou si la conservation archive ce projet, il reçoit 503 et réessaie.
+//! Un import n'attend jamais un verrou d'import : si un autre import du même projet s'écrit, ou si
+//! la conservation archive ce projet, il reçoit 503 et réessaie.
 //!
 //! Un import est rejouable : ses événements portent un uuid déterministe, et ceux dont la clé
 //! primaire existe déjà sont comptés comme doublons, pas réécrits. Les journées archivées restent
@@ -24,9 +41,11 @@ use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use deadpool_postgres::{Pool, Transaction};
-use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
+use tokio_postgres::error::SqlState;
 
-use super::IngestEvent;
+use super::CanonicalEvent;
+use crate::admission::{self, Reserved};
 use crate::error::AppError;
 use crate::jobs::retention::sealed_days;
 use crate::meta::persons::{self, Override, Seen};
@@ -34,17 +53,78 @@ use crate::store::pg::{archive, partitions, write};
 use crate::store::{EventRow, EventStore, NewSession, PreparedBatch, SessionDelta, SessionKey, with_title};
 use crate::{db, ids, metrics};
 
+/// Message de la file du direct.
 pub enum Msg {
-    /// Événement en direct, et sa place comptée dans les octets en vol jusqu'à la fin de
-    /// l'écriture de son lot.
-    Event(Box<IngestEvent>, metrics::InFlight),
-    Import {
-        project: i64,
-        events: Vec<IngestEvent>,
-        reply: oneshot::Sender<Result<Written, AppError>>,
-        _slot: OwnedSemaphorePermit,
-        _held: metrics::InFlight,
-    },
+    /// Événement en direct, et sa place dans la file, rendue à la fin de l'écriture de son lot.
+    Event(Box<CanonicalEvent>, Reserved),
+    /// Un import a écrit dans ce projet : ses visites en cache ne font plus foi.
+    Forget(i64),
+}
+
+/// Appel d'import en attente d'écriture.
+struct Import {
+    project: i64,
+    events: Vec<CanonicalEvent>,
+    reply: oneshot::Sender<Result<Written, AppError>>,
+    /// Place de l'appel dans le budget d'admission, rendue après l'écriture.
+    _held: Reserved,
+}
+
+/// Les deux files du rédacteur.
+#[derive(Clone)]
+pub struct Queues {
+    live: mpsc::UnboundedSender<Msg>,
+    imports: mpsc::Sender<Import>,
+}
+
+/// Lance les deux tâches d'écriture. Elles s'arrêtent quand toutes les `Queues` sont détruites,
+/// après avoir écrit ce qui reste ; la tâche rendue se termine avec elles.
+pub fn start(pool: Pool) -> (Queues, tokio::task::JoinHandle<()>) {
+    let (live, inbox) = mpsc::unbounded_channel();
+    let (imports, import_inbox) = mpsc::channel(1);
+    let forget = live.downgrade();
+    let live_task = tokio::spawn(run(pool.clone(), inbox));
+    let import_task = tokio::spawn(run_imports(pool, import_inbox, forget));
+    let both = tokio::spawn(async move {
+        let _ = import_task.await;
+        let _ = live_task.await;
+    });
+    (Queues { live, imports }, both)
+}
+
+fn stopped() -> AppError {
+    AppError::Internal("rédacteur arrêté".into())
+}
+
+impl Queues {
+    /// Met en file les événements d'un envoi en direct, tous ou aucun. Sans place, ils sont
+    /// perdus et comptés, et l'envoi reçoit 503 : le navigateur ne rejoue pas, mais la perte
+    /// est visible.
+    pub fn send(&self, events: Vec<CanonicalEvent>) -> Result<(), AppError> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let sizes: Vec<usize> = events.iter().map(metrics::event_bytes).collect();
+        let Some(mut held) = admission::queue().try_reserve(sizes.iter().sum()) else {
+            metrics::lose(metrics::Loss::QueueFull, events.len() as u64);
+            if let Some(skipped) = QUEUE_FULL_LOG.allow() {
+                tracing::warn!(evenements = events.len(), autres = skipped, "file d'écriture pleine, envoi abandonné");
+            }
+            return Err(admission::full());
+        };
+        for (event, size) in events.into_iter().zip(sizes) {
+            let part = held.split(size);
+            self.live.send(Msg::Event(Box::new(event), part)).map_err(|_| stopped())?;
+        }
+        Ok(())
+    }
+
+    /// Écrit un appel d'import et attend son bilan. `held` : sa place dans le budget d'admission.
+    pub async fn import(&self, project: i64, events: Vec<CanonicalEvent>, held: Reserved) -> Result<Written, AppError> {
+        let (reply, done) = oneshot::channel();
+        self.imports.send(Import { project, events, reply, _held: held }).await.map_err(|_| stopped())?;
+        done.await.map_err(|_| stopped())?
+    }
 }
 
 /// Bilan d'un lot écrit.
@@ -53,6 +133,16 @@ pub struct Written {
     pub events: usize,
     /// Événements d'import déjà présents (même uuid au même instant), non réécrits.
     pub duplicates: usize,
+    /// Événements que la base refuse, isolés par la bissection et écartés.
+    pub refused: usize,
+}
+
+impl Written {
+    fn add(&mut self, other: Written) {
+        self.events += other.events;
+        self.duplicates += other.duplicates;
+        self.refused += other.refused;
+    }
 }
 
 /// Délai conseillé à un import qui vise un mois absent : la tâche « partitions » regarde les
@@ -60,6 +150,12 @@ pub struct Written {
 const RETRY_AFTER_SECONDS: u64 = 15;
 /// Délai conseillé à un import qui trouve son projet occupé (autre import, archivage d'une journée).
 const BUSY_RETRY_SECONDS: u64 = 5;
+/// Durée maximale d'une instruction dans la transaction d'un lot, attente des verrous comprise.
+const STATEMENT_TIMEOUT: &str = "5s";
+/// Événements d'un import écrits par transaction : autant de verrous d'identité au plus (avec
+/// leurs empreintes de repli), pour que plusieurs serveurs tiennent dans la table des verrous de
+/// PostgreSQL (`max_locks_per_transaction` × connexions).
+const IMPORT_TRANSACTION_MAX: usize = 1000;
 
 /// Événements en direct écartés faute de partition depuis le démarrage du processus.
 pub static DROPPED: AtomicU64 = AtomicU64::new(0);
@@ -103,6 +199,24 @@ struct State {
     sessions: HashMap<(i64, i64), Session>,
     /// Mois dont les partitions existent (direct seulement : un mois ancien peut disparaître).
     months: HashSet<NaiveDate>,
+    /// Clés du cache écrites par la tentative en cours : elles décrivent des visites que la base
+    /// n'a peut-être pas reçues, et sont oubliées si la tentative échoue.
+    touched: Vec<(i64, i64)>,
+}
+
+impl State {
+    fn remember(&mut self, key: (i64, i64), session: Session) {
+        self.sessions.insert(key, session);
+        self.touched.push(key);
+    }
+
+    /// Une tentative a échoué : ses visites sont relues en base à la suivante. Le reste du cache
+    /// est gardé (un lot refusé ne fait pas relire les visites de tous les autres).
+    fn forget_attempt(&mut self) {
+        for key in std::mem::take(&mut self.touched) {
+            self.sessions.remove(&key);
+        }
+    }
 }
 
 /// Ce que le lot en cours prépare avant de l'écrire.
@@ -117,109 +231,349 @@ struct Pending {
     events: Vec<EventRow>,
 }
 
-pub async fn run(pool: Pool, mut rx: mpsc::Receiver<Msg>) {
+async fn run(pool: Pool, mut rx: mpsc::UnboundedReceiver<Msg>) {
     let mut state = State::default();
-    let mut pending = None;
     loop {
-        let first = match pending.take() {
-            Some(msg) => Some(msg),
-            None => rx.recv().await,
-        };
-        // Les gardes des octets en vol suivent le lot jusqu'à la fin de son écriture : un lot qui
+        // Les places des événements suivent le lot jusqu'à la fin de son écriture : un lot qui
         // attend une base lente reste compté.
         let mut held = Vec::new();
-        let mut batch = match first {
+        let mut batch = Vec::new();
+        match rx.recv().await {
             None => break,
-            Some(Msg::Event(event, guard)) => {
-                held.push(guard);
-                vec![*event]
+            Some(Msg::Event(event, place)) => {
+                held.push(place);
+                batch.push(*event);
             }
-            Some(Msg::Import { project, mut events, reply, _slot, _held }) => {
-                // Une visite détaillée peut avoir été purgée depuis le dernier import.
-                // On relit la base pour les imports, sans réutiliser le cache du direct.
-                let result = write_batch(&pool, &mut State::default(), &mut events, Some(project)).await;
-                if let Ok(written) = &result {
-                    metrics::written(written.events as u64, true);
-                }
+            Some(Msg::Forget(project)) => {
                 state.sessions.retain(|(id, _), _| *id != project);
-                let _ = reply.send(result);
                 continue;
             }
-        };
+        }
         let deadline = tokio::time::sleep(BATCH_WAIT);
         tokio::pin!(deadline);
         while batch.len() < BATCH_MAX {
             tokio::select! {
                 msg = rx.recv() => match msg {
-                    Some(Msg::Event(event, guard)) => {
-                        held.push(guard);
+                    Some(Msg::Event(event, place)) => {
+                        held.push(place);
                         batch.push(*event);
                     }
-                    Some(import) => { pending = Some(import); break; },
+                    Some(Msg::Forget(project)) => state.sessions.retain(|(id, _), _| *id != project),
                     None => break,
                 },
                 _ = &mut deadline => break,
             }
         }
-        match write_batch(&pool, &mut state, &mut batch, None).await {
-            Ok(written) => metrics::written(written.events as u64, false),
-            Err(error) => {
-                // Le cache peut contenir des visites qui n'ont pas été validées : on repart de la base.
-                state.sessions.clear();
-                metrics::lose(metrics::Loss::WriteError, batch.len() as u64);
-                tracing::error!(%error, events = batch.len(), "lot d'événements non écrit");
-            }
+        let size = batch.len();
+        // Les événements écrits sont comptés partie par partie, par `write_resilient`. Seule la
+        // recherche des partitions, avant toute écriture, échoue ici.
+        if let Err(error) = write_resilient(&pool, &mut state, batch, None).await {
+            metrics::lose(metrics::Loss::WriteError, size as u64);
+            tracing::error!(%error, evenements = size, "lot d'événements non écrit");
         }
         drop(held);
     }
 }
 
+async fn run_imports(pool: Pool, mut rx: mpsc::Receiver<Import>, forget: mpsc::WeakUnboundedSender<Msg>) {
+    while let Some(Import { project, events, reply, _held }) = rx.recv().await {
+        // Une visite détaillée peut avoir été purgée depuis le dernier import : on relit la base,
+        // sans cache.
+        let result = write_resilient(&pool, &mut State::default(), events, Some(project)).await;
+        if let Some(live) = forget.upgrade() {
+            let _ = live.send(Msg::Forget(project));
+        }
+        let _ = reply.send(result);
+    }
+}
+
+/// Nature d'une erreur d'écriture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    /// Interblocage, sérialisation, connexion perdue, base qui redémarre, instruction trop
+    /// longue (attente d'un verrou tenu par l'autre file ou un autre serveur) : un nouvel essai.
+    Transient,
+    /// La base refuse une valeur du lot : bissection jusqu'à l'événement fautif, écarté.
+    Data,
+    /// Table des verrous pleine : la partie est coupée en deux (moins de verrous) ; un événement
+    /// seul qui échoue encore est perdu comme sur une autre erreur, pas compté comme refusé.
+    Capacity,
+    /// Autre : la partie est perdue (direct) ou l'appel échoue (import).
+    Other,
+}
+
+fn failure(error: &AppError) -> Failure {
+    match error {
+        AppError::Database { state: Some(state), .. } => {
+            let code = state.code();
+            if *state == SqlState::T_R_DEADLOCK_DETECTED
+                || *state == SqlState::T_R_SERIALIZATION_FAILURE
+                || *state == SqlState::QUERY_CANCELED
+                || *state == SqlState::ADMIN_SHUTDOWN
+                || *state == SqlState::CRASH_SHUTDOWN
+                || *state == SqlState::CANNOT_CONNECT_NOW
+                || code.starts_with("08")
+            {
+                Failure::Transient
+            } else if *state == SqlState::OUT_OF_MEMORY {
+                Failure::Capacity
+            } else if ["22", "23", "54"].iter().any(|class| code.starts_with(class)) {
+                Failure::Data
+            } else {
+                Failure::Other
+            }
+        }
+        // Sans code : la connexion est perdue ou fermée.
+        AppError::Database { state: None, .. } => Failure::Transient,
+        _ => Failure::Other,
+    }
+}
+
+/// Coupes au plus par appel de `write_resilient` : un lot que la base refuse en bloc (des
+/// événements fautifs partout) ne coûte pas 2N transactions ; au-delà, une partie refusée est
+/// écartée entière, et comptée.
+const MAX_SPLITS: usize = 32;
+
+/// Écrit un lot : une erreur passagère donne un nouvel essai, une erreur de données fait couper
+/// le lot en deux jusqu'à isoler les événements refusés. Une autre erreur perd la partie en cours
+/// en direct (comptée), ou interrompt un import : les parties déjà écrites le restent (un import
+/// rejoué les compte comme doublons).
+async fn write_resilient(
+    pool: &Pool,
+    state: &mut State,
+    mut batch: Vec<CanonicalEvent>,
+    imported_project: Option<i64>,
+) -> Result<Written, AppError> {
+    // Tri stable : à instant égal, l'ordre d'arrivée, que l'uuid v7 conserve. L'uuid est tiré une
+    // fois : un nouvel essai écrit le même événement.
+    batch.sort_by_key(|e| e.ts);
+    for event in &mut batch {
+        event.uuid.get_or_insert_with(ids::uuid_v7);
+    }
+    if imported_project.is_none() {
+        drop_missing_months(pool, state, &mut batch).await?;
+    }
+    let mut total = Written::default();
+    // Parties à écrire, la prochaine en dernier : l'ordre chronologique est gardé. Un import s'écrit
+    // par transactions de `IMPORT_TRANSACTION_MAX` au plus : ses verrous d'identité restent en
+    // nombre borné et ne sont tenus que le temps d'une partie.
+    let mut parts = Vec::new();
+    while batch.len() > IMPORT_TRANSACTION_MAX {
+        let rest = batch.split_off(IMPORT_TRANSACTION_MAX);
+        parts.push(std::mem::replace(&mut batch, rest));
+    }
+    parts.push(batch);
+    parts.reverse();
+    let mut splits = 0;
+    while let Some(part) = parts.pop() {
+        state.touched.clear();
+        let mut result = timed_write(pool, state, &part, imported_project).await;
+        if let Err(error) = &result
+            && failure(error) == Failure::Transient
+        {
+            state.forget_attempt();
+            metrics::retried();
+            // En direct, une validation à l'issue inconnue (connexion perdue pendant le COMMIT)
+            // a pu passer : la partie est alors en base, entière. Un import le voit seul, ses
+            // événements déjà présents comptant comme doublons.
+            if imported_project.is_none() && committed(pool, &part).await {
+                tracing::warn!(%error, evenements = part.len(), "lot validé malgré l'erreur passagère");
+                result = Ok(Written { events: part.len(), duplicates: 0, refused: 0 });
+            } else {
+                tracing::warn!(%error, evenements = part.len(), "lot interrompu par une erreur passagère : nouvel essai");
+                state.touched.clear();
+                result = timed_write(pool, state, &part, imported_project).await;
+            }
+        }
+        let error = match result {
+            Ok(written) => {
+                metrics::written(written.events as u64, imported_project.is_some());
+                total.add(written);
+                continue;
+            }
+            Err(error) => error,
+        };
+        state.forget_attempt();
+        let kind = failure(&error);
+        let splittable = matches!(kind, Failure::Data | Failure::Capacity);
+        if splittable && part.len() > 1 && splits < MAX_SPLITS {
+            splits += 1;
+            let mut first = part;
+            let second = first.split_off(first.len() / 2);
+            parts.push(second);
+            parts.push(first);
+            continue;
+        }
+        if kind == Failure::Data {
+            // Événement fautif isolé, ou coupes épuisées : la partie est écartée. En direct, une
+            // perte ; à l'import, un refus que la réponse annonce au client.
+            if imported_project.is_some() {
+                metrics::reject(metrics::Rejection::Import, part.len() as u64);
+            } else {
+                metrics::lose(metrics::Loss::DataError, part.len() as u64);
+            }
+            if let Some(skipped) = REFUSED_LOG.allow() {
+                tracing::warn!(%error, evenements = part.len(), autres = skipped, "événements refusés par la base, écartés");
+            }
+            total.refused += part.len();
+            continue;
+        }
+        // Une autre erreur : un import échoue (le client rejoue, les parties écrites comptent
+        // comme doublons) ; en direct, la partie est perdue et comptée, la suite est écrite.
+        if imported_project.is_some() {
+            return Err(error);
+        }
+        metrics::lose(metrics::Loss::WriteError, part.len() as u64);
+        tracing::error!(%error, evenements = part.len(), "lot d'événements non écrit");
+    }
+    Ok(total)
+}
+
+/// `write_batch`, sa durée comptée.
+async fn timed_write(
+    pool: &Pool,
+    state: &mut State,
+    part: &[CanonicalEvent],
+    imported_project: Option<i64>,
+) -> Result<Written, AppError> {
+    let started = std::time::Instant::now();
+    let result = write_batch(pool, state, part, imported_project).await;
+    metrics::write_time(started.elapsed(), imported_project.is_some());
+    result
+}
+
+/// Journaux que des envois forgés pourraient multiplier : une ligne par intervalle au plus.
+static REFUSED_LOG: metrics::Throttle = metrics::Throttle::new();
+static QUEUE_FULL_LOG: metrics::Throttle = metrics::Throttle::new();
+
+/// Vrai si la partie est déjà en base : ses événements sont écrits ensemble ou pas du tout, le
+/// premier suffit. En cas de doute (base injoignable), faux : le nouvel essai tranchera.
+async fn committed(pool: &Pool, part: &[CanonicalEvent]) -> bool {
+    let Some(first) = part.first() else { return false };
+    let Some(uuid) = first.uuid else { return false };
+    match pool.get().await {
+        Ok(client) => write::event_present(&**client, first.project_id, first.ts, uuid).await.unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+/// Réglage d'essai des tests du rédacteur (`SYNALYSE_TEST_POISON_PATH`, binaire de développement
+/// seulement).
+#[cfg(debug_assertions)]
+fn poison_path() -> Option<&'static str> {
+    static POISON: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    POISON.get_or_init(|| std::env::var("SYNALYSE_TEST_POISON_PATH").ok().filter(|v| !v.is_empty())).as_deref()
+}
+
+/// Un événement du chemin d'essai reçoit à l'écriture un hôte que la base refuse, comme le ferait
+/// une valeur que la normalisation aurait laissé passer.
+fn poisoned(path: &str) -> bool {
+    #[cfg(debug_assertions)]
+    {
+        poison_path() == Some(path)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Un lot qui porte un événement du chemin d'essai suivi de « -passager » échoue une fois par
+/// événement, juste avant sa validation, sur une erreur de sérialisation (40001) : le nouvel
+/// essai doit l'écrire, une fois.
+fn transient_trial(batch: &[CanonicalEvent]) -> Result<(), AppError> {
+    #[cfg(debug_assertions)]
+    if let Some(poison) = poison_path() {
+        static FAILED: std::sync::Mutex<Vec<ids::Uuid>> = std::sync::Mutex::new(Vec::new());
+        let path = format!("{poison}-passager");
+        let mut failed = FAILED.lock().expect("verrou");
+        for event in batch.iter().filter(|e| e.path == path) {
+            if let Some(uuid) = event.uuid
+                && !failed.contains(&uuid)
+            {
+                failed.push(uuid);
+                return Err(AppError::Database {
+                    message: "échec passager simulé".into(),
+                    state: Some(SqlState::T_R_SERIALIZATION_FAILURE),
+                });
+            }
+        }
+    }
+    let _ = batch;
+    Ok(())
+}
+
+/// Clés des verrous consultatifs d'un lot : toutes les identités sous lesquelles il peut trouver,
+/// ouvrir ou rattacher une visite ou une fiche (visiteur, empreintes de repli, personnes déjà
+/// connues de ses identifiants). Triées et sans doublon, pour être prises en une seule passe.
+fn lock_keys(batch: &[CanonicalEvent], persons: impl Iterator<Item = (i64, i64)>) -> Vec<i64> {
+    let key =
+        |project: i64, actor: i64| ids::hash_to_id(&[b"synalyse:actor", &project.to_be_bytes(), &actor.to_be_bytes()]);
+    let mut keys: Vec<i64> = batch
+        .iter()
+        .flat_map(|e| {
+            [Some(e.visitor), e.fallbacks[0], e.fallbacks[1]]
+                .into_iter()
+                .flatten()
+                .map(|actor| key(e.project_id, actor))
+        })
+        .chain(persons.map(|(project, person)| key(project, person)))
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
+/// Direct : écarte les événements des mois sans partition, comptés une fois, et demande ces mois
+/// à la tâche « partitions ». Hors de toute transaction (P11).
+async fn drop_missing_months(pool: &Pool, state: &mut State, batch: &mut Vec<CanonicalEvent>) -> Result<(), AppError> {
+    let mut months: Vec<NaiveDate> = batch.iter().map(|e| db::month_of(e.ts.date_naive())).collect();
+    months.sort_unstable();
+    months.dedup();
+    let unknown: Vec<NaiveDate> = months.iter().copied().filter(|m| !state.months.contains(m)).collect();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    let client = pool.get().await?;
+    let missing: HashSet<NaiveDate> = partitions::missing(&**client, &unknown).await?.into_iter().collect();
+    state.months.extend(unknown.iter().filter(|m| !missing.contains(m)));
+    if !missing.is_empty() {
+        let list: Vec<NaiveDate> = missing.iter().copied().collect();
+        partitions::request(&**client, &list).await?;
+        let before = batch.len();
+        batch.retain(|e| !missing.contains(&db::month_of(e.ts.date_naive())));
+        let dropped = (before - batch.len()) as u64;
+        metrics::lose(metrics::Loss::Partition, dropped);
+        let total = DROPPED.load(Ordering::Relaxed);
+        tracing::error!(
+            mois = ?list,
+            ecartes = dropped,
+            depuis_le_demarrage = total,
+            "partition absente : événements perdus, mois demandé à la tâche « partitions » (serveur worker lancé ?)"
+        );
+    }
+    Ok(())
+}
+
+/// Écrit un lot trié, dont chaque événement a son uuid, en une transaction.
 async fn write_batch(
     pool: &Pool,
     state: &mut State,
-    batch: &mut Vec<IngestEvent>,
+    batch: &[CanonicalEvent],
     imported_project: Option<i64>,
 ) -> Result<Written, AppError> {
     if batch.is_empty() {
         return Ok(Written::default());
     }
-    // Tri stable : à instant égal, l'ordre d'arrivée, que l'uuid v7 conserve.
-    batch.sort_by_key(|e| e.ts);
-    let mut months: Vec<NaiveDate> = batch.iter().map(|e| db::month_of(e.ts.date_naive())).collect();
-    months.dedup();
     let mut client = pool.get().await?;
-
-    if imported_project.is_none() {
-        let unknown: Vec<NaiveDate> = months.iter().copied().filter(|m| !state.months.contains(m)).collect();
-        if !unknown.is_empty() {
-            let missing: HashSet<NaiveDate> = partitions::missing(&**client, &unknown).await?.into_iter().collect();
-            state.months.extend(unknown.iter().filter(|m| !missing.contains(m)));
-            if !missing.is_empty() {
-                let list: Vec<NaiveDate> = missing.iter().copied().collect();
-                partitions::request(&**client, &list).await?;
-                let before = batch.len();
-                batch.retain(|e| !missing.contains(&db::month_of(e.ts.date_naive())));
-                let dropped = (before - batch.len()) as u64;
-                metrics::lose(metrics::Loss::Partition, dropped);
-                let total = DROPPED.load(Ordering::Relaxed);
-                tracing::error!(
-                    mois = ?list,
-                    ecartes = dropped,
-                    depuis_le_demarrage = total,
-                    "partition absente : événements perdus, mois demandé à la tâche « partitions » (serveur worker lancé ?)"
-                );
-                if batch.is_empty() {
-                    return Ok(Written::default());
-                }
-            }
-        }
-    }
     if state.sessions.len() > CACHE_MAX {
         state.sessions.clear();
     }
 
     // Import : journées archivées lues d'abord, sans verrou ; leurs événements ne demandent aucun
     // mois. Elles sont relues sous verrou dans la transaction.
+    let mut months = Vec::new();
     let import_days = match imported_project {
         Some(project) => {
             let mut days: Vec<NaiveDate> = batch.iter().map(|e| e.ts.with_timezone(&e.tz).date_naive()).collect();
@@ -239,13 +593,31 @@ async fn write_batch(
     };
 
     let tx = client.transaction().await?;
+    // Une instruction bloquée (verrou, base saturée) n'immobilise pas le rédacteur.
+    tx.batch_execute(&format!("SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT}'")).await?;
     let mut skipped = vec![false; batch.len()];
     let mut duplicates = 0;
+    if let Some(project) = imported_project
+        && !write::try_lock_import(&tx, project).await?
+    {
+        return Err(AppError::Unavailable {
+            message: "Un autre import de ce projet est en cours d'écriture : réessayez.".into(),
+            retry_after: BUSY_RETRY_SECONDS,
+        });
+    }
+    // Identité : une seule lecture des correspondances pour tout le lot, avant les verrous : la
+    // personne d'un identifiant n'est pas toujours son visiteur (fiches reprises par la migration
+    // 0009), et deux files qui l'atteignent par deux visiteurs différents se verrouillent ainsi
+    // l'une l'autre.
+    let mut keys: Vec<(i64, String)> =
+        batch.iter().filter_map(|e| e.distinct.as_ref().map(|d| (e.project_id, d.clone()))).collect();
+    keys.sort();
+    keys.dedup();
+    let known = persons::resolve(&tx, &keys).await?;
+    // Verrous des identités du lot, triés, en une passe (§ 3.3).
+    write::lock_actors(&tx, &lock_keys(batch, known.iter().map(|((project, _), person)| (*project, *person)))).await?;
     let sealed = if let Some(project) = imported_project {
         let busy = |message: &str| AppError::Unavailable { message: message.into(), retry_after: BUSY_RETRY_SECONDS };
-        if !write::try_lock_import(&tx, project).await? {
-            return Err(busy("Un autre import de ce projet est en cours d'écriture : réessayez."));
-        }
         // Verrous des mois d'abord : la tâche ne supprime pas un mois entre la vérification et l'écriture.
         let locked = partitions::try_lock_months_shared(&*tx, &months).await?;
         let missing = if locked { partitions::missing(&*tx, &months).await? } else { Vec::new() };
@@ -265,7 +637,7 @@ async fn write_batch(
         };
         // Doublons : déjà écrits par un import précédent, ou répétés dans ce lot.
         let keys: Vec<(DateTime<Utc>, ids::Uuid)> =
-            batch.iter_mut().map(|e| (e.ts, *e.uuid.get_or_insert_with(ids::uuid_v7))).collect();
+            batch.iter().map(|e| (e.ts, e.uuid.unwrap_or_else(ids::uuid_v7))).collect();
         let present = write::existing(&tx, project, &keys).await?;
         let mut seen = HashSet::new();
         for (i, key) in keys.iter().enumerate() {
@@ -283,20 +655,14 @@ async fn write_batch(
         HashSet::new()
     };
 
-    // Identité : une seule lecture des correspondances pour tout le lot.
-    let mut keys: Vec<(i64, String)> =
-        batch.iter().filter_map(|e| e.distinct.as_ref().map(|d| (e.project_id, d.clone()))).collect();
-    keys.sort();
-    keys.dedup();
-    let known = persons::resolve(&tx, &keys).await?;
-    let actor_of = |event: &IngestEvent| match &event.distinct {
+    let actor_of = |event: &CanonicalEvent| match &event.distinct {
         Some(distinct) => known.get(&(event.project_id, distinct.clone())).copied(),
         None => Some(event.visitor),
     };
     let mut open = open_sessions(&tx, state, batch, |event| actor_of(event).unwrap_or(event.visitor)).await?;
 
     let mut lot = Pending::default();
-    for (event, skipped) in batch.iter_mut().zip(skipped) {
+    for (event, skipped) in batch.iter().zip(skipped) {
         let day = event.ts.with_timezone(&event.tz).date_naive();
         if skipped || sealed.contains(&day) {
             continue;
@@ -335,18 +701,18 @@ async fn write_batch(
         }
         let key = session.key(event.project_id);
         lot.deltas.entry(key).or_default().add(event.ts, &event.name, &event.path);
-        // L'événement n'est plus lu après : ses textes et ses propriétés passent sans copie.
+        // Copiés : un lot refusé se réécrit, en entier ou par moitiés.
         lot.events.push(EventRow {
             project_id: event.project_id,
             ts: event.ts,
             uuid: event.uuid.unwrap_or_else(ids::uuid_v7),
-            name: std::mem::take(&mut event.name),
+            name: event.name.clone(),
             actor_id: session.actor_id,
-            distinct_id: event.distinct.take(),
+            distinct_id: event.distinct.clone(),
             session_id: Some(session.id),
-            host: std::mem::take(&mut event.host),
-            path: std::mem::take(&mut event.path),
-            props: with_title(event.props.take(), event.title.take()),
+            host: if poisoned(&event.path) { "\0".into() } else { event.host.clone() },
+            path: event.path.clone(),
+            props: with_title(event.props.clone(), event.title.clone()),
         });
     }
 
@@ -367,8 +733,9 @@ async fn write_batch(
     persons::upsert(&tx, &seen).await?;
     persons::link(&tx, &lot.links).await?;
     persons::add_overrides(&tx, &lot.overrides).await?;
+    transient_trial(batch)?;
     tx.commit().await?;
-    Ok(Written { events: written, duplicates })
+    Ok(Written { events: written, duplicates, refused: 0 })
 }
 
 /// Visites ouvertes lues d'avance : pour chaque (projet, acteur) absent du cache, la visite la
@@ -382,8 +749,8 @@ type Open = HashMap<(i64, i64), Option<Session>>;
 async fn open_sessions(
     tx: &Transaction<'_>,
     state: &State,
-    batch: &[IngestEvent],
-    actor_of: impl Fn(&IngestEvent) -> i64,
+    batch: &[CanonicalEvent],
+    actor_of: impl Fn(&CanonicalEvent) -> i64,
 ) -> Result<Open, AppError> {
     let mut windows: HashMap<(i64, i64), (DateTime<Utc>, DateTime<Utc>)> = HashMap::new();
     for event in batch {
@@ -414,7 +781,7 @@ async fn resolve_session(
     state: &mut State,
     open: &mut Open,
     lot: &mut Pending,
-    event: &IngestEvent,
+    event: &CanonicalEvent,
     actor: i64,
 ) -> Result<Session, AppError> {
     let project = event.project_id;
@@ -457,10 +824,10 @@ async fn resolve_session(
             open.remove(&key);
             session.actor_id = actor;
         } else {
-            state.sessions.insert(key, session.clone());
+            state.remember(key, session.clone());
         }
         // Retrouvée sous une autre identité : la retrouver ensuite sous celle de l'événement.
-        state.sessions.insert((project, actor), session.clone());
+        state.remember((project, actor), session.clone());
         return Ok(session);
     }
 
@@ -497,7 +864,7 @@ async fn resolve_session(
             country: None,
         },
     );
-    state.sessions.insert((project, actor), session.clone());
+    state.remember((project, actor), session.clone());
     Ok(session)
 }
 

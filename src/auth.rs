@@ -1,9 +1,5 @@
 //! Authentification : session de l'interface (cookie) ou jeton d'API (en-tête Authorization).
 
-use std::collections::HashMap;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
-
 use axum::extract::FromRequestParts;
 use axum::http::header;
 use axum::http::request::Parts;
@@ -117,51 +113,100 @@ impl FromRequestParts<AppState> for Principal {
     }
 }
 
-/// Limite les essais de connexion par adresse e-mail : huit échecs par quart d'heure.
-#[derive(Default)]
-pub struct LoginLimiter {
-    /// Adresse → (échecs, début de la fenêtre, blocage déjà journalisé).
-    failures: Mutex<HashMap<String, (u32, Instant, bool)>>,
-}
+/// Limiteur des essais de connexion, partagé par les serveurs (table `login_attempts`,
+/// migration 0013) : huit échecs par quart d'heure pour une même adresse électronique, et trente
+/// refus sur des comptes inconnus pour une même adresse IP (essais d'adresses en série). La clé
+/// est une empreinte salée par le sel du jour : ni l'adresse électronique ni l'adresse IP ne sont
+/// stockées en clair.
+pub mod limiter {
+    use std::net::IpAddr;
 
-const LOGIN_WINDOW: Duration = Duration::from_secs(900);
-const LOGIN_MAX_FAILURES: u32 = 8;
+    use tokio_postgres::GenericClient;
 
-impl LoginLimiter {
-    pub fn blocked(&self, key: &str) -> bool {
-        let failures = self.failures.lock().expect("verrou du limiteur");
-        failures
-            .get(key)
-            .is_some_and(|(count, since, _)| *count >= LOGIN_MAX_FAILURES && since.elapsed() < LOGIN_WINDOW)
+    use crate::error::AppError;
+    use crate::ids;
+
+    /// Durée de la fenêtre, en secondes.
+    pub const WINDOW_SECONDS: i32 = 900;
+    /// Échecs d'une adresse électronique au-delà desquels ses essais sont refusés.
+    pub const MAX_FAILURES: i32 = 8;
+    /// Échecs d'une adresse IP, comptes connus ou non, au-delà desquels ses essais sont refusés :
+    /// un bourrage d'identifiants (un essai par compte) est freiné, et le seuil ne dit pas si un
+    /// compte existe.
+    pub const MAX_FAILURES_PER_ADDRESS: i32 = 50;
+
+    /// Clé d'une adresse électronique.
+    pub fn email_key(salt: &[u8; 32], email: &str) -> [u8; 32] {
+        ids::sha256(&[b"synalyse:login:email", salt, email.as_bytes()])
     }
 
-    /// Vrai au premier essai refusé d'une fenêtre de blocage, faux ensuite : de quoi journaliser
-    /// le blocage une fois.
-    pub fn first_block(&self, key: &str) -> bool {
-        let mut failures = self.failures.lock().expect("verrou du limiteur");
-        match failures.get_mut(key) {
-            Some((_, _, logged)) if !*logged => {
-                *logged = true;
-                true
-            }
-            _ => false,
-        }
+    /// Clé d'une adresse IP : l'adresse IPv4, ou le /64 d'une adresse IPv6 (un hôte en a
+    /// d'ordinaire un entier, et en changerait à chaque essai).
+    pub fn address_key(salt: &[u8; 32], ip: IpAddr) -> [u8; 32] {
+        let network = match ip {
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => v4.to_string(),
+                None => {
+                    let s = v6.segments();
+                    format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+                }
+            },
+            IpAddr::V4(v4) => v4.to_string(),
+        };
+        ids::sha256(&[b"synalyse:login:ip", salt, network.as_bytes()])
     }
 
-    pub fn record_failure(&self, key: &str) {
-        let mut failures = self.failures.lock().expect("verrou du limiteur");
-        if failures.len() > 100_000 {
-            failures.retain(|_, (_, since, _)| since.elapsed() < LOGIN_WINDOW);
-        }
-        let entry = failures.entry(key.to_string()).or_insert((0, Instant::now(), false));
-        if entry.1.elapsed() >= LOGIN_WINDOW {
-            *entry = (0, Instant::now(), false);
-        }
-        entry.0 += 1;
+    /// Vrai si la clé a atteint `max` échecs dans la fenêtre en cours.
+    pub async fn blocked(client: &impl GenericClient, key: &[u8; 32], max: i32) -> Result<bool, AppError> {
+        let row = client
+            .query_opt(
+                "SELECT 1 FROM login_attempts
+                  WHERE key = $1 AND failures >= $2 AND window_start > now() - make_interval(secs => $3)",
+                &[&key.as_slice(), &max, &f64::from(WINDOW_SECONDS)],
+            )
+            .await?;
+        Ok(row.is_some())
     }
 
-    pub fn reset(&self, key: &str) {
-        self.failures.lock().expect("verrou du limiteur").remove(key);
+    /// Vrai au premier essai refusé d'une fenêtre de blocage, faux ensuite (et d'un serveur à
+    /// l'autre) : de quoi journaliser le blocage une fois.
+    pub async fn first_block(client: &impl GenericClient, key: &[u8; 32]) -> Result<bool, AppError> {
+        let n = client
+            .execute("UPDATE login_attempts SET logged = true WHERE key = $1 AND NOT logged", &[&key.as_slice()])
+            .await?;
+        Ok(n > 0)
+    }
+
+    /// Compte un échec ; une fenêtre échue repart de zéro.
+    pub async fn record_failure(client: &impl GenericClient, key: &[u8; 32]) -> Result<(), AppError> {
+        client
+            .execute(
+                "INSERT INTO login_attempts AS a (key, window_start, failures) VALUES ($1, now(), 1)
+                 ON CONFLICT (key) DO UPDATE SET
+                     failures = CASE WHEN a.window_start > now() - make_interval(secs => $2) THEN a.failures + 1 ELSE 1 END,
+                     logged = a.logged AND a.window_start > now() - make_interval(secs => $2),
+                     window_start = CASE WHEN a.window_start > now() - make_interval(secs => $2)
+                                         THEN a.window_start ELSE now() END",
+                &[&key.as_slice(), &f64::from(WINDOW_SECONDS)],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Oublie les échecs d'une clé (connexion réussie).
+    pub async fn reset(client: &impl GenericClient, key: &[u8; 32]) -> Result<(), AppError> {
+        client.execute("DELETE FROM login_attempts WHERE key = $1", &[&key.as_slice()]).await?;
+        Ok(())
+    }
+
+    /// Retire les fenêtres échues (tâche `salts_purge`).
+    pub async fn purge(client: &impl GenericClient) -> Result<u64, AppError> {
+        Ok(client
+            .execute(
+                "DELETE FROM login_attempts WHERE window_start <= now() - make_interval(secs => $1)",
+                &[&f64::from(WINDOW_SECONDS)],
+            )
+            .await?)
     }
 }
 
@@ -179,18 +224,15 @@ mod tests {
     }
 
     #[test]
-    fn limiter_blocks_after_repeated_failures() {
-        let limiter = LoginLimiter::default();
-        for _ in 0..LOGIN_MAX_FAILURES - 1 {
-            limiter.record_failure("a@b.c");
-        }
-        assert!(!limiter.blocked("a@b.c"));
-        limiter.record_failure("a@b.c");
-        assert!(limiter.blocked("a@b.c"));
-        assert!(limiter.first_block("a@b.c"), "le premier refus est journalisé");
-        assert!(!limiter.first_block("a@b.c"), "les suivants non");
-        assert!(!limiter.blocked("autre@b.c"));
-        limiter.reset("a@b.c");
-        assert!(!limiter.blocked("a@b.c"));
+    fn limiter_keys_never_hold_the_address() {
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        let ip: std::net::IpAddr = "203.0.113.7".parse().unwrap();
+        assert_eq!(limiter::email_key(&a, "x@y.z"), limiter::email_key(&a, "x@y.z"));
+        assert_ne!(limiter::email_key(&a, "x@y.z"), limiter::email_key(&b, "x@y.z"), "autre jour, autre clé");
+        assert_ne!(limiter::address_key(&a, ip), limiter::email_key(&a, "203.0.113.7"), "deux espaces de clés");
+        let v6 = |s: &str| limiter::address_key(&a, s.parse().unwrap());
+        assert_eq!(v6("2001:db8:1:2::1"), v6("2001:db8:1:2:ffff::9"), "un /64, un compteur");
+        assert_ne!(v6("2001:db8:1:2::1"), v6("2001:db8:1:3::1"));
+        assert_eq!(v6("::ffff:203.0.113.7"), limiter::address_key(&a, ip), "IPv4 vue en IPv6");
     }
 }

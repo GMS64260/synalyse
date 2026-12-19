@@ -166,8 +166,12 @@ test('serve et les autres commandes refusent un schéma en retard ; migrate le r
     const started = await cli(neuve, ['serve', '--migrate'], { SYNALYSE_LISTEN: '192.0.2.1:9' });
     assert.notEqual(started.code, 0);
     assert.match(started.stderr, /écoute sur 192\.0\.2\.1:9/, started.stderr);
-    assert.equal(await sqlOk(neuve, SUPER, 'SELECT count(*) FROM schema_migrations WHERE completed'), '12');
+    assert.equal(await sqlOk(neuve, SUPER, 'SELECT count(*) FROM schema_migrations WHERE completed'), '13');
     assert.equal(await sqlOk(neuve, APP, 'SELECT count(*) FROM persons'), '0', 'droits donnés par serve --migrate');
+    // Limiteur des connexions (0013) : écrit par le rôle application, sur tous les serveurs.
+    // Une liste de droits passe si l'un d'eux est accordé : chacun est vérifié à part.
+    const rights = ['SELECT', 'INSERT', 'UPDATE', 'DELETE'].map((r) => `has_table_privilege('login_attempts', '${r}')`).join(' AND ');
+    assert.equal(await sqlOk(neuve, APP, `SELECT (${rights})::text`), 'true');
   } finally {
     await dropDatabase(late);
     await dropDatabase(empty);

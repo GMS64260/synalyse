@@ -132,18 +132,19 @@ test('/readyz dit si le serveur peut recevoir du trafic ; /metrics reste sur l\'
   };
   const value = (text, line) => Number(text.split('\n').find((l) => l.startsWith(line + ' '))?.slice(line.length + 1));
   const before = await read();
-  for (const family of ['synalyse_build_info', 'synalyse_ingest_queue_events', 'synalyse_ingest_bytes_in_flight',
+  for (const family of ['synalyse_build_info', 'synalyse_ingest_queue_bytes', 'synalyse_ingest_bytes_in_flight',
     'synalyse_ingest_lost_total{reason="partition"}', 'synalyse_ingest_lost_total{reason="queue_full"}',
     'synalyse_ingest_rejected_total{reason="robot"}', 'synalyse_job_last_success_timestamp_seconds{task="partitions"}',
     'synalyse_job_failing{task="audit_purge"}', 'synalyse_partition_missing{month="current"}', 'synalyse_data_dir_free_bytes',
-    'synalyse_retention_late_projects', 'synalyse_database_size_bytes']) {
+    'synalyse_retention_late_projects', 'synalyse_database_size_bytes', 'synalyse_ingest_writes_total{queue="live"}',
+    'synalyse_ingest_write_seconds_total{queue="import"}', 'synalyse_ingest_retries_total']) {
     assert.ok(before.includes(family), `${family} absent`);
   }
   assert.ok(!before.includes('synalyse_events_lost_total'), 'le nom de l\'architecture (§ 5.4) : synalyse_ingest_lost_total');
   // Aucune étiquette par projet, par visiteur ni par adresse.
   for (const line of before.split('\n').filter((l) => l.includes('{'))) {
     const labels = line.slice(line.indexOf('{') + 1, line.indexOf('}')).split(',').map((p) => p.split('=')[0]);
-    for (const label of labels) assert.ok(['version', 'reason', 'source', 'class', 'task', 'month', 'level'].includes(label), line);
+    for (const label of labels) assert.ok(['version', 'reason', 'source', 'class', 'task', 'month', 'level', 'queue'].includes(label), line);
   }
   const robots = value(before, 'synalyse_ingest_rejected_total{reason="robot"}');
   const unknown = value(before, 'synalyse_ingest_rejected_total{reason="unknown_project"}');
@@ -426,6 +427,8 @@ test('le support ne voit une organisation que par un accès ouvert, borné, jour
   );
   assert.equal((await call('GET', `/api/v1/projects/${p.id}`, { cookie: s })).body.role, 'support');
   assert.equal((await call('GET', `/api/v1/projects/${p.id}/stats/summary?${RANGE}`, { cookie: s })).status, 200);
+  // Une page d'analyses rechargée : une seule entrée par dix minutes.
+  assert.equal((await call('GET', `/api/v1/projects/${p.id}/stats/summary?${RANGE}`, { cookie: s })).status, 200);
   assert.equal((await call('GET', `/api/v1/projects/${p.id}/visitors`, { cookie: s })).status, 403, 'lecture seule, sans les personnes');
   assert.equal((await call('POST', `/api/v1/projects/${p.id}/goals`, { cookie: s, body: { name: 'x', kind: 'event', value: 'x' } })).status, 403);
   assert.equal((await call('GET', `/api/v1/projects/${p.id}/tokens`, { cookie: s })).status, 403, 'jamais les jetons');
@@ -438,7 +441,8 @@ test('le support ne voit une organisation que par un accès ouvert, borné, jour
   assert.equal(access.target.id, 'GET /api/v1/projects/{project_id}/stats/summary');
   assert.match(access.actor.label, new RegExp(`^${email.replace(/[.]/g, '\\.')} \\(accès du support n° ${grant.body.id}\\)$`));
   assert.equal(access.actor.type, 'support');
-  assert.deepEqual(access.after, { permission: 'read_analytics', route: 'GET /api/v1/projects/{project_id}/stats/summary' });
+  assert.deepEqual(access.after, { permission: 'read_analytics', route: 'GET /api/v1/projects/{project_id}/stats/summary', grant: grant.body.id });
+  assert.equal(entries.filter((e) => e.action === 'support.access' && e.target.id.endsWith('/stats/summary')).length, 1, 'regroupée');
   const denied = entries.find((e) => e.action === 'support.denied' && e.after.permission === 'view_people');
   assert.ok(denied);
   assert.ok(entries.find((e) => e.action === 'support.open' && e.after.reason === 'ticket 42'));
@@ -446,7 +450,12 @@ test('le support ne voit une organisation que par un accès ouvert, borné, jour
   // Personnes sur demande : le journal nomme la personne consultée, par son seul identifiant.
   const wide = await call('POST', `/api/v1/orgs/${o.org}/support`, { cookie: o.cookie, body: { personal_data: true, hours: 1 } });
   assert.equal((await call('GET', `/api/v1/projects/${p.id}/visitors`, { cookie: s })).status, 200);
+  assert.equal((await call('GET', `/api/v1/projects/${p.id}/visitors?q=x`, { cookie: s })).status, 200);
   assert.equal((await call('GET', `/api/v1/projects/${p.id}/visitors/424242`, { cookie: s })).status, 404, 'personne inconnue');
+  // La liste des personnes n'est jamais regroupée : une entrée par page lue.
+  const pages = (await journal(o.cookie, o.org, '&action=support.access')).filter((e) => e.target.id === 'GET /api/v1/projects/{project_id}/visitors');
+  assert.equal(pages.length, 2);
+  assert.equal(pages[0].after.grant, wide.body.id);
   const person = (await journal(o.cookie, o.org, '&action=support.access')).find((e) => e.target.type === 'visitor');
   assert.deepEqual(person.target, { type: 'visitor', id: '424242' });
   assert.equal(person.after.route, 'GET /api/v1/projects/{project_id}/visitors/{visitor_id}');
@@ -466,6 +475,11 @@ test('le support ne voit une organisation que par un accès ouvert, borné, jour
   }
   assert.equal((await call('DELETE', `/api/v1/orgs/${o.org}/support/${grant.body.id}`, { cookie: o.cookie })).status, 404, 'déjà fermé');
   assert.equal((await call('GET', `/api/v1/projects/${p.id}`, { cookie: s })).status, 404);
+  // Sans accès ouvert, l'essai est inscrit quand même, au nom du compte du support.
+  const noGrant = (await journal(o.cookie, o.org, '&action=support.denied')).find((e) => e.after.reason === 'no_grant');
+  assert.ok(noGrant);
+  assert.equal(noGrant.actor.type, 'user');
+  assert.equal(noGrant.target.id, 'GET /api/v1/projects/{project_id}');
   const list = await call('GET', `/api/v1/orgs/${o.org}/support`, { cookie: o.cookie });
   assert.deepEqual(list.body.grants.map((g) => g.open), [false, false, false]);
 
@@ -521,7 +535,7 @@ test('l\'état du service se lit par l\'API des administrateurs et par « synaly
     'Partitions :', 'Sauvegarde :', 'Disque de ce processus (', 'Alertes :']) {
     assert.ok(text.stdout.includes(part), `${part}\n${text.stdout}`);
   }
-  assert.match(text.stdout, /file \d+\/20000, \d+ octet\(s\) en vol/);
+  assert.match(text.stdout, /file \d+,\d Mo sur 16,0 Mo, admission \d+,\d Mo sur 24,0 Mo/);
   const full = JSON.parse((await cli(['status', '--json'])).stdout);
   assert.equal(full.scope, 'instance');
   assert.ok(full.database_size_bytes > 0 && full.disk.total_bytes > 0 && 'rejected_7d' in full.ingest);

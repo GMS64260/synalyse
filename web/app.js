@@ -1336,10 +1336,14 @@ const TASKS = {
   recordings_purge: ['Purge des enregistrements', 'Supprime les enregistrements expirés ou au-delà du plafond de stockage.'],
   audit_purge: ['Purge du journal', 'Applique les durées de garde du journal d’audit et de ses adresses IP.'],
 };
-const LOSSES = { partition: 'Partition du mois absente', queue_full: 'File d’écriture pleine', write_error: 'Erreur d’écriture' };
+const LOSSES = {
+  partition: 'Partition du mois absente', queue_full: 'File d’écriture pleine', write_error: 'Erreur d’écriture',
+  data_error: 'Refusé par la base',
+};
 const REJECTIONS = {
   robot: 'Robot reconnu', do_not_track: 'Refus du suivi', unknown_project: 'Site ou clé inconnus', invalid_event: 'Événement invalide',
   payload: 'Requête illisible', import: 'Import refusé', recording: 'Enregistrement refusé',
+  saturated: 'Serveur saturé', properties: 'Propriétés trop lourdes',
 };
 const ALERT_LEVELS = { error: ['Erreur', 'bad'], warning: ['Attention', 'warn'], info: ['À savoir', 'idle'] };
 
@@ -1396,8 +1400,8 @@ function statusView(s, view) {
     h('h2', { class: 'part-title', text: 'Collecte et écriture' }),
     h('section', { class: 'slab' },
       h('dl', { class: 'gauges' },
-        gauge('File d’écriture', nf.format(queue), `sur ${nf.format(capacity)} places`, meter(fill, fill >= 0.8 ? 'warn' : ''), fill >= 0.8 ? 'warn' : null),
-        gauge('En transit', megabytes(sum('bytes_in_flight')), 'reçus, pas encore écrits'),
+        gauge('File d’écriture', megabytes(queue), `sur ${megabytes(capacity)}`, meter(fill, fill >= 0.8 ? 'warn' : ''), fill >= 0.8 ? 'warn' : null),
+        gauge('En transit', megabytes(sum('bytes_in_flight')), has('admission_capacity') ? `reçus, pas encore écrits ; corps admis : ${megabytes(sum('admitted'))} sur ${megabytes(sum('admission_capacity'))}` : 'reçus, pas encore écrits'),
         has('written') ? gauge('Collectés', nf.format(sum('written')), 'événements écrits en base') : null,
         has('imported') ? gauge('Importés', nf.format(sum('imported')), 'événements, historique et API') : null,
         gauge('Pertes sur 24 heures', nf.format(lostDay), lostDay ? 'acceptés mais pas écrits' : 'aucun événement perdu', null, lostDay ? 'bad' : null)),
@@ -1452,7 +1456,7 @@ function serverLine(s, srv) {
     h('span', {}, srv.stale ? stateMark('warn', 'Muet') : stateMark('ok', 'Actif'),
       h('span', { class: 'sub', text: srv.stale ? `Dernier signal ${ago(srv.age_seconds)}` : `Signal ${ago(srv.age_seconds)}` })),
     h('span', { class: 'fig' }, 'Démarré ', h('b', { text: ago(uptime) }), h('span', { class: 'sub', text: `Version ${srv.version}` })),
-    h('span', { class: 'fig' }, 'File ', h('b', { text: nf.format(queue) }), ` sur ${nf.format(Number(srv.stats?.queue_capacity) || 0)}`));
+    h('span', { class: 'fig' }, 'File ', h('b', { text: megabytes(queue) }), ` sur ${megabytes(Number(srv.stats?.queue_capacity) || 0)}`));
 }
 
 function taskLine(s, task) {

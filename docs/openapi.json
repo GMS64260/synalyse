@@ -48,6 +48,16 @@
               }
             }
           },
+          "408": {
+            "description": "Corps reçu trop lentement (`request_timeout`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
           "413": {
             "description": "Corps trop gros (`payload_too_large`).",
             "content": {
@@ -79,7 +89,7 @@
             }
           },
           "429": {
-            "description": "Trop d'échecs récents pour cette adresse (`too_many_requests`).",
+            "description": "Trop d'échecs récents pour cette adresse électronique ou IP (`too_many_requests`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -90,6 +100,16 @@
           },
           "500": {
             "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Trop de connexions en cours de vérification : réessayer après `Retry-After` (`unavailable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -362,6 +382,16 @@
           },
           "404": {
             "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Corps reçu trop lentement (`request_timeout`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -703,6 +733,16 @@
           },
           "404": {
             "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Corps reçu trop lentement (`request_timeout`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1121,6 +1161,16 @@
               }
             }
           },
+          "408": {
+            "description": "Corps reçu trop lentement (`request_timeout`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
           "413": {
             "description": "Corps trop gros (`payload_too_large`).",
             "content": {
@@ -1342,6 +1392,16 @@
           },
           "404": {
             "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Corps reçu trop lentement (`request_timeout`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1578,6 +1638,16 @@
           },
           "404": {
             "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Corps reçu trop lentement (`request_timeout`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1920,6 +1990,16 @@
               }
             }
           },
+          "408": {
+            "description": "Corps reçu trop lentement (`request_timeout`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
           "413": {
             "description": "Corps trop gros (`payload_too_large`).",
             "content": {
@@ -1974,7 +2054,7 @@
           "projets"
         ],
         "summary": "Importer des événements datés",
-        "description": "Reprise d'historique ou jeu d'essai. La réponse n'arrive qu'une fois les événements écrits. Les événements d'un même visiteur s'envoient dans l'ordre chronologique. Un appel se rejoue tel quel : un événement déjà présent (même uuid) est compté comme doublon, pas réécrit.",
+        "description": "Reprise d'historique ou jeu d'essai. La réponse n'arrive qu'une fois les événements écrits. Les événements d'un même visiteur s'envoient dans l'ordre chronologique. Un appel se rejoue tel quel : un événement déjà présent (même uuid) est compté comme doublon, pas réécrit. Un appel est écrit à la fois ; corps de 8 Mio au plus.",
         "operationId": "projects_import",
         "parameters": [
           {
@@ -2010,7 +2090,7 @@
             }
           },
           "400": {
-            "description": "Plus de 5 000 événements (`bad_request`).",
+            "description": "Plus de 5 000 événements, ou JSON illisible (`bad_request`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2049,8 +2129,18 @@
               }
             }
           },
+          "408": {
+            "description": "Corps reçu trop lentement (`request_timeout`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
           "413": {
-            "description": "Corps trop gros (`payload_too_large`).",
+            "description": "Corps de plus de 8 Mio (`payload_too_large`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2070,7 +2160,7 @@
             }
           },
           "422": {
-            "description": "Corps JSON de forme inattendue (`invalid_body`).",
+            "description": "JSON de forme inattendue (`invalid_body`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2090,7 +2180,7 @@
             }
           },
           "503": {
-            "description": "Partition du mois en cours de création : réessayer après `Retry-After` (`unavailable`).",
+            "description": "Partition du mois en cours de création, import déjà en cours ou serveur saturé : réessayer après `Retry-After` (`unavailable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2887,6 +2977,16 @@
               }
             }
           },
+          "408": {
+            "description": "Corps reçu trop lentement (`request_timeout`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
           "413": {
             "description": "Corps trop gros (`payload_too_large`).",
             "content": {
@@ -3258,6 +3358,16 @@
               }
             }
           },
+          "408": {
+            "description": "Corps reçu trop lentement (`request_timeout`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
           "413": {
             "description": "Corps trop gros (`payload_too_large`).",
             "content": {
@@ -3593,6 +3703,16 @@
               }
             }
           },
+          "408": {
+            "description": "Corps reçu trop lentement (`request_timeout`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
           "413": {
             "description": "Corps trop gros (`payload_too_large`).",
             "content": {
@@ -3852,6 +3972,16 @@
               }
             }
           },
+          "408": {
+            "description": "Corps reçu trop lentement (`request_timeout`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
           "413": {
             "description": "Corps trop gros (`payload_too_large`).",
             "content": {
@@ -3997,6 +4127,16 @@
           },
           "404": {
             "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Corps reçu trop lentement (`request_timeout`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -6042,6 +6182,7 @@
           "forbidden",
           "not_found",
           "method_not_allowed",
+          "request_timeout",
           "conflict",
           "gone",
           "payload_too_large",
@@ -6607,6 +6748,14 @@
             "propertyNames": {
               "type": "string"
             }
+          },
+          "saturated_24h": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Envois refusés faute de place dans les 24 dernières heures (vue de l'instance) : c.js et\n`/matomo.php` ne rejouent pas, leurs événements sont perdus."
           }
         }
       },

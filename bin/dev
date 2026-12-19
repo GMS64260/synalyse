@@ -18,6 +18,9 @@ DBNAME="${SYNALYSE_DEV_DB_NAME:-synalyse}"
 # Volume du dossier de données (SYNALYSE_DATA_DIR) du serveur et de la CLI de dev ; un autre pour
 # une base restaurée (tâche « restauration »).
 DATAVOL="${SYNALYSE_DEV_DATA_VOLUME:-synalyse_devdata}"
+# Chemin du test du lot « poison » (tests/redacteur.test.mjs) : réglage d'essai du serveur de dev,
+# sans effet dans un binaire de release.
+POISON=/synalyse-essai-poison
 # Base et volume neufs où « bin/dev restore » restaure une sauvegarde.
 RESTORE_DB=synalyse_restauration
 RESTORE_VOL=synalyse_devdata_restauration
@@ -153,7 +156,8 @@ SQL
   run)
     # Relance le serveur de dev sur 127.0.0.1:$PORT (binaire de debug du volume de build), tous
     # rôles par défaut (SYNALYSE_ROLES pour en choisir). Les migrations passent avant le serveur,
-    # par la connexion propriétaire.
+    # par la connexion propriétaire. MALLOC_ARENA_MAX et MALLOC_MMAP_THRESHOLD_ sont transmis
+    # (mesures de la mémoire retenue par glibc).
     "$0" db
     # Arrêt propre d'abord : le serveur retire son battement de server_heartbeats.
     sudo -n docker stop -t 10 "$NAME" >/dev/null 2>&1 || true
@@ -165,6 +169,9 @@ SQL
       -e SYNALYSE_LISTEN=0.0.0.0:8292 -e SYNALYSE_DATABASE_URL="$DBURL" -e SYNALYSE_DATABASE_OWNER_URL="$OWNERURL" \
       -e SYNALYSE_BASE_URL="http://127.0.0.1:$PORT" \
       -e SYNALYSE_TRUSTED_PROXIES="${SYNALYSE_TRUSTED_PROXIES:-0}" ${SYNALYSE_ROLES:+-e SYNALYSE_ROLES="$SYNALYSE_ROLES"} \
+      -e SYNALYSE_TEST_POISON_PATH="$POISON" \
+      ${MALLOC_ARENA_MAX:+-e MALLOC_ARENA_MAX="$MALLOC_ARENA_MAX"} \
+      ${MALLOC_MMAP_THRESHOLD_:+-e MALLOC_MMAP_THRESHOLD_="$MALLOC_MMAP_THRESHOLD_"} \
       -e SYNALYSE_WEB_DIR=/web -v "$ROOT/web":/web:ro -e SYNALYSE_DATA_DIR=/data -v "$DATAVOL":/data \
       -v "$CACHE":/cache:ro "$IMAGE" /cache/target/debug/synalyse serve >/dev/null
     for _ in $(seq 1 40); do curl -sf "http://127.0.0.1:$PORT/healthz" >/dev/null && break; sleep 0.25; done
@@ -207,9 +214,18 @@ SQL
     for account in "dev@synalyse.test:Démo" "autre@synalyse.test:Autre organisation"; do
       SYNALYSE_ADMIN_PASSWORD="dev-password-local-1234" "$0" cli admin create --email "${account%%:*}" --org "${account#*:}" >/dev/null 2>&1 || true
     done
-    cd "$ROOT" && SYNALYSE_TEST_CLI="$ROOT/bin/dev" SYNALYSE_TEST_CLI_PREFIX=cli SYNALYSE_TEST_DB="$DBNAME" \
-      SYNALYSE_TEST_METRICS="http://127.0.0.1:$METRICS_PORT" \
-      SYNALYSE_TEST_PSQL="sudo -n docker exec -i $DB psql" node --test "$@" tests/*.test.mjs ;;
+    # Puis, seuls, les tests qui gênent leurs voisins (budget d'admission rempli).
+    cd "$ROOT" && export SYNALYSE_TEST_CLI="$ROOT/bin/dev" SYNALYSE_TEST_CLI_PREFIX=cli SYNALYSE_TEST_DB="$DBNAME" \
+      SYNALYSE_TEST_METRICS="http://127.0.0.1:$METRICS_PORT" SYNALYSE_TEST_POISON_PATH="$POISON" \
+      SYNALYSE_TEST_PSQL="sudo -n docker exec -i $DB psql" && node --test "$@" tests/*.test.mjs \
+      && node --test --test-concurrency=1 "$@" tests/serie/*.test.mjs ;;
+  banc)
+    # Banc de débit de bout en bout du rédacteur (tests/banc/rafale.mjs) contre le serveur de dev :
+    # rafale du traceur, puis rafale d'import. Options : --evenements, --paralleles, --imports,
+    # --visiteurs melanges|groupes (à l'import). Le débit propre au rédacteur vient de ses compteurs.
+    SYNALYSE_ADMIN_PASSWORD="dev-password-local-1234" "$0" cli admin create --email dev@synalyse.test --org Démo >/dev/null 2>&1 || true
+    cd "$ROOT" && SYNALYSE_TEST_DB="$DBNAME" SYNALYSE_TEST_METRICS="http://127.0.0.1:$METRICS_PORT" \
+      SYNALYSE_TEST_PSQL="sudo -n docker exec -i $DB psql" node tests/banc/rafale.mjs "$@" ;;
   reprise)
     # Tâche « reprise » : une base au schéma 0008 (tests/reprise/0008.sql, produite par le binaire de 558e09d),
     # migrée et vérifiée, les réponses de l'API comparées à celles d'avant la migration, puis la suite

@@ -3,7 +3,7 @@
 // premier envoi à la dernière ligne écrite dans `events`, lue en base.
 //
 //   node tests/banc/rafale.mjs [--evenements 30000] [--paralleles 32] [--imports 10] [--visiteurs melanges|groupes]
-//                              [--reference] [--strict]
+//                              [--reference] [--strict] [--debit 2000]
 //
 // Le débit de bout en bout est borné par ce client (une requête attendue à la fois par envoi
 // parallèle). Le débit propre au rédacteur se lit dans ses compteurs (/metrics) : événements
@@ -18,7 +18,8 @@
 // Lecture de la base par SYNALYSE_TEST_PSQL (comme bin/dev test), réponses et pertes comptées.
 //
 // --reference (tâche « petit », architecture § 2.2) : charge de référence plutôt que mesure de
-// débit. Traceur, imports et morceaux d'enregistrement en même temps ; vingt appels d'import de
+// débit. Traceur cadencé (--debit, 2 000 événements par seconde par défaut, bien au-delà d'un site
+// du palier S), imports et morceaux d'enregistrement en même temps ; vingt appels d'import de
 // 1 000 événements à 1,5 Kio de propriétés chacun ; puis des lectures de statistiques, cinq à la fois.
 // --strict (ou SYNALYSE_BANC_STRICT=1) : sortie en erreur sur une réponse inattendue (un 503
 // d'import est rejoué), une perte comptée, ou un événement envoyé et non écrit.
@@ -36,6 +37,9 @@ const IMPORTS = Number(args.imports ?? ('reference' in args ? 20 : 10));
 const GROUPED = args.visiteurs === 'groupes';
 const REFERENCE = 'reference' in args;
 const STRICT = 'strict' in args || process.env.SYNALYSE_BANC_STRICT === '1';
+/** Débit du traceur en charge de référence (événements par seconde) ; sans cadence sinon : un
+ * envoi plus rapide que le rédacteur remplit la file, qui refuse alors par 503, par conception. */
+const RATE = Number(args.debit ?? (REFERENCE ? 2000 : 0));
 /** Événements par appel d'import : moins en charge de référence, leurs propriétés pèsent
  * (environ 5 Kio en mémoire chacun, contre 12 Mio pour un appel). */
 const PER_CALL = REFERENCE ? 1000 : 5000;
@@ -131,10 +135,18 @@ function visits(total) {
 async function burst(key, plan) {
   const statuses = {};
   let next = 0;
+  let dispatched = 0;
+  const start = Date.now();
   const worker = async () => {
     while (next < plan.requests.length) {
       const chain = plan.requests[next++];
       for (const { ua, e } of chain) {
+        // Cadencé en charge de référence : chaque envoi part à son heure, au débit fixé.
+        if (RATE) {
+          const due = start + (dispatched / RATE) * 1000;
+          dispatched += e.length;
+          if (due > Date.now()) await new Promise((r) => setTimeout(r, due - Date.now()));
+        }
         const res = await fetch(`${BASE}/i`, {
           method: 'POST',
           headers: { 'content-type': 'text/plain;charset=UTF-8', 'user-agent': ua },
@@ -250,7 +262,7 @@ const sent = Date.now();
 const done = await written(live.id, plan.events);
 const liveAfter = await writer('live');
 const seconds = (done.at - t0) / 1000;
-console.log(`traceur : ${plan.events} événements, ${plan.visitors} visiteurs (${plan.single} à un seul événement), ${PARALLEL} envois parallèles${REFERENCE ? ', en même temps que les imports et les enregistrements' : ''}`);
+console.log(`traceur : ${plan.events} événements, ${plan.visitors} visiteurs (${plan.single} à un seul événement), ${PARALLEL} envois parallèles${RATE ? `, cadencés à ${RATE} événements/s` : ''}${REFERENCE ? ', en même temps que les imports et les enregistrements' : ''}`);
 console.log(`  réponses ${JSON.stringify(statuses)} ; envoi ${((sent - t0) / 1000).toFixed(1)} s ; écrits ${done.n} en ${seconds.toFixed(1)} s : ${Math.round(done.n / seconds)} événements/s${writerRate(liveBefore, liveAfter)}`);
 expect(Object.keys(statuses).every((code) => code === '204'), `traceur : réponses ${JSON.stringify(statuses)}`);
 expect(done.n === plan.events, `traceur : ${done.n} écrits sur ${plan.events}`);

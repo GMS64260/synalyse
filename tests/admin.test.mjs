@@ -225,8 +225,9 @@ test('connexions, jetons et réglages sont écrits au journal, avec l\'identifia
   const next = await call('GET', `/api/v1/orgs/${o.org}/audit?action=token.create&limit=2&cursor=${first.body.next_cursor}`, { cookie: o.cookie });
   assert.deepEqual(next.body.entries.map((e) => e.after.name), ['t0', 'export']);
   assert.equal(next.body.next_cursor, null);
-  // Un curseur abîmé, ou pris à une autre liste, est refusé.
-  const damaged = await call('GET', `/api/v1/orgs/${o.org}/audit?cursor=${first.body.next_cursor.slice(0, -3)}`, { cookie: o.cookie });
+  // Un curseur abîmé est refusé. Tronqué, il peut encore se décoder en un curseur valide (autre
+  // position, même organisation) : on l'abîme par un caractère hors de l'alphabet base64url.
+  const damaged = await call('GET', `/api/v1/orgs/${o.org}/audit?cursor=${first.body.next_cursor.slice(0, -1)}!`, { cookie: o.cookie });
   assert.equal(damaged.status, 400);
   assert.equal(damaged.body.error.code, 'bad_request');
 

@@ -412,6 +412,8 @@ test('un rôle propre à un projet restreint, élargit ou ferme l\'accès d\'un 
   assert.equal((await call('GET', `/api/v1/projects/${p1.id}`, { cookie: m.cookie })).status, 404);
   const listed = await call('GET', `/api/v1/orgs/${o.org}/projects`, { cookie: m.cookie });
   assert.deepEqual(listed.body.projects.map((p) => p.id), [p2.id]);
+  const seen = await call('GET', `/api/v1/orgs/${o.org}/overview?${RANGE}`, { cookie: m.cookie });
+  assert.deepEqual([seen.body.sites.map((s) => s.project_id), seen.body.next_cursor], [[p2.id], null]);
   const me = await call('GET', '/api/v1/me', { cookie: m.cookie });
   assert.deepEqual(me.body.projects.map((p) => [p.id, p.role]), [[p2.id, 'member']]);
 

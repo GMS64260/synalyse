@@ -163,7 +163,11 @@ test('un jeton d\'organisation ouvre tous ses projets, présents et à venir, da
     assert.equal(listed.status, 200);
     for (const project of [before, after]) assert.ok(listed.body.projects.some((p) => p.id === project.id && p.excluded_ips === null));
     assert.ok(listed.body.projects.every((p) => p.org_id === before.org_id));
-    assert.equal((await call('GET', org, { token: read })).body.role, null, 'un jeton n\'a pas de rôle');
+    // Ni rôle, ni réglages du journal : le nom seulement.
+    const own = (await call('GET', org, { token: read })).body;
+    assert.deepEqual([own.id, own.role, own.audit], [before.org_id, null, null]);
+    assert.ok(own.name);
+    assert.ok((await call('GET', org, { cookie })).body.audit.retention_days >= 365);
     assert.equal(await status('GET', `/api/v1/projects/${foreign.id}`, admin), 404);
     assert.equal(await status('GET', `/api/v1/orgs/${foreign.org_id}/projects`, admin), 404);
 

@@ -33,7 +33,8 @@ fn org_json(row: &Row) -> Value {
     })
 }
 
-/// `GET /orgs/{org}` : l'organisation, ses réglages du journal et le rôle de l'appelant.
+/// `GET /orgs/{org}` : l'organisation et, pour une session, ses réglages du journal et le rôle de
+/// l'appelant.
 #[utoipa::path(
     get,
     path = "/orgs/{org_id}",
@@ -41,7 +42,7 @@ fn org_json(row: &Row) -> Value {
     tag = "organisations",
     summary = "Lire une organisation",
     params(("org_id" = i64, Path, description = "Identifiant de l'organisation")),
-    responses((status = 200, description = "L'organisation, ses réglages et le rôle de l'appelant (null pour un jeton).", body = doc::Organization)),
+    responses((status = 200, description = "L'organisation. Réglages du journal et rôle de l'appelant : null pour un jeton.", body = doc::Organization)),
     security(
         ("session" = []),
         ("jeton_organisation" = ["read"]),
@@ -60,6 +61,9 @@ pub async fn get_org(
     let row = client.query_one(&format!("SELECT {ORG_COLUMNS} FROM organizations WHERE id = $1"), &[&org_id]).await?;
     let mut org = org_json(&row);
     org["role"] = json!(access.role);
+    if matches!(principal, Principal::Token { .. }) {
+        org["audit"] = Value::Null;
+    }
     Ok(Json(org))
 }
 

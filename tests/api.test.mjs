@@ -12,7 +12,7 @@ test('la description OpenAPI est servie sans authentification, identique à docs
   const doc = await res.json();
   assert.equal(doc.openapi, '3.1.0');
   assert.ok(doc.paths['/api/v1/projects/{project_id}/visitors'].get);
-  assert.deepEqual(Object.keys(doc.components.securitySchemes).sort(), ['jeton', 'session']);
+  assert.deepEqual(Object.keys(doc.components.securitySchemes).sort(), ['jeton', 'jeton_organisation', 'session']);
   assert.ok(doc.components.schemas.ErrorCode.enum.includes('gone'));
   const saved = JSON.parse(await readFile(new URL('../docs/openapi.json', import.meta.url), 'utf8'));
   assert.deepEqual(doc, saved, 'docs/openapi.json est la description servie');

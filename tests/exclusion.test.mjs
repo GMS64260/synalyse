@@ -10,6 +10,12 @@ const page = (path) => ({ u: `https://demo.test${path}` });
 const patch = (cookie, project, body) => call('PATCH', `${API}/projects/${project.id}`, { cookie, body });
 const pageviews = (cookie, project) =>
   call('GET', `${API}/projects/${project.id}/stats/summary?from=${today}&to=${today}`, { cookie }).then((r) => r.body.pageviews);
+/** Une seule page comptée, y compris après le temps qu'il faut à une page indésirable pour arriver. */
+const onlyOne = async (cookie, project) => {
+  assert.equal(await eventually(() => pageviews(cookie, project), (n) => n >= 1), 1);
+  await new Promise((r) => setTimeout(r, 400));
+  assert.equal(await pageviews(cookie, project), 1);
+};
 
 test('un envoi d\'une adresse exclue reçoit la réponse habituelle et ne compte pas', async () => {
   const cookie = await login();
@@ -21,9 +27,7 @@ test('un envoi d\'une adresse exclue reçoit la réponse habituelle et ne compte
   // La même machine compte de nouveau dès que la liste est vidée : c'est bien la liste qui l'écartait.
   assert.deepEqual((await patch(cookie, project, { excluded_ips: [] })).body.excluded_ips, []);
   assert.equal((await track(project.public_key, [page('/comptee')])).status, 204);
-  assert.equal(await eventually(() => pageviews(cookie, project), (n) => n >= 1), 1);
-  await new Promise((r) => setTimeout(r, 400)); // laisse arriver un éventuel événement indésirable
-  assert.equal(await pageviews(cookie, project), 1);
+  await onlyOne(cookie, project);
 });
 
 test('une liste sans rapport avec le visiteur ne l\'écarte pas', async () => {
@@ -50,7 +54,7 @@ test('la compatibilité Matomo et les enregistrements suivent la même liste', a
   const kept = await patch(cookie, project, { excluded_ips: [] });
   assert.equal(kept.body.recording.enabled, true, 'vider la liste ne touche pas aux autres réglages');
   assert.equal((await hit('/comptee')).status, 204);
-  assert.equal(await eventually(() => pageviews(cookie, project), (n) => n >= 1), 1);
+  await onlyOne(cookie, project);
 });
 
 test('les adresses sont remises en forme, bornées et refusées si elles sont illisibles', async () => {

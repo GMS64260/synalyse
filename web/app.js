@@ -1610,7 +1610,7 @@ const REFUSED_ACTIONS = ['auth.login_failed', 'auth.login_blocked', 'support.den
 const ACTOR_TYPES = { user: 'Utilisateur', token: 'Jeton d’API', support: 'Support', system: 'Système', anonymous: 'Auteur inconnu' };
 const ROLE_NAMES = { owner: 'propriétaire', admin: 'administrateur', member: 'membre', viewer: 'lecteur', none: 'aucun accès' };
 const IP_MODES = [['full', 'Adresse complète'], ['truncated', 'Adresse tronquée'], ['none', 'Aucune adresse']];
-const TOKEN_SCOPES = { read: 'lecture des analyses', read_personal: 'analyses, personnes et enregistrements', ingest: 'import', admin: 'administration du site' };
+const TOKEN_SCOPES = { read: 'lecture des analyses', read_personal: 'analyses, personnes et enregistrements', ingest: 'import', admin: 'administration' };
 const AUDIT_FIELDS = {
   name: 'Nom', domains: 'Domaines', timezone: 'Fuseau horaire', matomo_site_id: 'Site Matomo', audience_retention_days: 'Conservation des visites (jours)',
   'recording.enabled': 'Enregistrements', 'recording.sample': 'Part enregistrée (%)', 'recording.retention_days': 'Garde des enregistrements (jours)',
@@ -1722,7 +1722,7 @@ function flatValues(value) {
 function auditEntry(entry, names) {
   const before = flatValues(entry.before);
   const after = flatValues(entry.after);
-  const site = entry.project_id ? names.get(entry.project_id) || `Site n° ${entry.project_id}` : null;
+  const site = entry.project_id ? names.get(entry.project_id) || `Site n° ${entry.project_id}` : entry.target.type === 'token' ? 'Tous les sites' : null;
   const label = (entry.after || entry.before || {}).name;
   const target = {
     token: `Jeton${label ? ` « ${label} »` : ''}`, goal: `Objectif${label ? ` « ${label} »` : ''}`, funnel: `Entonnoir${label ? ` « ${label} »` : ''}`,

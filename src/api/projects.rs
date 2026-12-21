@@ -18,7 +18,7 @@ use super::doc;
 use crate::AppState;
 use crate::audit;
 use crate::auth::{self, Principal, Scope, Target};
-use crate::authz::{self, On, Permission, Resource, Role};
+use crate::authz::{self, Access, On, Permission, Resource, Role};
 use crate::error::{AppError, ErrorBody};
 use crate::ids;
 use crate::ingest::exclusion::{self, Network};
@@ -49,6 +49,15 @@ fn project_json(state: &AppState, row: &Row, admin: bool) -> Value {
         "audience_retention_days": row.get::<_, i32>(9),
         "excluded_ips": admin.then(excluded),
     })
+}
+
+/// L'appelant, dont l'accès au projet est déjà vérifié, l'administre-t-il ? Il en voit alors les
+/// adresses exclues.
+fn administers(access: &Access, principal: &Principal) -> bool {
+    match principal {
+        Principal::User { .. } => access.role.is_some_and(|role| role.allows(Permission::AdminProject)),
+        Principal::Token { scope, .. } => authz::token_allows(*scope, Permission::AdminProject),
+    }
 }
 
 /// Avant et après d'un réglage, tels que le journal d'audit les garde : le nombre d'adresses exclues
@@ -142,20 +151,24 @@ pub async fn list(
     let client = state.pool.get().await?;
     let access =
         authz::check(&**client, &principal, On::Org(org_id), Permission::ReadOrganization, Resource::None).await?;
-    // Un jeton n'a pas de rôle, donc aucun projet qui lui soit fermé.
-    let all = access.role.is_none_or(|role| role >= Role::Admin);
     let rows = client
         .query(
-            &format!(
-                "SELECT {PROJECT_COLUMNS} FROM projects p WHERE org_id = $1 AND archived_at IS NULL
-                    AND ($2 OR NOT EXISTS (SELECT 1 FROM project_memberships pm
-                                            WHERE pm.project_id = p.id AND pm.user_id = $3 AND pm.role = 'none'))
-                  ORDER BY name, id"
-            ),
-            &[&org_id, &all, &access.user_id()],
+            &format!("SELECT {PROJECT_COLUMNS} FROM {OPEN_PROJECTS} ORDER BY name, id"),
+            &[&org_id, &opens_all(&access), &access.user_id()],
         )
         .await?;
     Ok(Json(json!({ "projects": rows.iter().map(|row| project_json(&state, row, false)).collect::<Vec<_>>() })))
+}
+
+/// Projets actifs d'une organisation que l'appelant peut ouvrir, à placer après `FROM`. Paramètres :
+/// l'organisation, `opens_all`, l'utilisateur. L'accès vient d'un `authz::check` réussi sur elle.
+pub(super) const OPEN_PROJECTS: &str = "projects p WHERE org_id = $1 AND archived_at IS NULL
+    AND ($2 OR NOT EXISTS (SELECT 1 FROM project_memberships pm
+                            WHERE pm.project_id = p.id AND pm.user_id = $3 AND pm.role = 'none'))";
+
+/// Aucun projet de l'organisation n'est fermé à ses administrateurs, ni à un jeton, qui n'a pas de rôle.
+pub(super) fn opens_all(access: &Access) -> bool {
+    access.role.is_none_or(|role| role >= Role::Admin)
 }
 
 /// Projet à créer.
@@ -238,9 +251,7 @@ pub async fn get(
         authz::check(&**client, &principal, On::Project(project_id), Permission::ReadProject, Resource::None).await?;
     let row =
         client.query_one(&format!("SELECT {PROJECT_COLUMNS} FROM projects WHERE id = $1"), &[&project_id]).await?;
-    let admin = access.role.is_some_and(|role| role.allows(Permission::AdminProject))
-        || matches!(principal, Principal::Token { scope, .. } if authz::token_allows(scope, Permission::AdminProject));
-    let mut project = project_json(&state, &row, admin);
+    let mut project = project_json(&state, &row, administers(&access, &principal));
     // Rôle effectif, pour que l'interface ne propose que ce qui est permis ; « support » pour un
     // accès du support.
     project["role"] = match access.actor {
@@ -452,7 +463,8 @@ pub async fn create_token(
     let access =
         authz::check(&**client, &principal, On::Project(project_id), Permission::ManageTokens, Resource::None).await?;
     let tx = client.transaction().await?;
-    let created = add_token(&*tx, access.audit("token.create"), access.user_id(), Target::Project(project_id), body).await?;
+    let created =
+        add_token(&*tx, access.audit("token.create"), access.user_id(), Target::Project(project_id), body).await?;
     tx.commit().await?;
     Ok(Json(created))
 }

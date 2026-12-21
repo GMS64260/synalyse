@@ -69,7 +69,7 @@ type CachedProject = (Instant, Option<Arc<Project>>);
 /// Projets connus par clé publique et par site Matomo, gardés une minute en mémoire (absences
 /// comprises) : un envoi ne prend pas de connexion à la base pour trouver son projet. Un projet
 /// modifié sur ce serveur vide le cache ; sur les autres serveurs, l'ancienne valeur sert encore
-/// une minute au plus.
+/// une minute au plus, ou jusqu'au retour de la base si elle est coupée (`settle`).
 #[derive(Default)]
 pub struct ProjectCache {
     entries: RwLock<HashMap<String, CachedProject>>,
@@ -120,6 +120,26 @@ fn remember<K: std::hash::Hash + Eq>(
     entries.insert(key, (Instant::now(), project.clone()));
 }
 
+/// Rend le résultat d'une lecture et le garde. Si la base est saturée ou coupée, le projet déjà connu
+/// sert encore une minute : l'envoi rejoint la file, qui attend la base, alors qu'une erreur le
+/// perdrait (le traceur ne renvoie pas). Une absence, elle, n'est jamais prolongée.
+fn settle<K: std::hash::Hash + Eq>(
+    map: &RwLock<HashMap<K, CachedProject>>,
+    generation: (&AtomicU64, u64),
+    key: K,
+    read: Result<Option<Arc<Project>>, AppError>,
+) -> Result<Option<Arc<Project>>, AppError> {
+    let project = match read {
+        Ok(project) => project,
+        Err(error) => {
+            let known = map.read().expect("verrou du cache").get(&key).and_then(|(_, project)| project.clone());
+            Some(known.ok_or(error)?)
+        }
+    };
+    remember(map, generation, key, &project);
+    Ok(project)
+}
+
 fn project_of(row: &tokio_postgres::Row) -> Arc<Project> {
     let tz: String = row.get(1);
     let settings: serde_json::Value = row.get(3);
@@ -132,6 +152,14 @@ fn project_of(row: &tokio_postgres::Row) -> Arc<Project> {
     })
 }
 
+async fn read_project(
+    pool: &Pool,
+    sql: &str,
+    key: &(dyn tokio_postgres::types::ToSql + Sync),
+) -> Result<Option<Arc<Project>>, AppError> {
+    Ok(pool.get().await?.query_opt(sql, &[key]).await?.as_ref().map(project_of))
+}
+
 impl ProjectCache {
     pub async fn by_key(&self, pool: &Pool, key: &str) -> Result<Option<Arc<Project>>, AppError> {
         if !plausible_key(key) {
@@ -141,11 +169,9 @@ impl ProjectCache {
             return Ok(project);
         }
         let generation = self.generation.load(Ordering::Acquire);
-        let client = pool.get().await?;
         let sql = format!("SELECT {PROJECT_COLUMNS} FROM projects WHERE public_key = $1 AND archived_at IS NULL");
-        let project = client.query_opt(&sql, &[&key]).await?.as_ref().map(project_of);
-        remember(&self.entries, (&self.generation, generation), key.to_string(), &project);
-        Ok(project)
+        let read = read_project(pool, &sql, &key).await;
+        settle(&self.entries, (&self.generation, generation), key.to_string(), read)
     }
 
     /// Projet associé à un site Matomo (`idsite`), s'il a au moins un domaine autorisé : un hit
@@ -155,14 +181,12 @@ impl ProjectCache {
             return Ok(project);
         }
         let generation = self.generation.load(Ordering::Acquire);
-        let client = pool.get().await?;
         let sql = format!(
             "SELECT {PROJECT_COLUMNS} FROM projects
               WHERE matomo_site_id = $1 AND archived_at IS NULL AND cardinality(domains) > 0"
         );
-        let project = client.query_opt(&sql, &[&site_id]).await?.as_ref().map(project_of);
-        remember(&self.matomo, (&self.generation, generation), site_id, &project);
-        Ok(project)
+        let read = read_project(pool, &sql, &site_id).await;
+        settle(&self.matomo, (&self.generation, generation), site_id, read)
     }
 
     /// À appeler quand un projet est modifié sur ce serveur.
@@ -397,6 +421,37 @@ async fn write_live(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Base saturée ou coupée : un projet connu reste mesuré, même après sa minute ; un inconnu, une
+    /// absence ou un projet modifié entre-temps rendent l'erreur.
+    #[test]
+    fn a_known_project_outlives_a_database_outage() {
+        let map = RwLock::new(HashMap::new());
+        let generation = AtomicU64::new(0);
+        let outage = || Err(AppError::Internal("base coupée".into()));
+        let project = Arc::new(Project {
+            id: 7,
+            tz: chrono_tz::UTC,
+            domains: vec![],
+            recording: RecordingSettings::from_settings(&serde_json::json!({})),
+            excluded: vec![],
+        });
+        assert!(settle(&map, (&generation, 0), "connu", outage()).is_err(), "jamais lu");
+        assert_eq!(settle(&map, (&generation, 0), "connu", Ok(Some(project))).unwrap().unwrap().id, 7);
+        let old = Instant::now().checked_sub(PROJECT_TTL * 2);
+        if let Some(old) = old {
+            map.write().unwrap().get_mut("connu").unwrap().0 = old;
+            assert!(cached(&map, &"connu").is_none(), "échu");
+        }
+        assert_eq!(settle(&map, (&generation, 0), "connu", outage()).unwrap().unwrap().id, 7);
+        assert!(cached(&map, &"connu").is_some(), "gardé une minute de plus : pas d'attente à chaque envoi");
+        assert!(settle(&map, (&generation, 0), "absent", Ok(None)).unwrap().is_none());
+        assert!(settle(&map, (&generation, 0), "absent", outage()).is_err());
+        // `invalidate` a vidé le cache pendant la lecture.
+        generation.store(1, Ordering::Release);
+        map.write().unwrap().clear();
+        assert!(settle(&map, (&generation, 0), "connu", outage()).is_err());
+    }
 
     /// Une clé de forme impossible n'est ni cherchée ni gardée.
     #[test]

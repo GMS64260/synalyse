@@ -150,6 +150,8 @@ test('serve et les autres commandes refusent un schéma en retard ; migrate le r
     const migrated = await cli(late, ['migrate']);
     assert.equal(migrated.code, 0, migrated.stderr);
     assert.match(migrated.stdout, /Migrations appliquées : 9/);
+    assert.match(migrated.stderr, /migration appliquée/);
+    assert.doesNotMatch(migrated.stdout, /migration appliquée/, 'le journal d\'une commande reste à part de ce qu\'elle rend');
     assert.match((await cli(late, ['migrate'])).stdout, /Schéma à jour/);
     const verified = await cli(late, ['migrate', 'verify', '9']);
     assert.equal(verified.code, 0, verified.stdout + verified.stderr);

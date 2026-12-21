@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "API de Synalyse",
-    "description": "API JSON de l'interface et des intégrations de Synalyse : comptes, organisations, projets, jetons, mesure d'audience, objectifs, entonnoirs, personnes et enregistrements. Authentification par la session de l'interface (cookie `synalyse_session`) ou par un jeton d'API (`Authorization: Bearer syn_…`) limité à un projet et à une portée. Erreurs : `{\"error\": {\"code\", \"message\"}}`, codes stables. Pagination par curseur opaque (`cursor`, `limit`, `next_cursor`). Versions et dépréciation : `docs/api.md` du dépôt.",
+    "description": "API JSON de l'interface et des intégrations de Synalyse : comptes, organisations, projets, jetons, mesure d'audience, objectifs, entonnoirs, personnes et enregistrements. Authentification par la session de l'interface (cookie `synalyse_session`) ou par un jeton d'API (`Authorization: Bearer syn_…`) limité à un projet, ou à ceux d'une organisation, et à une portée. Erreurs : `{\"error\": {\"code\", \"message\"}}`, codes stables. Pagination par curseur opaque (`cursor`, `limit`, `next_cursor`). Versions et dépréciation : `docs/api.md` du dépôt.",
     "license": {
       "name": "AGPL-3.0-or-later",
       "identifier": "AGPL-3.0-or-later"
@@ -245,7 +245,7 @@
         ],
         "responses": {
           "200": {
-            "description": "L'organisation, ses réglages et le rôle de l'appelant.",
+            "description": "L'organisation. Réglages du journal et rôle de l'appelant : null pour un jeton.",
             "content": {
               "application/json": {
                 "schema": {
@@ -308,6 +308,21 @@
         "security": [
           {
             "session": []
+          },
+          {
+            "jeton_organisation": [
+              "read"
+            ]
+          },
+          {
+            "jeton_organisation": [
+              "read_personal"
+            ]
+          },
+          {
+            "jeton_organisation": [
+              "admin"
+            ]
           }
         ]
       },
@@ -518,6 +533,330 @@
           },
           "400": {
             "description": "Curseur illisible (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ]
+      }
+    },
+    "/api/v1/orgs/{org_id}/tokens": {
+      "get": {
+        "tags": [
+          "jetons"
+        ],
+        "summary": "Lister les jetons d'une organisation",
+        "description": "Jetons non révoqués qui ouvrent tous les projets de l'organisation, par identifiant. Ceux d'un seul projet se lisent sur ce projet.",
+        "operationId": "admin_list_org_tokens",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Identifiant de l'organisation",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Jetons actifs de l'organisation (jamais leur valeur).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Paramètre ou corps illisible (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "jetons"
+        ],
+        "summary": "Créer un jeton d'organisation",
+        "description": "Le jeton ouvre tous les projets de l'organisation, présents et à venir, dans sa portée. La valeur n'est donnée que dans cette réponse : seule son empreinte est gardée.",
+        "operationId": "admin_create_org_token",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Identifiant de l'organisation",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewToken"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Le jeton créé et sa valeur.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatedToken"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Nom vide, portée inconnue ou jeton compatible Matomo (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Corps reçu trop lentement (`request_timeout`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Corps trop gros (`payload_too_large`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Corps qui n'est pas du JSON (`unsupported_media_type`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Corps JSON de forme inattendue (`invalid_body`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ]
+      }
+    },
+    "/api/v1/orgs/{org_id}/tokens/{token_id}": {
+      "delete": {
+        "tags": [
+          "jetons"
+        ],
+        "summary": "Révoquer un jeton d'organisation",
+        "operationId": "admin_revoke_org_token",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Identifiant de l'organisation",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "token_id",
+            "in": "path",
+            "description": "Identifiant du jeton",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Jeton révoqué.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Revoked"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Paramètre ou corps illisible (`bad_request`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1079,6 +1418,21 @@
         "security": [
           {
             "session": []
+          },
+          {
+            "jeton_organisation": [
+              "read"
+            ]
+          },
+          {
+            "jeton_organisation": [
+              "read_personal"
+            ]
+          },
+          {
+            "jeton_organisation": [
+              "admin"
+            ]
           }
         ]
       },
@@ -1215,6 +1569,11 @@
         "security": [
           {
             "session": []
+          },
+          {
+            "jeton_organisation": [
+              "admin"
+            ]
           }
         ]
       }
@@ -2790,6 +3149,149 @@
           },
           {
             "jeton": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v1/orgs/{org_id}/overview": {
+      "get": {
+        "tags": [
+          "audience"
+        ],
+        "summary": "Tous les sites d'une organisation",
+        "description": "Audience de chaque projet ouvert à l'appelant, du plus récemment créé au plus ancien : la période, la période précédente de même durée, la série par jour, les visiteurs actifs et la dernière visite. Les chiffres d'un site sont ceux de son résumé (`stats/summary`) ; les jours, ceux de son fuseau. Une personne vue sur deux sites compte dans chacun : les visiteurs ne s'additionnent pas d'un site à l'autre.",
+        "operationId": "stats_overview",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "description": "Identifiant de l'organisation",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Premier jour (AAAA-MM-JJ), dans le fuseau du projet.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Dernier jour, compris ; 800 jours au plus après `from`.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Sites par page, de 1 à 100 (50 par défaut).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "`next_cursor` de la page précédente.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Un élément par site.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Overview"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Période ou curseur invalide (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "jeton_organisation": [
+              "read"
+            ]
+          },
+          {
+            "jeton_organisation": [
+              "read_personal"
+            ]
+          },
+          {
+            "jeton_organisation": [
               "admin"
             ]
           }
@@ -7082,7 +7584,7 @@
           },
           "matomo_compatible": {
             "type": "boolean",
-            "description": "Jeton de lettres et de chiffres seulement (`synm…`), pour les clients hérités de Matomo ;\nportée `read` seulement."
+            "description": "Jeton de lettres et de chiffres seulement (`synm…`), pour les clients hérités de Matomo ;\nportée `read` seulement, sur un projet."
           }
         }
       },
@@ -7147,8 +7649,7 @@
         "type": "object",
         "required": [
           "id",
-          "name",
-          "audit"
+          "name"
         ],
         "properties": {
           "id": {
@@ -7159,7 +7660,15 @@
             "type": "string"
           },
           "audit": {
-            "$ref": "#/components/schemas/AuditSettings"
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AuditSettings",
+                "description": "Null pour un jeton."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "role": {
             "oneOf": [
@@ -7171,6 +7680,49 @@
                 "type": "null"
               }
             ]
+          }
+        }
+      },
+      "Overview": {
+        "type": "object",
+        "description": "Audience de tous les sites d'une organisation sur une même période.",
+        "required": [
+          "from",
+          "to",
+          "previous_from",
+          "previous_to",
+          "sites"
+        ],
+        "properties": {
+          "from": {
+            "type": "string",
+            "format": "date"
+          },
+          "to": {
+            "type": "string",
+            "format": "date"
+          },
+          "previous_from": {
+            "type": "string",
+            "format": "date",
+            "description": "Période précédente de même durée."
+          },
+          "previous_to": {
+            "type": "string",
+            "format": "date"
+          },
+          "sites": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SiteOverview"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Curseur de la page suivante ; null à la dernière."
           }
         }
       },
@@ -7298,6 +7850,50 @@
           }
         }
       },
+      "PeriodFigures": {
+        "type": "object",
+        "description": "Chiffres d'une période.",
+        "required": [
+          "visitors",
+          "sessions",
+          "pageviews",
+          "events",
+          "bounce_rate",
+          "avg_session_seconds",
+          "visitors_estimated"
+        ],
+        "properties": {
+          "visitors": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "sessions": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "pageviews": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "events": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Tous les événements, pages vues comprises."
+          },
+          "bounce_rate": {
+            "type": "number",
+            "format": "double"
+          },
+          "avg_session_seconds": {
+            "type": "number",
+            "format": "double"
+          },
+          "visitors_estimated": {
+            "type": "boolean",
+            "description": "Visiteurs additionnés sur plusieurs journées archivées : un majorant."
+          }
+        }
+      },
       "Project": {
         "type": "object",
         "required": [
@@ -7326,6 +7922,13 @@
           "public_key": {
             "type": "string",
             "description": "Clé publique du traceur (`data-key`)."
+          },
+          "tracker_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Adresse du traceur à poser sur les pages ; null tant que `SYNALYSE_BASE_URL` n'est pas réglée."
           },
           "timezone": {
             "type": "string",
@@ -7357,6 +7960,16 @@
             "type": "integer",
             "format": "int32",
             "description": "Conservation des visites détaillées, en jours (1 à 800)."
+          },
+          "excluded_ips": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Adresses et réseaux dont les envois publics ne sont pas comptés ; null dans une liste, et pour\nqui n'administre pas le projet."
           },
           "role": {
             "oneOf": [
@@ -7435,6 +8048,16 @@
             ],
             "format": "int32",
             "description": "Conservation des visites détaillées, de 1 à 800 jours."
+          },
+          "excluded_ips": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Adresses IP et réseaux dont les envois publics ne sont pas comptés : postes de l'équipe,\ncontrôles de disponibilité (50 au plus ; « 203.0.113.7 », « 2001:db8:1:2::/64 »). La liste\nremplace la précédente. L'import n'est pas concerné."
           }
         }
       },
@@ -7955,6 +8578,68 @@
           },
           "stats": {
             "description": "Compteurs du processus (`metrics::snapshot`), disque et sauvegarde de son dossier."
+          }
+        }
+      },
+      "SiteOverview": {
+        "type": "object",
+        "required": [
+          "project_id",
+          "name",
+          "domains",
+          "timezone",
+          "partial",
+          "current",
+          "previous",
+          "by_day",
+          "last_5_minutes"
+        ],
+        "properties": {
+          "project_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "name": {
+            "type": "string"
+          },
+          "domains": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "timezone": {
+            "type": "string"
+          },
+          "partial": {
+            "type": "boolean",
+            "description": "La période n'est pas finie dans le fuseau du site : `previous` s'arrête alors au même jour et\nà la même heure de la période précédente."
+          },
+          "current": {
+            "$ref": "#/components/schemas/PeriodFigures"
+          },
+          "previous": {
+            "$ref": "#/components/schemas/PeriodFigures"
+          },
+          "by_day": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DayPoint"
+            },
+            "description": "Journées de la période qui ont au moins une visite."
+          },
+          "last_5_minutes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Visiteurs actifs dans les cinq dernières minutes."
+          },
+          "last_visit_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Fin de la dernière visite gardée en détail ; null si le site n'en a aucune."
           }
         }
       },
@@ -8626,7 +9311,13 @@
         "type": "http",
         "scheme": "bearer",
         "bearerFormat": "syn_…",
-        "description": "Jeton d'API d'un projet (`Authorization: Bearer syn_…`), créé par POST /api/v1/projects/{project_id}/tokens. Portées : `read` (analyses), `read_personal` (analyses, personnes, enregistrements), `ingest` (import), `admin` (réglages du projet et jetons). Un jeton n'ouvre ni l'organisation, ni le compte, ni les rôles des membres."
+        "description": "Jeton d'API (`Authorization: Bearer syn_…`) d'un projet, créé par POST /api/v1/projects/{project_id}/tokens, ou de tous les projets d'une organisation, créé par POST /api/v1/orgs/{org_id}/tokens. Portées : `read` (analyses), `read_personal` (analyses, personnes, enregistrements), `ingest` (import), `admin` (réglages du projet et jetons). Un jeton n'ouvre ni le compte, ni les rôles des membres."
+      },
+      "jeton_organisation": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "syn_…",
+        "description": "Le même jeton d'API, quand il est celui d'une organisation : il en voit le nom et les projets, et en crée avec la portée `admin`. Jamais ses réglages, son journal d'audit, l'accès du support ni ses jetons. Un jeton de projet n'ouvre pas ces opérations."
       },
       "session": {
         "type": "apiKey",
@@ -8651,7 +9342,7 @@
     },
     {
       "name": "jetons",
-      "description": "Jetons d'API d'un projet."
+      "description": "Jetons d'API d'un projet, ou de tous ceux d'une organisation."
     },
     {
       "name": "audience",

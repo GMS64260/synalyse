@@ -35,6 +35,7 @@ use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use deadpool_postgres::Pool;
+use tracing_subscriber::fmt::writer::BoxMakeWriter;
 
 use crate::config::Config;
 use crate::error::AppError;
@@ -138,18 +139,16 @@ Configuration (variables d'environnement) :
 
 /// Journal du processus : texte lisible, ou une ligne JSON par événement
 /// (`SYNALYSE_LOG_FORMAT=json`), avec l'identifiant de la requête en cours. Ni adresse IP de
-/// visiteur ni donnée personnelle n'y entre (voir `request`).
-fn init_logging() -> Result<(), String> {
+/// visiteur ni donnée personnelle n'y entre (voir `request`). Celui du serveur va sur la sortie
+/// standard ; celui d'une commande, sur la sortie d'erreur : ce qu'elle rend (un jeton, un état en
+/// JSON) s'y lit seul.
+fn init_logging(server: bool) -> Result<(), String> {
+    let output = if server { BoxMakeWriter::new(std::io::stdout) } else { BoxMakeWriter::new(std::io::stderr) };
+    let log = tracing_subscriber::fmt().with_target(false).with_writer(output);
     let format = std::env::var("SYNALYSE_LOG_FORMAT").unwrap_or_default();
     match format.as_str() {
-        "" | "text" => tracing_subscriber::fmt().with_target(false).init(),
-        "json" => tracing_subscriber::fmt()
-            .json()
-            .flatten_event(true)
-            .with_current_span(true)
-            .with_span_list(false)
-            .with_target(false)
-            .init(),
+        "" | "text" => log.init(),
+        "json" => log.json().flatten_event(true).with_current_span(true).with_span_list(false).init(),
         other => return Err(format!("SYNALYSE_LOG_FORMAT invalide : {other} (text ou json)")),
     }
     Ok(())
@@ -206,12 +205,12 @@ fn main() {
 }
 
 async fn run() {
-    if let Err(message) = init_logging() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if let Err(message) = init_logging(args.first() == Some(&"serve")) {
         eprintln!("synalyse : {message}");
         std::process::exit(2);
     }
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
         ["serve"] => serve(false).await,
         ["serve", "--migrate"] => serve(true).await,
@@ -674,8 +673,7 @@ async fn admin_token(args: &[&str]) -> Result<(), String> {
         .ok_or_else(|| format!("aucune organisation n° {org}"))?
         .get(0);
     let entry = audit::Entry::system("commande synalyse admin token", "token.create").org(Some(org));
-    let created =
-        api::add_token(&*tx, entry, None, auth::Target::Org(org), body).await.map_err(|e| e.to_string())?;
+    let created = api::add_token(&*tx, entry, None, auth::Target::Org(org), body).await.map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
     eprintln!("Jeton n° {} créé pour l'organisation n° {org}, « {label} » (portée {scope}).", created["id"]);
     println!("{}", created["token"].as_str().ok_or("jeton sans valeur")?);

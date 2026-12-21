@@ -125,7 +125,7 @@ impl Config {
             .unwrap_or_else(|| database_url.clone());
         let database_ca_file =
             std::env::var("SYNALYSE_DATABASE_CA_FILE").ok().filter(|v| !v.is_empty()).map(PathBuf::from);
-        let base_url = env_or("SYNALYSE_BASE_URL", DEFAULT_BASE_URL).trim_end_matches('/').to_string();
+        let base_url = base_url(&std::env::var("SYNALYSE_BASE_URL").unwrap_or_default())?;
         let proxies = env_or("SYNALYSE_TRUSTED_PROXIES", "0");
         let trusted_proxies = proxies.parse().map_err(|_| format!("SYNALYSE_TRUSTED_PROXIES invalide : {proxies}"))?;
         let data_dir = env_or("SYNALYSE_DATA_DIR", "./data").into();
@@ -169,6 +169,21 @@ impl Config {
     /// n'est pas réglée : l'interface donne alors l'adresse où elle est consultée.
     pub fn tracker_url(&self) -> Option<String> {
         tracker_url(&self.base_url)
+    }
+}
+
+/// Adresse publique du service, sans barre finale ; celle de développement si la variable est vide.
+/// Une adresse incomplète est refusée : l'extrait à coller chercherait le traceur sur le site mesuré.
+fn base_url(text: &str) -> Result<String, String> {
+    let text = text.trim().trim_end_matches('/');
+    if text.is_empty() {
+        return Ok(DEFAULT_BASE_URL.into());
+    }
+    let rest = text.strip_prefix("https://").or_else(|| text.strip_prefix("http://"));
+    let strange = |c: char| c.is_whitespace() || c.is_control() || "?#@\"'<>\\".contains(c);
+    match rest {
+        Some(rest) if !rest.is_empty() && !rest.starts_with(['/', ':']) && !rest.contains(strange) => Ok(text.into()),
+        _ => Err(format!("SYNALYSE_BASE_URL invalide : {text} (attendu : https://stats.exemple.fr)")),
     }
 }
 
@@ -300,6 +315,26 @@ mod tests {
         assert_eq!(tracker_url("https://stats.exemple.fr").as_deref(), Some("https://stats.exemple.fr/c.js"));
         assert_eq!(tracker_url("https://exemple.fr/mesure").as_deref(), Some("https://exemple.fr/mesure/c.js"));
         assert_eq!(tracker_url(DEFAULT_BASE_URL), None, "adresse publique non réglée");
+    }
+
+    #[test]
+    fn the_public_address_is_complete() {
+        assert_eq!(base_url(" https://stats.exemple.fr/ ").unwrap(), "https://stats.exemple.fr");
+        assert_eq!(base_url("http://127.0.0.1:8291/mesure/").unwrap(), "http://127.0.0.1:8291/mesure");
+        for empty in ["", "  ", "/"] {
+            assert_eq!(base_url(empty).unwrap(), DEFAULT_BASE_URL);
+        }
+        for wrong in [
+            "stats.exemple.fr",
+            "//stats.exemple.fr",
+            "https://",
+            "https:///x",
+            "ftp://exemple.fr",
+            "https://a b",
+            "https://a/?x=1",
+        ] {
+            assert!(base_url(wrong).is_err(), "{wrong}");
+        }
     }
 
     #[test]

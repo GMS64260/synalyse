@@ -443,7 +443,7 @@ mod tests {
     #[test]
     fn versions_are_ordered_and_only_0009_is_heavy() {
         let versions: Vec<i32> = MIGRATIONS.iter().map(|m| m.version).collect();
-        assert_eq!(versions, (1..=15).collect::<Vec<_>>());
+        assert_eq!(versions, (1..=16).collect::<Vec<_>>());
         let heavy: Vec<i32> = MIGRATIONS.iter().filter(|m| m.heavy).map(|m| m.version).collect();
         assert_eq!(heavy, [9]);
         assert!(matches!(MIGRATIONS[8].step, Step::Rust(_)));
@@ -453,25 +453,28 @@ mod tests {
     fn schema_status_and_messages() {
         assert_eq!(status_of(None), Status::Empty);
         let old: Vec<(i32, bool)> = (1..=8).map(|v| (v, true)).collect();
-        assert_eq!(status_of(Some(&old)), Status::Behind { versions: vec![9, 10, 11, 12, 13, 14, 15], heavy: true });
+        assert_eq!(
+            status_of(Some(&old)),
+            Status::Behind { versions: vec![9, 10, 11, 12, 13, 14, 15, 16], heavy: true }
+        );
         let message = refusal(&status_of(Some(&old))).unwrap();
         assert!(message.contains("synalyse migrate") && message.contains("lourde"), "{message}");
         let mut started = old.clone();
         started.push((9, false));
         assert_eq!(
             status_of(Some(&started)),
-            Status::Behind { versions: vec![9, 10, 11, 12, 13, 14, 15], heavy: true },
+            Status::Behind { versions: vec![9, 10, 11, 12, 13, 14, 15, 16], heavy: true },
             "0009 interrompue"
         );
         let mut nine = old.clone();
         nine.push((9, true));
         assert_eq!(
             status_of(Some(&nine)),
-            Status::Behind { versions: vec![10, 11, 12, 13, 14, 15], heavy: false },
-            "0010 à 0015 sont légères"
+            Status::Behind { versions: vec![10, 11, 12, 13, 14, 15, 16], heavy: false },
+            "0010 à 0016 sont légères"
         );
         let mut done = nine.clone();
-        done.extend([(10, true), (11, true), (12, true), (13, true), (14, true), (15, true)]);
+        done.extend([(10, true), (11, true), (12, true), (13, true), (14, true), (15, true), (16, true)]);
         assert_eq!(status_of(Some(&done)), Status::UpToDate);
         assert_eq!(refusal(&Status::UpToDate), None);
         let light = refusal(&Status::Behind { versions: vec![10], heavy: false }).unwrap();

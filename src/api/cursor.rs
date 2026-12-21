@@ -28,6 +28,8 @@ pub enum List {
     Recordings,
     /// Journal d'audit d'une organisation, par instant de l'entrée.
     Audit,
+    /// Sites d'une organisation, par création.
+    Sites,
 }
 
 impl List {
@@ -37,6 +39,7 @@ impl List {
             Self::Feed => "f",
             Self::Recordings => "r",
             Self::Audit => "a",
+            Self::Sites => "s",
         }
     }
 }
@@ -79,7 +82,7 @@ impl Cursor {
         Ok(Some(Self { at, id: id.to_string() }))
     }
 
-    /// Identifiant entier (personnes, journal).
+    /// Identifiant entier (personnes, journal, sites).
     pub fn int_id(&self) -> Result<i64, AppError> {
         self.id.parse().map_err(|_| AppError::bad("Curseur invalide : reprenez la valeur de next_cursor telle quelle."))
     }

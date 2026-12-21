@@ -1,7 +1,7 @@
 //! Mesure d'audience : totaux, séries, ventilations et temps réel, lus sur les visites
 //! détaillées et, sans filtre, complétés par les journées archivées.
 
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, Utc};
 use tokio_postgres::GenericClient;
 
 use super::{Sql, session_day, session_where};
@@ -40,6 +40,17 @@ impl Totals {
             seconds: row.get(first + 5),
             actions: row.get(first + 6),
         }
+    }
+
+    /// Ajoute une journée. Les visiteurs s'additionnent : un majorant sur plusieurs journées.
+    fn add(&mut self, day: &Totals) {
+        self.sessions += day.sessions;
+        self.visitors += day.visitors;
+        self.pageviews += day.pageviews;
+        self.events += day.events;
+        self.actions += day.actions;
+        self.bounces += day.bounces;
+        self.seconds += day.seconds;
     }
 }
 
@@ -121,6 +132,34 @@ pub async fn audience_days(
         .iter()
         .map(|r| AudienceDay { day: r.get(0), totals: Totals::from_row(r, 1), archived: r.get(8) })
         .collect())
+}
+
+/// Audience d'une période entière, sans filtre.
+#[derive(Debug, Clone)]
+pub struct Audience {
+    /// Visites détaillées et journées archivées réunies.
+    pub totals: Totals,
+    /// Journées comptées par leurs agrégats.
+    pub archived_days: i64,
+    /// Des visiteurs ont été additionnés d'une journée à l'autre : leur nombre est un majorant.
+    pub estimated: bool,
+    /// Journées de la période qui ont au moins une visite.
+    pub days: Vec<AudienceDay>,
+}
+
+/// Lit l'audience d'une période entière. Le résumé d'un site et l'aperçu d'une organisation passent
+/// par ici, donc rendent les mêmes chiffres.
+pub async fn whole(client: &impl GenericClient, scope: &QueryContext, range: &DayRange) -> Result<Audience, AppError> {
+    let mut sum = totals(client, scope, range, &Filters::default()).await?;
+    let detailed = sum.sessions;
+    let days = audience_days(client, scope, range).await?;
+    let mut archived_days = 0;
+    for day in days.iter().filter(|day| day.archived) {
+        sum.add(&day.totals);
+        archived_days += 1;
+    }
+    let estimated = archived_days > 1 || (archived_days == 1 && detailed > 0);
+    Ok(Audience { totals: sum, archived_days, estimated, days })
 }
 
 /// Nombre de journées archivées dans la période.
@@ -288,6 +327,20 @@ pub async fn breakdown(
         })
         .filter(|row| !scope.hides(row.visitors))
         .collect())
+}
+
+/// Fin de la visite la plus récente gardée en détail : le dernier signe de vie du site. Une visite
+/// dure au plus 24 h : la dernière à finir a commencé au plus un jour avant la dernière à commencer.
+pub async fn last_visit(client: &impl GenericClient, project: i64) -> Result<Option<DateTime<Utc>>, AppError> {
+    Ok(client
+        .query_one(
+            "SELECT MAX(last_at) FROM sessions
+              WHERE project_id = $1
+                AND anchor_at >= (SELECT MAX(anchor_at) FROM sessions WHERE project_id = $1) - interval '25 hours'",
+            &[&project],
+        )
+        .await?
+        .get(0))
 }
 
 /// Visiteurs actifs sur les cinq et trente dernières minutes.

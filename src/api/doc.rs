@@ -45,7 +45,7 @@ pub const PREFIX: &str = "/api/v1";
                        projets, jetons, mesure d'audience, objectifs, entonnoirs, personnes et \
                        enregistrements. Authentification par la session de l'interface (cookie \
                        `synalyse_session`) ou par un jeton d'API (`Authorization: Bearer syn_…`) limité à \
-                       un projet et à une portée. Erreurs : `{\"error\": {\"code\", \"message\"}}`, codes \
+                       un projet, ou à ceux d'une organisation, et à une portée. Erreurs : `{\"error\": {\"code\", \"message\"}}`, codes \
                        stables. Pagination par curseur opaque (`cursor`, `limit`, `next_cursor`). \
                        Versions et dépréciation : `docs/api.md` du dépôt.",
         license(name = "AGPL-3.0-or-later", identifier = "AGPL-3.0-or-later"),
@@ -79,6 +79,7 @@ pub const PREFIX: &str = "/api/v1";
         super::stats::summary,
         super::stats::breakdown,
         super::stats::realtime,
+        super::stats::overview,
         super::goals::list,
         super::goals::create,
         super::goals::report,
@@ -342,7 +343,8 @@ pub enum Scope {
     ReadPersonal,
     /// Import d'événements datés.
     Ingest,
-    /// Réglages du projet et jetons ; ni les rôles des membres, ni l'organisation.
+    /// Réglages du projet et jetons ; pour un jeton d'organisation, création de projets. Ni les rôles
+    /// des membres, ni les réglages de l'organisation.
     Admin,
 }
 
@@ -380,7 +382,8 @@ pub struct MeOrganization {
 pub struct Organization {
     id: i64,
     name: String,
-    audit: AuditSettings,
+    /// Null pour un jeton.
+    audit: Option<AuditSettings>,
     /// Rôle de l'appelant dans l'organisation (lecture seulement).
     role: Option<Role>,
 }
@@ -641,6 +644,52 @@ pub struct BreakdownRow {
     pageviews: Option<i64>,
     bounce_rate: Option<f64>,
     count: Option<i64>,
+}
+
+/// Audience de tous les sites d'une organisation sur une même période.
+#[derive(ToSchema)]
+pub struct Overview {
+    from: NaiveDate,
+    to: NaiveDate,
+    /// Période précédente de même durée.
+    previous_from: NaiveDate,
+    previous_to: NaiveDate,
+    sites: Vec<SiteOverview>,
+    /// Curseur de la page suivante ; null à la dernière.
+    next_cursor: Option<String>,
+}
+
+#[derive(ToSchema)]
+pub struct SiteOverview {
+    project_id: i64,
+    name: String,
+    domains: Vec<String>,
+    timezone: String,
+    /// La période n'est pas finie dans le fuseau du site : `previous` s'arrête alors au même jour et
+    /// à la même heure de la période précédente.
+    partial: bool,
+    current: PeriodFigures,
+    previous: PeriodFigures,
+    /// Journées de la période qui ont au moins une visite.
+    by_day: Vec<DayPoint>,
+    /// Visiteurs actifs dans les cinq dernières minutes.
+    last_5_minutes: i64,
+    /// Fin de la dernière visite gardée en détail ; null si le site n'en a aucune.
+    last_visit_at: Option<DateTime<Utc>>,
+}
+
+/// Chiffres d'une période.
+#[derive(ToSchema)]
+pub struct PeriodFigures {
+    visitors: i64,
+    sessions: i64,
+    pageviews: i64,
+    /// Tous les événements, pages vues comprises.
+    events: i64,
+    bounce_rate: f64,
+    avg_session_seconds: f64,
+    /// Visiteurs additionnés sur plusieurs journées archivées : un majorant.
+    visitors_estimated: bool,
 }
 
 #[derive(ToSchema)]

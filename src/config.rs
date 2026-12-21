@@ -47,6 +47,8 @@ pub struct Config {
 
 /// Écoute par défaut (`SYNALYSE_LISTEN`).
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:8292";
+/// Adresse publique par défaut (`SYNALYSE_BASE_URL`) : celle d'un essai sur sa machine.
+const DEFAULT_BASE_URL: &str = "http://localhost:8292";
 
 /// Connexions réservées au rédacteur, hors du pool partagé : une pour la file en direct, une pour
 /// la file d'import. Une API chargée ne fait pas attendre l'écriture des événements.
@@ -123,7 +125,7 @@ impl Config {
             .unwrap_or_else(|| database_url.clone());
         let database_ca_file =
             std::env::var("SYNALYSE_DATABASE_CA_FILE").ok().filter(|v| !v.is_empty()).map(PathBuf::from);
-        let base_url = env_or("SYNALYSE_BASE_URL", "http://localhost:8292").trim_end_matches('/').to_string();
+        let base_url = env_or("SYNALYSE_BASE_URL", DEFAULT_BASE_URL).trim_end_matches('/').to_string();
         let proxies = env_or("SYNALYSE_TRUSTED_PROXIES", "0");
         let trusted_proxies = proxies.parse().map_err(|_| format!("SYNALYSE_TRUSTED_PROXIES invalide : {proxies}"))?;
         let data_dir = env_or("SYNALYSE_DATA_DIR", "./data").into();
@@ -162,6 +164,16 @@ impl Config {
     pub fn secure_cookies(&self) -> bool {
         self.base_url.starts_with("https://")
     }
+
+    /// Adresse du traceur à poser sur les pages mesurées ; None tant que `SYNALYSE_BASE_URL`
+    /// n'est pas réglée : l'interface donne alors l'adresse où elle est consultée.
+    pub fn tracker_url(&self) -> Option<String> {
+        tracker_url(&self.base_url)
+    }
+}
+
+fn tracker_url(base_url: &str) -> Option<String> {
+    (base_url != DEFAULT_BASE_URL).then(|| format!("{base_url}/c.js"))
 }
 
 /// Nombre lu dans `name`, de `min` à `max` ; `default` si la variable est absente ou vide.
@@ -281,6 +293,13 @@ mod tests {
             let error = parse_count("SYNALYSE_X", Some(wrong), 10, 2, 200).unwrap_err();
             assert!(error.starts_with("SYNALYSE_X invalide"), "{wrong} : {error}");
         }
+    }
+
+    #[test]
+    fn the_tracker_follows_the_public_address() {
+        assert_eq!(tracker_url("https://stats.exemple.fr").as_deref(), Some("https://stats.exemple.fr/c.js"));
+        assert_eq!(tracker_url("https://exemple.fr/mesure").as_deref(), Some("https://exemple.fr/mesure/c.js"));
+        assert_eq!(tracker_url(DEFAULT_BASE_URL), None, "adresse publique non réglée");
     }
 
     #[test]

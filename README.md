@@ -52,7 +52,9 @@ Sur vos pages, une seule ligne :
 <script async src="https://votre-synalyse.exemple/c.js" data-key="CLÉ_DU_SITE"></script>
 ```
 
-Configuration par variables d'environnement : `SYNALYSE_DATABASE_URL` (obligatoire), `SYNALYSE_DATABASE_OWNER_URL`, `SYNALYSE_DATABASE_CA_FILE`, `SYNALYSE_ROLES`, `SYNALYSE_LISTEN`, `SYNALYSE_METRICS_LISTEN`, `SYNALYSE_BASE_URL`, `SYNALYSE_TRUSTED_PROXIES`, `SYNALYSE_DATA_DIR` (dossier des enregistrements, à placer sur un volume persistant), `SYNALYSE_LOG_FORMAT`, `SYNALYSE_SECURITY_CONTACT` (contact de `/.well-known/security.txt`, voir [SECURITY.md](SECURITY.md)), `SYNALYSE_INGEST_BUDGET_BYTES` et `SYNALYSE_INGEST_QUEUE_BYTES` (mémoire de la collecte, voir « Santé du service »), `SYNALYSE_WORKER_THREADS` (fils de travail, un par cœur par défaut), `SYNALYSE_BLOCKING_THREADS` (fils des opérations bloquantes : Argon2, gzip, fichiers ; 16 par défaut) et `SYNALYSE_DATABASE_POOL_SIZE` (connexions partagées de `serve`, 10 par défaut ; le rédacteur en a 2 à lui, et un serveur de rôle `worker` 2 pour la connexion propriétaire ; celles qui n'ont pas servi depuis cinq minutes sont fermées), `SYNALYSE_MAX_CONNECTIONS` (connexions HTTP servies à la fois, 1 024 par défaut) et `SYNALYSE_PASSWORD_CHECKS` (vérifications de mot de passe à la fois, 19 Mio chacune, 2 par défaut). Les adresses de la base et le mot de passe de `admin create` peuvent venir d'un fichier (voir « Secrets et connexion chiffrée à PostgreSQL »).
+L'adresse est celle de `SYNALYSE_BASE_URL`, préfixe compris : servi sous `https://exemple.fr/mesure/`, Synalyse se charge par `https://exemple.fr/mesure/c.js`, et le traceur envoie ses mesures à côté, sur `https://exemple.fr/mesure/i`.
+
+Configuration par variables d'environnement : `SYNALYSE_DATABASE_URL` (obligatoire), `SYNALYSE_DATABASE_OWNER_URL`, `SYNALYSE_DATABASE_CA_FILE`, `SYNALYSE_ROLES`, `SYNALYSE_LISTEN`, `SYNALYSE_METRICS_LISTEN`, `SYNALYSE_BASE_URL` (adresse publique du service), `SYNALYSE_TRUSTED_PROXIES`, `SYNALYSE_DATA_DIR` (dossier des enregistrements, à placer sur un volume persistant), `SYNALYSE_LOG_FORMAT`, `SYNALYSE_SECURITY_CONTACT` (contact de `/.well-known/security.txt`, voir [SECURITY.md](SECURITY.md)), `SYNALYSE_INGEST_BUDGET_BYTES` et `SYNALYSE_INGEST_QUEUE_BYTES` (mémoire de la collecte, voir « Santé du service »), `SYNALYSE_WORKER_THREADS` (fils de travail, un par cœur par défaut), `SYNALYSE_BLOCKING_THREADS` (fils des opérations bloquantes : Argon2, gzip, fichiers ; 16 par défaut) et `SYNALYSE_DATABASE_POOL_SIZE` (connexions partagées de `serve`, 10 par défaut ; le rédacteur en a 2 à lui, et un serveur de rôle `worker` 2 pour la connexion propriétaire ; celles qui n'ont pas servi depuis cinq minutes sont fermées), `SYNALYSE_MAX_CONNECTIONS` (connexions HTTP servies à la fois, 1 024 par défaut) et `SYNALYSE_PASSWORD_CHECKS` (vérifications de mot de passe à la fois, 19 Mio chacune, 2 par défaut). Les adresses de la base et le mot de passe de `admin create` peuvent venir d'un fichier (voir « Secrets et connexion chiffrée à PostgreSQL »).
 
 ## Base de données et migrations
 
@@ -202,6 +204,12 @@ node bin/compare-matomo.mjs 3 2026-11-01 2026-11-21 --sans 2026-11-11
 ```
 
 Les bornes sont incluses. Le rapport compare les visites, les visiteurs uniques (somme des uniques de chaque jour), les pages vues et les actions, en total et par jour, puis les visites par source, les dix premières pages de chaque côté par chemin sans paramètres, et les événements suivis. `--sans` écarte des jours de tous les totaux, séparés par des virgules. `--json` écrit à la place les totaux seuls, sans chemin de page ni nom d’événement : de quoi les archiver. Les jetons sont envoyés uniquement dans le corps des requêtes de rapports.
+
+## Exclure ses propres visites
+
+Dans les réglages du projet, **Adresses exclues** liste les adresses IP et les réseaux dont les envois ne comptent pas : postes de l’équipe, contrôles de disponibilité. L’API accepte `PATCH /api/v1/projects/<id>` avec `{"excluded_ips": ["203.0.113.7", "2001:db8:1:2::/64"]}` ; la liste envoyée remplace la précédente, 50 entrées au plus. En IPv6, donnez le réseau de la box (`/64`), car la fin de l’adresse change souvent.
+
+Un envoi exclu reçoit la même réponse qu’un envoi compté, sur `/i` comme sur `/matomo.php`, et aucun enregistrement de session n’est pris. L’adresse d’un visiteur est comparée en mémoire, sans être gardée ni journalisée. La liste n’est montrée qu’à qui administre le projet ; le journal d’audit note seulement le nombre d’adresses. L’import d’événements datés n’est pas concerné.
 
 ## Conservation des données d’audience
 

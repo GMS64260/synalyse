@@ -31,6 +31,8 @@ pub enum Rejection {
     InvalidEvent,
     /// Demande de non-suivi (Matomo : `rec`, `bots`, DNT, GPC).
     DoNotTrack,
+    /// Adresse exclue par un administrateur du projet (postes de l'équipe, supervision).
+    Excluded,
     /// Événement d'import refusé.
     Import,
     /// Morceau d'enregistrement refusé.
@@ -42,12 +44,13 @@ pub enum Rejection {
 }
 
 impl Rejection {
-    const ALL: [Rejection; 9] = [
+    const ALL: [Rejection; 10] = [
         Self::Payload,
         Self::Robot,
         Self::UnknownProject,
         Self::InvalidEvent,
         Self::DoNotTrack,
+        Self::Excluded,
         Self::Import,
         Self::Recording,
         Self::Saturated,
@@ -61,6 +64,7 @@ impl Rejection {
             Self::UnknownProject => "unknown_project",
             Self::InvalidEvent => "invalid_event",
             Self::DoNotTrack => "do_not_track",
+            Self::Excluded => "excluded",
             Self::Import => "import",
             Self::Recording => "recording",
             Self::Saturated => "saturated",

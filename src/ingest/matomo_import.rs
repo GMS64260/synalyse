@@ -82,6 +82,7 @@ pub async fn run(pool: &Pool, project_id: i64) -> Result<(), String> {
         tz: timezone.parse().map_err(|_| "fuseau horaire du projet invalide")?,
         domains: row.get(2),
         recording: Default::default(),
+        excluded: Vec::new(),
     };
     if project.domains.is_empty() {
         return Err("renseigner les domaines autorisés du projet avant l’import".into());

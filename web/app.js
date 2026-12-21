@@ -249,7 +249,8 @@ async function renderInstall(summary) {
     return mount(h('div', { class: 'screen' }, brand(), h('p', { class: 'error', text: error.message })));
   }
   if (token !== renderToken) return;
-  const code = `<script async src="${location.origin}/c.js" data-key="${project.public_key}"></script>`;
+  // L'interface peut être ouverte à une autre adresse que celle, publique, où les pages envoient.
+  const code = `<script async src="${project.tracker_url ?? `${location.origin}/c.js`}" data-key="${project.public_key}"></script>`;
   const copy = h('button', { class: 'btn quiet', type: 'button', text: 'Copier le code', onclick: async () => {
     try { await navigator.clipboard.writeText(code); copy.textContent = 'Code copié'; } catch { copy.textContent = 'Sélectionnez le code pour le copier'; }
   } });
@@ -265,6 +266,7 @@ async function renderInstall(summary) {
       h('li', {}, h('strong', { text: 'Aucun bandeau de cookies à ajouter. ' }), "Par défaut, Synalyse ne dépose rien dans le navigateur et ne reconnaît pas un visiteur d'un jour à l'autre."),
       h('li', {}, h('strong', { text: 'Mesurer une action. ' }), "Appelez synalyse('event', 'Inscription') au moment où elle se produit."),
       h('li', {}, h('strong', { text: "Permettre l'opposition. " }), "Reliez un bouton de votre politique de confidentialité à synalyse('optout').")),
+    canAdmin ? exclusionSettings(project) : null,
     canAdmin ? matomoSettings(project) : null,
     canAdmin ? audienceSettings(project) : null,
     canAdmin ? tokenSettings(project) : null));
@@ -366,6 +368,31 @@ function tokenSettings(project) {
     list, reveal,
     h('h2', { class: 'form-title', text: 'Créer un jeton' }),
     form);
+}
+
+function exclusionSettings(project) {
+  const title = (list) => list.length ? `Adresses exclues : ${count(list.length, 'adresse', 'adresses')}` : 'Adresses exclues';
+  const current = project.excluded_ips ?? [];
+  const summary = h('summary', { text: title(current) });
+  const list = h('input', { class: 'field', name: 'excluded_ips', value: current.join(', '), autocomplete: 'off', spellcheck: 'false', placeholder: '203.0.113.7' });
+  const result = h('p', { class: 'hint', role: 'status' });
+  const save = h('button', { class: 'btn', type: 'submit', text: 'Enregistrer les adresses exclues' });
+  return h('details', { class: 'slab settings' }, summary,
+    h('form', { class: 'form', onsubmit: async (event) => {
+      event.preventDefault();
+      save.disabled = true;
+      result.textContent = '';
+      try {
+        const saved = await api(`/api/v1/projects/${project.id}`, { method: 'PATCH', body: { excluded_ips: list.value.split(/[\s,;]+/).filter(Boolean) } });
+        list.value = saved.excluded_ips.join(', ');
+        summary.textContent = title(saved.excluded_ips);
+        result.textContent = saved.excluded_ips.length ? 'Adresses exclues enregistrées.' : 'Plus aucune adresse exclue.';
+      } catch (error) { result.textContent = error.message; }
+      finally { save.disabled = false; }
+    } },
+    h('p', { class: 'hint flush', text: 'Vos visites et celles de vos outils de contrôle ne sont pas comptées. Seuls les nouveaux envois sont concernés.' }),
+    h('label', {}, 'Adresses IP ou réseaux', list, h('small', { text: 'Séparez-les par une virgule. En IPv6, indiquez le réseau de votre box, par exemple 2001:db8:1:2::/64 : la fin de l’adresse change souvent.' })),
+    result, save));
 }
 
 function audienceSettings(project) {
@@ -1341,7 +1368,7 @@ const LOSSES = {
   data_error: 'Refusé par la base',
 };
 const REJECTIONS = {
-  robot: 'Robot reconnu', do_not_track: 'Refus du suivi', unknown_project: 'Site ou clé inconnus', invalid_event: 'Événement invalide',
+  robot: 'Robot reconnu', do_not_track: 'Refus du suivi', excluded: 'Adresse exclue', unknown_project: 'Site ou clé inconnus', invalid_event: 'Événement invalide',
   payload: 'Requête illisible', import: 'Import refusé', recording: 'Enregistrement refusé',
   saturated: 'Serveur saturé', properties: 'Propriétés trop lourdes',
 };
@@ -1582,6 +1609,7 @@ const AUDIT_FIELDS = {
   name: 'Nom', domains: 'Domaines', timezone: 'Fuseau horaire', matomo_site_id: 'Site Matomo', audience_retention_days: 'Conservation des visites (jours)',
   'recording.enabled': 'Enregistrements', 'recording.sample': 'Part enregistrée (%)', 'recording.retention_days': 'Garde des enregistrements (jours)',
   'recording.mask_text': 'Texte masqué', 'recording.max_mb': 'Plafond de stockage (Mo)',
+  'excluded_ips.count': 'Adresses exclues', 'excluded_ips.changed': 'Liste des adresses exclues modifiée',
   scope: 'Portée', matomo_compatible: 'Compatible Matomo', kind: 'Règle', value: 'Valeur', steps: 'Étapes',
   project_id: 'Site', hours: 'Durée (heures)', write: 'Modifications permises', personal_data: 'Personnes et enregistrements', reason: 'Motif',
   project_role: 'Rôle sur le site', role: 'Rôle', support_staff: 'Compte du support', permission: 'Permission demandée',

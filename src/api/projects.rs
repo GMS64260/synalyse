@@ -20,6 +20,7 @@ use crate::auth::{self, Principal, Scope};
 use crate::authz::{self, On, Permission, Resource, Role};
 use crate::error::{AppError, ErrorBody};
 use crate::ids;
+use crate::ingest::exclusion::{self, Network};
 use crate::ingest::{self, RawEvent};
 use crate::metrics;
 use crate::recording::{RecordingPatch, RecordingSettings};
@@ -28,19 +29,37 @@ use crate::ua;
 const PROJECT_COLUMNS: &str =
     "id, org_id, name, public_key, timezone, domains, created_at, settings, matomo_site_id, audience_retention_days";
 
-fn project_json(row: &Row) -> Value {
+/// Projet tel que le rend l'API. `admin` : l'appelant administre le projet, et voit donc ses
+/// adresses exclues (celles de l'équipe) ; null pour les autres.
+fn project_json(state: &AppState, row: &Row, admin: bool) -> Value {
+    let settings: Value = row.get(7);
+    let excluded = || exclusion::from_settings(&settings).iter().map(ToString::to_string).collect::<Vec<_>>();
     json!({
         "id": row.get::<_, i64>(0),
         "org_id": row.get::<_, i64>(1),
         "name": row.get::<_, String>(2),
         "public_key": row.get::<_, String>(3),
+        "tracker_url": state.config.tracker_url(),
         "timezone": row.get::<_, String>(4),
         "domains": row.get::<_, Vec<String>>(5),
         "created_at": row.get::<_, DateTime<Utc>>(6),
-        "recording": RecordingSettings::from_settings(&row.get::<_, Value>(7)),
+        "recording": RecordingSettings::from_settings(&settings),
         "matomo_site_id": row.get::<_, Option<i32>>(8),
         "audience_retention_days": row.get::<_, i32>(9),
+        "excluded_ips": admin.then(excluded),
     })
+}
+
+/// Avant et après d'un réglage, tels que le journal d'audit les garde : le nombre d'adresses exclues
+/// et le fait qu'elles changent, jamais leur valeur (celles de l'équipe y resteraient des années).
+fn audited(mut before: Value, mut after: Value) -> (Value, Value) {
+    if before[exclusion::SETTING] != after[exclusion::SETTING] {
+        for (side, changed) in [(&mut before, false), (&mut after, true)] {
+            let count = side[exclusion::SETTING].as_array().map_or(0, Vec::len);
+            side[exclusion::SETTING] = json!({ "count": count, "changed": changed });
+        }
+    }
+    (before, after)
 }
 
 fn clean_name(name: &str) -> Result<String, AppError> {
@@ -68,6 +87,28 @@ fn clean_domains(domains: &[String]) -> Result<Vec<String>, AppError> {
         }
         if !out.iter().any(|d| d == host) {
             out.push(host.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// Adresses exclues, remises en forme et sans doublon : « 203.0.113.7/24 » devient « 203.0.113.0/24 ».
+fn clean_exclusions(raw: &[String]) -> Result<Vec<String>, AppError> {
+    let entries: Vec<&str> = raw.iter().map(|text| text.trim()).filter(|text| !text.is_empty()).collect();
+    if entries.len() > exclusion::MAX {
+        return Err(AppError::bad(format!("Au plus {} adresses exclues.", exclusion::MAX)));
+    }
+    let mut out: Vec<String> = Vec::new();
+    for text in entries {
+        let network = Network::parse(text).ok_or_else(|| {
+            AppError::bad(format!(
+                "Adresse exclue invalide : {}. Exemples : 203.0.113.7, 203.0.113.0/24, 2001:db8:1:2::/64.",
+                ingest::clip(text, 64)
+            ))
+        })?;
+        let text = network.to_string();
+        if !out.contains(&text) {
+            out.push(text);
         }
     }
     Ok(out)
@@ -107,7 +148,7 @@ pub async fn list(
             &[&org_id, &all, &access.user_id()],
         )
         .await?;
-    Ok(Json(json!({ "projects": rows.iter().map(project_json).collect::<Vec<_>>() })))
+    Ok(Json(json!({ "projects": rows.iter().map(|row| project_json(&state, row, false)).collect::<Vec<_>>() })))
 }
 
 /// Projet à créer.
@@ -167,7 +208,7 @@ pub async fn create(
         .after(json!({ "name": name, "timezone": timezone, "domains": domains }));
     audit::record(&*tx, entry).await?;
     tx.commit().await?;
-    Ok(Json(project_json(&row)))
+    Ok(Json(project_json(&state, &row, true)))
 }
 
 #[utoipa::path(
@@ -190,7 +231,9 @@ pub async fn get(
         authz::check(&**client, &principal, On::Project(project_id), Permission::ReadProject, Resource::None).await?;
     let row =
         client.query_one(&format!("SELECT {PROJECT_COLUMNS} FROM projects WHERE id = $1"), &[&project_id]).await?;
-    let mut project = project_json(&row);
+    let admin = access.role.is_some_and(|role| role.allows(Permission::AdminProject))
+        || matches!(principal, Principal::Token { scope, .. } if authz::token_allows(scope, Permission::AdminProject));
+    let mut project = project_json(&state, &row, admin);
     // Rôle effectif, pour que l'interface ne propose que ce qui est permis ; « support » pour un
     // accès du support.
     project["role"] = match access.actor {
@@ -218,6 +261,11 @@ pub struct ProjectPatch {
     /// Conservation des visites détaillées, de 1 à 800 jours.
     #[serde(default)]
     audience_retention_days: Option<i32>,
+    /// Adresses IP et réseaux dont les envois publics ne sont pas comptés : postes de l'équipe,
+    /// contrôles de disponibilité (50 au plus ; « 203.0.113.7 », « 2001:db8:1:2::/64 »). La liste
+    /// remplace la précédente. L'import n'est pas concerné.
+    #[serde(default)]
+    excluded_ips: Option<Vec<String>>,
 }
 
 fn matomo_site_id_patch<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Option<i32>>, D::Error> {
@@ -251,6 +299,7 @@ pub async fn update(
     let name = body.name.as_deref().map(clean_name).transpose()?;
     let timezone = body.timezone.as_deref().map(clean_timezone).transpose()?;
     let domains = body.domains.as_deref().map(clean_domains).transpose()?;
+    let exclusions = body.excluded_ips.as_deref().map(clean_exclusions).transpose()?;
     let matomo_site_id = body.matomo_site_id.flatten();
     if matomo_site_id.is_some_and(|id| id <= 0) {
         return Err(AppError::bad("L’identifiant Matomo doit être un entier positif."));
@@ -263,17 +312,20 @@ pub async fn update(
     let before = tx
         .query_one(&format!("SELECT {PROJECT_COLUMNS} FROM projects WHERE id = $1 FOR UPDATE"), &[&project_id])
         .await?;
-    let recording = body.recording.as_ref().map(|patch| {
+    let mut settings = serde_json::Map::new();
+    if let Some(patch) = &body.recording {
         let merged = RecordingSettings::from_settings(&before.get::<_, Value>(7)).patched(patch);
-        serde_json::to_value(merged).expect("réglages sérialisables")
-    });
+        settings.insert("recording".into(), serde_json::to_value(merged).expect("réglages sérialisables"));
+    }
+    if let Some(exclusions) = exclusions {
+        settings.insert(exclusion::SETTING.into(), json!(exclusions));
+    }
     let row = tx
         .query_one(
             &format!(
                 "UPDATE projects SET name = COALESCE($2, name), timezone = COALESCE($3, timezone),
                         domains = COALESCE($4, domains),
-                        settings = CASE WHEN $5::jsonb IS NULL THEN settings
-                                        ELSE jsonb_set(settings, '{{recording}}', $5::jsonb) END,
+                        settings = settings || $5::jsonb,
                         matomo_site_id = CASE WHEN $6 THEN $7 ELSE matomo_site_id END,
                         audience_retention_days = COALESCE($8, audience_retention_days)
                   WHERE id = $1 RETURNING {PROJECT_COLUMNS}"
@@ -283,7 +335,7 @@ pub async fn update(
                 &name,
                 &timezone,
                 &domains,
-                &recording,
+                &Value::Object(settings),
                 &body.matomo_site_id.is_some(),
                 &matomo_site_id,
                 &body.audience_retention_days,
@@ -297,8 +349,9 @@ pub async fn update(
                 error.into()
             }
         })?;
-    let after = project_json(&row);
-    let entry = access.audit("project.update").target("project", project_id).changes(&project_json(&before), &after);
+    let after = project_json(&state, &row, true);
+    let (old, new) = audited(project_json(&state, &before, true), after.clone());
+    let entry = access.audit("project.update").target("project", project_id).changes(&old, &new);
     if entry.after.as_ref().is_some_and(|a| a.as_object().is_some_and(|m| !m.is_empty())) {
         audit::record(&*tx, entry).await?;
     }
@@ -739,6 +792,7 @@ async fn import_inner(
         tz: timezone.parse().unwrap_or(chrono_tz::UTC),
         domains: row.get(1),
         recording: RecordingSettings::default(),
+        excluded: Vec::new(),
     });
 
     // Dates plausibles seulement : un mois absent est demandé à la tâche « partitions », et un

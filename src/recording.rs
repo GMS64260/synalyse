@@ -10,13 +10,14 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::net::SocketAddr;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Query, State};
+use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
@@ -488,6 +489,7 @@ enum Outcome {
 /// ignoré, 410 pour dire au navigateur d'arrêter (enregistrements coupés, plafond atteint).
 pub async fn collect(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Query(options): Query<WireOptions>,
     headers: HeaderMap,
     body: Body,
@@ -497,7 +499,7 @@ pub async fn collect(
     // Tout ce qui ne coûte rien d'abord, avant de réserver ni de lire : un envoi pour un site
     // inconnu ou qui n'enregistre pas ne prend aucune place. Son corps est lu à vide, pour que la
     // réponse arrive.
-    let checked = match check(&state, &headers, &options).await {
+    let checked = match check(&state, peer, &headers, &options).await {
         Ok(Some(project)) => Ok(project),
         Ok(None) => Err(StatusCode::GONE.into_response()),
         Err(e) => Err(refusal(e)),
@@ -537,10 +539,11 @@ fn refusal(e: AppError) -> Response {
     e.into_response()
 }
 
-/// Contrôles sans lecture du corps : robot, identifiant d'enregistrement, clé du site, réglage.
-/// None : le navigateur doit s'arrêter.
+/// Contrôles sans lecture du corps : robot, identifiant d'enregistrement, clé du site, réglage,
+/// adresse exclue. None : le navigateur doit s'arrêter.
 async fn check(
     state: &AppState,
+    peer: SocketAddr,
     headers: &HeaderMap,
     options: &WireOptions,
 ) -> Result<Option<std::sync::Arc<crate::ingest::Project>>, AppError> {
@@ -551,7 +554,14 @@ async fn check(
     if !valid_id(&options.rid) {
         return Err(AppError::bad("Identifiant d'enregistrement invalide."));
     }
-    Ok(state.projects.by_key(&state.pool, &options.k).await?.filter(|p| p.recording.enabled))
+    let project = state.projects.by_key(&state.pool, &options.k).await?.filter(|p| p.recording.enabled);
+    if let Some(project) = &project
+        && project.excludes(ingest::client_ip(headers, peer, state.config.trusted_proxies))
+    {
+        crate::metrics::reject(crate::metrics::Rejection::Excluded, 1);
+        return Ok(None);
+    }
+    Ok(project)
 }
 
 fn blocking_failed(e: impl std::fmt::Display) -> AppError {

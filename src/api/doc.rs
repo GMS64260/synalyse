@@ -471,6 +471,8 @@ pub struct Project {
     name: String,
     /// Clé publique du traceur (`data-key`).
     public_key: String,
+    /// Adresse du traceur à poser sur les pages ; null tant que `SYNALYSE_BASE_URL` n'est pas réglée.
+    tracker_url: Option<String>,
     /// Fuseau IANA des jours locaux du projet.
     timezone: String,
     /// Domaines autorisés à envoyer des événements.
@@ -481,6 +483,9 @@ pub struct Project {
     matomo_site_id: Option<i32>,
     /// Conservation des visites détaillées, en jours (1 à 800).
     audience_retention_days: i32,
+    /// Adresses et réseaux dont les envois publics ne sont pas comptés ; null dans une liste, et pour
+    /// qui n'administre pas le projet.
+    excluded_ips: Option<Vec<String>>,
     /// Rôle effectif de l'appelant (lecture d'un projet seulement ; null pour un jeton).
     role: Option<ProjectRole>,
 }

@@ -5,8 +5,9 @@
   if (!script) return;
   var key = script.getAttribute('data-key');
   if (!key) return;
-  var origin = new URL(script.src, location.href).origin;
-  var api = script.getAttribute('data-api') || origin + '/i';
+  // Dossier du script : Synalyse peut être servi sous un préfixe (https://stats.exemple/mesure/c.js).
+  var base = new URL('.', script.src || location.origin).href;
+  var api = script.getAttribute('data-api') || base + 'i';
   var manual = script.hasAttribute('data-manual');
 
   function store(name, value) {
@@ -61,11 +62,11 @@
     if (w.synalyse.rec || !identity() || !w.fetch) return;
     // Chaque tentative porte un numéro : une réponse arrivée après un retrait du consentement est ignorée.
     var mine = ++attempt;
-    fetch(origin + '/r/config?k=' + encodeURIComponent(key)).then(function (res) { return res.json(); }).then(function (cfg) {
+    fetch(base + 'r/config?k=' + encodeURIComponent(key)).then(function (res) { return res.json(); }).then(function (cfg) {
       if (mine !== attempt || w.synalyse.rec || !cfg || !cfg.record || !identity()) return;
-      w.synalyse.rec = { key: key, url: origin + '/r', cfg: cfg, id: identity };
+      w.synalyse.rec = { key: key, url: base + 'r', cfg: cfg, id: identity };
       var el = d.createElement('script');
-      el.src = origin + '/r.js';
+      el.src = base + 'r.js';
       el.async = true;
       d.head.appendChild(el);
     }).catch(function () {});

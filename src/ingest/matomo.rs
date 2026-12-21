@@ -84,6 +84,10 @@ async fn receive(state: &AppState, peer: SocketAddr, headers: &HeaderMap, fields
         metrics::reject(Rejection::UnknownProject, 1);
         return Ok(());
     };
+    if browser.excluded_from(&project) {
+        metrics::reject(Rejection::Excluded, 1);
+        return Ok(());
+    }
     let hit = LiveHit {
         d: None,
         tr: None,

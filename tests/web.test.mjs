@@ -1,7 +1,7 @@
 // Interface embarquée : fichiers servis, en-têtes de sécurité, cache.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { BASE, probe } from './helpers.mjs';
+import { BASE, login, newProject, probe } from './helpers.mjs';
 
 test('la page d\'accueil est servie avec une politique de sécurité stricte', async () => {
   const res = await fetch(BASE + '/');
@@ -30,6 +30,15 @@ test('les fichiers de l\'interface sont revalidés par ETag', async () => {
   // Le CSS et le JS ne chargent rien depuis un tiers.
   const css = await (await fetch(`${BASE}/assets/app.css`)).text();
   assert.ok(!/url\(["']?https?:/.test(css));
+});
+
+test('un projet donne l\'adresse publique de son traceur', async () => {
+  const project = await newProject(await login());
+  // null : SYNALYSE_BASE_URL n'est pas réglée, l'interface donne sa propre adresse.
+  const res = await fetch(project.tracker_url ?? `${BASE}/c.js`);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /javascript/);
+  assert.match(await res.text(), /data-key/);
 });
 
 test('seuls les fichiers prévus sont servis', async () => {

@@ -1,6 +1,7 @@
 //! Réception des événements : validation, enrichissement, puis remise au rédacteur
 //! (`writer`) qui les écrit par lots.
 
+pub mod exclusion;
 pub mod matomo;
 pub mod matomo_import;
 pub mod normalize;
@@ -41,9 +42,16 @@ pub struct Project {
     pub tz: Tz,
     pub domains: Vec<String>,
     pub recording: RecordingSettings,
+    /// Adresses dont les envois publics ne sont pas comptés.
+    pub excluded: Vec<exclusion::Network>,
 }
 
 impl Project {
+    /// Vrai si un administrateur a exclu cette adresse de la mesure.
+    pub fn excludes(&self, ip: IpAddr) -> bool {
+        self.excluded.iter().any(|network| network.contains(ip))
+    }
+
     /// Vrai si l'hôte est autorisé à envoyer des événements pour ce projet.
     pub fn accepts_host(&self, host: &str) -> bool {
         self.domains.is_empty()
@@ -114,11 +122,13 @@ fn remember<K: std::hash::Hash + Eq>(
 
 fn project_of(row: &tokio_postgres::Row) -> Arc<Project> {
     let tz: String = row.get(1);
+    let settings: serde_json::Value = row.get(3);
     Arc::new(Project {
         id: row.get(0),
         tz: tz.parse().unwrap_or(chrono_tz::UTC),
         domains: row.get(2),
-        recording: RecordingSettings::from_settings(&row.get::<_, serde_json::Value>(3)),
+        recording: RecordingSettings::from_settings(&settings),
+        excluded: exclusion::from_settings(&settings),
     })
 }
 
@@ -169,8 +179,8 @@ pub fn stable_visitor(project_id: i64, distinct_id: &str) -> i64 {
 }
 
 /// Forme canonique d'un identifiant stable : sans le préfixe « u: », que c.js et l'import
-/// ajoutent et que posthog-js n'ajoute pas (architecture § 3.3). Vrai si le préfixe y était :
-/// c'est un identifiant d'utilisateur donné par le site.
+/// ajoutent (architecture § 3.3). Vrai si le préfixe y était : c'est un identifiant
+/// d'utilisateur donné par le site.
 pub fn canonical(distinct: &str) -> (String, bool) {
     match distinct.strip_prefix("u:") {
         Some(rest) if !rest.is_empty() => (rest.to_string(), true),
@@ -344,6 +354,10 @@ async fn collect_inner(state: &AppState, peer: SocketAddr, headers: &HeaderMap, 
         metrics::reject(Rejection::UnknownProject, 1);
         return Ok(());
     };
+    if browser.excluded_from(&project) {
+        metrics::reject(Rejection::Excluded, 1);
+        return Ok(());
+    }
     write_live(state, project, browser, payload.hit).await
 }
 
@@ -422,7 +436,7 @@ mod tests {
         assert_eq!(
             stable_visitor(1, &canonical("u:42").0),
             stable_visitor(1, "42"),
-            "c.js et posthog-js : une personne"
+            "avec ou sans préfixe : une personne"
         );
     }
 

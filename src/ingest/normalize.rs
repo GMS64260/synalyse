@@ -6,7 +6,8 @@
 //! `properties` (titre compris dans le plafond), puis le pont Matomo (`bridge_name`).
 //!
 //! - **L'adresse IP du visiteur n'est vue qu'ici** (principe P6) : `Browser` la lit dans la
-//!   requête, `identify` en calcule l'empreinte du jour, puis elle est oubliée. Un envoi serveur
+//!   requête, `identify` en calcule l'empreinte du jour, puis elle est oubliée. Seule autre
+//!   lecture : sa comparaison aux adresses exclues du projet (`exclusion`). Un envoi serveur
 //!   authentifié (import) n'a jamais d'empreinte : son visiteur est un identifiant stable.
 //! - **Politique de propriétés** (§ 3.2), appliquée par `properties` à toutes les entrées :
 //!   adresses IP et géolocalisation retirées, chaîne de requête ôtée des URL, propriétés de
@@ -14,9 +15,8 @@
 //!   octets nuls retirés, chaînes tronquées, profondeur bornée, et plafond de 2 Kio par événement :
 //!   au-delà, les propriétés sont abandonnées et l'abandon compté (`rejected{reason="properties"}`).
 //!   Aucun texte ne peut ainsi faire échouer le lot qui le porte (§ 5.4).
-//! - Le contexte typé des SDK PostHog (`$browser`, `$os`, `$screen_*`…), `$set_once`, `$unset`, les
-//!   groupes et `$anon_distinct_id` viennent avec leurs routes (lot 5b) : ces clés ne sont pas
-//!   produites par les entrées actuelles, qui tirent leur contexte de l'agent et des champs du hit.
+//! - Le contexte d'une visite (navigateur, système, écran, langue) vient de l'agent et des champs du
+//!   hit, jamais des propriétés de l'événement.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -121,6 +121,11 @@ impl<'a> Browser<'a> {
             return None;
         }
         Some(Self { ip: client_ip(headers, peer, trusted_proxies), user_agent, agent })
+    }
+
+    /// Vrai si l'adresse de l'envoi est exclue de la mesure de ce projet.
+    pub fn excluded_from(&self, project: &Project) -> bool {
+        project.excludes(self.ip)
     }
 }
 
@@ -584,6 +589,7 @@ mod tests {
                 tz: chrono_tz::Europe::Paris,
                 domains: domains.iter().map(|d| d.to_string()).collect(),
                 recording: RecordingSettings::default(),
+                excluded: Vec::new(),
             }),
             visitor: 1,
             fallbacks: [None, None],

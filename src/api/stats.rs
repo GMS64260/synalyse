@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use chrono::NaiveDate;
+use deadpool_postgres::{Client, Transaction};
 use serde_json::{Value, json};
 use tokio_postgres::{GenericClient, IsolationLevel};
 
@@ -66,6 +67,29 @@ pub(super) async fn project_scope(client: &impl GenericClient, project_id: i64) 
     Ok(QueryContext::new(scope, row.get(1)))
 }
 
+/// Transaction des lectures d'un rapport : un instantané en lecture seule, sans boucle imbriquée.
+///
+/// Les rapports joignent les événements et les visites de la période (répartition par page ou
+/// par événement, filtre par page vue, entonnoirs, parcours, objectifs). Aucun index ne mène d'une
+/// visite à ses événements, ni d'un événement à sa visite (migration 0015) : une boucle imbriquée
+/// relit toute la période d'un côté pour chaque ligne de l'autre. PostgreSQL ne la choisit que
+/// s'il croit l'un des côtés presque vide, ce qui arrive entre deux ANALYZE automatiques pour les
+/// lignes écrites depuis le dernier : un projet neuf, une rafale du jour. Mesuré à l'étape 5a-4c :
+/// 25 s dans une petite base, 77 s dans une base d'un million d'événements, pour la répartition
+/// par page du jour après le banc de référence, au lieu d'une fraction de seconde. Une jointure par
+/// hachage reste linéaire quoi que disent les statistiques. Une jointure qu'une boucle imbriquée
+/// seule peut calculer (sur une expression, comme celle des objectifs) reste permise :
+/// `enable_nestloop = off` la rend seulement chère pour le planificateur. Jusqu'à PostgreSQL 17,
+/// ce surcoût (10¹⁰) dépasse tous les seuils du JIT, qui compilerait la requête à chaque appel :
+/// le JIT est donc coupé aussi, comme au palier S. Il noie aussi les petits écarts de coût : les
+/// autres jointures d'une telle requête peuvent passer par un tri et une fusion au lieu d'un
+/// hachage, sans redevenir quadratiques.
+pub(super) async fn report_transaction(client: &mut Client) -> Result<Transaction<'_>, AppError> {
+    let tx = client.build_transaction().isolation_level(IsolationLevel::RepeatableRead).read_only(true).start().await?;
+    tx.batch_execute("SET LOCAL enable_nestloop = off; SET LOCAL jit = off").await?;
+    Ok(tx)
+}
+
 fn point(totals: &Totals) -> Value {
     json!({"sessions": totals.sessions, "visitors": totals.visitors, "pageviews": totals.pageviews,
         "events": totals.events})
@@ -107,7 +131,7 @@ pub async fn summary(
     let mut client = state.pool.get().await?;
     authz::check(&**client, &principal, On::Project(project_id), Permission::ReadAnalytics, Resource::None).await?;
     let filters = Filters::parse(&query)?;
-    let tx = client.build_transaction().isolation_level(IsolationLevel::RepeatableRead).read_only(true).start().await?;
+    let tx = report_transaction(&mut client).await?;
     let scope = project_scope(&*tx, project_id).await?;
     let range = period.range(&scope)?;
 
@@ -205,12 +229,14 @@ pub async fn breakdown(
         .filter(|d| *d != Dimension::CustomEvent)
         .ok_or_else(|| AppError::bad("Dimension inconnue."))?;
     let limit: i64 = query.get("limit").and_then(|l| l.parse().ok()).unwrap_or(10).clamp(1, 500);
-    let client = state.pool.get().await?;
+    let mut client = state.pool.get().await?;
     authz::check(&**client, &principal, On::Project(project_id), Permission::ReadAnalytics, Resource::None).await?;
     let filters = Filters::parse(&query)?;
-    let scope = project_scope(&**client, project_id).await?;
+    let tx = report_transaction(&mut client).await?;
+    let scope = project_scope(&*tx, project_id).await?;
     let range = period.range(&scope)?;
-    let rows = audience::breakdown(&**client, &scope, &range, &filters, dim, limit, Rank::Visitors).await?;
+    let rows = audience::breakdown(&*tx, &scope, &range, &filters, dim, limit, Rank::Visitors).await?;
+    tx.commit().await?;
     let rows: Vec<Value> = rows
         .iter()
         .map(|r| {

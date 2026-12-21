@@ -10,11 +10,11 @@ use axum::extract::{Path, Query, State};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio_postgres::Row;
+use tokio_postgres::{GenericClient, Row};
 use utoipa::ToSchema;
 
 use super::doc;
-use super::stats::{Period, parse_period, project_scope};
+use super::stats::{Period, parse_period, project_scope, report_transaction};
 use crate::AppState;
 use crate::analysis::funnel::{self, FunnelCalculator, Hit, StepDef};
 use crate::analysis::paths::PathCalculator;
@@ -234,7 +234,7 @@ pub async fn delete_funnel(
 /// Lit les événements des visites de la période (filtres compris), groupés par visite et
 /// triés par date, et les passe un à un à `each`.
 async fn each_hit(
-    client: &tokio_postgres::Client,
+    client: &impl GenericClient,
     project_id: i64,
     period: &Period,
     query: &HashMap<String, String>,
@@ -258,7 +258,7 @@ async fn each_hit(
 }
 
 async fn run_funnel(
-    client: &tokio_postgres::Client,
+    client: &impl GenericClient,
     project_id: i64,
     query: &HashMap<String, String>,
     steps: &[StepDef],
@@ -293,7 +293,7 @@ pub async fn funnel_report(
     Path((project_id, funnel_id)): Path<(i64, i64)>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, AppError> {
-    let client = state.pool.get().await?;
+    let mut client = state.pool.get().await?;
     authz::check(&**client, &principal, On::Project(project_id), Permission::ReadAnalytics, Resource::None).await?;
     let row = client
         .query_opt(
@@ -304,7 +304,9 @@ pub async fn funnel_report(
         .ok_or(AppError::NotFound)?;
     let steps: Vec<StepDef> = serde_json::from_value(row.get(1))
         .map_err(|e| AppError::Internal(format!("étapes illisibles de l'entonnoir {funnel_id} : {e}")))?;
-    let mut report = run_funnel(&client, project_id, &query, &steps).await?;
+    let tx = report_transaction(&mut client).await?;
+    let mut report = run_funnel(&*tx, project_id, &query, &steps).await?;
+    tx.commit().await?;
     report["id"] = json!(funnel_id);
     report["name"] = json!(row.get::<_, String>(0));
     Ok(Json(report))
@@ -341,10 +343,13 @@ pub async fn preview_funnel(
     Query(query): Query<HashMap<String, String>>,
     super::JsonBody(body): super::JsonBody<Preview>,
 ) -> Result<Json<Value>, AppError> {
-    let client = state.pool.get().await?;
+    let mut client = state.pool.get().await?;
     authz::check(&**client, &principal, On::Project(project_id), Permission::ReadAnalytics, Resource::None).await?;
     let steps = funnel::sanitize(body.steps).map_err(AppError::BadRequest)?;
-    Ok(Json(run_funnel(&client, project_id, &query, &steps).await?))
+    let tx = report_transaction(&mut client).await?;
+    let report = run_funnel(&*tx, project_id, &query, &steps).await?;
+    tx.commit().await?;
+    Ok(Json(report))
 }
 
 /// `GET paths` : parcours de pages les plus fréquents. Paramètres : `depth` (2 à 8),
@@ -376,11 +381,13 @@ pub async fn paths(
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, AppError> {
     let period = parse_period(&query)?;
-    let client = state.pool.get().await?;
+    let mut client = state.pool.get().await?;
     authz::check(&**client, &principal, On::Project(project_id), Permission::ReadAnalytics, Resource::None).await?;
     let number = |key: &str, default: usize| query.get(key).and_then(|v| v.parse().ok()).unwrap_or(default);
     let mut calculator = PathCalculator::new(number("depth", 5), number("max_nodes", 6), query.get("start").cloned());
-    each_hit(&client, project_id, &period, &query, true, |hit| calculator.push(hit.session, hit.path)).await?;
+    let tx = report_transaction(&mut client).await?;
+    each_hit(&*tx, project_id, &period, &query, true, |hit| calculator.push(hit.session, hit.path)).await?;
+    tx.commit().await?;
     let mut result = serde_json::to_value(calculator.finish()).expect("parcours sérialisables");
     result["from"] = json!(period.from);
     result["to"] = json!(period.to);

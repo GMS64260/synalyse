@@ -3,7 +3,7 @@
 // premier envoi à la dernière ligne écrite dans `events`, lue en base.
 //
 //   node tests/banc/rafale.mjs [--evenements 30000] [--paralleles 32] [--imports 10] [--visiteurs melanges|groupes]
-//                              [--reference] [--strict] [--debit 2000]
+//                              [--reference] [--strict] [--debit 2000] [--projet <id>]
 //
 // Le débit de bout en bout est borné par ce client (une requête attendue à la fois par envoi
 // parallèle). Le débit propre au rédacteur se lit dans ses compteurs (/metrics) : événements
@@ -22,7 +22,14 @@
 // du palier S), imports et morceaux d'enregistrement en même temps ; vingt appels d'import de
 // 1 000 événements à 1,5 Kio de propriétés chacun ; puis des lectures de statistiques, cinq à la fois.
 // --strict (ou SYNALYSE_BANC_STRICT=1) : sortie en erreur sur une réponse inattendue (un 503
-// d'import est rejoué), une perte comptée, ou un événement envoyé et non écrit.
+// d'import est rejoué), une perte comptée, un événement envoyé et non écrit, ou un tour de lectures
+// de plus de 5 s.
+//
+// --projet <id> (étape 5a-4c, tests/volume) : traceur et imports écrivent dans ce projet existant,
+// sur son premier domaine, au lieu de deux projets neufs. Chaque index d'`events` commence par
+// `project_id` : un projet neuf écrit dans un sous-arbre neuf, petit et chaud, alors que le projet
+// d'une base remplie écrit au milieu de ses index pleins. Les événements écrits se comptent alors
+// depuis le début du banc (les imports sont datés d'une heure plus tôt).
 
 import { spawn } from 'node:child_process';
 import { gzipSync } from 'node:zlib';
@@ -43,6 +50,14 @@ const RATE = Number(args.debit ?? (REFERENCE ? 2000 : 0));
 /** Événements par appel d'import : moins en charge de référence, leurs propriétés pèsent
  * (environ 5 Kio en mémoire chacun, contre 12 Mio pour un appel). */
 const PER_CALL = REFERENCE ? 1000 : 5000;
+const EXISTING = args.projet === undefined ? null : Number(args.projet);
+if (EXISTING !== null && !(Number.isInteger(EXISTING) && EXISTING > 0)) {
+  console.error('--projet : identifiant de projet attendu');
+  process.exit(2);
+}
+/** Écrits comptés depuis cet instant (secondes Unix) : les imports sont datés d'une heure avant. */
+const SINCE = Math.floor(Date.now() / 1000) - 7200;
+let HOST = 'banc.test';
 const failures = [];
 const PSQL = process.env.SYNALYSE_TEST_PSQL?.split(' ').filter(Boolean);
 const DB = process.env.SYNALYSE_TEST_DB || 'synalyse';
@@ -62,13 +77,18 @@ function sql(text) {
   });
 }
 
-const count = async (project) => Number(await sql(`SELECT count(*) FROM events WHERE project_id = ${project}`));
+/** Événements écrits du traceur (`live`) ou des imports. Dans un projet existant, que traceur et
+ * imports partagent : depuis le début du banc, distingués par leurs chemins (/p/…, /import/…). */
+const baseline = new Map();
+const rawCount = async (project, kind) => Number(await sql(`SELECT count(*) FROM events WHERE project_id = ${project}${EXISTING === null ? ''
+  : ` AND ts >= to_timestamp(${SINCE}) AND path LIKE '${kind === 'live' ? '/p/' : '/import/'}%'`}`));
+const count = async (project, kind) => (await rawCount(project, kind)) - (baseline.get(kind) ?? 0);
 
 /** Attend que `expected` événements soient écrits, ou que le compte cesse d'avancer 3 s. */
 async function written(project, expected) {
   let last = -1, still = Date.now();
   for (;;) {
-    const n = await count(project);
+    const n = await count(project, 'live');
     if (n >= expected) return { n, at: Date.now() };
     if (n !== last) { last = n; still = Date.now(); }
     if (Date.now() - still > 3000) return { n, at: still };
@@ -118,8 +138,8 @@ function visits(total) {
     const n = Math.random() < 0.3 ? 1 : 2 + Math.floor(Math.random() * 11);
     if (n === 1) single += 1;
     const pages = Array.from({ length: Math.min(n, total - events) }, (_, i) =>
-      i % 3 === 2 ? { t: 'event', n: 'Ajout au panier', u: `https://banc.test/p/${i}`, p: { sku: `s${i}` } }
-        : { u: `https://banc.test/p/${visitor % 200}/${i}`, r: i === 0 ? 'https://www.google.com/' : undefined, ti: `Page ${i}` });
+      i % 3 === 2 ? { t: 'event', n: 'Ajout au panier', u: `https://${HOST}/p/${i}`, p: { sku: `s${i}` } }
+        : { u: `https://${HOST}/p/${visitor % 200}/${i}`, r: i === 0 ? 'https://www.google.com/' : undefined, ti: `Page ${i}` });
     const chain = [];
     for (let i = 0; i < pages.length;) {
       const size = 1 + Math.floor(Math.random() * 4);
@@ -176,7 +196,7 @@ async function recordings(key, chunks) {
       const n = next++;
       const start = Date.now() - 60_000 + n * 1000;
       const events = [
-        { type: 4, timestamp: start, data: { href: 'https://banc.test/enregistre', width: 1280, height: 720 } },
+        { type: 4, timestamp: start, data: { href: `https://${HOST}/enregistre`, width: 1280, height: 720 } },
         { type: 2, timestamp: start + 10, data: { node: { type: 3, id: 1, textContent: `${n} ${text}` }, initialOffset: { left: 0, top: 0 } } },
       ];
       const body = gzipSync(JSON.stringify({ d: `banc-enregistre-${n % 5}`, e: events }));
@@ -193,17 +213,27 @@ async function recordings(key, chunks) {
   return statuses;
 }
 
-/** Lectures de statistiques, `parallel` à la fois, `rounds` fois. */
+/** Lectures de statistiques du jour, `parallel` à la fois, `rounds` fois. Durée de chaque tour en
+ * secondes. Le premier tour suit de quelques secondes les événements écrits pour le jour, avant que
+ * l'autovacuum ne les ait analysés : PostgreSQL croit alors le jour presque vide. Les rapports
+ * écartent pour cela les boucles imbriquées (`report_transaction`, src/api/stats.rs) ; sans quoi la
+ * répartition par page prenait 25 s par tour dans une petite base, 77 s dans une base d'un million. */
 async function reads(cookie, project, parallel, rounds) {
   const statuses = {};
+  const durations = [];
   const day = dayIn('Europe/Paris');
   const range = `from=${day}&to=${day}`;
   const paths = ['stats/summary?', 'stats/breakdown?dim=page&', 'stats/breakdown?dim=entry&', 'stats/breakdown?dim=browser&', 'stats/breakdown?dim=referrer&'].map((p) => `${p}${range}`);
   for (let round = 0; round < rounds; round += 1) {
-    const answers = await Promise.all(Array.from({ length: parallel }, (_, i) => call('GET', `${API}/projects/${project}/${paths[i % paths.length]}`, { cookie })));
+    const t0 = Date.now();
+    // Une lecture sans en-têtes au bout de 300 s (délai de fetch) compte comme une réponse
+    // manquante, au lieu d'arrêter le banc avant ses relevés.
+    const ask = (i) => call('GET', `${API}/projects/${project}/${paths[i % paths.length]}`, { cookie }).catch((e) => ({ status: `sans réponse (${e.cause?.code ?? e.message})` }));
+    const answers = await Promise.all(Array.from({ length: parallel }, (_, i) => ask(i)));
+    durations.push(((Date.now() - t0) / 1000).toFixed(1));
     for (const r of answers) statuses[r.status] = (statuses[r.status] ?? 0) + 1;
   }
-  return statuses;
+  return { statuses, durations };
 }
 
 /** En mode strict, note un écart à la règle. */
@@ -222,7 +252,7 @@ async function imports(cookie, project, calls) {
         ts: base + call_ * PER_CALL + i,
         visitor: GROUPED ? `imp-${call_}-${Math.floor(i / 7)}` : `imp-${call_}-${i % 700}`,
         ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15',
-        u: `https://banc.test/import/${i % 50}`,
+        u: `https://${HOST}/import/${i % 50}`,
         ...(REFERENCE ? { t: 'event', n: 'Commande', p: heavyProps(i) } : {}),
       }));
       // Un import s'écrit à la fois : 503 si le tour ne vient pas, l'appel est alors rejoué.
@@ -241,13 +271,25 @@ async function imports(cookie, project, calls) {
 }
 
 const cookie = await login();
-const live = await newProject(cookie, { name: `Banc direct ${Date.now()}`, domains: [] });
+let live;
+if (EXISTING === null) {
+  live = await newProject(cookie, { name: `Banc direct ${Date.now()}`, domains: [] });
+} else {
+  const found = await call('GET', `${API}/projects/${EXISTING}`, { cookie });
+  if (found.status !== 200) {
+    console.error(`--projet ${EXISTING} : ${found.status}`);
+    process.exit(2);
+  }
+  live = found.body;
+  HOST = live.domains?.[0] ?? HOST;
+  for (const kind of ['live', 'import']) baseline.set(kind, await rawCount(live.id, kind));
+}
 const plan = visits(EVENTS);
 const lostBefore = await metrics();
 const liveBefore = await writer('live');
 let importRun = null;
 let recordRun = null;
-const target = IMPORTS > 0 ? await newProject(cookie, { name: `Banc import ${Date.now()}`, domains: [] }) : null;
+const target = IMPORTS > 0 ? (EXISTING === null ? await newProject(cookie, { name: `Banc import ${Date.now()}`, domains: [] }) : live) : null;
 const importBefore = await writer('import');
 if (REFERENCE) {
   const enabled = await call('PATCH', `${API}/projects/${live.id}`, { cookie, body: { recording: { enabled: true } } });
@@ -271,7 +313,7 @@ if (target) {
   const i0 = REFERENCE ? t0 : Date.now();
   const result = await (importRun ?? imports(cookie, target.id, IMPORTS).then((r) => ({ ...r, end: Date.now() })));
   const iseconds = (result.end - i0) / 1000;
-  const n = await count(target.id);
+  const n = await count(target.id, 'import');
   const importAfter = await writer('import');
   const expected = IMPORTS * PER_CALL;
   console.log(`import : ${IMPORTS} appels de ${PER_CALL}${REFERENCE ? ' (1,5 Kio de propriétés chacun)' : ''}, deux à la fois, visiteurs ${GROUPED ? 'groupés' : 'mélangés'} ; réponses ${JSON.stringify(result.statuses)} ; acceptés ${result.accepted}, écrits ${n} en ${iseconds.toFixed(1)} s : ${Math.round(n / iseconds)} événements/s${writerRate(importBefore, importAfter)}`);
@@ -285,9 +327,10 @@ if (recordRun) {
 }
 if (REFERENCE) {
   const r0 = Date.now();
-  const read = await reads(cookie, live.id, 5, 4);
-  console.log(`lectures : 4 × 5 requêtes de statistiques en parallèle en ${((Date.now() - r0) / 1000).toFixed(1)} s ; réponses ${JSON.stringify(read)}`);
+  const { statuses: read, durations } = await reads(cookie, live.id, 5, 4);
+  console.log(`lectures : 4 × 5 requêtes de statistiques en parallèle en ${((Date.now() - r0) / 1000).toFixed(1)} s (tours : ${durations.join(', ')} s) ; réponses ${JSON.stringify(read)}`);
   expect(Object.keys(read).every((code) => code === '200'), `lectures : réponses ${JSON.stringify(read)}`);
+  expect(durations.every((d) => Number(d) < 5), `lectures : un tour de plus de 5 s (${durations.join(', ')} s)`);
 }
 const lostAfter = await metrics();
 const lost = Object.fromEntries(Object.keys(lostAfter).map((k) => [k, lostAfter[k] - (lostBefore[k] ?? 0)]).filter(([, v]) => v));

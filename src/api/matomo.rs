@@ -60,7 +60,7 @@ async fn read(state: &AppState, params: &HashMap<String, String>) -> Result<Valu
     if token.is_empty() || token.len() > 128 {
         return Err(AppError::Unauthorized);
     }
-    let client = state.pool.get().await?;
+    let mut client = state.pool.get().await?;
     let principal = auth::authenticate_token(&client, token).await?;
     let Principal::Token { project_id: project, scope, .. } = principal else {
         return Err(AppError::Unauthorized);
@@ -121,7 +121,10 @@ async fn read(state: &AppState, params: &HashMap<String, String>) -> Result<Valu
         _ => return Err(AppError::bad("Méthode de rapport indisponible.")),
     };
     let dim = Dimension::parse(dimension).ok_or_else(|| AppError::Internal(format!("dimension {dimension}")))?;
-    let rows = super::stats::audience_rank(&**client, &scope, &range, dim, limit).await?;
+    // Pages et événements joignent les événements aux visites : transaction des rapports.
+    let tx = super::stats::report_transaction(&mut client).await?;
+    let rows = super::stats::audience_rank(&*tx, &scope, &range, dim, limit).await?;
+    tx.commit().await?;
     Ok(json!(
         rows.into_iter()
             .map(|(key, count)| {

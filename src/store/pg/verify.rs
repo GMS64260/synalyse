@@ -103,14 +103,17 @@ fn checks() -> Vec<(&'static str, String)> {
                 AND n.props IS NOT DISTINCT FROM {props}
           GROUP BY 1 HAVING COUNT(*) <> COUNT(n.uuid)"
     );
+    // Une seule jointure des événements et des visites, et non une lecture par visite : sans index
+    // par visite (retiré en 0015), chaque lecture relirait tous les événements de sa fenêtre.
     let actions = format!(
         "SELECT s.project_id, (s.anchor_at AT TIME ZONE p.timezone)::date AS day, 'actions des visites',
-                SUM(a.n)::text, SUM(s.actions)::text
+                SUM(COALESCE(a.n, 0))::text, SUM(s.actions)::text
            FROM sessions s JOIN projects p ON p.id = s.project_id
-          CROSS JOIN LATERAL (SELECT COUNT(*) AS n FROM events e
-                               WHERE e.project_id = s.project_id AND e.session_id = s.id
-                                 AND e.ts BETWEEN s.started_at AND s.last_at AND {new_action}) a
-          GROUP BY 1, 2 HAVING SUM(a.n) <> SUM(s.actions)"
+           LEFT JOIN (SELECT e.project_id, e.session_id, COUNT(*) AS n
+                        FROM events e JOIN sessions t ON t.project_id = e.project_id AND t.id = e.session_id
+                       WHERE e.ts BETWEEN t.started_at AND t.last_at AND {new_action}
+                       GROUP BY 1, 2) a ON a.project_id = s.project_id AND a.session_id = s.id
+          GROUP BY 1, 2 HAVING SUM(COALESCE(a.n, 0)) <> SUM(s.actions)"
     );
     let orphans = "WITH o AS (SELECT e.project_id, COUNT(*) AS n FROM events_v1 e
                                WHERE NOT EXISTS (SELECT 1 FROM sessions_v1 s WHERE s.project_id = e.project_id

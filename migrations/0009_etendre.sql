@@ -45,8 +45,9 @@ CREATE TABLE events (
     props        JSONB,
     PRIMARY KEY (project_id, ts, uuid)
 ) PARTITION BY RANGE (ts);
--- Index (project_id, actor_id, ts) et (project_id, session_id, ts) : créés par l'étape Rust après
--- la copie des données (src/maint/etendre.rs), pour être construits d'un bloc.
+-- Index (project_id, actor_id, ts) : créé par l'étape Rust après la copie des données
+-- (src/maint/etendre.rs), pour être construit d'un bloc. L'index (project_id, session_id, ts) d'alors
+-- est retiré par la migration 0015.
 
 -- Visites, rangées par leur instant d'ancrage, fixé à la création : aucune colonne indexée ne
 -- change ensuite (mises à jour HOT). Le jour d'une visite est le jour local de « anchor_at ».

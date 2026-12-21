@@ -415,7 +415,7 @@ jobs:
     # au-delà du seuil d'un conteneur, sur une mise à mort faute de mémoire ou un redémarrage.
     name: Image Docker et palier S
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -428,3 +428,22 @@ jobs:
         env:
           SYNALYSE_IMAGE: synalyse:ci
         run: tests/petit/petit.sh
+      # La même pile sur une base remplie (étape 5a-4c, tests/volume) : 300 000 événements sur
+      # 30 jours avant la suite, puis tailles, lectures, banc, DDL pendant une requête longue et
+      # rattrapage de la conservation. Volume réduit : l'outillage reste vivant ; la mesure au
+      # repère du palier S se joue en local (deploy/petit/README.md).
+      - name: Tâche « petit » à volume
+        env:
+          SYNALYSE_IMAGE: synalyse:ci
+          SYNALYSE_PETIT_VOLUME: "300000"
+          SYNALYSE_PETIT_VOLUME_JOURS: "30"
+        run: tests/petit/petit.sh
+      - name: Relevés du volume
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: volume-palier-s
+          path: |
+            target/petit/volume-*
+            target/petit/lentes*.txt
+          if-no-files-found: ignore

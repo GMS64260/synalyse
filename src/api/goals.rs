@@ -10,7 +10,7 @@ use tokio_postgres::Row;
 use utoipa::ToSchema;
 
 use super::doc;
-use super::stats::{parse_period, project_scope};
+use super::stats::{parse_period, project_scope, report_transaction};
 use crate::{
     AppState, audit,
     auth::Principal,
@@ -252,14 +252,16 @@ pub async fn report(
     Path(project): Path<i64>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, AppError> {
-    let client = state.pool.get().await?;
+    let mut client = state.pool.get().await?;
     authz::check(&**client, &principal, On::Project(project), Permission::ReadAnalytics, Resource::None).await?;
     let period = parse_period(&query)?;
     let filters = Filters::parse(&query)?;
-    let scope = project_scope(&**client, project).await?;
+    let tx = report_transaction(&mut client).await?;
+    let scope = project_scope(&*tx, project).await?;
     let range = period.range(&scope)?;
-    let goals: Vec<Value> = goals::report(&**client, &scope, &range, &filters)
-        .await?
+    let reports = goals::report(&*tx, &scope, &range, &filters).await?;
+    tx.commit().await?;
+    let goals: Vec<Value> = reports
         .into_iter()
         .map(|g| {
             let rate = if g.sessions > 0 { g.converted as f64 / g.sessions as f64 } else { 0.0 };

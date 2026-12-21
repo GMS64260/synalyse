@@ -355,7 +355,11 @@ test('le rédacteur ne crée aucune partition : un import vers un mois absent re
   const indexes = (table) => sql(`SELECT count(*) FROM pg_indexes WHERE tablename = '${table}'`);
   assert.equal(await indexes(partition('events', year, month)), await indexes('events'));
   assert.equal(await indexes(partition('sessions', year, month)), await indexes('sessions'));
-  assert.equal(await sql(`SELECT array_to_string(reloptions, ',') FROM pg_class WHERE relname = '${partition('sessions', year, month)}'`), 'fillfactor=80');
+  // Paramètres posés à la création : place libre des visites, seuils de l'ANALYZE automatique (0014).
+  const options = (table) => sql(`SELECT array_to_string(reloptions, ',') FROM pg_class WHERE relname = '${partition(table, year, month)}'`);
+  const analyze = 'autovacuum_analyze_threshold=1000,autovacuum_analyze_scale_factor=0.002';
+  assert.equal(await options('sessions'), `fillfactor=80,${analyze}`);
+  assert.equal(await options('events'), analyze);
   assert.equal(await sql(`SELECT count(*) FROM pg_constraint WHERE conname LIKE '%y${year}m%\\_bornes'`), '0');
 
   const accepted = await call('POST', `${root}/import`, { cookie, body: { events } });

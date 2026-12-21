@@ -1,6 +1,11 @@
 # Tâche « petit » (petit.sh) : réglages d'essai par-dessus deploy/petit/compose.yml. Pas de
 # mandataire devant le serveur, et /metrics servi puis publié sur la machine pour les tests.
+# PostgreSQL écrit dans son journal le plan de toute requête de plus de 3 s (auto_explain, sans
+# instrumentation : rien n'est mesuré sous ce seuil) ; petit.sh les relève à la fin.
 services:
+  postgres:
+    command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf",
+              "-c", "session_preload_libraries=auto_explain", "-c", "auto_explain.log_min_duration=3s"]
   synalyse:
     environment:
       SYNALYSE_TRUSTED_PROXIES: "0"

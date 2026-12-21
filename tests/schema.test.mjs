@@ -166,7 +166,7 @@ test('serve et les autres commandes refusent un schéma en retard ; migrate le r
     const started = await cli(neuve, ['serve', '--migrate'], { SYNALYSE_LISTEN: '192.0.2.1:9' });
     assert.notEqual(started.code, 0);
     assert.match(started.stderr, /écoute sur 192\.0\.2\.1:9/, started.stderr);
-    assert.equal(await sqlOk(neuve, SUPER, 'SELECT count(*) FROM schema_migrations WHERE completed'), '13');
+    assert.equal(await sqlOk(neuve, SUPER, 'SELECT count(*) FROM schema_migrations WHERE completed'), '15');
     assert.equal(await sqlOk(neuve, APP, 'SELECT count(*) FROM persons'), '0', 'droits donnés par serve --migrate');
     // Limiteur des connexions (0013) : écrit par le rôle application, sur tous les serveurs.
     // Une liste de droits passe si l'un d'eux est accordé : chacun est vérifié à part.
@@ -224,8 +224,33 @@ test('la migration 0009 reprend sans perte une base au schéma 0008 avec donnée
     assert.equal(await q("SELECT count(*) FROM audience_archive_days WHERE actions IS NOT NULL"), '0', 'ancienne définition gardée');
     assert.equal(await q("SELECT count(*) FROM migration_report WHERE version = 9 AND item = 'visites' AND before <> after"), '0');
     assert.equal(await q("SELECT completed FROM schema_migrations WHERE version = 9"), 't');
-    // Index secondaires construits après la copie.
-    assert.equal(await q("SELECT count(*) FROM pg_indexes WHERE tablename IN ('events', 'sessions') AND indexname IN ('events_actor_idx', 'events_session_idx', 'sessions_actor_idx')"), '3');
+    // Index secondaires construits après la copie ; plus d'index par visite sur les événements (0015).
+    assert.equal(await q("SELECT count(*) FROM pg_indexes WHERE tablename IN ('events', 'sessions') AND indexname IN ('events_actor_idx', 'sessions_actor_idx')"), '2');
+    assert.equal(await q("SELECT count(*) FROM pg_indexes WHERE indexname LIKE '%session\\_id\\_ts\\_idx' OR indexname = 'events_session_idx'"), '0');
+    // Statistiques tenues à jour (0014) : chaque partition reprise porte les seuils de l'ANALYZE automatique.
+    assert.equal(await q(`SELECT count(*) FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
+      WHERE i.inhparent IN ('events'::regclass, 'sessions'::regclass)
+        AND NOT coalesce(c.reloptions, '{}') @> ARRAY['autovacuum_analyze_threshold=1000', 'autovacuum_analyze_scale_factor=0.002']`), '0');
+    assert.ok(Number(await q("SELECT count(*) FROM pg_inherits WHERE inhparent = 'events'::regclass")) > 0);
+    // Les partitions reprises tiennent déjà les seuils de leur création, et 0009 ne construit plus
+    // l'index par visite : 0014 et 0015 sont éprouvées sur l'état qu'elles corrigent. Une partition
+    // de chaque table privée des seuils, l'index par visite reconstruit, versions 14 et 15
+    // oubliées, puis migrate les rejoue. Le fillfactor des visites reste.
+    const first = (table) => q(`SELECT c.relname FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
+      WHERE i.inhparent = '${table}'::regclass ORDER BY 1 LIMIT 1`);
+    const [eventsPart, sessionsPart] = [await first('events'), await first('sessions')];
+    for (const part of [eventsPart, sessionsPart]) await q(`ALTER TABLE ${part} RESET (autovacuum_analyze_threshold, autovacuum_analyze_scale_factor)`);
+    await q('CREATE INDEX events_session_idx ON events (project_id, session_id, ts) WHERE session_id IS NOT NULL');
+    const visitIndexes = "SELECT count(*) FROM pg_indexes WHERE indexname LIKE '%session\\_id\\_ts\\_idx' OR indexname = 'events_session_idx'";
+    assert.ok(Number(await q(visitIndexes)) > 1, 'index par visite reconstruit, partitions comprises');
+    await q('DELETE FROM schema_migrations WHERE version IN (14, 15)');
+    const replayed = await cli(db, ['migrate']);
+    assert.equal(replayed.code, 0, replayed.stdout + replayed.stderr);
+    assert.match(replayed.stdout, /Migrations appliquées : 14, 15 \(/);
+    assert.equal(await q(visitIndexes), '0', 'index par visite retiré par 0015, partitions comprises');
+    const sorted = (part) => q(`SELECT array_to_string(ARRAY(SELECT unnest(reloptions) ORDER BY 1), ',') FROM pg_class WHERE relname = '${part}'`);
+    assert.equal(await sorted(eventsPart), 'autovacuum_analyze_scale_factor=0.002,autovacuum_analyze_threshold=1000');
+    assert.equal(await sorted(sessionsPart), 'autovacuum_analyze_scale_factor=0.002,autovacuum_analyze_threshold=1000,fillfactor=80');
     // Vérification faite : les anciennes tables, et leurs données personnelles, peuvent partir.
     const dropped = await cli(db, ['migrate', 'verify', '9', '--drop']);
     assert.equal(dropped.code, 0, dropped.stdout + dropped.stderr);
@@ -270,11 +295,13 @@ test('la migration 0009 interrompue reprend où elle s\'était arrêtée ; verif
     // Un événement perdu, une visite et une fiche modifiées : chaque contrôle le dit, sans
     // afficher d'identifiant d'utilisateur ni de propriété.
     await q("DELETE FROM events WHERE uuid = (SELECT uuid FROM events WHERE name = '$pageview' ORDER BY ts, uuid LIMIT 1)");
-    await q('UPDATE sessions SET pageviews = pageviews + 1 WHERE id = (SELECT id FROM sessions ORDER BY anchor_at, id LIMIT 1)');
+    // Actions : la suppression baisse le compte des événements, la hausse ici celui des visites ;
+    // les deux ne peuvent pas s'annuler.
+    await q('UPDATE sessions SET pageviews = pageviews + 1, actions = actions + 1 WHERE id = (SELECT id FROM sessions ORDER BY anchor_at, id LIMIT 1)');
     await q(`UPDATE persons SET properties = properties || '{"secret": "valeur-privee"}' WHERE id = (SELECT id FROM persons ORDER BY id LIMIT 1)`);
     const seen = await cli(db, ['migrate', 'verify', '9', '--drop']);
     assert.notEqual(seen.code, 0, 'des écarts');
-    for (const check of ['visites', 'événements', 'contenu', 'personnes']) assert.match(seen.stdout, new RegExp(`écart \\[${check}\\]`), check);
+    for (const check of ['visites', 'événements', 'contenu', 'actions', 'personnes']) assert.match(seen.stdout, new RegExp(`écart \\[${check}\\]`), check);
     assert.match(seen.stdout, /personne \d+ : fiche → différente : propriétés/);
     assert.doesNotMatch(seen.stdout, /valeur-privee|client-\d|secret/, 'aucune donnée personnelle dans la sortie');
     assert.match(seen.stderr, /écart\(s\) ; les anciennes tables sont gardées/);

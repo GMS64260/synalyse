@@ -26,9 +26,10 @@ const DDL: &str = include_str!("../../migrations/0009_etendre.sql");
 
 /// Index secondaires, construits après la copie : un index rempli d'un bloc est plus compact et
 /// plus vite construit qu'un index entretenu ligne à ligne pendant la copie (architecture § 3.7).
+/// L'index par visite d'`events` n'est plus construit : la migration 0015 le retire (mesures de
+/// l'étape 5a-4c).
 const INDEXES: &str = "
     CREATE INDEX IF NOT EXISTS events_actor_idx ON events (project_id, actor_id, ts);
-    CREATE INDEX IF NOT EXISTS events_session_idx ON events (project_id, session_id, ts) WHERE session_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS sessions_actor_idx ON sessions (project_id, actor_id, anchor_at DESC);";
 
 /// Essai de reprise : nombre de mois copiés après lequel l'étape s'arrête en erreur, comme si
@@ -249,6 +250,7 @@ mod tests {
         }
         // Les index secondaires attendent la fin de la copie.
         assert!(!DDL.contains("CREATE INDEX events_") && !DDL.contains("CREATE INDEX sessions_"));
-        assert_eq!(INDEXES.matches("CREATE INDEX IF NOT EXISTS").count(), 3);
+        assert_eq!(INDEXES.matches("CREATE INDEX IF NOT EXISTS").count(), 2);
+        assert!(!INDEXES.contains("session_id"), "plus d'index par visite sur les événements (0015)");
     }
 }

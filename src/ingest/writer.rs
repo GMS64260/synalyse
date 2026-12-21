@@ -13,10 +13,14 @@
 //!   (§ 3.3) : deux lots, de deux serveurs ou des deux files, ne s'interbloquent pas et n'ouvrent
 //!   pas deux visites pour la même personne. Ni `NOTIFY` ni DDL (P11) : un mois absent est demandé
 //!   à la tâche « partitions » hors de la transaction.
-//! - **Erreurs** : une erreur passagère (interblocage, sérialisation, connexion perdue) donne un
-//!   seul nouvel essai. Une erreur de données (classes SQLSTATE 22, 23 et 54) fait couper le lot en
-//!   deux, récursivement, jusqu'à isoler l'événement que la base refuse : il est écarté et compté
-//!   (`data_error`), le reste du lot est écrit. Une autre erreur perd le lot, compté (`write_error`).
+//! - **Erreurs** ([`next_step`]) : une erreur passagère (interblocage, sérialisation, connexion
+//!   perdue, délai dépassé ou instruction annulée) donne un seul nouvel essai. Une tranche d'import
+//!   qui dépasse encore le délai après lui est coupée en deux, une fois ; une moitié qui le dépasse
+//!   encore fait répondre 503 à l'import, qui rejoue. Une erreur de données (classes SQLSTATE 22,
+//!   23 et 54) fait couper le lot en deux, récursivement, jusqu'à isoler l'événement que la base
+//!   refuse : il est écarté et compté (`data_error`), le reste du lot est écrit. Une autre erreur, ou
+//!   une erreur passagère qui persiste en direct, perd la partie, comptée (`write_error`), et fait
+//!   échouer un import.
 //!
 //! Il ne crée jamais de partition (§ 3.7) : un mois absent est demandé à la tâche « partitions ».
 //! En direct, les événements de ce mois sont écartés et comptés (le retard est borné : la tâche
@@ -323,7 +327,8 @@ async fn run_imports(pool: Pool, mut rx: mpsc::Receiver<Import>, forget: mpsc::W
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Failure {
     /// Interblocage, sérialisation, connexion perdue, base qui redémarre, instruction trop
-    /// longue (attente d'un verrou tenu par l'autre file ou un autre serveur) : un nouvel essai.
+    /// longue (attente d'un verrou tenu par l'autre file ou un autre serveur) ou annulée : un
+    /// nouvel essai. Ce qui suit un second échec dépend de [`next_step`].
     Transient,
     /// La base refuse une valeur du lot : bissection jusqu'à l'événement fautif, écarté.
     Data,
@@ -361,15 +366,58 @@ fn failure(error: &AppError) -> Failure {
     }
 }
 
-/// Coupes au plus par appel de `write_resilient` : un lot que la base refuse en bloc (des
-/// événements fautifs partout) ne coûte pas 2N transactions ; au-delà, une partie refusée est
-/// écartée entière, et comptée.
+/// Instruction interrompue par `statement_timeout` (ou annulée).
+fn timed_out(error: &AppError) -> bool {
+    matches!(error, AppError::Database { state: Some(state), .. } if *state == SqlState::QUERY_CANCELED)
+}
+
+/// Coupes au plus par appel de `write_resilient`, pour les erreurs de données et de capacité : un
+/// lot que la base refuse en bloc (des événements fautifs partout) ne coûte pas 2N transactions ;
+/// au-delà, une partie refusée est écartée entière, et comptée.
 const MAX_SPLITS: usize = 32;
 
-/// Écrit un lot : une erreur passagère donne un nouvel essai, une erreur de données fait couper
-/// le lot en deux jusqu'à isoler les événements refusés. Une autre erreur perd la partie en cours
-/// en direct (comptée), ou interrompt un import : les parties déjà écrites le restent (un import
-/// rejoué les compte comme doublons).
+/// Coupes sur délai dépassé au plus par tranche d'import, hors de [`MAX_SPLITS`]. Une seule : la
+/// moitié d'une tranche de 5 000 événements lourds tient dans le délai même sous charge dans une
+/// base de 3 M d'événements (étape 5a-4c). Si elle le dépasse encore, la base est lente pour tout
+/// le monde : couper davantage ne ferait qu'allonger l'attente (10 s par partie, nouvel essai
+/// compris) avant le même échec.
+const MAX_TIMEOUT_SPLITS: u8 = 1;
+
+/// Suite donnée à une partie qui échoue encore, nouvel essai compris s'il y en a eu un.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next {
+    /// Coupée en deux, chaque moitié écrite à son tour.
+    Split,
+    /// Écartée et comptée comme refusée (événement fautif isolé, ou coupes épuisées).
+    Refuse,
+    /// Perdue et comptée (direct).
+    Lose,
+    /// L'appel d'import échoue ; les parties déjà écrites le restent.
+    Fail,
+}
+
+/// Décision pour une partie de `len` événements en échec. `late` : le délai d'instruction est
+/// encore dépassé ([`timed_out`]) ; `timeout_splits` : coupes sur délai déjà subies par cette
+/// partie ; `splits` : coupes de données ou de capacité déjà faites dans l'appel.
+///
+/// Le délai ne fait couper qu'à l'import : un lot du direct (500 événements au plus) tient dans le
+/// délai quand la base va bien, et la tâche unique du direct ne doit pas attendre davantage.
+fn next_step(kind: Failure, late: bool, import: bool, len: usize, timeout_splits: u8, splits: usize) -> Next {
+    match kind {
+        Failure::Data | Failure::Capacity if len > 1 && splits < MAX_SPLITS => Next::Split,
+        Failure::Data => Next::Refuse,
+        Failure::Transient if late && import && len > 1 && timeout_splits < MAX_TIMEOUT_SPLITS => Next::Split,
+        _ if import => Next::Fail,
+        _ => Next::Lose,
+    }
+}
+
+/// Écrit un lot : une erreur passagère donne un nouvel essai, puis la suite de [`next_step`] :
+/// une erreur de données ou de capacité fait couper le lot en deux jusqu'à isoler les événements
+/// refusés, un délai encore dépassé coupe une tranche d'import une fois. Une autre erreur perd la
+/// partie en cours en direct (comptée), ou interrompt un import : les parties déjà écrites le
+/// restent (un import rejoué les compte comme doublons). Un import interrompu par le délai reçoit
+/// 503 et `Retry-After`.
 async fn write_resilient(
     pool: &Pool,
     state: &mut State,
@@ -396,15 +444,16 @@ async fn write_resilient(
     };
     // Tranches égales : 5 000 événements en tranches de 4 096 au plus font deux tranches de 2 500.
     let tranche = batch.len().div_ceil(batch.len().div_ceil(tranche).max(1)).max(1);
-    let mut parts = Vec::new();
+    // Chaque partie porte ses coupes sur délai (`MAX_TIMEOUT_SPLITS`).
+    let mut parts: Vec<(Vec<CanonicalEvent>, u8)> = Vec::new();
     while batch.len() > tranche {
         let rest = batch.split_off(tranche);
-        parts.push(std::mem::replace(&mut batch, rest));
+        parts.push((std::mem::replace(&mut batch, rest), 0));
     }
-    parts.push(batch);
+    parts.push((batch, 0));
     parts.reverse();
     let mut splits = 0;
-    while let Some(part) = parts.pop() {
+    while let Some((part, timeout_splits)) = parts.pop() {
         state.touched.clear();
         let mut result = timed_write(pool, state, &part, imported_project).await;
         if let Err(error) = &result
@@ -434,36 +483,53 @@ async fn write_resilient(
         };
         state.forget_attempt();
         let kind = failure(&error);
-        let splittable = matches!(kind, Failure::Data | Failure::Capacity);
-        if splittable && part.len() > 1 && splits < MAX_SPLITS {
-            splits += 1;
-            let mut first = part;
-            let second = first.split_off(first.len() / 2);
-            parts.push(second);
-            parts.push(first);
-            continue;
-        }
-        if kind == Failure::Data {
-            // Événement fautif isolé, ou coupes épuisées : la partie est écartée. En direct, une
-            // perte ; à l'import, un refus que la réponse annonce au client.
-            if imported_project.is_some() {
-                metrics::reject(metrics::Rejection::Import, part.len() as u64);
-            } else {
-                metrics::lose(metrics::Loss::DataError, part.len() as u64);
+        // Délai encore dépassé après le nouvel essai : le travail de la partie plutôt qu'une attente
+        // de verrou. Le délai borne chaque instruction ; sous la charge de référence, dans une base
+        // de 3 M d'événements, une transaction de 1 000 événements lourds prend de 0,5 à 1,2 s
+        // (étape 5a-4c) : l'instruction la plus lourde d'une tranche de 5 000 peut approcher 5 s.
+        let late = timed_out(&error);
+        match next_step(kind, late, imported_project.is_some(), part.len(), timeout_splits, splits) {
+            Next::Split => {
+                let timeout_splits = if kind == Failure::Transient {
+                    timeout_splits + 1
+                } else {
+                    splits += 1;
+                    timeout_splits
+                };
+                let mut first = part;
+                let second = first.split_off(first.len() / 2);
+                parts.push((second, timeout_splits));
+                parts.push((first, timeout_splits));
             }
-            if let Some(skipped) = REFUSED_LOG.allow() {
-                tracing::warn!(%error, evenements = part.len(), autres = skipped, "événements refusés par la base, écartés");
+            Next::Refuse => {
+                // Événement fautif isolé, ou coupes épuisées : la partie est écartée. En direct, une
+                // perte ; à l'import, un refus que la réponse annonce au client.
+                if imported_project.is_some() {
+                    metrics::reject(metrics::Rejection::Import, part.len() as u64);
+                } else {
+                    metrics::lose(metrics::Loss::DataError, part.len() as u64);
+                }
+                if let Some(skipped) = REFUSED_LOG.allow() {
+                    tracing::warn!(%error, evenements = part.len(), autres = skipped, "événements refusés par la base, écartés");
+                }
+                total.refused += part.len();
             }
-            total.refused += part.len();
-            continue;
+            // Un import échoue (le client rejoue, les parties écrites comptent comme doublons).
+            // Un délai qui persiste tient à la base, lente pour l'instant, pas à l'appel : 503.
+            Next::Fail if late => {
+                tracing::warn!(%error, evenements = part.len(), "import interrompu : délai encore dépassé après une coupe");
+                return Err(AppError::Unavailable {
+                    message: "L'écriture est trop lente pour l'instant : réessayez.".into(),
+                    retry_after: BUSY_RETRY_SECONDS,
+                });
+            }
+            Next::Fail => return Err(error),
+            // En direct, la partie est perdue et comptée, la suite est écrite.
+            Next::Lose => {
+                metrics::lose(metrics::Loss::WriteError, part.len() as u64);
+                tracing::error!(%error, evenements = part.len(), "lot d'événements non écrit");
+            }
         }
-        // Une autre erreur : un import échoue (le client rejoue, les parties écrites comptent
-        // comme doublons) ; en direct, la partie est perdue et comptée, la suite est écrite.
-        if imported_project.is_some() {
-            return Err(error);
-        }
-        metrics::lose(metrics::Loss::WriteError, part.len() as u64);
-        tracing::error!(%error, evenements = part.len(), "lot d'événements non écrit");
     }
     Ok(total)
 }
@@ -920,6 +986,46 @@ mod tests {
         assert_eq!(tranche_size(Some(64)), 1280);
         assert_eq!(tranche_size(Some(256)), 5000);
         assert_eq!(tranche_size(Some(10_000)), 5000);
+    }
+
+    /// Un délai dépassé est une erreur passagère (nouvel essai) ; seul lui est reconnu par
+    /// `timed_out`, pas les autres erreurs passagères ni le manque de mémoire.
+    #[test]
+    fn timeouts_are_transient() {
+        let db = |state: SqlState| AppError::Database { message: "essai".into(), state: Some(state) };
+        let timeout = db(SqlState::QUERY_CANCELED);
+        assert_eq!(failure(&timeout), Failure::Transient);
+        assert!(timed_out(&timeout));
+        for other in [SqlState::T_R_DEADLOCK_DETECTED, SqlState::T_R_SERIALIZATION_FAILURE, SqlState::OUT_OF_MEMORY] {
+            assert!(!timed_out(&db(other.clone())), "{other:?}");
+        }
+        assert!(!timed_out(&AppError::Database { message: "connexion perdue".into(), state: None }));
+    }
+
+    /// Suite d'une partie en échec : coupe sur délai à l'import seulement, une fois par tranche et
+    /// hors du budget des refus ; bissection des refus et de la capacité jusqu'au budget.
+    #[test]
+    fn failed_parts_follow_the_rules() {
+        use Failure::*;
+        // Délai encore dépassé : une coupe à l'import, puis l'échec (503) ; jamais en direct.
+        assert_eq!(next_step(Transient, true, true, 5000, 0, 0), Next::Split);
+        assert_eq!(next_step(Transient, true, true, 5000, 0, MAX_SPLITS), Next::Split, "hors du budget des refus");
+        assert_eq!(next_step(Transient, true, true, 2500, 1, 0), Next::Fail);
+        assert_eq!(next_step(Transient, true, true, 1, 0, 0), Next::Fail);
+        assert_eq!(next_step(Transient, true, false, 500, 0, 0), Next::Lose);
+        // Autre erreur passagère qui persiste : jamais coupée.
+        assert_eq!(next_step(Transient, false, true, 5000, 0, 0), Next::Fail);
+        assert_eq!(next_step(Transient, false, false, 500, 0, 0), Next::Lose);
+        // Refus : bissection jusqu'à l'événement, puis écarté ; budget épuisé : écarté entier.
+        assert_eq!(next_step(Data, false, true, 2, 0, 0), Next::Split);
+        assert_eq!(next_step(Data, false, false, 1, 0, 0), Next::Refuse);
+        assert_eq!(next_step(Data, false, true, 300, 1, MAX_SPLITS), Next::Refuse);
+        // Capacité : coupée tant qu'il le faut ; un événement seul est perdu, ou l'import échoue.
+        assert_eq!(next_step(Capacity, false, false, 64, 0, 0), Next::Split);
+        assert_eq!(next_step(Capacity, false, false, 1, 0, 0), Next::Lose);
+        assert_eq!(next_step(Capacity, false, true, 1, 0, 0), Next::Fail);
+        assert_eq!(next_step(Other, false, true, 5000, 0, 0), Next::Fail);
+        assert_eq!(next_step(Other, false, false, 500, 0, 0), Next::Lose);
     }
 
     #[test]

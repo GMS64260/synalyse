@@ -1,0 +1,33 @@
+-- 0015 « index_visite » : retrait de l'index `events_session_idx (project_id, session_id, ts)`
+-- (étape 5a-4c, architecture § 3.7 : « gardé, à remesurer »).
+--
+-- Mesures au palier S, dans une base de 3 M d'événements sur 30 jours :
+-- - les lectures n'y gagnent rien. Sur 30 et 90 jours, chaque écran parcourt la période par la clé
+--   primaire ou en entier, avec ou sans lui. Une journée se lit par hachage en 0,7 s sans lui
+--   (0,9 s par l'index). Un filtre qui ne garde que 1 % des visites est même plus lent avec lui
+--   (15 s contre 6,5 s) : chaque visite y coûte des lectures au hasard dans un tas qui ne tient pas
+--   en mémoire ;
+-- - il coûtait à chaque événement écrit 51 octets et une insertion à une place au hasard : sans
+--   lui, le journal d'écriture baisse d'un tiers (7 100 à 4 700 octets par événement, même réglage
+--   de `wal_compression`).
+--
+-- Les événements d'une visite se lisent, si besoin, par la clé primaire `(project_id, ts, uuid)`
+-- entre le début et la fin de la visite, filtrés par `session_id`, ou par l'index de la personne
+-- `(project_id, actor_id, ts)` pour chaque acteur de la visite : le sien, et ceux d'avant
+-- l'identification (`person_overrides`), dont les événements gardent l'acteur anonyme.
+--
+-- Sans lui, aucune boucle imbriquée n'est bonne pour joindre les événements et les visites d'une
+-- période : elle relirait tout le jour pour chaque visite. PostgreSQL en choisit une quand les
+-- statistiques ignorent les lignes du jour (projet neuf, rafale lue avant l'ANALYZE suivant) :
+-- les rapports lisent donc dans une transaction qui les écarte (`report_transaction`,
+-- src/api/stats.rs).
+--
+-- La migration 0009 ne le construit plus ; il reste sur les bases qu'elle a déjà migrées, d'où ce
+-- retrait.
+--
+-- Migration légère : DROP INDEX d'un index partitionné prend ACCESS EXCLUSIVE sur `events` et ses
+-- partitions le temps de retirer les fichiers, sous `lock_timeout` (5 s, puis nouvel essai ; un
+-- VACUUM contre le bouclage des identifiants de transaction ne cède pas, la migration se relance
+-- après lui). CONCURRENTLY n'est pas possible sur un index partitionné.
+
+DROP INDEX IF EXISTS events_session_idx;

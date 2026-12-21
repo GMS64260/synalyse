@@ -43,7 +43,10 @@ mib() { awk -v b="$1" 'BEGIN { printf "%.1f Mio", b / 1048576 }'; }
 # Une copie de deploy/petit, avec ses propres secrets d'essai.
 [ ! -d "$WORK/sauvegardes" ] || rmdir "$WORK/sauvegardes" 2>/dev/null \
   || { echo "petit : $WORK/sauvegardes n'est pas vide (sauvegarde d'un passage interrompu, à effacer sous root)" >&2; exit 1; }
-rm -rf "$WORK" "$REPORT" "$REPORT.phase" "$REPORT.phases"; mkdir -p "$(dirname "$WORK")"
+# Plans des requêtes de plus de 3 s, un fichier par sorte de passage : en CI, le passage à volume suit
+# le passage ordinaire dans le même dossier, et n'efface pas ses plans.
+SLOW="$ROOT/target/petit/lentes${SYNALYSE_PETIT_VOLUME:+-volume}.txt"
+rm -rf "$WORK" "$REPORT" "$REPORT.phase" "$REPORT.phases" "$ROOT"/target/petit/volume-* "$SLOW"; mkdir -p "$(dirname "$WORK")"
 cp -r "$ROOT/deploy/petit" "$WORK"
 rm -rf "$WORK/secrets"
 "$WORK/secrets.sh" >/dev/null
@@ -135,12 +138,43 @@ export SYNALYSE_TEST_PSQL="${DOCKER[*]} exec -i ${ID[postgres]} psql" SYNALYSE_T
   SYNALYSE_TEST_BORNES=1 SYNALYSE_TEST_PASSWORD_CHECKS=1
 unset SYNALYSE_TEST_CLI SYNALYSE_TEST_CLI_PREFIX SYNALYSE_TEST_POISON_PATH
 status=0
+
+# Base remplie (étape 5a-4c) : avec SYNALYSE_PETIT_VOLUME=<événements>, un projet « Volume » est
+# rempli par tests/volume/remplir.sh avant tout le reste (SYNALYSE_PETIT_VOLUME_JOURS jours jusqu'à
+# la veille, 90 par défaut ; part d'événements larges SYNALYSE_PETIT_VOLUME_LARGES, 0,5 par défaut), puis
+# ses tailles et ses lectures sont relevées (tests/volume/mesure.mjs). La suite, les tests en série
+# et le banc tournent ensuite sur cette base, le banc par la phase « ingestion » de mesure.mjs, qui
+# relève aussi le journal d'écriture ; enfin, DDL de partition pendant une requête longue, puis
+# rattrapage de la conservation du projet (SYNALYSE_PETIT_VOLUME_FIN : phases de cette dernière
+# mesure, « ddl,conservation » par défaut ; « ddl » garde la base remplie, pour des essais sur la
+# pile gardée). Relevés dans target/petit/volume-*.{json,md}.
+volume=""
+if [ -n "${SYNALYSE_PETIT_VOLUME:-}" ]; then
+  volume=$(node --input-type=module -e "import { login, newProject } from './tests/helpers.mjs';
+    const p = await newProject(await login(), { name: 'Volume', domains: ['site.test'] }); console.log(p.id);")
+  tests/volume/remplir.sh --projet "$volume" --evenements "$SYNALYSE_PETIT_VOLUME" \
+    --jours "${SYNALYSE_PETIT_VOLUME_JOURS:-90}" --larges "${SYNALYSE_PETIT_VOLUME_LARGES:-0.5}"
+  pg -d synalyse -c 'VACUUM ANALYZE events, sessions, persons, person_distinct_ids' >/dev/null
+  mark "remplissage"
+  node tests/volume/mesure.mjs --projet "$volume" --phases tailles,lectures --sortie "$ROOT/target/petit/volume-lectures.json" || status=1
+  mark "lectures à volume"
+fi
+
 node --test tests/*.test.mjs || status=1
 mark "suite d'intégration"
 node --test --test-concurrency=1 tests/serie/*.test.mjs || status=1
 mark "tests en série, bornes comprises"
-node tests/banc/rafale.mjs --reference --strict "$@" || status=1
+if [ -n "$volume" ]; then
+  node tests/volume/mesure.mjs --projet "$volume" --phases ingestion --sortie "$ROOT/target/petit/volume-ingestion.json" || status=1
+else
+  node tests/banc/rafale.mjs --reference --strict "$@" || status=1
+fi
 mark "banc de référence"
+if [ -n "$volume" ]; then
+  SYNALYSE_TEST_CLI="${DOCKER[*]} exec -i ${ID[synalyse]} synalyse" node tests/volume/mesure.mjs --projet "$volume" \
+    --phases "${SYNALYSE_PETIT_VOLUME_FIN:-ddl,conservation}" --sortie "$ROOT/target/petit/volume-conservation.json" || status=1
+  mark "DDL et rattrapage de la conservation"
+fi
 compose exec -T synalyse synalyse jobs run --now >/dev/null || { echo "petit : jobs run en échec" >&2; status=1; }
 mark "tâches de fond"
 pg -d synalyse -c 'VACUUM events, sessions' >/dev/null || status=1
@@ -161,6 +195,14 @@ echo "$report" | node -e 'let s = ""; process.stdin.on("data", (d) => { s += d; 
 mark "sauvegarde et état"
 kill -TERM "$sampler"; wait "$sampler" || true; sampler=""
 summary="PostgreSQL $server (mémoire partagée $shared) ; plafonds : $limits."
+# Requêtes de plus de 3 s (auto_explain, tests/petit/essai.yml) : leurs plans, relevés sans échec.
+compose logs --no-log-prefix postgres 2>/dev/null \
+  | awk '/ LOG:  duration: [0-9.]+ ms  plan:/ { keep = 1; print; next } /^[0-9]{4}-[0-9]{2}-[0-9]{2} / { keep = 0 } keep' \
+  > "$SLOW" || true
+slow=$(grep -c ' LOG:  duration: ' "$SLOW" || true)
+summary+=$'\n'"- requêtes de plus de 3 s : ${slow:-0}"
+# Un `if` et non `$([ … ] && echo …)` : sous set -e, une substitution qui rend 1 arrêterait le script.
+if [ "${slow:-0}" -gt 0 ]; then summary+=" (plans dans target/petit/$(basename "$SLOW"))"; fi
 killed=0
 over=0
 while read -r name peak anon shmem kills; do
@@ -190,7 +232,14 @@ while IFS=$'\t' read -r name rest; do
   summary+=$'\n'"${line%,}"
 done < "$REPORT.phases"
 echo "$summary"
-[ -n "${GITHUB_STEP_SUMMARY:-}" ] && printf '### Tâche « petit »\n\n%s\n' "$summary" >> "$GITHUB_STEP_SUMMARY"
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+  if [ -n "$volume" ]; then
+    printf '### Tâche « petit » à volume (%s événements)\n\n%s\n\n' "$SYNALYSE_PETIT_VOLUME" "$summary" >> "$GITHUB_STEP_SUMMARY"
+    cat "$ROOT"/target/petit/volume-*.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+  else
+    printf '### Tâche « petit »\n\n%s\n' "$summary" >> "$GITHUB_STEP_SUMMARY"
+  fi
+fi
 if [ "$over" -ne 0 ]; then
   echo "petit : un conteneur dépasse son seuil" >&2; status=1
 fi

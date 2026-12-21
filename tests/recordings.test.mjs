@@ -32,13 +32,21 @@ function sample(start, { host = 'demo.test', path = '/tarifs' } = {}) {
   ];
 }
 
-function send(key, id, events, { distinct = 'visiteur-consentant-1', gzip = false, ua = BROWSER } = {}) {
+/** Envoi d'un morceau, rejoué sur 503 après son Retry-After, comme le contrat le demande : un autre
+ * fichier de la suite peut tenir au même moment la part du budget d'admission laissée aux envois en
+ * gros (vu au palier S). Aucun test de ce fichier n'attend de 503. */
+async function send(key, id, events, { distinct = 'visiteur-consentant-1', gzip = false, ua = BROWSER } = {}) {
   const body = typeof events === 'string' ? events : JSON.stringify({ d: distinct, e: events });
-  return fetch(`${BASE}/r?k=${encodeURIComponent(key)}&rid=${encodeURIComponent(id)}${gzip ? '&z=1' : ''}`, {
-    method: 'POST',
-    headers: { 'content-type': 'text/plain', 'user-agent': ua },
-    body: gzip ? gzipSync(body) : body,
-  });
+  for (let i = 0; ; i += 1) {
+    const res = await fetch(`${BASE}/r?k=${encodeURIComponent(key)}&rid=${encodeURIComponent(id)}${gzip ? '&z=1' : ''}`, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain', 'user-agent': ua },
+      body: gzip ? gzipSync(body) : body,
+    });
+    if (res.status !== 503 || i === 5) return res;
+    await res.arrayBuffer();
+    await new Promise((r) => setTimeout(r, Number(res.headers.get('retry-after') ?? 1) * 1000));
+  }
 }
 
 const enable = (cookie, project, recording = {}) =>

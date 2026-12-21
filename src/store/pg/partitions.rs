@@ -24,6 +24,20 @@ use crate::maint::DDL_LOCK_TIMEOUT;
 /// pour la tâche qui le supprime.
 const MONTH_LOCK: i32 = 0x5359_4E50;
 
+/// ANALYZE automatique d'une partition après 1 000 lignes modifiées plus 0,2 % de ses lignes, au
+/// lieu de 10 % : en fin de mois, au moins 1,4 h d'événements (0,2 % de 30 jours), environ 2 h à
+/// 1 M d'événements par mois et 4 h à 0,3 M.
+///
+/// Les lectures visent surtout la tête de la série (aujourd'hui, hier). Aucun index ne commence
+/// par `ts` ni par `anchor_at` : PostgreSQL ne peut pas lire leur maximum réel, et il estime à une
+/// ligne toute période postérieure au dernier ANALYZE. Avec 10 %, la tête restait hors des
+/// statistiques jusqu'à trois jours en fin de mois ; la jointure des événements et des visites du
+/// jour devenait une boucle imbriquée quadratique : 20 s pour 20 000 événements et 3 000 visites
+/// dans une base de 3 M d'événements, 0,9 s une fois les statistiques à jour (étape 5a-4c). Un
+/// ANALYZE lit un échantillon de 15 000 lignes (`default_statistics_target = 50` au palier S) :
+/// 0,6 s pour une partition de 490 Mio (1 M d'événements par mois).
+const ANALYZE_OPTIONS: &str = "autovacuum_analyze_threshold = 1000, autovacuum_analyze_scale_factor = 0.002";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Table {
     Events,
@@ -47,12 +61,20 @@ impl Table {
         }
     }
 
-    /// Les visites sont mises à jour : 20 % de place libre pour des mises à jour HOT (§ 3.6).
-    fn options(self) -> &'static str {
+    /// Paramètres de chaque partition, posés à sa création et à son rattachement (la migration 0014
+    /// les a posés sur les partitions qui existaient avant elle) :
+    /// - les visites sont mises à jour : 20 % de place libre pour des mises à jour HOT (§ 3.6) ;
+    /// - statistiques tenues à jour par l'ANALYZE automatique ([`ANALYZE_OPTIONS`]).
+    fn params(self) -> String {
         match self {
-            Self::Events => "",
-            Self::Sessions => " WITH (fillfactor = 80)",
+            Self::Events => ANALYZE_OPTIONS.to_owned(),
+            Self::Sessions => format!("fillfactor = 80, {ANALYZE_OPTIONS}"),
         }
+    }
+
+    /// Clause `WITH (…)` de la création d'une partition.
+    fn options(self) -> String {
+        format!(" WITH ({})", self.params())
     }
 
     /// Nom de la partition d'un mois, par exemple `events_y2026m11`. Construit à partir d'une
@@ -244,14 +266,18 @@ fn create_sql(table: Table, month: NaiveDate) -> String {
     )
 }
 
+/// Une table détachée (rapportée d'un export ou d'une restauration) peut ne pas porter les
+/// paramètres des partitions : ils sont posés avant le rattachement, qui verrouille déjà la table.
 fn attach_sql(table: Table, month: NaiveDate) -> String {
     format!(
         "SET LOCAL lock_timeout = '{DDL_LOCK_TIMEOUT}';
-         ALTER TABLE public.{} ATTACH PARTITION public.{} FOR VALUES FROM ({}) TO ({});",
-        table.name(),
-        table.partition(month),
-        bound(month),
-        bound(next_month(month))
+         ALTER TABLE public.{name} SET ({params});
+         ALTER TABLE public.{parent} ATTACH PARTITION public.{name} FOR VALUES FROM ({from}) TO ({to});",
+        parent = table.name(),
+        name = table.partition(month),
+        params = table.params(),
+        from = bound(month),
+        to = bound(next_month(month))
     )
 }
 
@@ -420,6 +446,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn analyze_options_match_migration_0014() {
+        // Les partitions d'avant 0014 reçoivent ces paramètres de la migration, les suivantes de
+        // `options()` : les deux textes doivent rester identiques.
+        let migration = include_str!("../../../migrations/0014_statistiques.sql");
+        assert!(migration.contains(&format!("SET ({ANALYZE_OPTIONS})")), "{migration}");
+        for table in Table::BOTH {
+            assert!(table.options().contains(ANALYZE_OPTIONS), "{table:?}");
+            // Une table détachée qu'on rattache reçoit aussi tous les paramètres, avant l'ATTACH.
+            let attach = attach_sql(table, NaiveDate::from_ymd_opt(2024, 3, 1).unwrap());
+            let set = attach.find(&format!("SET ({})", table.params())).expect(&attach);
+            assert!(set < attach.find("ATTACH PARTITION").unwrap(), "{attach}");
+        }
+        assert!(Table::Sessions.params().starts_with("fillfactor = 80, "));
     }
 
     #[test]

@@ -49,6 +49,7 @@ pub const MIGRATIONS: &[Migration] = &[
     sql(13, "connexions", include_str!("../../migrations/0013_connexions.sql")),
     sql(14, "statistiques", include_str!("../../migrations/0014_statistiques.sql")),
     sql(15, "index_visite", include_str!("../../migrations/0015_index_visite.sql")),
+    sql(16, "jetons_organisation", include_str!("../../migrations/0016_jetons_organisation.sql")),
 ];
 
 /// Verrou consultatif : un seul processus migre à la fois.

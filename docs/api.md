@@ -19,10 +19,10 @@ Les routes de collecte et d'exploitation ne font pas partie de cette API et ne s
 
 ## Authentification
 
-Deux façons, décrites dans la description comme les schémas de sécurité `session` et `jeton` :
+Deux façons, décrites dans la description comme les schémas de sécurité `session` et `jeton` (`jeton_organisation` pour ce qu'un jeton d'organisation ouvre en plus) :
 
 - **Session de l'interface** : `POST /api/v1/auth/login` avec `{"email", "password"}` pose le cookie `synalyse_session` (HttpOnly, 30 jours). `POST /api/v1/auth/logout` le retire.
-- **Jeton d'API** : `Authorization: Bearer syn_…`, créé dans l'interface (réglages du projet, section « Jetons d'API ») ou par `POST /api/v1/projects/{project_id}/tokens`. Sa valeur n'est montrée qu'une fois ; seule son empreinte est gardée. Un jeton vaut pour un seul projet et une portée :
+- **Jeton d'API** : `Authorization: Bearer syn_…`, créé dans l'interface (réglages du projet, section « Jetons d'API ») ou par `POST /api/v1/projects/{project_id}/tokens`. Sa valeur n'est montrée qu'une fois ; seule son empreinte est gardée. Un jeton vaut pour un seul projet, ou pour tous ceux d'une organisation, et pour une portée :
 
 | Portée | Ouvre |
 |---|---|
@@ -31,7 +31,15 @@ Deux façons, décrites dans la description comme les schémas de sécurité `se
 | `ingest` | l'import d'événements datés |
 | `admin` | tout le projet : réglages, jetons, objectifs, entonnoirs, données personnelles, suppression d'enregistrements |
 
-Un jeton n'ouvre jamais le compte, l'organisation (réglages, journal d'audit, accès du support, état du service) ni les rôles des membres : ces opérations demandent une session. Chaque opération de la description liste les exigences de sécurité qui l'ouvrent : ce sont des alternatives.
+**Jeton d'organisation** : il ouvre tous les projets de l'organisation, présents et à venir, dans sa portée. C'est celui d'un tableau de bord interne qui suit tous vos sites. Il se crée dans l'interface (« Journal », section « Jetons pour tous les sites »), par `POST /api/v1/orgs/{org_id}/tokens`, ou sur le serveur, sans afficher sa valeur :
+
+```bash
+synalyse admin token --org 1 --name tableau-de-bord > jeton   # portée read par défaut (--scope)
+```
+
+Il liste les projets (`GET /api/v1/orgs/{org_id}/projects`) et, avec la portée `admin`, en crée (`POST`, même adresse). Il n'est pas accepté par les rapports compatibles Matomo, qui demandent le jeton d'un projet.
+
+Un jeton n'ouvre jamais le compte, les réglages de l'organisation (journal d'audit, accès du support, état du service, jetons d'organisation) ni les rôles des membres : ces opérations demandent une session. Chaque opération de la description liste les exigences de sécurité qui l'ouvrent : ce sont des alternatives.
 
 ## Erreurs
 

@@ -269,21 +269,24 @@ async function renderInstall(summary) {
     canAdmin ? exclusionSettings(project) : null,
     canAdmin ? matomoSettings(project) : null,
     canAdmin ? audienceSettings(project) : null,
-    canAdmin ? tokenSettings(project) : null));
+    canAdmin ? tokenSettings(`/api/v1/projects/${project.id}`) : null));
 }
 
-// Portées proposées à la création d'un jeton, dans l'ordre des droits (docs/api.md), et leur effet.
+// Portées proposées à la création d'un jeton, dans l'ordre des droits (docs/api.md), et leur effet ;
+// en dernier, celui d'un jeton d'organisation quand il va plus loin.
 const SCOPE_CHOICES = [
   ['read', 'Lecture des analyses', 'Audience, objectifs, entonnoirs, parcours et rétention.'],
   ['read_personal', 'Analyses, personnes et enregistrements', 'En plus des analyses : les utilisateurs reconnus et les enregistrements de session.'],
   ['ingest', 'Import d’événements', 'Envoi d’événements datés, par exemple une reprise d’historique.'],
-  ['admin', 'Administration du site', 'Tout le site : réglages, jetons, objectifs, entonnoirs, données personnelles.'],
+  ['admin', 'Administration', 'Tout le site : réglages, jetons, objectifs, entonnoirs, données personnelles.', 'Tous les sites : réglages, jetons, objectifs, entonnoirs, données personnelles. Peut aussi en ajouter.'],
 ];
 const scopeLabel = (scope) => SCOPE_CHOICES.find(([value]) => value === scope)?.[1] ?? scope;
 
-function tokenSettings(project) {
-  const base = `/api/v1/projects/${project.id}/tokens`;
-  const summary = h('summary', { text: 'Jetons d’API' });
+/** Jetons d'un site, ou de toute l'organisation (`everySite`) : `owner` est l'adresse de l'un ou de l'autre dans l'API. */
+function tokenSettings(owner, everySite = false) {
+  const base = `${owner}/tokens`;
+  const title = everySite ? 'Jetons pour tous les sites' : 'Jetons d’API';
+  const summary = h('summary', { text: title });
   const list = h('div', {}, h('p', { class: 'hint flush', role: 'status', text: 'Chargement des jetons…' }));
   const reveal = h('div', { class: 'token-reveal', hidden: true });
 
@@ -310,10 +313,10 @@ function tokenSettings(project) {
   async function refresh() {
     try {
       const { tokens } = await api(base);
-      summary.textContent = tokens.length ? `Jetons d’API : ${count(tokens.length, 'jeton actif', 'jetons actifs')}` : 'Jetons d’API';
+      summary.textContent = tokens.length ? `${title} : ${count(tokens.length, 'jeton actif', 'jetons actifs')}` : title;
       list.replaceChildren(tokens.length
         ? h('ul', { class: 'lines flush grants tokens' }, tokens.map(line))
-        : h('p', { class: 'hint flush', text: 'Aucun jeton actif sur ce site.' }));
+        : h('p', { class: 'hint flush', text: everySite ? 'Aucun jeton actif pour l’ensemble des sites.' : 'Aucun jeton actif sur ce site.' }));
     } catch (problem) {
       list.replaceChildren(h('p', { class: 'problem', role: 'alert', text: problem.message }));
     }
@@ -322,7 +325,10 @@ function tokenSettings(project) {
   const name = h('input', { class: 'field', name: 'token_name', required: true, maxlength: 100, autocomplete: 'off', placeholder: 'Tableau de bord de l’équipe…' });
   const scope = h('select', { class: 'field', name: 'token_scope' }, SCOPE_CHOICES.map(([value, label]) => h('option', { value, text: label })));
   const scopeHint = h('small', { text: SCOPE_CHOICES[0][2] });
-  scope.addEventListener('change', () => { scopeHint.textContent = SCOPE_CHOICES.find(([value]) => value === scope.value)[2]; });
+  scope.addEventListener('change', () => {
+    const [, , site, every] = SCOPE_CHOICES.find(([value]) => value === scope.value);
+    scopeHint.textContent = (everySite && every) || site;
+  });
   const matomo = h('input', { type: 'checkbox', name: 'token_matomo', onchange: () => {
     // Un jeton compatible Matomo ne lit que les analyses : la portée suit.
     if (matomo.checked) { scope.value = 'read'; scope.dispatchEvent(new Event('change')); }
@@ -357,12 +363,12 @@ function tokenSettings(project) {
     }
   } },
   h('div', { class: 'settings-grid' }, h('label', {}, 'Nom', name), h('label', {}, 'Portée', scope, scopeHint)),
-  h('label', { class: 'check' }, matomo, h('span', {}, 'Compatible Matomo', h('small', { text: 'Lettres et chiffres seulement, pour les clients Matomo qui refusent tout autre caractère dans token_auth. Lecture des analyses seulement.' }))),
+  everySite ? null : h('label', { class: 'check' }, matomo, h('span', {}, 'Compatible Matomo', h('small', { text: 'Lettres et chiffres seulement, pour les clients Matomo qui refusent tout autre caractère dans token_auth. Lecture des analyses seulement.' }))),
   error, submit);
 
   refresh();
   return h('details', { class: 'slab settings' }, summary,
-    h('p', { class: 'hint flush' }, 'Un jeton ouvre ce seul site à un script ou à un outil, sans compte ni mot de passe, dans la portée choisie. Il s’envoie dans l’en-tête ',
+    h('p', { class: 'hint flush' }, `Un jeton ouvre ${everySite ? 'tous les sites de l’organisation, présents et à venir,' : 'ce seul site'} à un script ou à un outil, sans compte ni mot de passe, dans la portée choisie. Il s’envoie dans l’en-tête `,
       h('code', { text: 'Authorization: Bearer' }), '. Opérations, paramètres et réponses : ',
       h('a', { href: '/api/v1/openapi.json', target: '_blank', rel: 'noopener', text: 'description OpenAPI de l’API' }), '.'),
     list, reveal,
@@ -1680,6 +1686,7 @@ function journalView(ctx, { org, base, settings, grants, page, query, action, lo
       : h('p', { class: 'empty', text: action || local ? 'Aucune entrée ne correspond à ce filtre.' : 'Le journal est vide.' })),
     pager, note,
     open ? null : support,
+    tokenSettings(base, true),
     auditSettings(base, settings),
   ];
 }

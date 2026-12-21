@@ -95,6 +95,11 @@ const USAGE: &str = "Usage :
                                         SYNALYSE_ADMIN_PASSWORD_FILE) ou est généré
   synalyse admin support --email <e-mail> [--off]
                                         fait d'un compte existant un compte du support, ou le lui retire
+  synalyse admin token --org <numéro> --name <nom> [--scope <portée>]
+                                        crée un jeton d'API qui ouvre tous les projets de
+                                        l'organisation, présents et à venir ; sa valeur est la seule
+                                        chose écrite sur la sortie standard. Portée read par défaut
+                                        (ou read_personal, ingest, admin)
   synalyse openapi                      écrit la description OpenAPI de l'API (docs/openapi.json)
 
 Configuration (variables d'environnement) :
@@ -238,6 +243,7 @@ async fn run() {
         ["status", "--json"] => show_status(true).await,
         ["admin", "create", rest @ ..] => admin_create(rest).await,
         ["admin", "support", rest @ ..] => admin_support(rest).await,
+        ["admin", "token", rest @ ..] => admin_token(rest).await,
         ["openapi"] => {
             print!("{}", api::doc::pretty());
             Ok(())
@@ -644,6 +650,35 @@ async fn admin_support(args: &[&str]) -> Result<(), String> {
     } else {
         println!("{email} n'est plus un compte du support.");
     }
+    Ok(())
+}
+
+/// `synalyse admin token --org <numéro> --name <nom> [--scope <portée>]` : jeton d'organisation, pour
+/// un outil installé à côté de Synalyse. Sa valeur seule va sur la sortie standard, à diriger vers le
+/// fichier de secret de l'outil ; le reste va sur la sortie d'erreur.
+async fn admin_token(args: &[&str]) -> Result<(), String> {
+    let org: i64 = option(args, "--org")
+        .ok_or("--org est obligatoire : numéro de l'organisation")?
+        .parse()
+        .map_err(|_| "--org attend le numéro de l'organisation")?;
+    let name = option(args, "--name").ok_or("--name est obligatoire")?;
+    let scope = option(args, "--scope").unwrap_or("read");
+    let body = api::NewToken::new(name, scope);
+    let (_, pool) = open("synalyse admin token").await?;
+    let mut client = pool.get().await.map_err(|e| e.to_string())?;
+    let tx = client.transaction().await.map_err(|e| e.to_string())?;
+    let label: String = tx
+        .query_opt("SELECT name FROM organizations WHERE id = $1", &[&org])
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("aucune organisation n° {org}"))?
+        .get(0);
+    let entry = audit::Entry::system("commande synalyse admin token", "token.create").org(Some(org));
+    let created =
+        api::add_token(&*tx, entry, None, auth::Target::Org(org), body).await.map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    eprintln!("Jeton n° {} créé pour l'organisation n° {org}, « {label} » (portée {scope}).", created["id"]);
+    println!("{}", created["token"].as_str().ok_or("jeton sans valeur")?);
     Ok(())
 }
 

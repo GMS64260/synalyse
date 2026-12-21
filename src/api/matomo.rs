@@ -16,7 +16,7 @@ use crate::store::pg::audience::{self, AudienceDay, Dimension};
 use crate::store::{DayRange, ProjectScope, QueryContext};
 use crate::{
     AppState,
-    auth::{self, Principal, Scope},
+    auth::{self, Principal, Scope, Target},
     authz::{self, On, Permission, Resource},
     error::AppError,
 };
@@ -62,7 +62,8 @@ async fn read(state: &AppState, params: &HashMap<String, String>) -> Result<Valu
     }
     let mut client = state.pool.get().await?;
     let principal = auth::authenticate_token(&client, token).await?;
-    let Principal::Token { project_id: project, scope, .. } = principal else {
+    // Un jeton d'organisation n'a pas de site Matomo à lui : ces rapports demandent celui d'un projet.
+    let Principal::Token { target: Target::Project(project), scope, .. } = principal else {
         return Err(AppError::Unauthorized);
     };
     let row = client

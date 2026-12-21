@@ -1,5 +1,5 @@
-//! Administration : réglages de l'organisation, journal d'audit, accès du support, état du
-//! service et rôles par projet.
+//! Administration : réglages et jetons de l'organisation, journal d'audit, accès du support, état
+//! du service et rôles par projet.
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -11,9 +11,10 @@ use utoipa::{IntoParams, ToSchema};
 
 use super::cursor::{self, Cursor};
 use super::doc;
+use super::projects::{self, NewToken};
 use crate::AppState;
 use crate::audit;
-use crate::auth::Principal;
+use crate::auth::{Principal, Target};
 use crate::authz::{self, On, Permission, Resource, Role};
 use crate::error::{AppError, ErrorBody};
 use crate::status;
@@ -40,8 +41,13 @@ fn org_json(row: &Row) -> Value {
     tag = "organisations",
     summary = "Lire une organisation",
     params(("org_id" = i64, Path, description = "Identifiant de l'organisation")),
-    responses((status = 200, description = "L'organisation, ses réglages et le rôle de l'appelant.", body = doc::Organization)),
-    security(("session" = []))
+    responses((status = 200, description = "L'organisation, ses réglages et le rôle de l'appelant (null pour un jeton).", body = doc::Organization)),
+    security(
+        ("session" = []),
+        ("jeton_organisation" = ["read"]),
+        ("jeton_organisation" = ["read_personal"]),
+        ("jeton_organisation" = ["admin"]),
+    )
 )]
 pub async fn get_org(
     State(state): State<AppState>,
@@ -190,6 +196,90 @@ pub async fn audit_log(
     let next = entries.last().filter(|_| more).map(|(at, id, _)| Cursor::encode(cursor::List::Audit, *at, id));
     let entries: Vec<Value> = entries.into_iter().map(|(_, _, entry)| entry).collect();
     Ok(Json(json!({ "entries": entries, "next_cursor": next })))
+}
+
+/// `GET /orgs/{org}/tokens` : jetons qui ouvrent tous les projets de l'organisation.
+#[utoipa::path(
+    get,
+    path = "/orgs/{org_id}/tokens",
+    operation_id = "admin_list_org_tokens",
+    tag = "jetons",
+    summary = "Lister les jetons d'une organisation",
+    description = "Jetons non révoqués qui ouvrent tous les projets de l'organisation, par identifiant. Ceux d'un \
+                   seul projet se lisent sur ce projet.",
+    params(("org_id" = i64, Path, description = "Identifiant de l'organisation")),
+    responses((status = 200, description = "Jetons actifs de l'organisation (jamais leur valeur).", body = doc::TokenList)),
+    security(("session" = []))
+)]
+pub async fn list_org_tokens(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(org_id): Path<i64>,
+) -> Result<Json<Value>, AppError> {
+    let client = state.pool.get().await?;
+    authz::check(&**client, &principal, On::Org(org_id), Permission::AdminOrganization, Resource::None).await?;
+    Ok(Json(projects::tokens(&**client, Target::Org(org_id)).await?))
+}
+
+/// `POST /orgs/{org}/tokens` : jeton qui ouvre tous les projets, présents et à venir.
+#[utoipa::path(
+    post,
+    path = "/orgs/{org_id}/tokens",
+    operation_id = "admin_create_org_token",
+    tag = "jetons",
+    summary = "Créer un jeton d'organisation",
+    description = "Le jeton ouvre tous les projets de l'organisation, présents et à venir, dans sa portée. La valeur \
+                   n'est donnée que dans cette réponse : seule son empreinte est gardée.",
+    params(("org_id" = i64, Path, description = "Identifiant de l'organisation")),
+    request_body = NewToken,
+    responses(
+        (status = 200, description = "Le jeton créé et sa valeur.", body = doc::CreatedToken),
+        (status = 400, description = "Nom vide, portée inconnue ou jeton compatible Matomo (`bad_request`).", body = ErrorBody),
+    ),
+    security(("session" = []))
+)]
+pub async fn create_org_token(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(org_id): Path<i64>,
+    super::JsonBody(body): super::JsonBody<NewToken>,
+) -> Result<Json<Value>, AppError> {
+    let mut client = state.pool.get().await?;
+    let access =
+        authz::check(&**client, &principal, On::Org(org_id), Permission::AdminOrganization, Resource::None).await?;
+    let tx = client.transaction().await?;
+    let entry = access.audit("token.create");
+    let created = projects::add_token(&*tx, entry, access.user_id(), Target::Org(org_id), body).await?;
+    tx.commit().await?;
+    Ok(Json(created))
+}
+
+/// `DELETE /orgs/{org}/tokens/{token}` : révoque un jeton d'organisation.
+#[utoipa::path(
+    delete,
+    path = "/orgs/{org_id}/tokens/{token_id}",
+    operation_id = "admin_revoke_org_token",
+    tag = "jetons",
+    summary = "Révoquer un jeton d'organisation",
+    params(
+        ("org_id" = i64, Path, description = "Identifiant de l'organisation"),
+        ("token_id" = i64, Path, description = "Identifiant du jeton"),
+    ),
+    responses((status = 200, description = "Jeton révoqué.", body = doc::Revoked)),
+    security(("session" = []))
+)]
+pub async fn revoke_org_token(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path((org_id, token_id)): Path<(i64, i64)>,
+) -> Result<Json<Value>, AppError> {
+    let mut client = state.pool.get().await?;
+    let token = Resource::Token(token_id);
+    let access = authz::check(&**client, &principal, On::Org(org_id), Permission::AdminOrganization, token).await?;
+    let tx = client.transaction().await?;
+    let revoked = projects::drop_token(&*tx, access.audit("token.revoke"), Target::Org(org_id), token_id).await?;
+    tx.commit().await?;
+    Ok(Json(revoked))
 }
 
 fn grant_json(row: &Row) -> Value {

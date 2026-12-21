@@ -23,6 +23,8 @@ use axum::middleware::Next;
 use axum::response::Response;
 use axum::routing::{delete, get, post, put};
 
+pub use projects::{NewToken, add_token};
+
 use crate::error::{AppError, ErrorCode, error_response};
 use crate::{AppState, authz};
 
@@ -68,6 +70,8 @@ pub fn router() -> Router<AppState> {
         .route("/me", get(account::me))
         .route("/orgs/{org_id}", get(admin::get_org).patch(admin::update_org))
         .route("/orgs/{org_id}/audit", get(admin::audit_log))
+        .route("/orgs/{org_id}/tokens", get(admin::list_org_tokens).post(admin::create_org_token))
+        .route("/orgs/{org_id}/tokens/{token_id}", delete(admin::revoke_org_token))
         .route("/orgs/{org_id}/support", get(admin::list_support).post(admin::open_support))
         .route("/orgs/{org_id}/support/{grant_id}", delete(admin::close_support))
         .route("/orgs/{org_id}/status", get(admin::status))

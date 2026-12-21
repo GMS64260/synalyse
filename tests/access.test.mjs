@@ -1,7 +1,7 @@
 // Cloisonnement entre organisations et droits des jetons.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { call, login, newProject, newToken, PASSWORD } from './helpers.mjs';
+import { BASE, call, login, newProject, newToken, PASSWORD } from './helpers.mjs';
 
 const RANGE = 'from=2026-11-01&to=2026-11-30';
 
@@ -124,6 +124,113 @@ test('un jeton n\'ouvre que son projet et que sa portée', async () => {
   assert.equal((await call('DELETE', `/api/v1/projects/${b.id}/tokens/${read.id}`, { cookie })).status, 404, 'révocation par le mauvais projet');
   assert.equal((await call('DELETE', `/api/v1/projects/${a.id}/tokens/${read.id}`, { cookie })).status, 200);
   assert.equal((await stats(a.id, read.token)).status, 401);
+});
+
+test('un jeton d\'organisation ouvre tous ses projets, présents et à venir, dans sa portée', async () => {
+  const cookie = await login();
+  const other = await login('autre@synalyse.test');
+  const before = await newProject(cookie);
+  const foreign = await newProject(other);
+  const org = `/api/v1/orgs/${before.org_id}`;
+  const made = [];
+  const create = async (scope) => {
+    const res = await call('POST', `${org}/tokens`, { cookie, body: { name: `organisation ${scope}`, scope } });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    made.push(res.body);
+    return res.body.token;
+  };
+  try {
+    const [read, personal, ingest, admin] = [await create('read'), await create('read_personal'), await create('ingest'), await create('admin')];
+    const after = await newProject(cookie);
+    const status = async (method, path, token, body) => (await call(method, path, { token, body })).status;
+    const event = { ts: Date.parse('2026-11-10T09:00:00Z'), visitor: 'v1', u: 'https://demo.test/' };
+
+    for (const project of [before, after]) {
+      const root = `/api/v1/projects/${project.id}`;
+      assert.equal(await status('GET', `${root}/stats/summary?${RANGE}`, read), 200);
+      assert.equal(await status('GET', `${root}/visitors`, read), 403, 'les personnes demandent read_personal');
+      assert.equal(await status('GET', `${root}/visitors`, personal), 200);
+      assert.equal(await status('POST', `${root}/import`, read, { events: [event] }), 403);
+      assert.equal(await status('POST', `${root}/import`, ingest, { events: [event] }), 200);
+      assert.equal(await status('GET', `${root}/stats/summary?${RANGE}`, ingest), 403, 'un jeton d\'import ne lit pas');
+      assert.equal(await status('PATCH', root, read, { name: 'Non' }), 403);
+      assert.equal(await status('GET', `${root}/tokens`, admin), 200);
+      assert.equal(await status('GET', `${root}/members`, admin), 403, 'un jeton ne gère pas les rôles');
+    }
+
+    // La liste des projets, sans leurs réglages d'administration ; rien d'une autre organisation.
+    const listed = await call('GET', `${org}/projects`, { token: read });
+    assert.equal(listed.status, 200);
+    for (const project of [before, after]) assert.ok(listed.body.projects.some((p) => p.id === project.id && p.excluded_ips === null));
+    assert.ok(listed.body.projects.every((p) => p.org_id === before.org_id));
+    assert.equal((await call('GET', org, { token: read })).body.role, null, 'un jeton n\'a pas de rôle');
+    assert.equal(await status('GET', `/api/v1/projects/${foreign.id}`, admin), 404);
+    assert.equal(await status('GET', `/api/v1/orgs/${foreign.org_id}/projects`, admin), 404);
+
+    // Ajouter un site demande la portée d'administration.
+    for (const token of [read, personal, ingest]) assert.equal(await status('POST', `${org}/projects`, token, { name: 'Non' }), 403);
+    const added = await call('POST', `${org}/projects`, { token: admin, body: { name: 'Site ajouté par un outil', domains: ['ajout.test'] } });
+    assert.equal(added.status, 200, JSON.stringify(added.body));
+    assert.equal(await status('GET', `/api/v1/projects/${added.body.id}`, read), 200);
+
+    // De l'organisation elle-même, rien de plus, même avec la portée d'administration.
+    for (const [method, path, body] of [
+      ['GET', '/api/v1/me'],
+      ['PATCH', org, { name: 'Pirate' }],
+      ['GET', `${org}/audit`],
+      ['GET', `${org}/support`],
+      ['GET', `${org}/status`],
+      ['GET', `${org}/tokens`],
+      ['POST', `${org}/tokens`, { name: 'successeur', scope: 'admin' }],
+      ['DELETE', `${org}/tokens/${made[0].id}`],
+    ]) {
+      assert.equal(await status(method, path, admin, body), 403, `${method} ${path}`);
+    }
+    assert.equal(await status('GET', `${org}/projects`, ingest), 403);
+
+    // Un jeton de projet n'ouvre toujours pas l'organisation ; ses rapports hérités de Matomo
+    // demandent, eux, un jeton de projet.
+    const single = await newToken(cookie, before.id, 'admin');
+    assert.equal(await status('GET', `${org}/projects`, single.token), 403);
+    const report = await fetch(`${BASE}/index.php`, { method: 'POST', body: new URLSearchParams({
+      module: 'API', method: 'VisitsSummary.get', format: 'JSON', idSite: '1', period: 'day', date: '2026-11-10', token_auth: read,
+    }) });
+    assert.equal(report.status, 401);
+    await report.arrayBuffer();
+  } finally {
+    // Révocation : par son organisation seulement.
+    for (const { id } of made) {
+      assert.equal((await call('DELETE', `/api/v1/projects/${before.id}/tokens/${id}`, { cookie })).status, 404);
+      assert.equal((await call('DELETE', `/api/v1/orgs/${foreign.org_id}/tokens/${id}`, { cookie: other })).status, 404);
+      assert.equal((await call('DELETE', `${org}/tokens/${id}`, { cookie })).status, 200);
+    }
+  }
+  assert.equal((await call('GET', `${org}/projects`, { token: made[0].token })).status, 401, 'révoqué');
+});
+
+test('les jetons d\'organisation se gèrent à part de ceux des projets, par ses administrateurs', async () => {
+  const cookie = await login();
+  const other = await login('autre@synalyse.test');
+  const project = await newProject(cookie);
+  const tokens = `/api/v1/orgs/${project.org_id}/tokens`;
+  assert.equal((await call('GET', tokens, { cookie: other })).status, 404);
+  assert.equal((await call('POST', tokens, { cookie: other, body: { name: 'intrus', scope: 'read' } })).status, 404);
+  for (const body of [{ name: ' ', scope: 'read' }, { name: 'x', scope: 'root' }, { name: 'x', scope: 'read', matomo_compatible: true }]) {
+    assert.equal((await call('POST', tokens, { cookie, body })).status, 400, JSON.stringify(body));
+  }
+  const created = await call('POST', tokens, { cookie, body: { name: 'Tableau de bord', scope: 'read' } });
+  assert.match(created.body.token, /^syn_[0-9a-f]{64}$/);
+  try {
+    const listed = await call('GET', tokens, { cookie });
+    const mine = listed.body.tokens.find((t) => t.id === created.body.id);
+    assert.deepEqual([mine.name, mine.scope, mine.created_by, mine.last_used_at], ['Tableau de bord', 'read', 'dev@synalyse.test', null]);
+    assert.ok(!JSON.stringify(listed.body).includes(created.body.token), 'la valeur n\'est jamais relisible');
+    const ofProject = await call('GET', `/api/v1/projects/${project.id}/tokens`, { cookie });
+    assert.deepEqual(ofProject.body.tokens, [], 'il n\'est pas un jeton du projet');
+  } finally {
+    assert.equal((await call('DELETE', `${tokens}/${created.body.id}`, { cookie })).status, 200);
+  }
+  assert.equal((await call('DELETE', `${tokens}/${created.body.id}`, { cookie })).status, 404, 'déjà révoqué');
 });
 
 test('la déconnexion invalide la session', async () => {

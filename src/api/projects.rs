@@ -1,4 +1,5 @@
-//! Projets, jetons d'API et import d'événements datés.
+//! Projets, jetons d'API et import d'événements datés. `admin` gère les jetons d'organisation avec
+//! les mêmes fonctions (`tokens`, `add_token`, `drop_token`).
 
 use axum::Json;
 use axum::body::Body;
@@ -10,13 +11,13 @@ use chrono_tz::Tz;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
-use tokio_postgres::Row;
+use tokio_postgres::{GenericClient, Row};
 use utoipa::ToSchema;
 
 use super::doc;
 use crate::AppState;
 use crate::audit;
-use crate::auth::{self, Principal, Scope};
+use crate::auth::{self, Principal, Scope, Target};
 use crate::authz::{self, On, Permission, Resource, Role};
 use crate::error::{AppError, ErrorBody};
 use crate::ids;
@@ -126,7 +127,12 @@ fn clean_exclusions(raw: &[String]) -> Result<Vec<String>, AppError> {
                    organisation : elle n'est pas paginée.",
     params(("org_id" = i64, Path, description = "Identifiant de l'organisation")),
     responses((status = 200, description = "Projets ouverts à l'appelant.", body = doc::ProjectList)),
-    security(("session" = []))
+    security(
+        ("session" = []),
+        ("jeton_organisation" = ["read"]),
+        ("jeton_organisation" = ["read_personal"]),
+        ("jeton_organisation" = ["admin"]),
+    )
 )]
 pub async fn list(
     State(state): State<AppState>,
@@ -136,7 +142,8 @@ pub async fn list(
     let client = state.pool.get().await?;
     let access =
         authz::check(&**client, &principal, On::Org(org_id), Permission::ReadOrganization, Resource::None).await?;
-    let all = access.role.is_some_and(|role| role >= Role::Admin);
+    // Un jeton n'a pas de rôle, donc aucun projet qui lui soit fermé.
+    let all = access.role.is_none_or(|role| role >= Role::Admin);
     let rows = client
         .query(
             &format!(
@@ -176,7 +183,7 @@ pub struct NewProject {
         (status = 200, description = "Le projet créé.", body = doc::Project),
         (status = 400, description = "Nom vide, fuseau ou domaine invalide (`bad_request`).", body = ErrorBody),
     ),
-    security(("session" = []))
+    security(("session" = []), ("jeton_organisation" = ["admin"]))
 )]
 pub async fn create(
     State(state): State<AppState>,
@@ -186,7 +193,7 @@ pub async fn create(
 ) -> Result<Json<Value>, AppError> {
     let mut client = state.pool.get().await?;
     let access =
-        authz::check(&**client, &principal, On::Org(org_id), Permission::AdminOrganization, Resource::None).await?;
+        authz::check(&**client, &principal, On::Org(org_id), Permission::CreateProject, Resource::None).await?;
     let name = clean_name(&body.name)?;
     let timezone = clean_timezone(body.timezone.as_deref().unwrap_or("UTC"))?;
     let domains = clean_domains(&body.domains)?;
@@ -378,20 +385,26 @@ pub async fn list_tokens(
 ) -> Result<Json<Value>, AppError> {
     let client = state.pool.get().await?;
     authz::check(&**client, &principal, On::Project(project_id), Permission::ManageTokens, Resource::None).await?;
+    Ok(Json(tokens(&**client, Target::Project(project_id)).await?))
+}
+
+/// Jetons actifs d'un projet, ou d'une organisation.
+pub(super) async fn tokens(client: &impl GenericClient, target: Target) -> Result<Value, AppError> {
+    let (project, org) = target.columns();
     let rows = client
         .query(
             "SELECT t.id, t.name, t.scope, t.created_at, t.last_used_at, u.email FROM api_tokens t
                LEFT JOIN users u ON u.id = t.created_by
-              WHERE t.project_id = $1 AND t.revoked_at IS NULL ORDER BY t.id",
-            &[&project_id],
+              WHERE (t.project_id = $1 OR t.org_id = $2) AND t.revoked_at IS NULL ORDER BY t.id",
+            &[&project, &org],
         )
         .await?;
     // L'auteur de chaque jeton : un jeton survit au rôle de qui l'a créé.
-    Ok(Json(json!({ "tokens": rows.iter().map(|r| json!({
+    Ok(json!({ "tokens": rows.iter().map(|r| json!({
         "id": r.get::<_, i64>(0), "name": r.get::<_, String>(1), "scope": r.get::<_, String>(2),
         "created_at": r.get::<_, DateTime<Utc>>(3), "last_used_at": r.get::<_, Option<DateTime<Utc>>>(4),
         "created_by": r.get::<_, Option<String>>(5),
-    })).collect::<Vec<_>>() })))
+    })).collect::<Vec<_>>() }))
 }
 
 /// Jeton à créer.
@@ -401,9 +414,16 @@ pub struct NewToken {
     #[schema(value_type = doc::Scope)]
     scope: String,
     /// Jeton de lettres et de chiffres seulement (`synm…`), pour les clients hérités de Matomo ;
-    /// portée `read` seulement.
+    /// portée `read` seulement, sur un projet.
     #[serde(default)]
     matomo_compatible: bool,
+}
+
+impl NewToken {
+    /// Jeton demandé en ligne de commande.
+    pub fn new(name: &str, scope: &str) -> Self {
+        Self { name: name.to_string(), scope: scope.to_string(), matomo_compatible: false }
+    }
 }
 
 /// Crée un jeton. Sa valeur n'est renvoyée qu'ici : seule son empreinte est conservée.
@@ -431,32 +451,50 @@ pub async fn create_token(
     let mut client = state.pool.get().await?;
     let access =
         authz::check(&**client, &principal, On::Project(project_id), Permission::ManageTokens, Resource::None).await?;
+    let tx = client.transaction().await?;
+    let created = add_token(&*tx, access.audit("token.create"), access.user_id(), Target::Project(project_id), body).await?;
+    tx.commit().await?;
+    Ok(Json(created))
+}
+
+/// Crée un jeton de projet ou d'organisation, et son entrée au journal, dans la transaction reçue.
+/// `author` : None pour la ligne de commande.
+pub async fn add_token(
+    tx: &impl GenericClient,
+    entry: audit::Entry,
+    author: Option<i64>,
+    target: Target,
+    body: NewToken,
+) -> Result<Value, AppError> {
     let name = clean_name(&body.name)?;
     let scope = Scope::parse(&body.scope)
         .ok_or_else(|| AppError::bad("Portée inconnue : read, read_personal, ingest ou admin."))?;
     if body.matomo_compatible && scope != Scope::Read {
         return Err(AppError::bad("Un jeton compatible Matomo ne lit que les analyses (portée read)."));
     }
+    if body.matomo_compatible && matches!(target, Target::Org(_)) {
+        return Err(AppError::bad("Un jeton compatible Matomo se crée sur un site, pas sur l'organisation."));
+    }
     // Certains clients hérités n’acceptent que les chiffres et les lettres.
     let prefix = if body.matomo_compatible { "synm" } else { "syn_" };
     let token = format!("{prefix}{}", ids::random_token());
-    let tx = client.transaction().await?;
+    let (project, org) = target.columns();
     let row = tx
         .query_one(
-            "INSERT INTO api_tokens (project_id, name, scope, token_hash, created_by) VALUES ($1, $2, $3, $4, $5) RETURNING id",
-            &[&project_id, &name, &body.scope, &auth::token_hash(&token).as_slice(), &access.user_id()],
+            "INSERT INTO api_tokens (project_id, org_id, name, scope, token_hash, created_by)
+             VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+            &[&project, &org, &name, &body.scope, &auth::token_hash(&token).as_slice(), &author],
         )
         .await?;
     let id: i64 = row.get(0);
     // Le nom et la portée, jamais la valeur du jeton.
-    let entry = access.audit("token.create").target("token", id).after(json!({
+    let entry = entry.target("token", id).after(json!({
         "name": name,
         "scope": body.scope,
         "matomo_compatible": body.matomo_compatible,
     }));
-    audit::record(&*tx, entry).await?;
-    tx.commit().await?;
-    Ok(Json(json!({ "id": id, "name": name, "scope": body.scope, "token": token })))
+    audit::record(tx, entry).await?;
+    Ok(json!({ "id": id, "name": name, "scope": body.scope, "token": token }))
 }
 
 #[utoipa::path(
@@ -487,21 +525,31 @@ pub async fn revoke_token(
     )
     .await?;
     let tx = client.transaction().await?;
+    let revoked = drop_token(&*tx, access.audit("token.revoke"), Target::Project(project_id), token_id).await?;
+    tx.commit().await?;
+    Ok(Json(revoked))
+}
+
+/// Révoque un jeton de ce projet ou de cette organisation, avec son entrée au journal.
+pub(super) async fn drop_token(
+    tx: &impl GenericClient,
+    entry: audit::Entry,
+    target: Target,
+    token_id: i64,
+) -> Result<Value, AppError> {
+    let (project, org) = target.columns();
     let row = tx
         .query_opt(
-            "UPDATE api_tokens SET revoked_at = now() WHERE id = $1 AND project_id = $2 AND revoked_at IS NULL
+            "UPDATE api_tokens SET revoked_at = now()
+              WHERE id = $1 AND (project_id = $2 OR org_id = $3) AND revoked_at IS NULL
              RETURNING name, scope",
-            &[&token_id, &project_id],
+            &[&token_id, &project, &org],
         )
         .await?
         .ok_or(AppError::NotFound)?;
-    let entry = access
-        .audit("token.revoke")
-        .target("token", token_id)
-        .before(json!({ "name": row.get::<_, String>(0), "scope": row.get::<_, String>(1) }));
-    audit::record(&*tx, entry).await?;
-    tx.commit().await?;
-    Ok(Json(json!({ "revoked": token_id })))
+    let before = json!({ "name": row.get::<_, String>(0), "scope": row.get::<_, String>(1) });
+    audit::record(tx, entry.target("token", token_id).before(before)).await?;
+    Ok(json!({ "revoked": token_id }))
 }
 
 /// Événement daté à importer : les champs du traceur (`t`, `n`, `u`, `r`, `ti`, `p`), plus son

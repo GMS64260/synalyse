@@ -33,13 +33,34 @@ impl Scope {
     }
 }
 
+/// Ce qu'ouvre un jeton d'API : un projet, ou tous ceux d'une organisation, présents et à venir.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Project(i64),
+    Org(i64),
+}
+
+impl Target {
+    /// Colonnes `project_id` et `org_id` de `api_tokens` : l'une des deux seulement.
+    pub fn columns(self) -> (Option<i64>, Option<i64>) {
+        match self {
+            Self::Project(id) => (Some(id), None),
+            Self::Org(id) => (None, Some(id)),
+        }
+    }
+
+    fn from_columns(project: Option<i64>, org: Option<i64>) -> Option<Self> {
+        project.map(Self::Project).or(org.map(Self::Org))
+    }
+}
+
 /// Qui appelle l'API. Les droits se décident dans `authz::check`.
 #[derive(Debug, Clone)]
 pub enum Principal {
     /// Utilisateur de l'interface ; `staff` : compte du support (`users.support_staff`).
     User { id: i64, staff: bool },
-    /// Jeton d'API, limité à son projet.
-    Token { id: i64, project_id: i64, scope: Scope },
+    /// Jeton d'API, limité à son projet ou aux projets de son organisation.
+    Token { id: i64, target: Target, scope: Scope },
 }
 
 pub fn cookie_value<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&'a str> {
@@ -63,15 +84,15 @@ pub async fn authenticate_token(client: &tokio_postgres::Client, token: &str) ->
         .query_opt(
             "UPDATE api_tokens SET last_used_at = now()
               WHERE token_hash = $1 AND revoked_at IS NULL
-          RETURNING id, project_id, scope",
+          RETURNING id, project_id, org_id, scope",
             &[&hash.as_slice()],
         )
         .await?
         .ok_or(AppError::Unauthorized)?;
-    let scope: String = row.get(2);
+    let scope: String = row.get(3);
     Ok(Principal::Token {
         id: row.get(0),
-        project_id: row.get(1),
+        target: Target::from_columns(row.get(1), row.get(2)).ok_or(AppError::Unauthorized)?,
         scope: Scope::parse(&scope).ok_or(AppError::Unauthorized)?,
     })
 }

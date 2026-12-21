@@ -7,8 +7,10 @@
 //! - **Rôle sur un projet** : celui de `project_memberships` s'il y en a un, sinon le rôle dans
 //!   l'organisation. Les propriétaires et administrateurs de l'organisation gardent le leur sur
 //!   tous ses projets. Le rôle de projet `none` retire tout accès au projet.
-//! - **Jetons d'API** : leur seul projet, selon leur portée : `read` (analyses), `read_personal`
-//!   (analyses, personnes et enregistrements), `ingest`, `admin`.
+//! - **Jetons d'API** : leur seul projet, ou tous ceux de leur organisation, selon leur portée :
+//!   `read` (analyses), `read_personal` (analyses, personnes et enregistrements), `ingest`,
+//!   `admin`. De l'organisation elle-même, un jeton ne voit que le nom et les projets ; avec la
+//!   portée `admin`, il en crée.
 //! - **Support** : un compte du personnel (`users.support_staff`) n'a aucun droit propre sur les
 //!   organisations dont il n'est pas membre. Un administrateur de l'organisation lui ouvre un
 //!   accès borné dans le temps (`support_grants`), en lecture seule par défaut, avec ou sans les
@@ -31,7 +33,7 @@ use tokio_postgres::GenericClient;
 use utoipa::ToSchema;
 
 use crate::audit;
-use crate::auth::{Principal, Scope};
+use crate::auth::{Principal, Scope, Target};
 use crate::error::AppError;
 
 /// Catalogue des permissions.
@@ -61,7 +63,9 @@ pub enum Permission {
     AdminProject,
     /// Voir l'organisation et ses projets.
     ReadOrganization,
-    /// Administrer l'organisation : créer des projets, régler le journal d'audit.
+    /// Créer un projet dans l'organisation.
+    CreateProject,
+    /// Administrer l'organisation : son nom, le journal d'audit, ses jetons.
     AdminOrganization,
     /// Lire le journal d'audit de l'organisation.
     ReadAudit,
@@ -73,7 +77,7 @@ pub enum Permission {
 
 impl Permission {
     #[cfg(test)]
-    pub const ALL: [Permission; 16] = [
+    pub const ALL: [Permission; 17] = [
         Self::ReadAccount,
         Self::ReadProject,
         Self::ReadAnalytics,
@@ -86,6 +90,7 @@ impl Permission {
         Self::ManageMembers,
         Self::AdminProject,
         Self::ReadOrganization,
+        Self::CreateProject,
         Self::AdminOrganization,
         Self::ReadAudit,
         Self::ManageSupport,
@@ -106,6 +111,7 @@ impl Permission {
             Self::ManageMembers => "manage_members",
             Self::AdminProject => "admin_project",
             Self::ReadOrganization => "read_organization",
+            Self::CreateProject => "create_project",
             Self::AdminOrganization => "admin_organization",
             Self::ReadAudit => "read_audit",
             Self::ManageSupport => "manage_support",
@@ -117,6 +123,7 @@ impl Permission {
         match self {
             Self::ReadAccount => Level::Account,
             Self::ReadOrganization
+            | Self::CreateProject
             | Self::AdminOrganization
             | Self::ReadAudit
             | Self::ManageSupport
@@ -180,12 +187,12 @@ impl Role {
             ReadProject | ReadAnalytics | ViewPeople | ViewRecordings | ReadOrganization => self >= Role::Viewer,
             DeleteRecordings | ManageDefinitions => self >= Role::Member,
             Ingest | ManageTokens | ManageMembers | AdminProject => self >= Role::Admin,
-            AdminOrganization | ReadAudit | ManageSupport | ViewStatus => self >= Role::Admin,
+            CreateProject | AdminOrganization | ReadAudit | ManageSupport | ViewStatus => self >= Role::Admin,
         }
     }
 }
 
-/// Ce que permet la portée d'un jeton d'API, sur son seul projet. La description OpenAPI en
+/// Ce que permet la portée d'un jeton d'API sur un projet qu'il ouvre. La description OpenAPI en
 /// tire les portées annoncées pour chaque route (test de `api::doc`).
 pub fn token_allows(scope: Scope, permission: Permission) -> bool {
     use Permission::*;
@@ -197,6 +204,18 @@ pub fn token_allows(scope: Scope, permission: Permission) -> bool {
         Scope::Ingest => permission == Ingest,
         // Un jeton ne donne jamais d'accès à une personne.
         Scope::Admin => permission.level() == Level::Project && permission != ManageMembers,
+    }
+}
+
+/// Ce que permet la portée d'un jeton d'organisation sur l'organisation elle-même : la voir avec
+/// ses projets et, avec `admin`, en créer. Jamais ses réglages, son journal, l'accès du support ni
+/// ses jetons : un jeton volé ne se donne pas de successeur aussi large, et ne raccourcit pas la
+/// garde du journal où il a laissé ses traces.
+pub fn org_token_allows(scope: Scope, permission: Permission) -> bool {
+    match permission {
+        Permission::ReadOrganization => scope != Scope::Ingest,
+        Permission::CreateProject => scope == Scope::Admin,
+        _ => false,
     }
 }
 
@@ -362,9 +381,19 @@ async fn decide(
         (Principal::User { id, .. }, On::Account) => {
             Ok(Access { org_id: None, project_id: None, actor: Actor::User(*id), role: None })
         }
-        (Principal::Token { .. }, On::Account | On::Org(_)) => Err(AppError::Forbidden),
-        (Principal::Token { id, project_id, scope }, On::Project(project)) => {
-            if *project_id != project {
+        (Principal::Token { .. }, On::Account) => Err(AppError::Forbidden),
+        (Principal::Token { target: Target::Project(_), .. }, On::Org(_)) => Err(AppError::Forbidden),
+        (Principal::Token { id, target: Target::Org(own), scope }, On::Org(org)) => {
+            if *own != org {
+                return Err(AppError::NotFound);
+            }
+            if !org_token_allows(*scope, permission) {
+                return Err(AppError::Forbidden);
+            }
+            Ok(Access { org_id: Some(org), project_id: None, actor: Actor::Token(*id), role: None })
+        }
+        (Principal::Token { id, target, scope }, On::Project(project)) => {
+            if matches!(target, Target::Project(own) if *own != project) {
                 return Err(AppError::NotFound);
             }
             let org: i64 = client
@@ -372,6 +401,9 @@ async fn decide(
                 .await?
                 .ok_or(AppError::NotFound)?
                 .get(0);
+            if matches!(target, Target::Org(own) if *own != org) {
+                return Err(AppError::NotFound);
+            }
             if !token_allows(*scope, permission) {
                 return Err(AppError::Forbidden);
             }
@@ -628,8 +660,24 @@ mod tests {
         assert!(!token_allows(Scope::Ingest, ReadAnalytics), "un jeton d'import ne lit pas les statistiques");
         assert!(token_allows(Scope::Admin, ManageTokens) && token_allows(Scope::Admin, Ingest));
         assert!(!token_allows(Scope::Admin, ManageMembers), "un jeton ne donne pas de rôle à une personne");
-        for org_level in [ReadOrganization, AdminOrganization, ReadAudit, ManageSupport, ViewStatus, ReadAccount] {
-            assert!(!token_allows(Scope::Admin, org_level), "{}", org_level.name());
+        for permission in Permission::ALL.into_iter().filter(|p| p.level() != Level::Project) {
+            assert!(!token_allows(Scope::Admin, permission), "{}", permission.name());
+        }
+    }
+
+    /// Un jeton d'organisation voit ses projets, en crée avec la portée `admin`, et rien de plus.
+    #[test]
+    fn organization_token_scopes() {
+        use Permission::*;
+        for scope in [Scope::Read, Scope::ReadPersonal, Scope::Ingest, Scope::Admin] {
+            for permission in Permission::ALL {
+                let expected = match permission {
+                    ReadOrganization => scope != Scope::Ingest,
+                    CreateProject => scope == Scope::Admin,
+                    _ => false,
+                };
+                assert_eq!(org_token_allows(scope, permission), expected, "{scope:?} {}", permission.name());
+            }
         }
     }
 

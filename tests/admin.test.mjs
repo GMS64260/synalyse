@@ -92,8 +92,8 @@ async function member(org, from, role, label = 'membre') {
   return { email, cookie: await login(email), user: Number(id) };
 }
 
-async function project(cookie, org, name = `Projet ${Math.random().toString(36).slice(2, 7)}`) {
-  const res = await call('POST', `/api/v1/orgs/${org}/projects`, { cookie, body: { name, timezone: 'Europe/Paris', domains: ['demo.test'] } });
+async function project(cookie, org, name = `Projet ${Math.random().toString(36).slice(2, 7)}`, token = undefined) {
+  const res = await call('POST', `/api/v1/orgs/${org}/projects`, { cookie, token, body: { name, timezone: 'Europe/Paris', domains: ['demo.test'] } });
   assert.equal(res.status, 200, JSON.stringify(res.body));
   return res.body;
 }
@@ -237,6 +237,46 @@ test('connexions, jetons et réglages sont écrits au journal, avec l\'identifia
   assert.equal(out.status, 200);
   const again = await login(o.email);
   assert.ok((await journal(again, o.org, '&action=auth.logout')).length === 1);
+});
+
+test('« synalyse admin token » n\'écrit que la valeur du jeton d\'organisation, et la création au journal', { skip }, async () => {
+  const o = await owner('jeton');
+  const p = await project(o.cookie, o.org);
+  const made = await cli(['admin', 'token', '--org', String(o.org), '--name', 'tableau de bord']);
+  assert.equal(made.code, 0, made.stderr);
+  assert.match(made.stdout, /^syn_[0-9a-f]{64}\n$/, 'la valeur seule, à diriger vers un fichier de secret');
+  const token = made.stdout.trim();
+  assert.ok(!made.stderr.includes(token), 'jamais dans les messages');
+  assert.match(made.stderr, new RegExp(`organisation n° ${o.org}, « Org jeton » \\(portée read\\)`));
+
+  const seen = await call('GET', `/api/v1/orgs/${o.org}/projects`, { token });
+  assert.deepEqual(seen.body.projects.map((x) => x.id), [p.id]);
+  const [listed] = (await call('GET', `/api/v1/orgs/${o.org}/tokens`, { cookie: o.cookie })).body.tokens;
+  assert.deepEqual([listed.name, listed.scope, listed.created_by], ['tableau de bord', 'read', null]);
+  const [entry] = await journal(o.cookie, o.org, '&action=token.create');
+  assert.deepEqual([entry.actor.type, entry.actor.label], ['system', 'commande synalyse admin token']);
+  assert.deepEqual([entry.project_id, entry.target.type, entry.target.id], [null, 'token', String(listed.id)]);
+  assert.deepEqual(entry.after, { name: 'tableau de bord', scope: 'read', matomo_compatible: false });
+
+  // Une action faite avec ce jeton porte son nom au journal.
+  const wide = await cli(['admin', 'token', '--org', String(o.org), '--name', 'installateur', '--scope', 'admin']);
+  assert.equal(wide.code, 0, wide.stderr);
+  await project(undefined, o.org, 'Site ajouté', wide.stdout.trim());
+  const [added] = await journal(o.cookie, o.org, '&action=project.create');
+  assert.deepEqual([added.actor.type, added.actor.label], ['token', 'installateur']);
+
+  for (const args of [
+    ['--name', 'x'],
+    ['--org', String(o.org)],
+    ['--org', 'un', '--name', 'x'],
+    ['--org', '999999999', '--name', 'x'],
+    ['--org', String(o.org), '--name', 'x', '--scope', 'tout'],
+  ]) {
+    const refused = await cli(['admin', 'token', ...args]);
+    assert.notEqual(refused.code, 0, args.join(' '));
+    assert.equal(refused.stdout, '', args.join(' '));
+  }
+  assert.equal((await call('GET', `/api/v1/orgs/${o.org}/tokens`, { cookie: o.cookie })).body.tokens.length, 2, 'un refus ne crée rien');
 });
 
 test('le journal se lit par les administrateurs de l\'organisation seulement', { skip }, async () => {

@@ -59,6 +59,9 @@ pub const PREFIX: &str = "/api/v1";
         super::admin::get_org,
         super::admin::update_org,
         super::admin::audit_log,
+        super::admin::list_org_tokens,
+        super::admin::create_org_token,
+        super::admin::revoke_org_token,
         super::admin::list_support,
         super::admin::open_support,
         super::admin::close_support,
@@ -104,7 +107,7 @@ pub const PREFIX: &str = "/api/v1";
         (name = "compte", description = "Connexion, déconnexion, compte courant."),
         (name = "organisations", description = "Réglages, journal d'audit, accès du support, état du service."),
         (name = "projets", description = "Projets (sites), membres et import d'événements datés."),
-        (name = "jetons", description = "Jetons d'API d'un projet."),
+        (name = "jetons", description = "Jetons d'API d'un projet, ou de tous ceux d'une organisation."),
         (name = "audience", description = "Mesure d'audience : résumés, répartitions, temps réel."),
         (name = "objectifs", description = "Objectifs et leurs conversions."),
         (name = "analyse produit", description = "Entonnoirs, parcours et rétention."),
@@ -137,11 +140,26 @@ impl Modify for Security {
                     .scheme(HttpAuthScheme::Bearer)
                     .bearer_format("syn_…")
                     .description(Some(
-                        "Jeton d'API d'un projet (`Authorization: Bearer syn_…`), créé par POST \
-                         /api/v1/projects/{project_id}/tokens. Portées : `read` (analyses), \
+                        "Jeton d'API (`Authorization: Bearer syn_…`) d'un projet, créé par POST \
+                         /api/v1/projects/{project_id}/tokens, ou de tous les projets d'une organisation, \
+                         créé par POST /api/v1/orgs/{org_id}/tokens. Portées : `read` (analyses), \
                          `read_personal` (analyses, personnes, enregistrements), `ingest` (import), \
-                         `admin` (réglages du projet et jetons). Un jeton n'ouvre ni l'organisation, ni \
-                         le compte, ni les rôles des membres.",
+                         `admin` (réglages du projet et jetons). Un jeton n'ouvre ni le compte, ni les \
+                         rôles des membres.",
+                    ))
+                    .build(),
+            ),
+        );
+        components.add_security_scheme(
+            "jeton_organisation",
+            SecurityScheme::Http(
+                HttpBuilder::new()
+                    .scheme(HttpAuthScheme::Bearer)
+                    .bearer_format("syn_…")
+                    .description(Some(
+                        "Le même jeton d'API, quand il est celui d'une organisation : il en voit le nom et les \
+                         projets, et en crée avec la portée `admin`. Jamais ses réglages, son journal d'audit, \
+                         l'accès du support ni ses jetons. Un jeton de projet n'ouvre pas ces opérations.",
                     ))
                     .build(),
             ),
@@ -915,8 +933,9 @@ mod tests {
     }
 
     /// Les exigences de sécurité décrites sont celles que décide `authz::check` pour la permission
-    /// que demande le gestionnaire : session seule au niveau du compte et de l'organisation ;
-    /// sur un projet, la session et chaque portée de jeton qui l'ouvre.
+    /// que demande le gestionnaire : session seule au niveau du compte ; sur l'organisation, la
+    /// session et chaque portée d'un jeton d'organisation qui l'ouvre ; sur un projet, la session et
+    /// chaque portée de jeton qui l'ouvre.
     #[test]
     fn documented_security_matches_the_permission_checked() {
         let spec = spec();
@@ -961,6 +980,9 @@ mod tests {
                         if authz::token_allows(scope, permission) {
                             expected.insert(format!("jeton:{label}"));
                         }
+                        if authz::org_token_allows(scope, permission) {
+                            expected.insert(format!("jeton_organisation:{label}"));
+                        }
                     }
                     expected
                 }
@@ -1003,7 +1025,7 @@ mod tests {
             .map(|c| c.as_str().unwrap())
             .collect();
         assert_eq!(codes, ErrorCode::ALL.map(ErrorCode::as_str));
-        for scheme in ["session", "jeton"] {
+        for scheme in ["session", "jeton", "jeton_organisation"] {
             assert!(spec["components"]["securitySchemes"][scheme].is_object(), "{scheme}");
         }
     }

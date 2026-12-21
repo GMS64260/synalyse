@@ -195,7 +195,13 @@ Dans **Objectifs**, choisissez une page exacte, un préfixe de chemin, un nom d�
 
 ### Comparer les deux collectes
 
-Associez le même identifiant de site et le même fuseau horaire sur les deux services. Une fois la collecte parallèle active, choisissez des jours complets reçus par les deux services. Renseignez `MATOMO_URL`, `MATOMO_TOKEN`, `SYNALYSE_URL` et `SYNALYSE_TOKEN` dans l’environnement, puis lancez `node bin/compare-matomo.mjs 3 2026-11-01 2026-11-07`. Les bornes sont incluses. Le rapport compare les totaux, la série quotidienne et jusqu’à 200 actions suivies de chaque côté. Les jetons sont envoyés uniquement dans le corps des requêtes de rapports.
+Associez le même identifiant de site et le même fuseau horaire sur les deux services. Une fois la collecte parallèle active, choisissez des jours complets reçus par les deux services. Renseignez `MATOMO_URL`, `MATOMO_TOKEN`, `SYNALYSE_URL` et `SYNALYSE_TOKEN` dans l’environnement (un jeton de lecture compatible Matomo pour Synalyse), puis lancez :
+
+```bash
+node bin/compare-matomo.mjs 3 2026-11-01 2026-11-21 --sans 2026-11-11
+```
+
+Les bornes sont incluses. Le rapport compare les visites, les visiteurs uniques (somme des uniques de chaque jour), les pages vues et les actions, en total et par jour, puis les visites par source, les dix premières pages de chaque côté par chemin sans paramètres, et les événements suivis. `--sans` écarte des jours de tous les totaux, séparés par des virgules. `--json` écrit à la place les totaux seuls, sans chemin de page ni nom d’événement : de quoi les archiver. Les jetons sont envoyés uniquement dans le corps des requêtes de rapports.
 
 ## Conservation des données d’audience
 

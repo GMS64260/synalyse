@@ -57,7 +57,8 @@ test('les rapports Matomo suivent le contrat d’une intégration existante et r
   assert.deepEqual([summary.body.nb_visits, summary.body.nb_actions, summary.body.nb_pageviews, summary.body.avg_time_on_site], [1, 3, 1, 60]);
   const daily = (await read('VisitsSummary.get', { period: 'day' })).body;
   assert.equal(Object.keys(daily).length, 7);
-  assert.equal(daily[day].nb_visits, 1);
+  assert.deepEqual([daily[day].nb_visits, daily[day].nb_uniq_visitors], [1, 1]);
+  assert.equal(summary.body.nb_uniq_visitors, undefined, 'les visiteurs uniques ne s’additionnent pas d’un jour à l’autre');
   assert.deepEqual(daily[dateAgo(0)], []);
   const monthly = (await read('VisitsSummary.get', { period: 'month', date: 'last12' })).body;
   assert.equal(Object.keys(monthly).length, 12);

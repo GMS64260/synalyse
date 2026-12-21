@@ -211,6 +211,7 @@ fn parse_day(input: &str, today: NaiveDate) -> Result<NaiveDate, AppError> {
 #[derive(Default)]
 struct Totals {
     visits: i64,
+    visitors: i64,
     pageviews: i64,
     actions: i64,
     bounces: i64,
@@ -222,19 +223,26 @@ impl Totals {
     /// les conversions d'objectifs (définition de `crate::store::is_action`).
     fn add(&mut self, day: &AudienceDay) {
         self.visits += day.totals.sessions;
+        self.visitors += day.totals.visitors;
         self.pageviews += day.totals.pageviews;
         self.actions += day.totals.actions;
         self.bounces += day.totals.bounces;
         self.seconds += day.totals.seconds;
     }
 
-    fn json(&self, pages_only: bool) -> Value {
+    /// `one_day` : ces totaux sont ceux d'une seule journée. Comme Matomo, `nb_uniq_visitors` n'est
+    /// rendu que là : la somme des visiteurs de plusieurs jours compterait deux fois qui revient.
+    fn json(&self, pages_only: bool, one_day: bool) -> Value {
         if pages_only {
             return json!({"nb_pageviews": self.pageviews});
         }
-        json!({"nb_visits": self.visits, "nb_actions": self.actions, "nb_pageviews": self.pageviews,
+        let mut totals = json!({"nb_visits": self.visits, "nb_actions": self.actions, "nb_pageviews": self.pageviews,
             "bounce_count": self.bounces, "sum_visit_length": self.seconds,
-            "avg_time_on_site": if self.visits > 0 { self.seconds / self.visits as f64 } else { 0.0 }})
+            "avg_time_on_site": if self.visits > 0 { self.seconds / self.visits as f64 } else { 0.0 }});
+        if one_day {
+            totals["nb_uniq_visitors"] = json!(self.visitors);
+        }
+        totals
     }
 }
 
@@ -246,6 +254,7 @@ async fn summary(
     pages_only: bool,
 ) -> Result<Value, AppError> {
     let rows = audience::audience_days(client, scope, range).await?;
+    let one_day = matches!(series, Some(Series::Day)) || range.from == range.to;
     if let Some(series) = series {
         let key = |day: NaiveDate| match series {
             Series::Day => day.to_string(),
@@ -261,7 +270,7 @@ async fn summary(
             if !values.contains_key(&key) {
                 values.insert(
                     key.clone(),
-                    grouped.get(&key).map(|total| total.json(pages_only)).unwrap_or_else(|| json!([])),
+                    grouped.get(&key).map(|total| total.json(pages_only, one_day)).unwrap_or_else(|| json!([])),
                 );
             }
         }
@@ -271,12 +280,28 @@ async fn summary(
     for row in &rows {
         total.add(row);
     }
-    Ok(total.json(pages_only))
+    Ok(total.json(pages_only, one_day))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Les visiteurs uniques ne s'additionnent pas d'un jour à l'autre : rendus pour une journée seulement.
+    #[test]
+    fn unique_visitors_are_given_for_a_single_day() {
+        let day = |visitors| AudienceDay {
+            day: NaiveDate::from_ymd_opt(2026, 11, 26).unwrap(),
+            totals: audience::Totals { sessions: 3, visitors, ..Default::default() },
+            archived: false,
+        };
+        let mut total = Totals::default();
+        total.add(&day(2));
+        assert_eq!(total.json(false, true)["nb_uniq_visitors"], 2);
+        total.add(&day(2));
+        assert!(total.json(false, false).get("nb_uniq_visitors").is_none());
+        assert_eq!(total.json(false, false)["nb_visits"], 6);
+    }
 
     #[test]
     fn the_current_period_is_included() {

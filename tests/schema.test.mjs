@@ -171,7 +171,7 @@ test('serve et les autres commandes refusent un schéma en retard ; migrate le r
     const started = await cli(neuve, ['serve', '--migrate'], { SYNALYSE_LISTEN: '192.0.2.1:9' });
     assert.notEqual(started.code, 0);
     assert.match(started.stderr, /écoute sur 192\.0\.2\.1:9/, started.stderr);
-    assert.equal(await sqlOk(neuve, SUPER, 'SELECT count(*) FROM schema_migrations WHERE completed'), '18');
+    assert.equal(await sqlOk(neuve, SUPER, 'SELECT count(*) FROM schema_migrations WHERE completed'), '19');
     assert.equal(await sqlOk(neuve, SUPER, "SELECT count(*) FROM pg_class WHERE relname LIKE '%\\_v1'"), '0', 'pas d\'anciennes tables');
     assert.equal(await sqlOk(neuve, APP, 'SELECT count(*) FROM persons'), '0', 'droits donnés par serve --migrate');
     assert.equal(await sqlOk(neuve, APP, "SELECT has_table_privilege('visitor_salts', 'TRUNCATE')::text"), 'true', 'sels effacés pour de bon');

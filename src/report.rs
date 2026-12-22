@@ -4,6 +4,9 @@
 //! - **Une place avant une connexion.** Une analyse relit toute sa période : quelques-unes à la fois suffisent à
 //!   occuper PostgreSQL. Celles qui attendent leur place ne tiennent aucune connexion, et une organisation ne
 //!   prend jamais toutes les places d'un serveur qui en a plusieurs.
+//! - **Un seul calcul pour une même demande.** Un tableau de bord ouvert par dix personnes ne se calcule qu'une
+//!   fois : les suivants attendent sans place ni connexion, puis lisent la réponse gardée. Si le premier s'en va,
+//!   le deuxième prend son tour.
 //! - **Un délai pour le calcul entier**, et non par requête : une analyse en lance jusqu'à vingt.
 //! - **Un abandon ferme la connexion.** Quand le navigateur s'en va, ou que le délai passe, le calcul est détruit
 //!   mais sa requête continue dans PostgreSQL, et le pool rendrait cette connexion occupée au suivant. Une demande
@@ -19,7 +22,7 @@ use bytes::Bytes;
 use deadpool_postgres::{Client, Object, Pool};
 use futures_util::future::BoxFuture;
 use sha2::{Digest, Sha256};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 use tokio_postgres::error::SqlState;
 
 use crate::error::AppError;
@@ -49,7 +52,36 @@ pub struct Reports {
     /// Attente d'une place.
     wait: Duration,
     orgs: Mutex<HashMap<i64, Arc<Semaphore>>>,
+    turns: Turns,
     cache: Mutex<Cache>,
+}
+
+/// Demandes en cours de calcul.
+type Turns = Mutex<HashMap<Key, Arc<tokio::sync::Mutex<()>>>>;
+
+/// Tour d'une demande : tant qu'il existe, personne d'autre ne calcule la même.
+struct Turn<'a> {
+    turns: &'a Turns,
+    key: Key,
+    held: Option<OwnedMutexGuard<()>>,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        drop(self.held.take());
+        let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
+        // Seule la table le connaît encore : personne n'attend plus.
+        if turns.get(&self.key).is_some_and(|one| Arc::strong_count(one) == 1) {
+            turns.remove(&self.key);
+        }
+    }
+}
+
+fn busy() -> AppError {
+    AppError::Unavailable {
+        message: "Plusieurs analyses sont déjà en cours de calcul. Réessayez dans un instant.".into(),
+        retry_after: 5,
+    }
 }
 
 /// Places d'un calcul : celle du serveur et celle de l'organisation.
@@ -67,6 +99,7 @@ impl Reports {
             each: (places - 1).max(1),
             wait: WAIT,
             orgs: Mutex::default(),
+            turns: Turns::default(),
             cache: Mutex::default(),
         }
     }
@@ -81,10 +114,15 @@ impl Reports {
             let _shared = self.places.clone().acquire_owned().await.ok()?;
             Some(Place { _own, _shared })
         };
-        tokio::time::timeout(self.wait, wait).await.ok().flatten().ok_or_else(|| AppError::Unavailable {
-            message: "Plusieurs analyses sont déjà en cours de calcul. Réessayez dans un instant.".into(),
-            retry_after: 5,
-        })
+        tokio::time::timeout(self.wait, wait).await.ok().flatten().ok_or_else(busy)
+    }
+
+    /// Attend que personne ne calcule plus cette demande, le temps d'un calcul au plus.
+    async fn turn(&self, key: Key) -> Result<Turn<'_>, AppError> {
+        let lock = self.turns.lock().unwrap_or_else(PoisonError::into_inner).entry(key).or_default().clone();
+        let mut turn = Turn { turns: &self.turns, key, held: None };
+        turn.held = Some(tokio::time::timeout(LIMIT, lock.lock_owned()).await.map_err(|_| busy())?);
+        Ok(turn)
     }
 
     /// Réponse à une demande de cette organisation, en JSON : celle qu'on a gardée, sinon le résultat de `work`.
@@ -95,7 +133,13 @@ impl Reports {
         asked: Asked,
         work: impl for<'a> FnOnce(&'a tokio_postgres::Client) -> BoxFuture<'a, Result<T, AppError>> + Send,
     ) -> Result<Bytes, AppError> {
-        if let Some(body) = self.kept(&asked.key).filter(|_| !asked.refresh) {
+        let arrived = Instant::now();
+        if let Some(body) = self.kept(&asked.key, None).filter(|_| !asked.refresh) {
+            return Ok(body);
+        }
+        let _turn = self.turn(asked.key).await?;
+        // Calculée pendant l'attente, elle répond aussi à qui la voulait neuve.
+        if let Some(body) = self.kept(&asked.key, asked.refresh.then_some(arrived)) {
             return Ok(body);
         }
         let report = self.begin(pool, org).await?;
@@ -123,14 +167,15 @@ impl Reports {
         Ok(report)
     }
 
-    /// Réponse gardée pour cette demande.
-    fn kept(&self, key: &Key) -> Option<Bytes> {
-        self.cache.lock().unwrap_or_else(PoisonError::into_inner).get(key, Instant::now())
+    /// Réponse gardée pour cette demande ; avec `since`, seulement si elle a été calculée depuis.
+    fn kept(&self, key: &Key, since: Option<Instant>) -> Option<Bytes> {
+        self.cache.lock().unwrap_or_else(PoisonError::into_inner).get(key, Instant::now(), since)
     }
 
     fn keep(&self, key: Key, body: Bytes, settled: bool) {
-        let until = Instant::now() + if settled { SETTLED } else { FRESH };
-        self.cache.lock().unwrap_or_else(PoisonError::into_inner).put(key, body, until);
+        let now = Instant::now();
+        let until = now + if settled { SETTLED } else { FRESH };
+        self.cache.lock().unwrap_or_else(PoisonError::into_inner).put(key, body, now, until);
     }
 }
 
@@ -212,31 +257,38 @@ pub fn key(parts: &impl serde::Serialize) -> Key {
 /// Réponses gardées, la plus ancienne partant la première.
 #[derive(Default)]
 struct Cache {
-    entries: HashMap<Key, (Bytes, Instant)>,
+    entries: HashMap<Key, Entry>,
     order: VecDeque<Key>,
     bytes: usize,
 }
 
+struct Entry {
+    body: Bytes,
+    computed: Instant,
+    until: Instant,
+}
+
 impl Cache {
-    fn get(&mut self, key: &Key, now: Instant) -> Option<Bytes> {
-        self.entries.get(key).filter(|(_, until)| *until > now).map(|(body, _)| body.clone())
+    fn get(&mut self, key: &Key, now: Instant, since: Option<Instant>) -> Option<Bytes> {
+        let entry = self.entries.get(key).filter(|entry| entry.until > now)?;
+        since.is_none_or(|since| entry.computed >= since).then(|| entry.body.clone())
     }
 
-    fn put(&mut self, key: Key, body: Bytes, until: Instant) {
+    fn put(&mut self, key: Key, body: Bytes, computed: Instant, until: Instant) {
         if body.len() > CACHE_BYTES / 4 {
             return;
         }
-        if let Some((old, _)) = self.entries.remove(&key) {
-            self.bytes -= old.len();
+        if let Some(old) = self.entries.remove(&key) {
+            self.bytes -= old.body.len();
             self.order.retain(|other| *other != key);
         }
         self.bytes += body.len();
         self.order.push_back(key);
-        self.entries.insert(key, (body, until));
+        self.entries.insert(key, Entry { body, computed, until });
         while self.bytes > CACHE_BYTES {
             let Some(oldest) = self.order.pop_front() else { return };
-            if let Some((old, _)) = self.entries.remove(&oldest) {
-                self.bytes -= old.len();
+            if let Some(old) = self.entries.remove(&oldest) {
+                self.bytes -= old.body.len();
             }
         }
     }
@@ -255,16 +307,29 @@ mod tests {
         let mut cache = Cache::default();
         let now = Instant::now();
         let later = now + Duration::from_secs(60);
-        (0..4u8).for_each(|n| cache.put([n; 32], body(2), later));
-        assert!((0..4u8).all(|n| cache.get(&[n; 32], now).is_some()), "huit Mio tiennent");
-        cache.put([4; 32], body(1), later);
-        assert!(cache.get(&[0; 32], now).is_none() && cache.get(&[1; 32], now).is_some());
+        (0..4u8).for_each(|n| cache.put([n; 32], body(2), now, later));
+        assert!((0..4u8).all(|n| cache.get(&[n; 32], now, None).is_some()), "huit Mio tiennent");
+        cache.put([4; 32], body(1), now, later);
+        assert!(cache.get(&[0; 32], now, None).is_none() && cache.get(&[1; 32], now, None).is_some());
         assert_eq!(cache.bytes, 7 << 20);
-        cache.put([1; 32], body(1), later);
+        cache.put([1; 32], body(1), now, later);
         assert_eq!((cache.bytes, cache.order.len()), (6 << 20, 4), "une réponse refaite remplace l'ancienne");
-        cache.put([5; 32], body(3), later);
-        assert!(cache.get(&[5; 32], now).is_none(), "trop grosse pour être gardée");
-        assert!(cache.get(&[1; 32], later).is_none(), "périmée");
+        cache.put([5; 32], body(3), now, later);
+        assert!(cache.get(&[5; 32], now, None).is_none(), "trop grosse pour être gardée");
+        assert!(cache.get(&[1; 32], later, None).is_none(), "périmée");
+        assert!(cache.get(&[1; 32], now, Some(now)).is_some() && cache.get(&[1; 32], now, Some(later)).is_none());
+    }
+
+    #[tokio::test]
+    async fn the_same_question_waits_for_its_turn() {
+        let reports = Reports::new(10);
+        let first = reports.turn([1; 32]).await.unwrap();
+        let _other = reports.turn([2; 32]).await.unwrap();
+        let soon = |key| tokio::time::timeout(Duration::from_millis(20), reports.turn(key));
+        assert!(soon([1; 32]).await.is_err(), "la même demande attend");
+        drop(first);
+        assert!(soon([1; 32]).await.is_ok_and(|turn| turn.is_ok()));
+        assert_eq!(reports.turns.lock().unwrap().len(), 1, "un tour fini ne laisse rien");
     }
 
     #[test]

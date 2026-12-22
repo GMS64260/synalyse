@@ -2,8 +2,9 @@
 //!
 //! `funnel` et `paths` reçoivent les événements session par session, dans l'ordre chronologique. `insight`
 //! décrit les autres analyses, que `store::pg::trends` calcule en SQL ; `interval` et `period` en posent le temps,
-//! `formula` les calculs entre séries, et `pattern` les motifs de ses conditions.
+//! `formula` les calculs entre séries, et `pattern` les motifs de ses conditions. `board` décrit un tableau de bord.
 
+pub mod board;
 pub mod formula;
 pub mod funnel;
 pub mod insight;

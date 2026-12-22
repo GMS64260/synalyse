@@ -7,6 +7,7 @@
 mod account;
 mod admin;
 mod cursor;
+mod dashboards;
 pub mod doc;
 mod goals;
 mod insights;
@@ -99,6 +100,12 @@ pub fn router() -> Router<AppState> {
             get(insights::get).patch(insights::update).delete(insights::delete),
         )
         .route("/projects/{project_id}/insights/{insight_id}/report", get(insights::report))
+        .route("/projects/{project_id}/dashboards", get(dashboards::list).post(dashboards::create))
+        .route(
+            "/projects/{project_id}/dashboards/{dashboard_id}",
+            get(dashboards::get).patch(dashboards::update).delete(dashboards::delete),
+        )
+        .route("/projects/{project_id}/dashboards/{dashboard_id}/tiles/{tile_id}/report", post(dashboards::report))
         .route("/projects/{project_id}/funnels", get(product::list_funnels).post(product::create_funnel))
         .route("/projects/{project_id}/funnels/preview", post(product::preview_funnel))
         .route("/projects/{project_id}/funnels/{funnel_id}", put(product::update_funnel).delete(product::delete_funnel))

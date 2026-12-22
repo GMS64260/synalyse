@@ -33,6 +33,8 @@ pub struct Frame<'a> {
     pub range: DayRange,
     pub buckets: Buckets,
     pub filters: &'a Filters,
+    /// Conditions en plus de celles de la définition, toutes exigées.
+    pub extra: &'a [Condition],
     pub conditions: &'a Where,
     pub by: &'a [Property],
     /// Valeurs montrées par une répartition ; le reste est réuni.
@@ -175,6 +177,7 @@ impl<'a> Scan<'a> {
         };
         let alone = |on: On| matches!(on, On::Session | On::Person);
         let conditions = frame.conditions.groups.iter().flat_map(|group| &group.filters).chain(&series.filters);
+        let conditions = conditions.chain(frame.extra);
         let on_visits = visit_count(series).is_some()
             && !series.math.on_property()
             && frame.by.iter().all(|one| alone(one.on))
@@ -196,7 +199,7 @@ impl<'a> Scan<'a> {
             scan.events = Some(vec![bounds]);
         }
         // Des conditions toutes à remplir se vérifient une par une, chacune au plus tôt.
-        for one in &series.filters {
+        for one in series.filters.iter().chain(frame.extra) {
             scan.require(&[(std::slice::from_ref(one), Matching::All)], Matching::All)?;
         }
         let groups: Vec<(&[Condition], Matching)> =
@@ -386,12 +389,14 @@ fn from_archives(frame: &Frame<'_>, series: &Series) -> bool {
     counted
         && frame.by.is_empty()
         && frame.filters.is_empty()
+        && frame.extra.is_empty()
         && frame.conditions.is_empty()
         && series.filters.is_empty()
 }
 
-/// Ce que le mode sans bandeau ferme, et qui n'a donc jamais à être calculé.
-pub fn open(scope: &QueryContext, query: &insight::Query) -> Result<(), AppError> {
+/// Ce que le mode sans bandeau ferme, et qui n'a donc jamais à être calculé. `extra` : conditions en plus de
+/// celles de la définition.
+pub fn open(scope: &QueryContext, query: &insight::Query, extra: &[Condition]) -> Result<(), AppError> {
     if !scope.exempt {
         return Ok(());
     }
@@ -399,7 +404,7 @@ pub fn open(scope: &QueryContext, query: &insight::Query) -> Result<(), AppError
     if query.kind() != "trends" {
         return refused("l'assiduité et le cycle de vie suivent des personnes d'un jour à l'autre.");
     }
-    if query.conditions().next().is_some() || !query.split().0.is_empty() {
+    if query.conditions().chain(extra).next().is_some() || !query.split().0.is_empty() {
         return refused("les conditions et les répartitions sont fermées, un croisement pourrait isoler un visiteur.");
     }
     // L'arrondi d'un total laisse voir l'événement rare qu'on y ajoute : 74 pages vues s'affichent 70, et 80 avec
@@ -926,6 +931,7 @@ mod tests {
             range: DayRange::new(from, to, Paris).unwrap(),
             buckets: Buckets::new(interval, from, to, Paris, "2027-06-01T10:00:00Z".parse().unwrap()),
             filters,
+            extra: &[],
             conditions,
             by: &[],
             limit: 10,
@@ -1084,7 +1090,7 @@ mod tests {
     fn what_a_site_without_a_banner_answers() {
         let check = |value: serde_json::Value, exempt| {
             let query: insight::Query = serde_json::from_value(value).unwrap();
-            open(&context(exempt), &query.checked().unwrap()).is_ok()
+            open(&context(exempt), &query.checked().unwrap(), &[]).is_ok()
         };
         let with = |extra: serde_json::Value| {
             let mut query = json!({"kind": "trends", "series": [{"page": "/a"}, {"math": "sessions"}]});

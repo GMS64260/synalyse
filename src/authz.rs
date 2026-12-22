@@ -24,6 +24,7 @@
 //! Un site mesuré sans bandeau (`crate::exempt`) n'ouvre à personne ses personnes ni ses
 //! enregistrements, quel que soit le droit de l'appelant : 403, avec la raison.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -287,6 +288,7 @@ pub enum Resource<'a> {
     Goal(i64),
     Funnel(i64),
     Insight(i64),
+    Dashboard(i64),
     Token(i64),
     User(i64),
     Grant(i64),
@@ -302,6 +304,7 @@ impl Resource<'_> {
             Self::Goal(id) => Some(("goal", id.to_string())),
             Self::Funnel(id) => Some(("funnel", id.to_string())),
             Self::Insight(id) => Some(("insight", id.to_string())),
+            Self::Dashboard(id) => Some(("dashboard", id.to_string())),
             Self::Token(id) => Some(("token", id.to_string())),
             Self::User(id) => Some(("user", id.to_string())),
             Self::Grant(id) => Some(("support_grant", id.to_string())),
@@ -637,6 +640,60 @@ pub async fn visible_projects(client: &impl GenericClient, user: i64, staff: boo
         }));
     }
     Ok(projects)
+}
+
+/// Ce qu'un appelant peut faire sur un site dont il lit les analyses.
+#[derive(Debug, Clone)]
+pub struct Rights {
+    pub name: String,
+    /// Voir les personnes ; le mode sans bandeau du site peut les fermer quand même.
+    pub people: bool,
+    /// Enregistrer des analyses.
+    pub write: bool,
+}
+
+/// Parmi `projects`, les sites de l'organisation dont l'appelant lit les analyses, et ce qu'il y peut. Pour une
+/// réponse qui réunit plusieurs sites, comme un tableau de bord : elle tait ceux qui manquent ici. Rien ne s'écrit
+/// au journal du support ; le calcul de chaque analyse, lui, passe par [`check`].
+pub async fn rights(
+    client: &impl GenericClient,
+    principal: &Principal,
+    org: i64,
+    projects: &[i64],
+) -> Result<HashMap<i64, Rights>, AppError> {
+    let (target, scope) = match principal {
+        Principal::User { id, staff } => {
+            let visible = visible_projects(client, *id, *staff).await?.into_iter();
+            let rights = |one: &Visible, permission: Permission, support: fn(&SupportAccess) -> bool| {
+                one.role.is_some_and(|role| role.allows(permission)) || one.support.as_ref().is_some_and(support)
+            };
+            return Ok(visible
+                .filter(|one| one.org_id == org && projects.contains(&one.id))
+                .map(|one| {
+                    let people = rights(&one, Permission::ViewPeople, |support| support.personal_data);
+                    let write = rights(&one, Permission::ManageDefinitions, |support| support.write);
+                    (one.id, Rights { name: one.name, people, write })
+                })
+                .collect());
+        }
+        Principal::Token { target, scope, .. } => (target, *scope),
+    };
+    if !token_allows(scope, Permission::ReadAnalytics) {
+        return Ok(HashMap::new());
+    }
+    let (people, write) =
+        (token_allows(scope, Permission::ViewPeople), token_allows(scope, Permission::ManageDefinitions));
+    let rows = client
+        .query(
+            "SELECT id, org_id, name FROM projects WHERE id = ANY($1) AND org_id = $2 AND archived_at IS NULL",
+            &[&projects, &org],
+        )
+        .await?;
+    let open = |row: &&tokio_postgres::Row| match target {
+        Target::Project(own) => *own == row.get::<_, i64>(0),
+        Target::Org(own) => *own == row.get::<_, i64>(1),
+    };
+    Ok(rows.iter().filter(open).map(|row| (row.get(0), Rights { name: row.get(2), people, write })).collect())
 }
 
 /// Garde du routeur de `/api` : une réponse réussie d'une route qui n'est passée ni par `check`

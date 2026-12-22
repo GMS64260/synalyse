@@ -13,7 +13,7 @@ use tokio_postgres::GenericClient;
 use utoipa::ToSchema;
 
 use crate::analysis::formula::Formula;
-use crate::analysis::insight::{Query, What, letters};
+use crate::analysis::insight::{self, Condition, Query, What, letters};
 use crate::analysis::interval::{Buckets, Interval};
 use crate::analysis::period::{self, Period, Span};
 use crate::error::AppError;
@@ -33,10 +33,25 @@ pub struct Plan {
     /// Objectif de chaque série, tel qu'il est au moment de la demande.
     goals: Vec<Option<Goal>>,
     filters: Filters,
+    extra: Vec<Condition>,
     interval: Interval,
     span: Span,
     reference: Option<Span>,
     now: DateTime<Utc>,
+}
+
+/// Ce que la lecture change à la définition, sans y toucher.
+#[derive(Debug, Clone, Default)]
+pub struct Settings {
+    /// À la place de celle de la définition. Le pas redevient alors au choix du serveur : celui d'une année n'irait
+    /// pas à une semaine.
+    pub period: Option<Period>,
+    pub interval: Option<Interval>,
+    /// Filtres de l'audience.
+    pub filters: Filters,
+    /// Conditions en plus, toutes exigées. Elles restent à part : ajoutées aux groupes d'une définition qui se
+    /// contente d'un seul, elles l'élargiraient.
+    pub extra: Vec<Condition>,
 }
 
 /// Réponse d'une analyse.
@@ -120,16 +135,16 @@ pub struct Unread {
 }
 
 impl Plan {
-    /// `period` : celle que demande la lecture, à la place de celle de la définition.
     pub async fn new(
         client: &impl GenericClient,
         scope: QueryContext,
         query: Query,
-        period: Option<Period>,
-        filters: Filters,
+        settings: Settings,
         now: DateTime<Utc>,
     ) -> Result<Self, AppError> {
-        trends::open(&scope, &query)?;
+        let Settings { period, interval, filters, extra } = settings;
+        trends::open(&scope, &query, &extra)?;
+        insight::patterns_fit(query.conditions().chain(&extra)).map_err(AppError::BadRequest)?;
         let mut goals = Vec::with_capacity(query.series().len());
         for series in query.series() {
             goals.push(match series.what() {
@@ -141,13 +156,14 @@ impl Plan {
                 _ => None,
             });
         }
+        let asked = interval.or(query.interval().filter(|_| period.is_none()));
         let period = period.unwrap_or(query.period());
         let span = period.span(now.with_timezone(&scope.tz).date_naive());
         let whole_days =
             scope.exempt || query.kind() != "trends" || query.series().iter().any(|s| s.math.window().is_some());
-        let interval = period::interval(query.interval(), span, whole_days);
+        let interval = period::interval(asked, span, whole_days);
         let reference = query.compare().map(|compare| period.reference(span, interval, compare));
-        let plan = Self { scope, query, goals, filters, interval, span, reference, now };
+        let plan = Self { scope, query, goals, filters, extra, interval, span, reference, now };
         plan.bounded()?;
         Ok(plan)
     }
@@ -184,13 +200,14 @@ impl Plan {
         report::key(&(
             (self.scope.id, self.scope.tz.name(), self.scope.exempt),
             (self.span, self.reference, self.interval),
-            (&self.query, &self.goals, format!("{:?}", self.filters)),
+            (&self.query, &self.goals, format!("{:?}", self.filters), &self.extra),
         ))
     }
 
     fn frame(&self, range: DayRange, buckets: Buckets, kept: Kept) -> Frame<'_> {
         let (by, limit) = self.query.split();
-        Frame { range, buckets, filters: &self.filters, conditions: self.query.common(), by, limit, kept }
+        let (filters, extra, conditions) = (&self.filters, &self.extra[..], self.query.common());
+        Frame { range, buckets, filters, extra, conditions, by, limit, kept }
     }
 
     pub async fn compute(&self, client: &impl GenericClient) -> Result<Answer, AppError> {

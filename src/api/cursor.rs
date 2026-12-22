@@ -32,6 +32,8 @@ pub enum List {
     Sites,
     /// Analyses enregistrées d'un projet, par dernière modification.
     Insights,
+    /// Tableaux de bord d'un projet, par dernière modification.
+    Dashboards,
 }
 
 impl List {
@@ -43,6 +45,7 @@ impl List {
             Self::Audit => "a",
             Self::Sites => "s",
             Self::Insights => "i",
+            Self::Dashboards => "d",
         }
     }
 }
@@ -85,7 +88,7 @@ impl Cursor {
         Ok(Some(Self { at, id: id.to_string() }))
     }
 
-    /// Identifiant entier (personnes, journal, sites, analyses).
+    /// Identifiant entier (personnes, journal, sites, analyses, tableaux).
     pub fn int_id(&self) -> Result<i64, AppError> {
         self.id.parse().map_err(|_| AppError::bad("Curseur invalide : reprenez la valeur de next_cursor telle quelle."))
     }

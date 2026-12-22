@@ -18,7 +18,7 @@ use deadpool_postgres::Client;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio_postgres::{GenericClient, Row};
+use tokio_postgres::{GenericClient, Row, Transaction};
 use utoipa::{IntoParams, ToSchema};
 
 use super::cursor::{self, Cursor, List};
@@ -33,7 +33,7 @@ use crate::authz::{self, Access, On, Permission, Resource};
 use crate::error::{AppError, ErrorBody};
 use crate::exempt;
 use crate::ingest::clip;
-use crate::insights::{Answer, Plan};
+use crate::insights::{Answer, Plan, Settings};
 use crate::report::{self, Asked};
 use crate::store::pg::catalog;
 use crate::store::{Filters, QueryContext};
@@ -74,6 +74,8 @@ pub struct Insight {
     /// Vrai si elle lit des propriétés qui peuvent nommer quelqu'un, et que l'appelant n'a pas le droit de voir
     /// les personnes : ni sa définition ni son résultat ne lui sont ouverts.
     restricted: bool,
+    /// Tableaux de bord qui la montrent, dans toute l'organisation.
+    dashboards: i64,
 }
 
 /// Analyse à enregistrer.
@@ -129,7 +131,7 @@ pub struct ValueCatalog {
     values: Vec<catalog::Value>,
 }
 
-fn named(name: &str) -> Result<String, AppError> {
+pub(super) fn named(name: &str) -> Result<String, AppError> {
     let name = clip(name, MAX_NAME_CHARS);
     if name.is_empty() { Err(AppError::bad("Donnez un nom à l'analyse.")) } else { Ok(name) }
 }
@@ -149,9 +151,16 @@ fn summary(principal: &Principal, row: &Row) -> InsightSummary {
 /// Définition gardée en base. Une version plus récente de Synalyse a pu y écrire une option que celle-ci ne connaît
 /// pas : la calculer sans elle donnerait un autre chiffre.
 fn definition(row: &Row) -> Result<insight::Query, AppError> {
-    serde_json::from_value(row.get(3)).map_err(|_| {
-        AppError::Conflict("Cette analyse a été enregistrée par une version plus récente de Synalyse.".into())
-    })
+    readable(row.get(3)).ok_or_else(newer)
+}
+
+pub(super) fn newer() -> AppError {
+    AppError::Conflict("Cette analyse a été enregistrée par une version plus récente de Synalyse.".into())
+}
+
+/// Définition telle que la base la garde ; None si une version plus récente l'a écrite.
+pub(super) fn readable(query: Value) -> Option<insight::Query> {
+    serde_json::from_value(query).ok()
 }
 
 /// Ce que le journal d'audit garde d'une analyse : ce qu'elle lit, sans les valeurs de ses conditions, qui peuvent
@@ -192,8 +201,40 @@ fn edited(before: (&str, &insight::Query), after: (&str, &insight::Query)) -> Op
     Some((old, new))
 }
 
+/// Enregistre une analyse déjà vérifiée ([`accepted`]), et l'écrit au journal.
+pub(super) async fn insert(
+    tx: &Transaction<'_>,
+    access: &Access,
+    project: i64,
+    name: &str,
+    query: &insight::Query,
+) -> Result<i64, AppError> {
+    let id: i64 = tx
+        .query_one(
+            "INSERT INTO insights (project_id, name, kind, query, created_by) VALUES ($1, $2, $3, $4, $5) RETURNING id",
+            &[&project, &name, &query.kind(), &json!(query), &access.user_id()],
+        )
+        .await?
+        .get(0);
+    audit::record(tx, access.audit("insight.create").target("insight", id).after(traced(name, query))).await?;
+    Ok(id)
+}
+
+/// Écrit au journal une analyse supprimée ; `row` : son nom et son type.
+pub(super) async fn deleted(tx: &Transaction<'_>, access: &Access, id: i64, row: &Row) -> Result<(), AppError> {
+    let before = json!({ "name": row.get::<_, String>(0), "kind": row.get::<_, String>(1) });
+    audit::record(tx, access.audit("insight.delete").target("insight", id).before(before)).await
+}
+
+/// Nombre de tableaux de bord qui montrent une analyse.
+async fn boards(client: &impl GenericClient, id: i64) -> Result<i64, AppError> {
+    let count = "SELECT count(*) FROM dashboard_insights o JOIN dashboards d ON d.id = o.dashboard_id
+                  WHERE o.insight_id = $1 AND d.deleted_at IS NULL";
+    Ok(client.query_one(count, &[&id]).await?.get(0))
+}
+
 /// Vérifie le droit de voir les personnes.
-async fn people(
+pub(super) async fn people(
     client: &impl GenericClient,
     principal: &Principal,
     project: i64,
@@ -218,11 +259,12 @@ async fn shown(
             Err(AppError::Forbidden) => true,
             Err(other) => return Err(other),
         };
-    Ok(Insight { summary, query: (!restricted).then_some(query), restricted })
+    let dashboards = boards(client, summary.id).await?;
+    Ok(Insight { summary, query: (!restricted).then_some(query), restricted, dashboards })
 }
 
 /// Définition reçue, prête à être enregistrée : elle se calcule, et l'appelant a le droit de la lire.
-async fn accepted(
+pub(super) async fn accepted(
     client: &impl GenericClient,
     principal: &Principal,
     project: i64,
@@ -230,7 +272,7 @@ async fn accepted(
 ) -> Result<insight::Query, AppError> {
     let query = query.checked().map_err(AppError::BadRequest)?;
     let scope = project_scope(client, project).await?;
-    Plan::new(client, scope, query.clone(), None, Filters::default(), Utc::now()).await?;
+    Plan::new(client, scope, query.clone(), Settings::default(), Utc::now()).await?;
     if query.reads_people() {
         people(client, principal, project, Resource::None).await?;
     }
@@ -277,8 +319,14 @@ async fn answered(
     let (period, refresh) = asked(params)?;
     let scope = project_scope(&**client, project).await?;
     let filters = scope.filters(params)?;
-    let plan = Plan::new(&**client, scope, query, period, filters, Utc::now()).await?;
+    let settings = Settings { period, filters, ..Settings::default() };
+    let plan = Plan::new(&**client, scope, query, settings, Utc::now()).await?;
     drop(client);
+    computed(state, org, plan, refresh).await
+}
+
+/// Réponse d'une analyse prête à calculer, gardée ou calculée.
+pub(super) async fn computed(state: &AppState, org: i64, plan: Plan, refresh: bool) -> Result<Response, AppError> {
     let asked = Asked { key: plan.key(), refresh, settled: plan.settled() };
     let body = state
         .reports
@@ -412,17 +460,10 @@ pub async fn create(
     let name = named(&body.name)?;
     let query = accepted(&**client, &principal, project, body.query).await?;
     let tx = client.transaction().await?;
-    let id: i64 = tx
-        .query_one(
-            "INSERT INTO insights (project_id, name, kind, query, created_by) VALUES ($1, $2, $3, $4, $5) RETURNING id",
-            &[&project, &name, &query.kind(), &json!(query), &access.user_id()],
-        )
-        .await?
-        .get(0);
-    audit::record(&*tx, access.audit("insight.create").target("insight", id).after(traced(&name, &query))).await?;
+    let id = insert(&tx, &access, project, &name, &query).await?;
     let row = tx.query_one(&format!("SELECT {COLUMNS} FROM {TABLE} WHERE i.id = $1"), &[&id]).await?;
     tx.commit().await?;
-    Ok(Json(Insight { summary: summary(&principal, &row), query: Some(query), restricted: false }))
+    Ok(Json(Insight { summary: summary(&principal, &row), query: Some(query), restricted: false, dashboards: 0 }))
 }
 
 #[utoipa::path(
@@ -534,8 +575,7 @@ pub async fn delete(
         )
         .await?
         .ok_or(AppError::NotFound)?;
-    let before = json!({ "name": row.get::<_, String>(0), "kind": row.get::<_, String>(1) });
-    audit::record(&*tx, access.audit("insight.delete").target("insight", id).before(before)).await?;
+    deleted(&tx, &access, id, &row).await?;
     tx.commit().await?;
     Ok(Json(json!({ "deleted": id })))
 }

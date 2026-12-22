@@ -424,7 +424,7 @@ fn tidy(text: &str) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-fn bounded(text: Option<&String>, max: usize) -> Option<String> {
+pub(super) fn bounded(text: Option<&String>, max: usize) -> Option<String> {
     text.and_then(|text| tidy(text)).map(|text| text.chars().take(max).collect())
 }
 
@@ -485,7 +485,7 @@ impl Op {
 }
 
 impl Condition {
-    fn checked(self) -> Result<Self, String> {
+    pub(super) fn checked(self) -> Result<Self, String> {
         let Property { on, key } = Property { on: self.on, key: self.key }.checked()?;
         let named = |why: &str| format!("Condition sur « {} » : {why}.", spoken(on, &key));
         if !self.op.arity().contains(&self.values.len()) {
@@ -692,6 +692,16 @@ fn series_checked(mut series: Vec<Series>) -> Result<Vec<Series>, String> {
     series.into_iter().map(Series::checked).collect()
 }
 
+/// Refuse des motifs qui, à eux tous, seraient trop longs à chercher.
+pub fn patterns_fit<'a>(conditions: impl Iterator<Item = &'a Condition>) -> Result<(), String> {
+    let patterns = conditions.filter(|one| matches!(one.op, Op::Matches | Op::NotMatches));
+    let size = patterns.flat_map(|one| &one.values).map(|text| pattern::size(text)).fold(0, u64::saturating_add);
+    if size > pattern::MAX_SIZE {
+        return Err("Les motifs de cette analyse répètent trop de choses à eux tous. Simplifiez-en un.".into());
+    }
+    Ok(())
+}
+
 /// Lettres des séries, dans leur ordre.
 pub fn letters(series: &[Series]) -> String {
     series.iter().map(|one| one.id.as_str()).collect()
@@ -781,11 +791,7 @@ impl Query {
         if !matches!(query, Self::Trends(_)) {
             query.series().iter().try_for_each(Series::counts_people)?;
         }
-        let patterns = query.conditions().filter(|one| matches!(one.op, Op::Matches | Op::NotMatches));
-        let size = patterns.flat_map(|one| &one.values).map(|text| pattern::size(text)).fold(0, u64::saturating_add);
-        if size > pattern::MAX_SIZE {
-            return Err("Les motifs de cette analyse répètent trop de choses à eux tous. Simplifiez-en un.".into());
-        }
+        patterns_fit(query.conditions())?;
         Ok(query)
     }
 

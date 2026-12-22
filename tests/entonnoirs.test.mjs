@@ -332,6 +332,47 @@ test('une répartition montre les valeurs qui comptent le plus d\'entrées', asy
   assert.ok(past.lines.length > 0 && past.funnel.lines[0].previous[0] > 0, JSON.stringify(past.funnel.lines));
 });
 
+test('les valeurs montrées sont les bonnes, même quand la base en voit de plus fréquentes', async () => {
+  const shop = await newProject(cookie);
+  const base = Date.now() - 86_400_000;
+  // Deux portes d'entrée, puis trente rubriques que tout le monde parcourt.
+  const visit = (who) => [who % 3 ? '/guide' : '/blog', ...Array.from({ length: 30 }, (_, i) => `/rubrique-${i}`)]
+    .map((path, i) => ({ visitor: `v${who}`, ts: base + who * 1000 + i * 5000, u: `https://demo.test${path}`, ua: BROWSER }));
+  const sent = Array.from({ length: 12 }, (_, who) => visit(who)).flat();
+  assert.equal((await importEvents({ cookie }, shop.id, sent)).body.rejected, 0);
+  const series = [{ events: ['$pageview'] }, { events: ['Commande'] }];
+  const ask = (more) => answer(shop, { series, period: '30d', breakdown: { by: [{ on: 'page', key: 'path' }], limit: 2 }, ...more });
+  const lines = (found) => found.funnel.lines.map((line) => [line.rest ? 'reste' : line.labels[0] ?? '', line.reached[0]]);
+  assert.deepEqual(lines(await ask({})), [['', 12], ['/guide', 8], ['/blog', 4]]);
+  // Dans n'importe quelle visite, la même page du début à la fin : trente-deux valeurs, deux montrées.
+  const each = await ask({ attribution: 'every' });
+  assert.deepEqual([each.funnel.lines.length, each.funnel.lines[1].reached[0], each.funnel.more_values], [3, 12, true]);
+  // Une exclusion vide toutes les valeurs, sauf celle de la page exclue, vue en dernier : elle seule doit se montrer.
+  const left = await ask({ attribution: 'every', exclude: [{ what: page('/rubrique-29') }], breakdown: { by: [{ on: 'page', key: 'path' }], limit: 1 } });
+  assert.deepEqual([lines(left), left.funnel.more_values], [[['', 0], ['/rubrique-29', 12]], false]);
+});
+
+test('une étape suivante sans la première ne compte pour aucune valeur', async () => {
+  const shop = await newProject(cookie);
+  const ts = Date.now() - 86_400_000;
+  const act = (visitor, n, seconds, montant) => ({ visitor, ts: ts + seconds * 1000, u: 'https://demo.test/', t: 'event', n, p: { offre: montant }, ua: BROWSER });
+  const sent = [act('a', 'Voir', 0, 'x'), act('a', 'Payer', 5, 'y'), act('b', 'Voir', 0, 'x'), act('c', 'Payer', 9, 'y')];
+  assert.equal((await importEvents({ cookie }, shop.id, sent)).body.rejected, 0);
+  const query = { series: [{ events: ['Voir'] }, { events: ['Payer'] }], period: '30d', breakdown: { by: [{ on: 'event', key: 'offre' }] } };
+  const found = await answer(shop, { ...query, attribution: 'last' });
+  assert.deepEqual(found.funnel.lines.map((line) => [line.labels[0] ?? '', line.reached]), [['', [2, 1]], ['x', [1, 0]], ['y', [1, 1]]]);
+});
+
+test('à la suite : une action du même instant que la première étape a pu la précéder', async () => {
+  const shop = await newProject(cookie);
+  const ts = Math.floor(Date.now() / 1000) * 1000 - 86_400_000;
+  const act = (visitor, name, seconds) => ({ visitor, ts: ts + seconds * 1000, u: `https://demo.test${name[0] === '/' ? name : '/'}`, ...(name[0] === '/' ? {} : { t: 'event', n: name }), ua: BROWSER });
+  const sent = [act('a', 'Clic', 0), act('a', '/un', 0), act('a', '/deux', 5), act('b', '/un', 0), act('b', 'Clic', 3), act('b', '/deux', 5)];
+  assert.equal((await importEvents({ cookie }, shop.id, sent)).body.rejected, 0);
+  const found = await answer(shop, { series: [page('/un'), page('/deux')], order: 'strict', period: '30d' });
+  assert.deepEqual(found.funnel.lines[0].reached, [2, 1]);
+});
+
 test('une exclusion fait aussi sortir de l\'évolution', async () => {
   const { shop } = await shopWith(crowd(8, (who) => [[who, 12, 0, '/essai'], [who, 12, 60, 'Remboursement'], [who, 2, 0, '/essai']]));
   const body = await answer(shop, { series: [page('/essai'), page('/achat')], across: 'visitor', period: '30d', interval: 'day', exclude: [{ what: { events: ['Remboursement'] } }] });

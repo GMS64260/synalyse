@@ -112,7 +112,7 @@ impl Rules {
         let given = |rank: &usize| !path.places[*rank].blank;
         match self.attribution {
             Attribution::First => (0..path.len).find(given).or(Some(0)),
-            Attribution::Last => (0..path.len).rev().find(given).or(Some(path.len - 1)),
+            Attribution::Last => (0..path.len).rev().find(given).or(path.len.checked_sub(1)),
             Attribution::Step => (path.len > self.at).then_some(self.at),
             Attribution::Every => None,
         }
@@ -133,9 +133,10 @@ struct Machine {
     /// Exclusions de cet instant, jugées quand on sait quels événements y ont servi d'étapes : instant, rang de lecture,
     /// bits.
     barred: Vec<(i64, u32, u8)>,
-    /// Ordre strict : étapes atteintes par l'événement d'avant, et les derniers événements.
-    reached: u16,
-    recent: VecDeque<Place>,
+    /// Ordre strict : l'instant en cours et combien d'événements il compte, étapes ou non ; et les suites qui finissaient
+    /// avec l'instant d'avant, une par étape atteinte. Celles de l'instant en cours sont dans `best`.
+    crowd: (i64, usize),
+    chain: Vec<Path>,
     /// Sans ordre : pour chaque ensemble d'étapes, le chemin qui les réunit en partant le plus tard.
     sets: Vec<Path>,
 }
@@ -165,8 +166,8 @@ impl Machine {
         self.undo.clear();
         self.before = Path::default();
         self.barred.clear();
-        self.reached = 0;
-        self.recent.clear();
+        self.crowd = (0, 0);
+        self.chain.clear();
         self.sets.fill(Path::default());
     }
 
@@ -274,28 +275,46 @@ impl Machine {
     }
 
     fn strict(&mut self, rules: &Rules, hit: &Hit, place: Place, start: bool) {
-        self.recent.push_back(place);
-        if self.recent.len() > rules.steps {
-            self.recent.pop_front();
+        if self.crowd.1 > 0 && self.crowd.0 == place.ts {
+            self.kept = self.before;
+        } else {
+            self.crowd = (place.ts, 0);
+            self.tied.clear();
+            self.before = self.kept;
+            std::mem::swap(&mut self.chain, &mut self.best);
         }
-        let mut reached = 0;
-        for rank in (0..rules.steps).filter(|rank| hit.mask >> rank & 1 == 1) {
-            let follows = match rank.checked_sub(1) {
-                None => start,
-                Some(before) => {
-                    self.reached >> before & 1 == 1
-                        && rules.within(self.recent[self.recent.len() - 1 - rank].ts, place.ts)
-                }
+        self.best.clear();
+        self.crowd.1 += 1;
+        let same = self.tied.iter().filter(|(mask, _, from)| (*mask, *from) == (hit.mask, start)).count();
+        if hit.mask != 0 && same < rules.steps && self.tied.len() < 128 {
+            self.tied.push((hit.mask, place, start));
+        }
+        for from in 0..rules.steps {
+            let base = match from.checked_sub(1).map(|before| self.chain.get(before)) {
+                None => Path::default(),
+                Some(Some(path)) if path.len > 0 && rules.within(path.places[0].ts, place.ts) => *path,
+                _ => continue,
             };
-            if follows {
-                reached |= 1 << rank;
-                if rank + 1 > self.kept.len {
-                    let run = self.recent.iter().skip(self.recent.len() - 1 - rank);
-                    self.kept = run.fold(Path::default(), |path, place| path.and(*place));
+            let mut given = [usize::MAX; MAX_STEPS];
+            for rank in from..rules.steps {
+                if !give(&self.tied, rank, &mut given, &mut 0) {
+                    break;
+                }
+                let path = given[from..=rank].iter().fold(base, |path, one| path.and(self.tied[*one].1));
+                self.keep(path);
+                // Une suite continue après cet instant si rien n'y reste entre deux étapes : ce qui n'en est pas une est
+                // venu avant qu'elle commence, ou bien l'instant entier lui a servi.
+                if from > 0 && rank + 1 - from != self.crowd.1 {
+                    continue;
+                }
+                if self.best.len() <= rank {
+                    self.best.resize(rank + 1, Path::default());
+                }
+                if self.best[rank].len == 0 || path.starts_after(&self.best[rank]) {
+                    self.best[rank] = path;
                 }
             }
         }
-        self.reached = reached;
     }
 
     fn any(&mut self, rules: &Rules, hit: &Hit, place: Place, start: bool) {
@@ -382,6 +401,10 @@ impl Tally {
         }
     }
 
+    fn entries(&self) -> u64 {
+        self.entered.iter().map(|one| one.visits).sum()
+    }
+
     fn merge(&mut self, other: &Self) {
         let crowds = |all: &mut Vec<Crowd>, more: &[Crowd]| all.iter_mut().zip(more).for_each(|(a, b)| a.merge(b));
         crowds(&mut self.reached, &other.reached);
@@ -446,6 +469,9 @@ pub struct Calculator {
     split: bool,
     whole: Tally,
     values: Vec<Tally>,
+    /// Valeurs de rang plus lointain : comptées dans le reste, et leurs seules entrées ici, pour savoir si l'une d'elles
+    /// méritait mieux.
+    far: Vec<u64>,
     rest: Tally,
     timing: Spread,
     unknown: u64,
@@ -474,6 +500,7 @@ impl Calculator {
             split: values.is_some(),
             whole: Tally::new(&rules, buckets, EXACT),
             values: vec![Tally::new(&rules, buckets, EXACT_VALUE); values.unwrap_or_default()],
+            far: Vec::new(),
             rest: Tally::new(&rules, buckets, EXACT_VALUE),
             timing: Spread::new(EXACT),
             unknown: 0,
@@ -494,6 +521,17 @@ impl Calculator {
             now,
             exempt,
         }
+    }
+
+    /// D'autres valeurs existent, que cette lecture n'a pas suivies.
+    pub fn missing(&mut self) {
+        self.more = true;
+    }
+
+    /// Compte aussi les entrées de ce nombre de valeurs, après les premières.
+    pub fn watching(mut self, far: usize) -> Self {
+        self.far = vec![0; far];
+        self
     }
 
     /// Retient aussi qui s'arrête à l'étape de ce rang.
@@ -520,7 +558,7 @@ impl Calculator {
         if self.rules.attribution != Attribution::Every || !self.split {
             return;
         }
-        if hit.mask != 0 && (1..=self.values.len()).contains(&hit.rank) {
+        if hit.mask != 0 && (1..=self.values.len() + self.far.len()).contains(&hit.rank) {
             self.each.entry(hit.rank).or_default();
         }
         // Pour la suite d'une autre valeur, l'événement est là, mais ne valide rien.
@@ -619,6 +657,10 @@ impl Calculator {
             return;
         }
         let visitor = self.exempt.then_some(self.visitor);
+        let rank = if line > 0 { Some(line) } else { self.value(&path) };
+        if let Some(far) = rank.and_then(|rank| self.far.get_mut(rank.checked_sub(self.values.len() + 1)?)) {
+            *far += 1;
+        }
         let steps = path.steps();
         let gap = |from: usize, to: usize| ((steps[to].ts - steps[from].ts).max(0) / 1000).unsigned_abs();
         for tally in self.lines(self.value(&path), line) {
@@ -672,22 +714,32 @@ impl Calculator {
         }
     }
 
-    /// Garde les valeurs qui comptent le plus, dans cet ordre, et réunit les autres au reste. Rend le rang qu'avait
-    /// chacune.
-    pub fn top(&mut self, most: usize) -> Vec<usize> {
+    /// Rangs des valeurs qui comptent le plus, dans cet ordre. Celles que personne ne porte n'en sont pas.
+    pub fn best(&mut self, most: usize) -> Vec<usize> {
         self.close();
-        let entered = |one: &Tally| one.reached[0].visits;
-        let mut order: Vec<usize> = (0..self.values.len()).filter(|rank| entered(&self.values[*rank]) > 0).collect();
-        order.sort_by_key(|rank| std::cmp::Reverse(entered(&self.values[*rank])));
-        let others = order.split_off(most.min(order.len()));
-        if self.rules.attribution == Attribution::Every {
-            // Une personne peut y être sous plusieurs valeurs : elles ne s'additionnent pas.
-            self.more = !others.is_empty();
-        } else {
-            others.iter().for_each(|rank| self.rest.merge(&self.values[*rank]));
-        }
-        self.values = order.iter().map(|rank| self.values[*rank].clone()).collect();
+        // Une valeur sans suite retenue peut avoir des entrées : celles d'une personne revenue sous une autre.
+        let near = self.values.iter().map(|one| (one.reached[0].visits, one.entries() + one.settled[0]));
+        let weights: Vec<_> = near.chain(self.far.iter().map(|count| (*count, 0))).collect();
+        let mut order: Vec<usize> = (0..weights.len()).filter(|rank| weights[*rank] != (0, 0)).collect();
+        order.sort_by_key(|rank| std::cmp::Reverse(weights[*rank]));
+        // Une personne peut y être sous plusieurs valeurs : elles ne s'additionnent pas.
+        self.more |= self.rules.attribution == Attribution::Every && order.len() > most;
+        order.truncate(most);
         order
+    }
+
+    /// Vrai si tout est connu de ces valeurs, et pas leurs seules entrées.
+    pub fn knows(&self, ranks: &[usize]) -> bool {
+        ranks.iter().all(|rank| *rank < self.values.len())
+    }
+
+    /// Garde ces valeurs, dans cet ordre, et réunit les autres au reste.
+    pub fn keep(&mut self, ranks: &[usize]) {
+        if self.rules.attribution != Attribution::Every {
+            let others = (0..self.values.len()).filter(|rank| !ranks.contains(rank));
+            others.for_each(|rank| self.rest.merge(&self.values[rank]));
+        }
+        self.values = ranks.iter().map(|rank| self.values[*rank].clone()).collect();
     }
 
     /// Les nombres tels qu'ils se montrent : en mode sans bandeau, à la dizaine, et rien sous cinq visiteurs.
@@ -909,7 +961,9 @@ mod tests {
         for hit in [of(1, 3, 0), of(1, 1, 1), of(2, 3, 0), of(3, 2, 0), of(3, 1, 1), of(4, 4, 0), of(5, 0, 0)] {
             calculator.push(&hit);
         }
-        assert_eq!(calculator.top(2), [2, 1]);
+        let best = calculator.best(2);
+        assert_eq!((&best[..], calculator.knows(&best)), (&[2, 1][..], true));
+        calculator.keep(&best);
         let outcome = calculator.finish();
         let reached: Vec<_> = outcome.values.iter().map(|one| one.reached.clone()).collect();
         assert_eq!((reached, outcome.rest.reached, outcome.more), (vec![vec![2, 1], vec![1, 1]], vec![2, 0], false));
@@ -917,6 +971,35 @@ mod tests {
         let mut none = Calculator::new(rules(2, Order::Loose), true, Some(0), 1, 0, false);
         none.push(&of(1, 0, 0));
         assert_eq!(none.finish().rest.reached, [1, 0]);
+    }
+
+    #[test]
+    fn a_value_the_base_ranked_low_is_seen_when_it_counts() {
+        for attribution in [Attribution::First, Attribution::Last, Attribution::Every] {
+            let given = Rules { attribution, ..rules(2, Order::Loose) };
+            let of =
+                |who: i64, rank: usize, step: usize| Hit { who, visitor: who, rank, ..at(step as i64 + 1, &[step]) };
+            let mut calculator = Calculator::new(given, true, Some(1), 1, 0, false).watching(2);
+            for hit in [of(1, 3, 0), of(2, 3, 0), of(3, 1, 0), of(4, 2, 1), of(5, 4, 0)] {
+                calculator.push(&hit);
+            }
+            let best = calculator.best(1);
+            assert_eq!((&best[..], calculator.knows(&best)), (&[2][..], false), "{attribution:?}");
+            assert_eq!(calculator.finish().more, attribution == Attribution::Every);
+        }
+    }
+
+    /// Revenue par une autre campagne, une personne y entre aussi, même si son chemin garde la première.
+    #[test]
+    fn a_value_with_entries_only_is_not_lost() {
+        let given = Rules { window: Some(10_000), ..rules(2, Order::Loose) };
+        let of = |rank: usize, bucket: usize, second: i64| Hit { rank, entry: Some(bucket), ..at(second, &[0]) };
+        let mut calculator = Calculator::new(given, false, Some(2), 2, i64::MAX, false);
+        [of(1, 0, 1), of(2, 1, 500)].iter().for_each(|hit| calculator.push(hit));
+        let best = calculator.best(5);
+        calculator.keep(&best);
+        let entered: Vec<_> = calculator.finish().values.into_iter().map(|one| (one.reached[0], one.entered)).collect();
+        assert_eq!(entered, [(1, vec![1, 0]), (0, vec![0, 1])]);
     }
 
     /// Mode sans bandeau : ajouter une étape à la fin ne change aucun nombre des étapes d'avant.
@@ -950,6 +1033,46 @@ mod tests {
         let any = rules(2, Order::Any);
         assert_eq!(run(&any, true, 0, 1, 0, &[at(1, &[0, 1])]).whole.reached, [1, 0]);
         assert_eq!(run(&any, true, 0, 1, 0, &[at(1, &[1]), at(2, &[0])]).whole.reached, [1, 1]);
+    }
+
+    /// Dans un ordre strict, la profondeur est celle du meilleur ordre possible des événements d'un même instant.
+    #[test]
+    fn a_strict_order_takes_the_best_order_of_one_instant() {
+        /// Tous les ordres possibles, un instant après l'autre.
+        fn orders(hits: &[Hit], done: &mut Vec<Hit>, left: &mut Vec<usize>, see: &mut dyn FnMut(&[Hit])) {
+            let Some(now) = left.iter().map(|rank| hits[*rank].ts).min() else { return see(done) };
+            for at in 0..left.len() {
+                if hits[left[at]].ts == now {
+                    let rank = left.remove(at);
+                    done.push(hits[rank]);
+                    orders(hits, done, left, see);
+                    done.pop();
+                    left.insert(at, rank);
+                }
+            }
+        }
+        let mut dice = Dice(11);
+        for _ in 0..4000 {
+            let steps = 2 + dice.below(3) as usize;
+            let window = (dice.below(2) > 0).then(|| dice.below(4) as i64 * 1000);
+            let rules = Rules { window, ..rules(steps, Order::Strict) };
+            let hits = tied(&mut dice, steps, 6);
+            let mut best = 0;
+            orders(&hits, &mut Vec::new(), &mut (0..hits.len()).collect(), &mut |hits| {
+                best = best.max(every(&rules, hits).iter().map(Vec::len).max().unwrap_or_default());
+            });
+            let masks: Vec<(i64, u16)> = hits.iter().map(|hit| (hit.ts / 1000, hit.mask)).collect();
+            assert_eq!(kept(&rules, &hits).len(), best, "{window:?} {masks:?}");
+        }
+    }
+
+    #[test]
+    fn a_step_never_reached_gives_no_value() {
+        for attribution in [Attribution::First, Attribution::Last, Attribution::Step, Attribution::Every] {
+            let given = Rules { attribution, ..rules(2, Order::Loose) };
+            let outcome = run(&given, true, 1, 1, 0, &[Hit { rank: 1, ..at(1, &[1]) }]);
+            assert_eq!((outcome.whole.reached, outcome.rest.reached), (vec![0, 0], vec![0, 0]), "{attribution:?}");
+        }
     }
 
     #[test]

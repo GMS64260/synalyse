@@ -87,7 +87,8 @@ function bar(row, i, color) {
 export function stepsChart(view, { after = null } = {}) {
   const { funnel, split, answer } = view;
   const { whole, names, unit, say, rate } = funnel;
-  const bars = split ? funnel.values.filter((row) => known(row.color)) : [];
+  // Une valeur peut n'avoir que des entrées à certaines dates, et aucune étape : elle ne sert qu'à l'évolution.
+  const bars = split ? funnel.values.filter((row) => known(row.color) && (row.reached[0] || row.previous?.[0])) : [];
   const steps = names.map((name, i) => {
     const drop = lost(whole, i);
     const middle = i ? whole.median[i - 1] : null;

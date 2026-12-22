@@ -530,8 +530,14 @@ fn from_list(scope: &QueryContext, series: &Series) -> bool {
 }
 
 /// Les valeurs montrées d'une répartition, en SQL : celles qu'on donne, ou les premières de `hits` d'après
-/// `score`. Rend aussi la jointure qui range une ligne `h` sous l'une d'elles.
-pub(super) fn ranked(scan: &mut Scan<'_>, labels: Option<&[Vec<String>]>, score: &str, limit: i64) -> (String, String) {
+/// `score` ; `counted` : sans celles dont il vaut zéro. Rend aussi la jointure qui range une ligne `h` sous l'une d'elles.
+pub(super) fn ranked(
+    scan: &mut Scan<'_>,
+    labels: Option<&[Vec<String>]>,
+    score: &str,
+    counted: bool,
+    limit: i64,
+) -> (String, String) {
     let count = scan.frame.by.len();
     let names = (0..count).map(|rank| format!("l{rank}")).collect::<Vec<_>>().join(", ");
     let top = match labels {
@@ -551,9 +557,10 @@ pub(super) fn ranked(scan: &mut Scan<'_>, labels: Option<&[Vec<String>]>, score:
         None => {
             let order = (0..count).map(|rank| format!("l{rank} COLLATE \"C\"")).collect::<Vec<_>>().join(", ");
             let limit = scan.sql.bind(limit);
+            let counted = if counted { " WHERE score > 0" } else { "" };
             format!(
                 "SELECT {names}, (ROW_NUMBER() OVER (ORDER BY score DESC NULLS LAST, {order}))::int4 AS rank
-                   FROM (SELECT {names}, {score} AS score FROM hits h GROUP BY {names}) scored
+                   FROM (SELECT {names}, {score} AS score FROM hits h GROUP BY {names}) scored{counted}
                   ORDER BY rank LIMIT {limit}"
             )
         }
@@ -633,7 +640,7 @@ pub async fn lines(
     scan.sql.text = if frame.by.is_empty() {
         format!("WITH hits AS ({hits}) SELECT 1::int4, {cells} FROM hits h GROUP BY GROUPING SETS ((h.at), ())")
     } else {
-        let (top, on) = ranked(&mut scan, labels, &shape.score, frame.limit);
+        let (top, on) = ranked(&mut scan, labels, &shape.score, false, frame.limit);
         let names = (0..frame.by.len()).map(|rank| format!("t.l{rank}")).collect::<Vec<_>>().join(", ");
         format!(
             "WITH hits AS ({hits}), top AS ({top})
@@ -752,7 +759,7 @@ async fn rolling(
         ("SELECT 1::int4 AS rank".to_string(), "true".to_string(), String::new())
     } else {
         let score = format!("COUNT(DISTINCT h.who) FILTER (WHERE h.day >= {from}::date)");
-        let (top, on) = ranked(&mut scan, labels, &score, frame.limit);
+        let (top, on) = ranked(&mut scan, labels, &score, false, frame.limit);
         let names = (0..frame.by.len()).map(|rank| format!("t.l{rank}")).collect::<Vec<_>>().join(", ");
         (top, on, names)
     };

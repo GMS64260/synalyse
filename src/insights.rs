@@ -31,6 +31,8 @@ use crate::store::{DayRange, Filters, QueryContext, day_start};
 const MAX_POINTS: usize = 40_000;
 /// Suites gardées pour une seule personne d'un entonnoir, au plus : environ 15 Mio.
 const MAX_PATHS: usize = 50_000;
+/// Valeurs d'un entonnoir suivies du début à la fin d'une même suite, avant de garder celles à montrer.
+const MOST_TRACKED: usize = 500;
 
 /// Analyse prête à calculer.
 pub struct Plan {
@@ -373,8 +375,12 @@ impl Plan {
             _ => self.query.series().len() + self.query.formulas().len(),
         };
         let lines = drawn * if by.is_empty() { 1 } else { limit as usize + 1 };
+        let values = match &self.query {
+            Query::Funnel(funnel) if funnel.attribution == Attribution::Every => limit as usize + 2,
+            _ => 1,
+        };
         let steps = self.buckets(self.span).starts.len() * if self.reference.is_some() { 2 } else { 1 };
-        if lines * steps > MAX_POINTS || self.paths() > MAX_PATHS {
+        if lines * steps > MAX_POINTS || self.paths() * values > MAX_PATHS {
             return Err(AppError::TooHeavy(
                 "Trop de points à calculer : passez à la semaine ou au mois, ou montrez moins de valeurs.".into(),
             ));
@@ -382,7 +388,7 @@ impl Plan {
         Ok(())
     }
 
-    /// Suites qu'un entonnoir garde en même temps pour une seule personne, au plus.
+    /// Suites qu'un entonnoir garde en même temps pour une seule personne et une seule valeur, au plus.
     fn paths(&self) -> usize {
         let Query::Funnel(funnel) = &self.query else { return 0 };
         let days = match self.interval {
@@ -397,8 +403,12 @@ impl Plan {
             Across::Visitor => self.buckets(self.span).starts.len().min(window.unsigned_abs() as usize + 2) + 2,
         };
         let one = if funnel.order == Order::Any { 1 << funnel.series.len() } else { funnel.series.len() };
-        let values = if funnel.attribution == Attribution::Every { self.query.split().1 as usize + 2 } else { 1 };
-        one * open * values
+        one * open
+    }
+
+    /// Valeurs d'une répartition qu'on peut suivre une par une, en plus de l'ensemble.
+    fn tracked(&self) -> usize {
+        (MAX_PATHS / self.paths().max(1)).saturating_sub(1).min(MOST_TRACKED)
     }
 
     fn buckets(&self, span: Span) -> Buckets {
@@ -647,14 +657,15 @@ impl Plan {
         let kept = trends::kept(client, &self.scope).await?;
         // Sans sa répartition : la question porte sur l'ensemble.
         let frame = Frame { by: &[], ..self.frame(self.range(self.span)?, self.buckets(self.span), kept) };
-        let asked = Reading { funnel, goals: &self.goals, labels: None, now: self.now, stop: Some(rank) };
+        let asked = Reading { funnel, goals: &self.goals, labels: None, now: self.now, stop: Some(rank), tracked: 0 };
         journeys::next(client, &self.scope, &frame, &asked).await.map(Some)
     }
 
     async fn funnel(&self, client: &impl GenericClient, funnel: &Funnel, kept: Kept) -> Result<Answer, AppError> {
         let range = self.range(self.span)?;
         let frame = self.frame(range, self.buckets(self.span), kept);
-        let mut asked = Reading { funnel, goals: &self.goals, labels: None, now: self.now, stop: None };
+        let tracked = self.tracked();
+        let mut asked = Reading { funnel, goals: &self.goals, labels: None, now: self.now, stop: None, tracked };
         let (labels, current) = journeys::read(client, &self.scope, &frame, &asked).await?;
         let mut answer = self.answer(&frame);
         // Qui est entré il y a peu a encore le temps d'aboutir : le taux de ces pas va monter.
@@ -700,12 +711,12 @@ impl Plan {
         for rank in ranks {
             let reading = rank.of(&current);
             let past = before.as_ref().map(|(outcome, unknown, known)| (rank.of(outcome), unknown, *known));
-            let seen = |reached: &[u64]| reached.first().is_some_and(|entered| *entered > 0);
-            // Une valeur que personne ne porte là où elle compte n'apprend rien.
-            if !matches!(rank, Rank::Whole)
-                && !seen(&reading.reached)
-                && !past.is_some_and(|(one, ..)| seen(&one.reached))
-            {
+            // Une valeur que personne ne porte là où elle compte n'apprend rien. Des entrées suffisent : une personne
+            // revenue sous une autre valeur en a une ce jour-là, sans que son chemin la retienne.
+            let seen = |one: &journey::Reading| {
+                [&one.reached, &one.settled, &one.entered].into_iter().flatten().any(|count| *count > 0)
+            };
+            if !matches!(rank, Rank::Whole) && !seen(reading) && !past.is_some_and(|(one, ..)| seen(one)) {
                 continue;
             }
             let labels = if let Rank::Value(rank) = rank { labels[rank].clone() } else { Vec::new() };

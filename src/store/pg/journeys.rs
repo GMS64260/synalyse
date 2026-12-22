@@ -38,6 +38,8 @@ pub struct Reading<'a> {
     pub now: DateTime<Utc>,
     /// Étape dont on veut savoir qui s'y arrête.
     pub stop: Option<usize>,
+    /// Avec [`Attribution::Every`], une personne a une suite par valeur : combien la mémoire permet d'en suivre.
+    pub tracked: usize,
 }
 
 impl Reading<'_> {
@@ -175,6 +177,9 @@ impl Mask {
     }
 }
 
+/// Valeurs d'une répartition dont le calcul compte les entrées avant de choisir, au plus.
+const MOST_VALUES: usize = 10_000;
+
 /// Lit un entonnoir. Rend les valeurs montrées de sa répartition, et ce que chacune compte.
 pub async fn read(
     client: &impl GenericClient,
@@ -182,22 +187,45 @@ pub async fn read(
     frame: &Frame<'_>,
     asked: &Reading<'_>,
 ) -> Result<(Vec<Vec<String>>, Outcome), AppError> {
-    let Reading { funnel, goals, labels, now, stop } = *asked;
+    let (values, mut calculator) = pass(client, scope, frame, asked).await?;
+    if asked.labels.is_some() || frame.by.is_empty() {
+        return Ok((values, calculator.finish()));
+    }
+    let best = calculator.best(frame.limit as usize);
+    let chosen: Vec<Vec<String>> = best.iter().filter_map(|rank| values.get(*rank).cloned()).collect();
+    if calculator.knows(&best) {
+        calculator.keep(&best);
+        return Ok((chosen, calculator.finish()));
+    }
+    // Une valeur que la base classait loin compte plus que d'autres : une seconde lecture, avec les bonnes.
+    let more = calculator.finish().more;
+    let (_, calculator) = pass(client, scope, frame, &Reading { labels: Some(&chosen), ..*asked }).await?;
+    Ok((chosen, Outcome { more, ..calculator.finish() }))
+}
+
+/// Une lecture. Rend les valeurs proposées par la base, ou celles qu'on lui a données.
+async fn pass(
+    client: &impl GenericClient,
+    scope: &QueryContext,
+    frame: &Frame<'_>,
+    asked: &Reading<'_>,
+) -> Result<(Vec<Vec<String>>, Calculator), AppError> {
+    let Reading { funnel, goals, labels, now, stop, tracked } = *asked;
     let person = funnel.across == Across::Visitor;
-    // La base ne sait pas quel chemin sera retenu : elle propose plus de valeurs qu'il n'en faut, et le calcul choisit.
-    let most = frame.limit as usize;
-    let limit = match labels {
-        Some(labels) => labels.len(),
-        None if funnel.attribution == Attribution::Every => most + 1,
-        None => (most * 2).max(20),
-    };
-    let values = (!frame.by.is_empty()).then_some(limit);
+    // La base ne sait pas quel chemin sera retenu : elle propose bien plus de valeurs qu'il n'en faut, et le calcul choisit.
+    // Les premières se comptent en entier ; des autres, les seules entrées.
+    let every = funnel.attribution == Attribution::Every;
+    let most = if every { tracked.min(MOST_VALUES) } else { MOST_VALUES };
+    let near = labels.map_or((frame.limit as usize * 2).max(20).min(most), <[_]>::len);
+    let far = if labels.is_some() || frame.by.is_empty() { 0 } else { most - near };
+    let values = (!frame.by.is_empty()).then_some(near);
     let rules = funnel.rules(scope.exempt);
     let mut calculator =
         Calculator::new(rules, !person, values, frame.buckets.starts.len(), now.timestamp_millis(), scope.exempt)
+            .watching(far)
             .stopping(stop);
     if frame.buckets.void.len() == frame.buckets.starts.len() {
-        return Ok((labels.map(<[_]>::to_vec).unwrap_or_default(), calculator.finish()));
+        return Ok((labels.map(<[_]>::to_vec).unwrap_or_default(), calculator));
     }
 
     let mut scan = Scan::bare(scope, frame);
@@ -247,9 +275,9 @@ pub async fn read(
         visits = visits.join(" AND "),
     );
 
-    let every = (1 << funnel.series.len()) - 1;
+    let all = (1 << funnel.series.len()) - 1;
     // Une suite commence à sa première étape ; sans ordre, à n'importe laquelle.
-    let first = if funnel.order == Order::Any { every } else { 1 };
+    let first = if funnel.order == Order::Any { all } else { 1 };
     let useful = if funnel.order == Order::Strict { "true" } else { "(h.mask <> 0 OR h.barred <> 0)" };
     // Au même instant, dans l'ordre des étapes.
     let place = "CASE WHEN h.mask = 0 THEN 2147483647 ELSE h.mask & -h.mask END";
@@ -263,8 +291,9 @@ pub async fn read(
                FROM hits h WHERE {kept} ORDER BY h.who, h.known, h.ts, {place}, h.mask, h.uuid"
         )
     } else {
-        let score = score(funnel, every);
-        let (top, on) = ranked(&mut scan, labels, &score, limit as i64);
+        // Une de plus que le calcul n'en suit : elle dit qu'il en reste.
+        let limit = (near + far + usize::from(every)) as i64;
+        let (top, on) = ranked(&mut scan, labels, &score(funnel, all), true, limit);
         let shown = (0..frame.by.len()).map(|rank| format!("t.l{rank}")).collect::<Vec<_>>().join(", ");
         let blank = (0..frame.by.len()).map(|rank| format!("h.l{rank} = ''")).collect::<Vec<_>>().join(" AND ");
         // Les valeurs montrées d'abord, dans leur ordre.
@@ -308,11 +337,11 @@ pub async fn read(
             blank: row.get(9),
         });
     }
-    if labels.is_none() {
-        let mut found: Vec<Option<Vec<String>>> = values.into_iter().map(Some).collect();
-        values = calculator.top(most).into_iter().filter_map(|rank| found.get_mut(rank)?.take()).collect();
+    if every && labels.is_none() && values.len() > near + far {
+        values.pop();
+        calculator.missing();
     }
-    Ok((values, calculator.finish()))
+    Ok((values, calculator))
 }
 
 /// Où vont ceux qui s'arrêtent à une étape.

@@ -15,11 +15,15 @@ use utoipa::ToSchema;
 use crate::analysis::formula::Formula;
 use crate::analysis::insight::{self, Condition, Query, What, letters};
 use crate::analysis::interval::{Buckets, Interval};
+use crate::analysis::journey::{self, Outcome};
 use crate::analysis::period::{self, Period, Span};
+use crate::analysis::spread::Bin;
+use crate::analysis::steps::{Across, Funnel, FunnelChart};
 use crate::error::AppError;
 use crate::exempt;
 use crate::report;
 use crate::store::pg::goals::{self, Goal};
+use crate::store::pg::journeys::{self, Reading};
 use crate::store::pg::trends::{self, Drawn, Frame, Kept, Line};
 use crate::store::{DayRange, Filters, QueryContext, day_start};
 
@@ -30,7 +34,7 @@ const MAX_POINTS: usize = 40_000;
 pub struct Plan {
     scope: QueryContext,
     query: Query,
-    /// Objectif de chaque série, tel qu'il est au moment de la demande.
+    /// Objectif de chaque série, puis de chaque exclusion, tel qu'il est au moment de la demande.
     goals: Vec<Option<Goal>>,
     filters: Filters,
     extra: Vec<Condition>,
@@ -63,7 +67,7 @@ pub struct Settings {
 /// Réponse d'une analyse.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct Answer {
-    /// `trends`, `stickiness` ou `lifecycle`.
+    /// `trends`, `stickiness`, `lifecycle` ou `funnel`.
     kind: &'static str,
     /// Premier et dernier jour lus, dans le fuseau du site.
     from: NaiveDate,
@@ -77,8 +81,11 @@ pub struct Answer {
     incomplete: Vec<usize>,
     /// Période à laquelle celle-ci se compare.
     compared: Option<Compared>,
-    /// Une courbe par série, puis par formule, et par valeur de la répartition.
+    /// Une courbe par série, puis par formule, et par valeur de la répartition. Pour un entonnoir, son taux
+    /// d'aboutissement (`rate`), en pour cent ; un pas n'en a pas sous cinq entrées.
     lines: Vec<AnswerLine>,
+    /// Ce que compte un entonnoir ; null pour une autre analyse.
+    funnel: Option<FunnelAnswer>,
     /// Événements laissés de côté : leur propriété à calculer est donnée, mais n'est pas un nombre.
     unread: Vec<Unread>,
     /// Site mesuré sans bandeau : hors totaux du site, les nombres sont à la dizaine la plus proche, et nuls sous
@@ -105,7 +112,8 @@ pub struct Compared {
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct AnswerLine {
-    /// Lettre de la série, `F1` à `F9` d'une formule, ou étape du cycle de vie : `new`, `returning`, `back`, `gone`.
+    /// Lettre de la série, `F1` à `F9` d'une formule, étape du cycle de vie (`new`, `returning`, `back`, `gone`), ou
+    /// `rate` pour un entonnoir.
     id: String,
     /// Valeur de chaque critère de la répartition ; vide sans répartition. Un critère non renseigné vaut `""`.
     labels: Vec<String>,
@@ -140,6 +148,77 @@ pub struct Unread {
     events: i64,
 }
 
+/// Ce que compte un entonnoir. Site mesuré sans bandeau : à la dizaine, et zéro sous cinq visiteurs.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct FunnelAnswer {
+    /// Lettre de chaque étape, dans l'ordre.
+    steps: Vec<String>,
+    /// L'ensemble d'abord, puis une ligne par valeur de la répartition et une pour le reste.
+    lines: Vec<FunnelLine>,
+    /// Durées entre les deux étapes choisies, par tranches. Vide pour un site mesuré sans bandeau.
+    durations: Vec<Bin>,
+    /// Anonymes qui ont fait la première étape, laissés de côté : seules les personnes reconnues se suivent d'une
+    /// visite à l'autre. Null quand l'entonnoir compte des visites.
+    unknown_visitors: Option<u64>,
+    /// Sorties par une exclusion ; null sans exclusion.
+    excluded: Option<u64>,
+    /// Entrées qui ne sont pas au bout, mais en ont encore le temps ; null sans délai.
+    running: Option<u64>,
+    /// Combien tiennent leur valeur de chaque étape. Vide sans répartition.
+    valued_at: Vec<u64>,
+    #[serde(skip)]
+    chart: FunnelChart,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct FunnelLine {
+    /// Valeur de chaque critère de la répartition ; vide pour l'ensemble et pour le reste.
+    labels: Vec<String>,
+    rest: bool,
+    /// Combien ont franchi chaque étape. Sans ordre : combien en ont fait au moins une, deux, trois…
+    reached: Vec<u64>,
+    /// La même chose, parmi les entrées dont le délai est écoulé ; null sans délai.
+    settled: Option<Vec<u64>>,
+    /// Secondes depuis l'étape d'avant : une valeur de moins que les étapes. Null si personne ne l'a franchie.
+    median: Vec<Option<f64>>,
+    average: Vec<Option<f64>>,
+    /// À chaque pas, combien entrent, et combien vont au bout de ce qu'ils y ont commencé. Une même personne peut
+    /// entrer dans plusieurs pas.
+    entered: Vec<Option<u64>>,
+    converted: Vec<Option<u64>>,
+    /// `reached` pendant la période comparée.
+    previous: Option<Vec<u64>>,
+}
+
+impl FunnelAnswer {
+    /// Ce qui en sort par un lien de partage : rien de ce qui ne porte que sur quelques visites.
+    fn shared(mut self) -> Self {
+        let few = |count: u64| count < exempt::MIN_COUNT.unsigned_abs();
+        self.lines.retain(|line| line.whole() || !few(line.reached.first().copied().unwrap_or_default()));
+        for line in &mut self.lines {
+            for (rank, _) in line.reached.iter().skip(1).enumerate().filter(|(_, reached)| few(**reached)) {
+                (line.median[rank], line.average[rank]) = (None, None);
+            }
+        }
+        if self.chart != FunnelChart::Durations {
+            self.durations.clear();
+        }
+        self.durations.iter_mut().for_each(|bin| bin.count = bin.count.filter(|count| *count == 0 || !few(*count)));
+        self
+    }
+
+    /// Vrai si cette valeur est restée.
+    fn shows(&self, line: &AnswerLine) -> bool {
+        self.lines.iter().any(|one| one.labels == line.labels && one.rest == line.rest)
+    }
+}
+
+impl FunnelLine {
+    fn whole(&self) -> bool {
+        self.labels.is_empty() && !self.rest
+    }
+}
+
 /// Réponse d'une analyse à qui suit un lien de partage. Ses champs sont cités un par un : ce qui s'ajoute à
 /// [`Answer`] ne sort pas sans qu'on en décide ici.
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -152,6 +231,8 @@ pub struct SharedAnswer {
     incomplete: Vec<usize>,
     compared: Option<Compared>,
     lines: Vec<AnswerLine>,
+    /// Sans les valeurs, les durées et les tranches qui ne portent que sur moins de cinq visites ou personnes.
+    funnel: Option<FunnelAnswer>,
     rounded: bool,
     measured_from: Option<NaiveDate>,
     detail_from: Option<NaiveDate>,
@@ -168,13 +249,18 @@ impl From<Answer> for SharedAnswer {
             axis,
             incomplete,
             compared,
-            lines,
+            mut lines,
+            funnel,
             unread: _,
             rounded,
             measured_from,
             detail_from,
             computed_at,
         } = answer;
+        let funnel = funnel.map(FunnelAnswer::shared);
+        if let Some(funnel) = &funnel {
+            lines.retain(|line| funnel.shows(line));
+        }
         Self {
             kind,
             from,
@@ -184,6 +270,7 @@ impl From<Answer> for SharedAnswer {
             incomplete,
             compared,
             lines,
+            funnel,
             rounded,
             measured_from,
             detail_from,
@@ -204,11 +291,15 @@ impl Plan {
         trends::open(&scope, &query, &extra)?;
         insight::patterns_fit(query.conditions().chain(&extra)).map_err(AppError::BadRequest)?;
         let mut goals = Vec::with_capacity(query.series().len());
-        for series in query.series() {
+        for (rank, series) in query.counted().enumerate() {
             goals.push(match series.what() {
                 What::Goal(id) => {
-                    let name =
-                        if query.series().len() > 1 { format!("Série {} : ", series.id) } else { String::new() };
+                    let name = match &query {
+                        Query::Funnel(funnel) if rank < funnel.series.len() => format!("Étape {} : ", rank + 1),
+                        Query::Funnel(_) => "Exclusion : ".into(),
+                        _ if query.series().len() > 1 => format!("Série {} : ", series.id),
+                        _ => String::new(),
+                    };
                     Some(goal(client, &scope, &name, id).await?)
                 }
                 _ => None,
@@ -220,7 +311,10 @@ impl Plan {
         let span = if finished { period.finished(today) } else { period.span(today) };
         let whole_days =
             scope.exempt || query.kind() != "trends" || query.series().iter().any(|s| s.math.window().is_some());
-        let interval = period::interval(asked, span, whole_days);
+        let interval = match &query {
+            Query::Funnel(_) => period::wide_interval(asked, span),
+            _ => period::interval(asked, span, whole_days),
+        };
         // Aucune de ses journées n'est finie : rien ne se lit, pas même ce qui la précède et qui serait aujourd'hui.
         let early = finished && span.from >= today;
         let reference = query.compare().filter(|_| !early).map(|compare| period.reference(span, interval, compare));
@@ -239,8 +333,12 @@ impl Plan {
     /// Refuse d'avance une réponse que personne ne pourrait lire.
     fn bounded(&self) -> Result<(), AppError> {
         let (by, limit) = self.query.split();
-        let lines = (self.query.series().len() + self.query.formulas().len())
-            * if by.is_empty() { 1 } else { limit as usize + 1 };
+        // Un entonnoir donne trois nombres par pas : qui entre, qui aboutit, et le taux.
+        let drawn = match &self.query {
+            Query::Funnel(_) => 3,
+            _ => self.query.series().len() + self.query.formulas().len(),
+        };
+        let lines = drawn * if by.is_empty() { 1 } else { limit as usize + 1 };
         let steps = self.buckets(self.span).starts.len() * if self.reference.is_some() { 2 } else { 1 };
         if lines * steps > MAX_POINTS {
             return Err(AppError::TooHeavy(
@@ -265,7 +363,11 @@ impl Plan {
 
     /// Vrai si la période est finie : la réponse ne changera plus guère.
     pub fn settled(&self) -> bool {
-        self.range(self.span).is_ok_and(|range| self.now >= range.end)
+        let end = |range: DayRange| match &self.query {
+            Query::Funnel(funnel) => journeys::horizon(range.end, funnel),
+            _ => range.end,
+        };
+        self.range(self.span).is_ok_and(|range| self.now >= end(range))
     }
 
     /// Empreinte de tout ce dont la réponse dépend, hors instant du calcul.
@@ -285,10 +387,11 @@ impl Plan {
 
     pub async fn compute(&self, client: &impl GenericClient) -> Result<Answer, AppError> {
         let kept = trends::kept(client, &self.scope).await?;
-        match self.query {
+        match &self.query {
             Query::Trends(_) => self.trends(client, kept).await,
             Query::Stickiness(_) => self.stickiness(client, kept).await,
             Query::Lifecycle(_) => self.lifecycle(client, kept).await,
+            Query::Funnel(funnel) => self.funnel(client, funnel, kept).await,
         }
     }
 
@@ -314,6 +417,7 @@ impl Plan {
             incomplete,
             compared: None,
             lines: Vec::new(),
+            funnel: None,
             unread: Vec::new(),
             rounded: self.scope.exempt,
             measured_from: frame.kept.measured_from,
@@ -481,6 +585,145 @@ impl Plan {
         }
         Ok(answer)
     }
+}
+
+impl Plan {
+    async fn funnel(&self, client: &impl GenericClient, funnel: &Funnel, kept: Kept) -> Result<Answer, AppError> {
+        let range = self.range(self.span)?;
+        let frame = self.frame(range, self.buckets(self.span), kept);
+        let mut asked = Reading { funnel, goals: &self.goals, labels: None, now: self.now };
+        let (labels, current) = journeys::read(client, &self.scope, &frame, &asked).await?;
+        let mut answer = self.answer(&frame);
+        // Qui est entré il y a peu a encore le temps d'aboutir : le taux de ces pas va monter.
+        for (rank, start) in frame.buckets.starts.iter().enumerate() {
+            let next = frame.buckets.interval.next(*start).date();
+            let open = day_start(next, self.scope.tz).is_some_and(|end| self.now < journeys::horizon(end, funnel));
+            if funnel.window.is_some()
+                && open
+                && !answer.incomplete.contains(&rank)
+                && !frame.buckets.void.contains(&rank)
+            {
+                answer.incomplete.push(rank);
+            }
+        }
+        answer.incomplete.sort_unstable();
+
+        let mut before = None;
+        if let Some(span) = self.reference {
+            let whole = self.range(span)?;
+            let bad = || AppError::bad("Date invalide.");
+            let cut = period::cut(whole, &range, self.scope.tz, self.now, self.scope.exempt).ok_or_else(bad)?;
+            // Lue comme on l'aurait lue ce jour-là : ses dernières entrées n'ont pas eu plus de temps que celles-ci.
+            let today = self.now.with_timezone(&self.scope.tz).date_naive();
+            asked.now = period::same_time(today - (self.span.to - span.to), self.scope.tz, self.now).ok_or_else(bad)?;
+            asked.labels = (!frame.by.is_empty()).then_some(&labels[..]);
+            let frame = self.frame(cut, self.buckets(span), kept);
+            let (_, outcome) = journeys::read(client, &self.scope, &frame, &asked).await?;
+            // Un écart avec une période dont une partie est effacée, ou d'avant la mesure, serait faux.
+            let known = frame.since(false) == Some(span.from);
+            let axis = frame.buckets.labels();
+            let until = (cut.end < whole.end).then_some(cut.end);
+            answer.compared = Some(Compared { from: span.from, to: span.to, axis, until });
+            before = Some((outcome, frame.unknown(false), known));
+        }
+
+        let unknown = frame.unknown(false);
+        let known = frame.since(false).is_some();
+        let mut lines = Vec::new();
+        // L'ensemble, puis chaque valeur, puis le reste.
+        let ranks = std::iter::once(Rank::Whole)
+            .chain((0..labels.len()).map(Rank::Value))
+            .chain((!frame.by.is_empty()).then_some(Rank::Rest));
+        for rank in ranks {
+            let reading = rank.of(&current);
+            let past = before.as_ref().map(|(outcome, unknown, known)| (rank.of(outcome), unknown, *known));
+            let seen = |reached: &[u64]| reached.first().is_some_and(|entered| *entered > 0);
+            // Une valeur que personne ne porte là où elle compte n'apprend rien.
+            if !matches!(rank, Rank::Whole)
+                && !seen(&reading.reached)
+                && !past.is_some_and(|(one, ..)| seen(&one.reached))
+            {
+                continue;
+            }
+            let labels = if let Rank::Value(rank) = rank { labels[rank].clone() } else { Vec::new() };
+            let rest = matches!(rank, Rank::Rest);
+            let shown =
+                |values: &[u64]| values.iter().zip(&unknown).map(|(n, unknown)| (!unknown).then_some(*n)).collect();
+            if frame.by.is_empty() || !matches!(rank, Rank::Whole) {
+                answer.lines.push(AnswerLine {
+                    id: "rate".into(),
+                    labels: labels.clone(),
+                    rest,
+                    adds: false,
+                    estimated: false,
+                    values: rates(reading, &unknown),
+                    total: rate(&reading.reached).filter(|_| known),
+                    previous: past.map(|(one, unknown, known)| Previous {
+                        values: rates(one, unknown),
+                        total: rate(&one.reached).filter(|_| known),
+                        estimated: false,
+                    }),
+                });
+            }
+            lines.push(FunnelLine {
+                labels,
+                rest,
+                reached: reading.reached.clone(),
+                settled: (funnel.window.is_some()).then(|| reading.settled.clone()),
+                median: reading.median.clone(),
+                average: reading.average.clone(),
+                entered: shown(&reading.entered),
+                converted: shown(&reading.converted),
+                previous: past.filter(|(.., known)| *known).map(|(one, ..)| one.reached.clone()),
+            });
+        }
+        let person = funnel.across == Across::Visitor;
+        answer.funnel = Some(FunnelAnswer {
+            steps: funnel.series.iter().map(|one| one.id.clone()).collect(),
+            lines,
+            durations: if self.scope.exempt { Vec::new() } else { current.timing.bins() },
+            unknown_visitors: person.then_some(current.unknown),
+            excluded: (!funnel.exclude.is_empty()).then_some(current.excluded),
+            running: funnel.window.map(|_| current.running),
+            valued_at: if frame.by.is_empty() { Vec::new() } else { current.valued_at },
+            chart: funnel.look.chart,
+        });
+        Ok(answer)
+    }
+}
+
+/// Une ligne d'un entonnoir.
+#[derive(Clone, Copy)]
+enum Rank {
+    Whole,
+    Value(usize),
+    Rest,
+}
+
+impl Rank {
+    fn of(self, outcome: &Outcome) -> &journey::Reading {
+        match self {
+            Self::Whole => &outcome.whole,
+            Self::Value(rank) => outcome.values.get(rank).unwrap_or(&outcome.rest),
+            Self::Rest => &outcome.rest,
+        }
+    }
+}
+
+/// Part de ceux qui vont au bout, en pour cent, d'après les nombres montrés.
+fn rate(reached: &[u64]) -> Option<f64> {
+    let (entered, converted) = (*reached.first()?, *reached.last()?);
+    (entered > 0).then(|| converted as f64 * 100.0 / entered as f64)
+}
+
+/// Le taux de chaque pas ; sur moins de cinq entrées, il ne veut rien dire.
+fn rates(reading: &journey::Reading, unknown: &[bool]) -> Vec<Option<f64>> {
+    let steps = reading.entered.iter().zip(&reading.converted).zip(unknown);
+    steps
+        .map(|((entered, converted), unknown)| {
+            rate(&[*entered, *converted]).filter(|_| !unknown && *entered >= exempt::MIN_COUNT.unsigned_abs())
+        })
+        .collect()
 }
 
 /// Objectif d'une série. Une série dont l'objectif n'existe plus vaudrait zéro partout, comme si plus personne ne

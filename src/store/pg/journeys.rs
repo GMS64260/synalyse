@@ -1,0 +1,295 @@
+//! Entonnoirs (`crate::analysis::steps`) : lit les événements qui servent, triés, et les passe à
+//! `crate::analysis::journey`. Une ligne ne porte que des nombres : qui, quand, quelles étapes, et le rang de la valeur
+//! d'une répartition, que la base choisit.
+//!
+//! Les conditions communes choisissent la visite où l'on entre ; celles d'une étape portent sur son événement.
+
+use chrono::{DateTime, Duration, NaiveDateTime, Utc};
+use futures_util::{TryStreamExt, pin_mut};
+use tokio_postgres::GenericClient;
+
+use super::goals::Goal;
+use super::session_where;
+use super::trends::{At, Frame, Scan, columns, ranked};
+use crate::analysis::insight::{Condition, Matching, On, Op, Series, What};
+use crate::analysis::journey::{Calculator, Hit, Outcome};
+use crate::analysis::steps::{Across, Attribution, Funnel, Order, Window};
+use crate::error::AppError;
+use crate::exempt;
+use crate::store::{QueryContext, action_sql};
+
+/// Un entonnoir sur les jours d'un `Frame`.
+pub struct Reading<'a> {
+    pub funnel: &'a Funnel,
+    /// Objectif de chaque étape, puis de chaque exclusion.
+    pub goals: &'a [Option<Goal>],
+    /// Valeurs d'une répartition déjà choisies par la période que celle-ci compare.
+    pub labels: Option<&'a [Vec<String>]>,
+    /// Instant de la lecture, après lequel rien ne compte pour une personne, et d'où se juge un délai écoulé.
+    pub now: DateTime<Utc>,
+}
+
+/// Dernier instant où une suite commencée dans la période peut aboutir : une visite dure un jour au plus.
+pub fn horizon(end: DateTime<Utc>, funnel: &Funnel) -> DateTime<Utc> {
+    match funnel.across {
+        Across::Visit => end,
+        Across::Visitor => end + Duration::days(1) + Duration::milliseconds(funnel.window.map_or(0, Window::millis)),
+    }
+}
+
+/// Ce que le mode sans bandeau ferme. Les nombres d'une étape n'y dépendent que d'elle et de celles d'avant.
+pub(super) fn open(funnel: &Funnel, extra: &[Condition]) -> Result<(), AppError> {
+    let refused = |why: &str| Err(exempt::closed(why));
+    if funnel.across == Across::Visitor {
+        return refused("un entonnoir y suit une visite, pas une personne d'une visite à l'autre.");
+    }
+    if funnel.order != Order::Loose || funnel.window.is_some() || funnel.timing.is_some() {
+        return refused("un entonnoir y suit ses étapes dans l'ordre, sans délai ni durée à choisir.");
+    }
+    let conditions = funnel.conditions.is_empty() && funnel.series.iter().all(|one| one.filters.is_empty());
+    if !conditions || !extra.is_empty() || !funnel.exclude.is_empty() || funnel.breakdown.is_some() {
+        return refused(
+            "les conditions, les exclusions et les répartitions sont fermées, un croisement pourrait isoler un visiteur.",
+        );
+    }
+    let precise = |one: &Series| match one.what() {
+        What::Everything => false,
+        What::Events(names) => names.len() == 1,
+        What::Page(_) | What::Goal(_) => true,
+    };
+    if !funnel.series.iter().all(precise) {
+        return refused("une étape d'entonnoir y est une page, un objectif ou un seul événement.");
+    }
+    Ok(())
+}
+
+/// Vrai si une condition se lit sur un événement, avant de connaître sa visite.
+fn early(one: &Condition) -> bool {
+    matches!(one.on, On::Event | On::Page)
+}
+
+/// Condition sur une visite entière. Celle qui porte sur un événement est remplie si l'un des siens la remplit ;
+/// négative, si aucun ne la contredit.
+fn on_visit(scan: &mut Scan<'_>, one: &Condition, bounds: &str) -> Result<String, AppError> {
+    if !early(one) {
+        return scan.condition(one, At::Visit);
+    }
+    let (op, none) = match one.op {
+        Op::IsNot => (Op::Is, true),
+        Op::NotContains => (Op::Contains, true),
+        Op::NotMatches => (Op::Matches, true),
+        Op::NotSet => (Op::Set, true),
+        op => (op, false),
+    };
+    let clause = scan.condition(&Condition { op, ..one.clone() }, At::Event)?;
+    let not = if none { "NOT " } else { "" };
+    Ok(format!("{not}EXISTS (SELECT 1 FROM events e WHERE {bounds} AND e.session_id = s.id AND {clause})"))
+}
+
+/// Visites où l'on peut entrer, quand la période ne suffit pas à le dire.
+fn entries(scan: &mut Scan<'_>, scope: &QueryContext, bounds: &str) -> Result<Option<String>, AppError> {
+    let frame = scan.frame;
+    if frame.conditions.is_empty() && frame.extra.is_empty() && frame.filters.is_empty() {
+        return Ok(None);
+    }
+    let mut clauses = vec![session_where(&mut scan.sql, scope, &frame.range, frame.filters)];
+    let word = |matching: Matching| if matching == Matching::Any { " OR " } else { " AND " };
+    let mut groups = Vec::new();
+    for group in frame.conditions.groups.iter().filter(|group| !group.filters.is_empty()) {
+        let inner = group.filters.iter().map(|one| on_visit(scan, one, bounds)).collect::<Result<Vec<_>, _>>()?;
+        groups.push(format!("({})", inner.join(word(group.matching))));
+    }
+    if !groups.is_empty() {
+        clauses.push(format!("({})", groups.join(word(frame.conditions.matching))));
+    }
+    for one in frame.extra {
+        clauses.push(on_visit(scan, one, bounds)?);
+    }
+    // Ces fiches ne servent qu'ici : la lecture des événements joint les siennes.
+    let people = scan.people();
+    scan.person.clear();
+    Ok(Some(format!("SELECT s.id FROM sessions s{people} WHERE {}", clauses.join(" AND "))))
+}
+
+/// Un bit par série, sur l'événement `e`, et ce que vise au moins l'une d'elles. Les conditions sur la visite se
+/// vérifient après la jointure : `later` les rend, avec leur bit.
+struct Mask {
+    text: String,
+    targets: Vec<String>,
+    later: Vec<(i32, Vec<String>)>,
+}
+
+fn mask(scan: &mut Scan<'_>, series: &[&Series], goals: &[Option<Goal>]) -> Result<Mask, AppError> {
+    let mut out = Mask { text: String::from("0"), targets: Vec::new(), later: Vec::new() };
+    for (rank, one) in series.iter().enumerate() {
+        let bit = 1 << rank;
+        let target = scan.target(one, goals.get(rank).and_then(Option::as_ref))?;
+        let mut clauses = vec![format!("({target})")];
+        let mut later = Vec::new();
+        for condition in &one.filters {
+            if early(condition) {
+                clauses.push(scan.condition(condition, At::Event)?);
+            } else {
+                later.push(scan.condition(condition, At::Visit)?);
+            }
+        }
+        out.text.push_str(&format!(" + CASE WHEN {} THEN {bit} ELSE 0 END", clauses.join(" AND ")));
+        out.targets.push(format!("({target})"));
+        if !later.is_empty() {
+            out.later.push((bit, later));
+        }
+    }
+    Ok(out)
+}
+
+impl Mask {
+    /// Le masque une fois la visite connue.
+    fn after(&self, column: &str) -> String {
+        let kept = !self.later.iter().fold(0, |all, (bit, _)| all | bit);
+        let mut out = if self.later.is_empty() { column.to_string() } else { format!("({column} & ({kept}))") };
+        for (bit, clauses) in &self.later {
+            out.push_str(&format!(" + CASE WHEN {} THEN {column} & {bit} ELSE 0 END", clauses.join(" AND ")));
+        }
+        out
+    }
+}
+
+/// Lit un entonnoir. Rend les valeurs montrées de sa répartition, et ce que chacune compte.
+pub async fn read(
+    client: &impl GenericClient,
+    scope: &QueryContext,
+    frame: &Frame<'_>,
+    asked: &Reading<'_>,
+) -> Result<(Vec<Vec<String>>, Outcome), AppError> {
+    let Reading { funnel, goals, labels, now } = *asked;
+    let person = funnel.across == Across::Visitor;
+    let limit = match labels {
+        Some(labels) => labels.len(),
+        None if frame.by.is_empty() => 0,
+        None => frame.limit as usize,
+    };
+    let rules = funnel.rules(scope.exempt);
+    let mut calculator =
+        Calculator::new(rules, !person, limit, frame.buckets.starts.len(), now.timestamp_millis(), scope.exempt);
+    if frame.buckets.void.len() == frame.buckets.starts.len() {
+        return Ok((labels.map(<[_]>::to_vec).unwrap_or_default(), calculator.finish()));
+    }
+
+    let mut scan = Scan::bare(scope, frame);
+    let (project, start) = (scan.sql.bind(scope.id), scan.sql.bind(frame.range.start));
+    let end = scan.sql.bind(frame.range.end);
+    // Une personne se suit jusqu'au bout du délai, mais jamais après l'instant de la lecture.
+    let last = if person { horizon(frame.range.end, funnel).min(now) } else { frame.range.events_end() };
+    let last = scan.sql.bind(last);
+    let bounds = format!("e.project_id = {project} AND e.ts >= {start} AND e.ts < {last}");
+    let started = entries(&mut scan, scope, &bounds)?.map(|visits| format!("s.id IN ({visits})"));
+
+    let steps = mask(&mut scan, &funnel.series.iter().collect::<Vec<_>>(), goals)?;
+    let excluded = funnel.exclude.iter().map(|one| &one.what).collect::<Vec<_>>();
+    let barred = mask(&mut scan, &excluded, goals.get(funnel.series.len()..).unwrap_or_default())?;
+    let mut targets = [&steps.targets[..], &barred.targets[..]].concat();
+    if funnel.order == Order::Strict {
+        targets.push(action_sql("e.name"));
+    }
+
+    let split = scan.labels()?;
+    let step = scan.step();
+    let mut visits = vec![format!("s.project_id = {project}"), format!("s.anchor_at >= {start}")];
+    let entry = if person {
+        visits.push(format!("s.anchor_at < {last}"));
+        let within = std::iter::once(format!("s.anchor_at < {end}")).chain(started);
+        format!("CASE WHEN {} THEN {step} END", within.collect::<Vec<_>>().join(" AND "))
+    } else {
+        visits.push(format!("s.anchor_at < {end}"));
+        visits.extend(started);
+        step
+    };
+    let people = scan.people();
+    let hits = format!(
+        "SELECT {split}{who} AS who, s.actor_id AS visitor, {known} AS known, e.ts, e.uuid, {mask} AS mask,
+                {barred} AS barred, {entry} AS at
+           FROM (SELECT e.session_id, e.ts, e.uuid, {steps} AS mask, {out} AS barred{texts}
+                   FROM events e WHERE {bounds} AND ({targets}) OFFSET 0) e
+           JOIN sessions s ON s.id = e.session_id{people}
+          WHERE {visits}",
+        who = if person { "s.actor_id" } else { "s.id" },
+        known = if person { "s.identified" } else { "true" },
+        mask = steps.after("e.mask"),
+        barred = barred.after("e.barred"),
+        steps = steps.text,
+        out = barred.text,
+        texts = columns(&scan.read),
+        targets = targets.join(" OR "),
+        visits = visits.join(" AND "),
+    );
+
+    let every = (1 << funnel.series.len()) - 1;
+    // Une suite commence à sa première étape ; sans ordre, à n'importe laquelle.
+    let first = if funnel.order == Order::Any { every } else { 1 };
+    let useful = if funnel.order == Order::Strict { "true" } else { "(h.mask <> 0 OR h.barred <> 0)" };
+    let place = "CASE WHEN h.mask = 0 THEN 2147483647 ELSE h.mask & -h.mask END";
+    let columns = "h.who, h.visitor, h.known, (EXTRACT(EPOCH FROM h.ts) * 1000)::int8 AS ms, h.mask, h.barred, h.at";
+    let kept = format!("{useful} AND (h.known OR (h.at IS NOT NULL AND h.mask & {first} <> 0))");
+    scan.sql.text = if frame.by.is_empty() {
+        format!(
+            "WITH hits AS ({hits})
+             SELECT {columns}, 0::int4, false, NULL::text[]
+               FROM hits h WHERE {kept} ORDER BY h.who, h.known, h.ts, {place}, h.uuid"
+        )
+    } else {
+        let score = score(funnel, every);
+        let (top, on) = ranked(&mut scan, labels, &score);
+        let shown = (0..frame.by.len()).map(|rank| format!("t.l{rank}")).collect::<Vec<_>>().join(", ");
+        let blank = (0..frame.by.len()).map(|rank| format!("h.l{rank} = ''")).collect::<Vec<_>>().join(" AND ");
+        // Les valeurs montrées d'abord, dans leur ordre.
+        format!(
+            "WITH hits AS ({hits}), top AS ({top})
+             SELECT who, visitor, known, ms, mask, barred, at, rank, blank, labels FROM (
+                 SELECT t.rank::int8 AS who, 0::int8 AS visitor, true AS known, 0::int8 AS ms, 0 AS mask, 0 AS barred,
+                        NULL::timestamp AS at, t.rank, false AS blank, ARRAY[{shown}] AS labels,
+                        NULL::timestamptz AS ts, 0 AS place, NULL::uuid AS uuid
+                   FROM top t
+                 UNION ALL
+                 SELECT {columns}, COALESCE(t.rank, 0), {blank}, NULL::text[], h.ts, {place}, h.uuid
+                   FROM hits h LEFT JOIN top t ON {on} WHERE {kept}) u
+              ORDER BY labels IS NULL, who, known, ts, place, uuid"
+        )
+    };
+
+    let mut values = Vec::new();
+    let rows = client.query_raw(&scan.sql.text, scan.sql.refs()).await?;
+    pin_mut!(rows);
+    while let Some(row) = rows.try_next().await? {
+        if let Some(labels) = row.get::<_, Option<Vec<String>>>(9) {
+            values.push(labels);
+            continue;
+        }
+        calculator.push(&Hit {
+            who: row.get(0),
+            visitor: row.get(1),
+            known: row.get(2),
+            ts: row.get(3),
+            mask: row.get::<_, i32>(4) as u16,
+            excluded: row.get::<_, i32>(5) as u8,
+            entry: row.get::<_, Option<NaiveDateTime>>(6).and_then(|at| frame.buckets.rank(at)),
+            rank: row.get::<_, i32>(7) as usize,
+            blank: row.get(8),
+        });
+    }
+    Ok((values, calculator.finish()))
+}
+
+/// Ce qui classe les valeurs d'une répartition : combien de visites ou de personnes la portent là où elle compte.
+fn score(funnel: &Funnel, every: i32) -> String {
+    let by = funnel.breakdown.as_ref().map(|one| &one.by[..]).unwrap_or_default();
+    // Une propriété d'événement peut n'être donnée qu'à une étape suivante.
+    let always = by.iter().all(|one| one.on != On::Event);
+    let at = funnel.at.as_ref().and_then(|at| funnel.series.iter().position(|one| one.id == *at));
+    let steps = match funnel.attribution {
+        Attribution::Step => 1 << at.unwrap_or_default(),
+        Attribution::First if always && funnel.order != Order::Any => 1,
+        _ => every,
+    };
+    let entry = if steps == 1 { " AND h.at IS NOT NULL" } else { "" };
+    format!("COUNT(DISTINCT h.who) FILTER (WHERE h.known AND h.mask & {steps} <> 0{entry})")
+}

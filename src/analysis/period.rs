@@ -178,6 +178,17 @@ pub fn interval(asked: Option<Interval>, span: Span, whole_days: bool) -> Interv
     }
 }
 
+/// Pas d'un entonnoir dans le temps : un taux demande plus de monde qu'un compte, et une personne met plusieurs jours à
+/// aller au bout.
+pub fn wide_interval(asked: Option<Interval>, span: Span) -> Interval {
+    match (asked, span.days()) {
+        (None | Some(Interval::Hour), ..=14) => Interval::Day,
+        (None | Some(Interval::Hour), ..=92) => Interval::Week,
+        (None | Some(Interval::Hour), _) => Interval::Month,
+        (Some(asked), _) => asked,
+    }
+}
+
 /// L'instant où ce jour-là en était à la même heure du site que maintenant.
 pub fn same_time(day: NaiveDate, tz: Tz, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     let local = now.with_timezone(&tz).naive_local();

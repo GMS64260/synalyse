@@ -5,6 +5,7 @@ pub mod audience;
 pub mod catalog;
 pub mod erase;
 pub mod goals;
+pub mod journeys;
 pub mod partitions;
 pub mod people;
 pub mod product;

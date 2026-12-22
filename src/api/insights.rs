@@ -170,25 +170,27 @@ pub(super) fn readable(query: Value) -> Option<insight::Query> {
 /// nommer quelqu'un. Une empreinte de la définition les donnerait à qui en essaierait une liste.
 fn traced(name: &str, query: &insight::Query) -> Value {
     let read = |on: insight::On, key: &str| format!("{}.{key}", json!(on).as_str().unwrap_or_default());
-    let series: Vec<Value> = query
-        .series()
-        .iter()
-        .map(|one| match one.what() {
-            What::Everything => json!("*"),
-            What::Events(names) => json!(names),
-            What::Page(path) => json!(path),
-            What::Goal(id) => json!({ "goal": id }),
-        })
-        .collect();
+    let what = |one: &insight::Series| match one.what() {
+        What::Everything => json!("*"),
+        What::Events(names) => json!(names),
+        What::Page(path) => json!(path),
+        What::Goal(id) => json!({ "goal": id }),
+    };
+    let series: Vec<Value> = query.series().iter().map(what).collect();
+    let exclude: Vec<Value> = query.counted().skip(series.len()).map(what).collect();
     let conditions: BTreeSet<String> = query.conditions().map(|one| read(one.on, &one.key)).collect();
     let by: Vec<String> = query.split().0.iter().map(|one| read(one.on, &one.key)).collect();
-    json!({
+    let mut out = json!({
         "name": name,
         "kind": query.kind(),
         "series": series,
         "conditions": conditions,
         "breakdown": by,
-    })
+    });
+    if !exclude.is_empty() {
+        out["exclude"] = json!(exclude);
+    }
+    out
 }
 
 /// Avant et après une modification, pour le journal ; None si rien ne change. Une valeur de condition qui change ne

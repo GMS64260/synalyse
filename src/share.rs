@@ -90,7 +90,7 @@ impl Board {
             cited.insert(row.get(0), Cited { project, site, exempt, name, query, goals: Vec::new() });
         }
         let counted = |one: &Cited| -> Vec<i64> {
-            one.query.iter().flat_map(Query::series).filter_map(|series| series.goal).collect()
+            one.query.iter().flat_map(Query::counted).filter_map(|series| series.goal).collect()
         };
         let goals: Vec<i64> = cited.values().flat_map(counted).collect();
         if !goals.is_empty() {
@@ -181,7 +181,9 @@ const SHOWN: &str = "FROM shares s
 pub async fn counts(client: &impl GenericClient, project: i64, goal: i64) -> Result<bool, AppError> {
     let text = format!(
         "SELECT EXISTS (SELECT 1 {SHOWN} AND i.project_id = $1
-            AND i.query -> 'series' @> jsonb_build_array(jsonb_build_object('goal', $2::bigint)))"
+            AND (i.query -> 'series' @> jsonb_build_array(jsonb_build_object('goal', $2::bigint))
+              OR i.query -> 'exclude' @> jsonb_build_array(
+                     jsonb_build_object('what', jsonb_build_object('goal', $2::bigint)))))"
     );
     Ok(client.query_one(&text, &[&project, &goal]).await?.get(0))
 }

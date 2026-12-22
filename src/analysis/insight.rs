@@ -22,6 +22,7 @@ use super::formula::Formula;
 use super::interval::Interval;
 use super::pattern;
 use super::period::{Compare, Period};
+use super::steps::Funnel;
 
 pub const MAX_SERIES: usize = 10;
 pub const MAX_EVENTS: usize = 20;
@@ -47,6 +48,7 @@ pub enum Query {
     Trends(Trends),
     Stickiness(Stickiness),
     Lifecycle(Lifecycle),
+    Funnel(Funnel),
 }
 
 /// Tendances : des séries dans le temps, leur valeur sur la période, et des formules entre elles.
@@ -592,7 +594,7 @@ impl Series {
         }
     }
 
-    fn checked(self) -> Result<Self, String> {
+    pub(super) fn checked(self) -> Result<Self, String> {
         let named = |why: &str| format!("Série {} : {why}.", self.id);
         if [self.events.is_some(), self.page.is_some(), self.goal.is_some()].iter().filter(|given| **given).count() > 1
         {
@@ -631,17 +633,35 @@ impl Series {
         Ok(Self { events, property, filters, label: bounded(self.label.as_ref(), MAX_LABEL_CHARS), ..self })
     }
 
-    /// L'assiduité et le cycle de vie comptent des personnes : le calcul d'une série n'y a pas de sens.
-    fn counts_people(&self) -> Result<(), String> {
+    pub(super) fn is_everything(&self) -> bool {
+        self.what() == What::Everything
+    }
+
+    /// Refuse un calcul là où il n'a pas de sens : l'assiduité, le cycle de vie et un entonnoir comptent des personnes
+    /// ou des visites.
+    pub(super) fn plain(self) -> Result<Self, String> {
         if self.math == Math::Total && self.property.is_none() {
-            return Ok(());
+            return Ok(self);
         }
-        Err(format!("Série {} : cette analyse compte des personnes, sans autre calcul.", self.id))
+        Err(format!("Série {} : cette analyse compte des personnes ou des visites, sans autre calcul.", self.id))
+    }
+}
+
+impl Breakdown {
+    pub(super) fn checked(self) -> Result<Self, String> {
+        if self.by.is_empty() || self.by.len() > MAX_CRITERIA {
+            return Err(format!("De un à {MAX_CRITERIA} critères de répartition sont attendus."));
+        }
+        let by = self.by.into_iter().map(Property::checked).collect::<Result<Vec<_>, _>>()?;
+        if by.iter().collect::<HashSet<_>>().len() < by.len() {
+            return Err("Un critère de répartition est répété.".to_string());
+        }
+        Ok(Self { by, limit: self.limit.clamp(1, MAX_LABELS) })
     }
 }
 
 impl Where {
-    fn checked(self) -> Result<Self, String> {
+    pub(super) fn checked(self) -> Result<Self, String> {
         let groups = self
             .groups
             .into_iter()
@@ -655,19 +675,20 @@ impl Where {
     }
 }
 
+pub(super) fn targets_checked(targets: Vec<Target>) -> Result<Vec<Target>, String> {
+    if targets.len() > MAX_TARGETS || targets.iter().any(|target| !target.value.is_finite()) {
+        return Err(format!("{MAX_TARGETS} seuils au plus, chacun avec un nombre."));
+    }
+    let named = |one: Target| Target { label: bounded(Some(&one.label), MAX_LABEL_CHARS).unwrap_or_default(), ..one };
+    Ok(targets.into_iter().map(named).collect())
+}
+
 impl Look {
     fn checked(self) -> Result<Self, String> {
-        if self.targets.len() > MAX_TARGETS || self.targets.iter().any(|target| !target.value.is_finite()) {
-            return Err(format!("{MAX_TARGETS} seuils au plus, chacun avec un nombre."));
-        }
+        let targets = targets_checked(self.targets)?;
         if self.smooth.is_some_and(|days| !matches!(days, 7 | 28)) {
             return Err("Une courbe se lisse sur 7 ou 28 jours.".into());
         }
-        let targets = self
-            .targets
-            .into_iter()
-            .map(|one| Target { label: bounded(Some(&one.label), MAX_LABEL_CHARS).unwrap_or_default(), ..one })
-            .collect();
         Ok(Self {
             targets,
             decimals: self.decimals.map(|n| n.min(4)),
@@ -679,7 +700,7 @@ impl Look {
 }
 
 /// Donne un nom à ce qui n'en a pas, et refuse un nom inconnu ou pris deux fois.
-fn named(ids: Vec<&mut String>, allowed: impl Iterator<Item = String>) -> Result<(), String> {
+pub(super) fn named(ids: Vec<&mut String>, allowed: impl Iterator<Item = String>) -> Result<(), String> {
     let allowed: Vec<String> = allowed.collect();
     let mut taken: HashSet<String> = HashSet::new();
     for id in ids.iter().filter(|id| !id.is_empty()) {
@@ -700,6 +721,10 @@ fn series_checked(mut series: Vec<Series>) -> Result<Vec<Series>, String> {
     }
     named(series.iter_mut().map(|one| &mut one.id).collect(), ('A'..='Z').map(String::from))?;
     series.into_iter().map(Series::checked).collect()
+}
+
+fn people_checked(series: Vec<Series>) -> Result<Vec<Series>, String> {
+    series_checked(series)?.into_iter().map(Series::plain).collect()
 }
 
 /// Refuse des motifs qui, à eux tous, seraient trop longs à chercher.
@@ -755,19 +780,7 @@ impl Query {
                         Ok(FormulaDef { id: one.id, expr: one.expr.trim().to_string(), label })
                     })
                     .collect::<Result<_, String>>()?;
-                let breakdown = trends
-                    .breakdown
-                    .map(|breakdown| {
-                        if breakdown.by.is_empty() || breakdown.by.len() > MAX_CRITERIA {
-                            return Err(format!("De un à {MAX_CRITERIA} critères de répartition sont attendus."));
-                        }
-                        let by = breakdown.by.into_iter().map(Property::checked).collect::<Result<Vec<_>, _>>()?;
-                        if by.iter().collect::<HashSet<_>>().len() < by.len() {
-                            return Err("Un critère de répartition est répété.".to_string());
-                        }
-                        Ok(Breakdown { by, limit: breakdown.limit.clamp(1, MAX_LABELS) })
-                    })
-                    .transpose()?;
+                let breakdown = trends.breakdown.map(Breakdown::checked).transpose()?;
                 Self::Trends(Trends {
                     series,
                     formulas,
@@ -779,7 +792,7 @@ impl Query {
                 })
             }
             Self::Stickiness(one) => Self::Stickiness(Stickiness {
-                series: series_checked(one.series)?,
+                series: people_checked(one.series)?,
                 conditions: one.conditions.checked()?,
                 period: one.period.checked()?,
                 look: one.look.checked()?,
@@ -790,17 +803,15 @@ impl Query {
                     return Err("Un cycle de vie suit une seule série.".into());
                 }
                 Self::Lifecycle(Lifecycle {
-                    series: series_checked(one.series)?,
+                    series: people_checked(one.series)?,
                     conditions: one.conditions.checked()?,
                     period: one.period.checked()?,
                     look: one.look.checked()?,
                     ..one
                 })
             }
+            Self::Funnel(one) => Self::Funnel(one.checked()?),
         };
-        if !matches!(query, Self::Trends(_)) {
-            query.series().iter().try_for_each(Series::counts_people)?;
-        }
         patterns_fit(query.conditions())?;
         Ok(query)
     }
@@ -811,15 +822,33 @@ impl Query {
             Self::Trends(_) => "trends",
             Self::Stickiness(_) => "stickiness",
             Self::Lifecycle(_) => "lifecycle",
+            Self::Funnel(_) => "funnel",
         }
     }
 
+    /// Ce que l'analyse dessine : ses séries, ou ses étapes. Pour savoir ce qu'elle lit, [`Self::counted`].
     pub fn series(&self) -> &[Series] {
         match self {
             Self::Trends(one) => &one.series,
             Self::Stickiness(one) => &one.series,
             Self::Lifecycle(one) => &one.series,
+            Self::Funnel(one) => &one.series,
         }
+    }
+
+    /// Tout ce que l'analyse lit : ses séries, puis ce que visent ses exclusions. Les droits, l'accord d'un lien de
+    /// partage et la clé d'une réponse gardée en dépendent.
+    pub fn counted(&self) -> impl Iterator<Item = &Series> {
+        let exclude = match self {
+            Self::Funnel(one) => &one.exclude[..],
+            Self::Trends(_) | Self::Stickiness(_) | Self::Lifecycle(_) => &[],
+        };
+        self.series().iter().chain(exclude.iter().map(|one| &one.what))
+    }
+
+    /// Vrai si des visites ou des personnes en sortent pour ce qu'elles ont fait.
+    pub fn excludes(&self) -> bool {
+        self.counted().count() > self.series().len()
     }
 
     /// Conditions communes à toutes les séries.
@@ -828,6 +857,7 @@ impl Query {
             Self::Trends(one) => &one.conditions,
             Self::Stickiness(one) => &one.conditions,
             Self::Lifecycle(one) => &one.conditions,
+            Self::Funnel(one) => &one.conditions,
         }
     }
 
@@ -836,6 +866,7 @@ impl Query {
             Self::Trends(one) => one.period,
             Self::Stickiness(one) => one.period,
             Self::Lifecycle(one) => one.period,
+            Self::Funnel(one) => one.period,
         }
     }
 
@@ -845,42 +876,46 @@ impl Query {
             Self::Trends(one) => one.interval,
             Self::Stickiness(one) => one.interval,
             Self::Lifecycle(one) => one.interval,
+            Self::Funnel(one) => one.interval,
         }
     }
 
     pub fn compare(&self) -> Option<Compare> {
         match self {
             Self::Trends(one) => one.compare,
-            _ => None,
+            Self::Funnel(one) => one.compare,
+            Self::Stickiness(_) | Self::Lifecycle(_) => None,
         }
     }
 
     /// Critères de répartition, et nombre de valeurs montrées.
     pub fn split(&self) -> (&[Property], i64) {
-        match self {
-            Self::Trends(Trends { breakdown: Some(breakdown), .. }) => (&breakdown.by, breakdown.limit),
-            _ => (&[], 0),
-        }
+        let breakdown = match self {
+            Self::Trends(one) => &one.breakdown,
+            Self::Funnel(one) => &one.breakdown,
+            Self::Stickiness(_) | Self::Lifecycle(_) => &None,
+        };
+        breakdown.as_ref().map_or((&[], 0), |breakdown| (&breakdown.by, breakdown.limit))
     }
 
     pub fn formulas(&self) -> &[FormulaDef] {
         match self {
             Self::Trends(one) => &one.formulas,
-            _ => &[],
+            Self::Stickiness(_) | Self::Lifecycle(_) | Self::Funnel(_) => &[],
         }
     }
 
     /// Toutes les conditions, communes ou propres à une série.
     pub fn conditions(&self) -> impl Iterator<Item = &Condition> {
         let common = self.common().groups.iter().flat_map(|group| &group.filters);
-        common.chain(self.series().iter().flat_map(|series| &series.filters))
+        common.chain(self.counted().flat_map(|series| &series.filters))
     }
 
     /// Vrai si l'analyse lit ou cite une valeur que le site a choisie ([`names_people`]), dans un libellé, une
     /// condition ou un maximum : la voir demande le droit de voir les personnes, que les jetons `read` n'ont pas.
     pub fn reads_people(&self) -> bool {
         self.split().0.iter().any(|one| names_people(one.on, &one.key))
-            || self.series().iter().any(|series| series.property.is_some())
+            || self.counted().any(|series| series.property.is_some())
             || self.conditions().any(|one| names_people(one.on, &one.key))
     }
 
@@ -889,7 +924,7 @@ impl Query {
     /// n'a pas choisi de montrer (page, campagne).
     pub fn sensitive(&self) -> bool {
         self.reads_people()
-            || self.series().iter().any(|one| one.page.is_some())
+            || self.counted().any(|one| one.page.is_some())
             || self.split().0.iter().any(|one| !one.common())
     }
 
@@ -928,6 +963,37 @@ impl Query {
             Self::Lifecycle(Lifecycle { series, interval, conditions: _, period, look }) => {
                 Self::Lifecycle(Lifecycle { series: bare(series), interval, conditions: open(), period, look })
             }
+            Self::Funnel(Funnel {
+                series,
+                across,
+                order,
+                window,
+                exclude: _,
+                conditions: _,
+                breakdown,
+                attribution,
+                at,
+                timing,
+                interval,
+                compare,
+                period,
+                look,
+            }) => Self::Funnel(Funnel {
+                series: bare(series),
+                across,
+                order,
+                window,
+                exclude: Vec::new(),
+                conditions: open(),
+                breakdown,
+                attribution,
+                at,
+                timing,
+                interval,
+                compare,
+                period,
+                look,
+            }),
         }
     }
 }

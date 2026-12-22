@@ -187,7 +187,7 @@ async fn disclosed(
         name: cited.name.clone(),
         site: (board.sites().len() > 1).then(|| cited.site.clone()),
         goals,
-        filtered: !query.common().is_empty() || !board.settings(tile).filters.is_empty(),
+        filtered: !query.common().is_empty() || query.excludes() || !board.settings(tile).filters.is_empty(),
         partial: query.partial(),
         query: query.clone().disclosed(),
     });

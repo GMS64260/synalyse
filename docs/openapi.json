@@ -10845,7 +10845,7 @@
         "properties": {
           "kind": {
             "type": "string",
-            "description": "`trends`, `stickiness` ou `lifecycle`."
+            "description": "`trends`, `stickiness`, `lifecycle` ou `funnel`."
           },
           "from": {
             "type": "string",
@@ -10891,7 +10891,18 @@
             "items": {
               "$ref": "#/components/schemas/AnswerLine"
             },
-            "description": "Une courbe par série, puis par formule, et par valeur de la répartition."
+            "description": "Une courbe par série, puis par formule, et par valeur de la répartition. Pour un entonnoir, son taux\nd'aboutissement (`rate`), en pour cent ; un pas n'en a pas sous cinq entrées."
+          },
+          "funnel": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FunnelAnswer",
+                "description": "Ce que compte un entonnoir ; null pour une autre analyse."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "unread": {
             "type": "array",
@@ -10939,7 +10950,7 @@
         "properties": {
           "id": {
             "type": "string",
-            "description": "Lettre de la série, `F1` à `F9` d'une formule, ou étape du cycle de vie : `new`, `returning`, `back`, `gone`."
+            "description": "Lettre de la série, `F1` à `F9` d'une formule, étape du cycle de vie (`new`, `returning`, `back`, `gone`), ou\n`rate` pour un entonnoir."
           },
           "labels": {
             "type": "array",
@@ -11139,6 +11150,38 @@
           "age_seconds": {
             "type": "integer",
             "format": "int64"
+          }
+        }
+      },
+      "Bin": {
+        "type": "object",
+        "description": "Une tranche d'un histogramme, en secondes ; `to` null : et au-delà.",
+        "required": [
+          "from"
+        ],
+        "properties": {
+          "from": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "to": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Borne exclue.",
+            "minimum": 0
+          },
+          "count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Null si moins de cinq, dans un lien de partage.",
+            "minimum": 0
           }
         }
       },
@@ -12077,6 +12120,91 @@
           }
         }
       },
+      "FunnelAcross": {
+        "type": "string",
+        "enum": [
+          "visit",
+          "visitor"
+        ]
+      },
+      "FunnelAnswer": {
+        "type": "object",
+        "description": "Ce que compte un entonnoir. Site mesuré sans bandeau : à la dizaine, et zéro sous cinq visiteurs.",
+        "required": [
+          "steps",
+          "lines",
+          "durations",
+          "valued_at"
+        ],
+        "properties": {
+          "steps": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Lettre de chaque étape, dans l'ordre."
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FunnelLine"
+            },
+            "description": "L'ensemble d'abord, puis une ligne par valeur de la répartition et une pour le reste."
+          },
+          "durations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Bin"
+            },
+            "description": "Durées entre les deux étapes choisies, par tranches. Vide pour un site mesuré sans bandeau."
+          },
+          "unknown_visitors": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Anonymes qui ont fait la première étape, laissés de côté : seules les personnes reconnues se suivent d'une\nvisite à l'autre. Null quand l'entonnoir compte des visites.",
+            "minimum": 0
+          },
+          "excluded": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Sorties par une exclusion ; null sans exclusion.",
+            "minimum": 0
+          },
+          "running": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Entrées qui ne sont pas au bout, mais en ont encore le temps ; null sans délai.",
+            "minimum": 0
+          },
+          "valued_at": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "description": "Combien tiennent leur valeur de chaque étape. Vide sans répartition."
+          }
+        }
+      },
+      "FunnelAttribution": {
+        "type": "string",
+        "enum": [
+          "first",
+          "last",
+          "every",
+          "step"
+        ]
+      },
       "FunnelBody": {
         "type": "object",
         "description": "Entonnoir à enregistrer.",
@@ -12098,6 +12226,137 @@
           }
         }
       },
+      "FunnelChart": {
+        "type": "string",
+        "enum": [
+          "steps",
+          "durations",
+          "line",
+          "number",
+          "table"
+        ]
+      },
+      "FunnelExclusion": {
+        "type": "object",
+        "description": "Fait sortir de l'entonnoir qui fait `what` entre deux étapes.",
+        "required": [
+          "what"
+        ],
+        "properties": {
+          "what": {
+            "$ref": "#/components/schemas/Series"
+          },
+          "after": {
+            "type": "string",
+            "description": "Lettres de deux étapes ; absentes : la première et la dernière. Si la seconde n'est pas atteinte, jusqu'à la\nfin du délai."
+          },
+          "before": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "FunnelLine": {
+        "type": "object",
+        "required": [
+          "labels",
+          "rest",
+          "reached",
+          "median",
+          "average",
+          "entered",
+          "converted"
+        ],
+        "properties": {
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Valeur de chaque critère de la répartition ; vide pour l'ensemble et pour le reste."
+          },
+          "rest": {
+            "type": "boolean"
+          },
+          "reached": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "description": "Combien ont franchi chaque étape. Sans ordre : combien en ont fait au moins une, deux, trois…"
+          },
+          "settled": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "description": "La même chose, parmi les entrées dont le délai est écoulé ; null sans délai."
+          },
+          "median": {
+            "type": "array",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            },
+            "description": "Secondes depuis l'étape d'avant : une valeur de moins que les étapes. Null si personne ne l'a franchie."
+          },
+          "average": {
+            "type": "array",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            }
+          },
+          "entered": {
+            "type": "array",
+            "items": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64",
+              "minimum": 0
+            },
+            "description": "À chaque pas, combien entrent, et combien vont au bout de ce qu'ils y ont commencé. Une même personne peut\nentrer dans plusieurs pas."
+          },
+          "converted": {
+            "type": "array",
+            "items": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          "previous": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "description": "`reached` pendant la période comparée."
+          }
+        }
+      },
       "FunnelList": {
         "type": "object",
         "required": [
@@ -12111,6 +12370,35 @@
             }
           }
         }
+      },
+      "FunnelLook": {
+        "type": "object",
+        "description": "Affichage : sans effet sur le calcul.",
+        "properties": {
+          "chart": {
+            "$ref": "#/components/schemas/FunnelChart"
+          },
+          "targets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Target"
+            },
+            "description": "Seuils dessinés sur l'évolution, en pour cent ; cinq au plus."
+          },
+          "values": {
+            "type": "boolean",
+            "description": "Écrit les valeurs sur l'évolution."
+          }
+        },
+        "additionalProperties": false
+      },
+      "FunnelOrder": {
+        "type": "string",
+        "enum": [
+          "loose",
+          "strict",
+          "any"
+        ]
       },
       "FunnelPreview": {
         "type": "object",
@@ -12216,6 +12504,48 @@
             }
           }
         }
+      },
+      "FunnelTiming": {
+        "type": "object",
+        "required": [
+          "from",
+          "to"
+        ],
+        "properties": {
+          "from": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "FunnelWindow": {
+        "type": "object",
+        "required": [
+          "n",
+          "unit"
+        ],
+        "properties": {
+          "n": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "unit": {
+            "$ref": "#/components/schemas/FunnelWindowUnit"
+          }
+        },
+        "additionalProperties": false
+      },
+      "FunnelWindowUnit": {
+        "type": "string",
+        "enum": [
+          "minute",
+          "hour",
+          "day"
+        ]
       },
       "Goal": {
         "type": "object",
@@ -12695,6 +13025,110 @@
         },
         "additionalProperties": false
       },
+      "InsightFunnel": {
+        "type": "object",
+        "description": "Entonnoir : combien de visites, ou de personnes, franchissent une suite d'étapes, et où elles s'arrêtent.",
+        "required": [
+          "series"
+        ],
+        "properties": {
+          "series": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Series"
+            },
+            "description": "Étapes, dans l'ordre : de 2 à 12, ou à 8 quand l'ordre ne compte pas. `math` et `property` n'y ont pas de sens."
+          },
+          "across": {
+            "$ref": "#/components/schemas/FunnelAcross"
+          },
+          "order": {
+            "$ref": "#/components/schemas/FunnelOrder"
+          },
+          "window": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FunnelWindow",
+                "description": "Délai pour aller au bout, après la première étape ; 90 jours au plus. Absent : quatorze jours pour des\npersonnes, la visite entière pour des visites."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "exclude": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FunnelExclusion"
+            },
+            "description": "Ce qui fait sortir de l'entonnoir, cinq au plus. Refusé dans un ordre strict ou sans ordre."
+          },
+          "where": {
+            "$ref": "#/components/schemas/Where",
+            "description": "Conditions sur la visite où l'on entre. Une condition de page ou d'événement est remplie dès qu'un de ses\névénements la remplit ; négative, si aucun ne la contredit."
+          },
+          "breakdown": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/InsightBreakdown"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "attribution": {
+            "$ref": "#/components/schemas/FunnelAttribution",
+            "description": "Étape dont vient la valeur d'une répartition."
+          },
+          "at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Lettre de cette étape, pour `step`."
+          },
+          "timing": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FunnelTiming",
+                "description": "Étapes entre lesquelles se mesurent les durées ; absent : de la première à la dernière."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "interval": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Interval",
+                "description": "Pas de l'évolution, d'un jour au moins."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "compare": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Compare"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "period": {
+            "$ref": "#/components/schemas/Period"
+          },
+          "look": {
+            "$ref": "#/components/schemas/FunnelLook"
+          }
+        },
+        "additionalProperties": false
+      },
       "InsightList": {
         "type": "object",
         "description": "Page d'analyses, de la dernière modifiée à la plus ancienne.",
@@ -12776,6 +13210,27 @@
                     "type": "string",
                     "enum": [
                       "lifecycle"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/InsightFunnel"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "funnel"
                     ]
                   }
                 }
@@ -14908,6 +15363,17 @@
             "items": {
               "$ref": "#/components/schemas/AnswerLine"
             }
+          },
+          "funnel": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FunnelAnswer",
+                "description": "Sans les valeurs, les durées et les tranches qui ne portent que sur moins de cinq visites ou personnes."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "rounded": {
             "type": "boolean"

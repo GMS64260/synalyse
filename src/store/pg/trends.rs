@@ -20,7 +20,7 @@ use tokio_postgres::GenericClient;
 
 use super::audience::{self, Dimension};
 use super::goals::{self, Goal};
-use super::{Sql, session_where};
+use super::{Sql, journeys, session_where};
 use crate::analysis::insight::{self, Condition, Matching, Math, On, Op, Property, Series, What, Where};
 use crate::analysis::interval::{Buckets, Interval};
 use crate::analysis::pattern;
@@ -92,7 +92,7 @@ pub async fn kept(client: &impl GenericClient, scope: &QueryContext) -> Result<K
 impl Frame<'_> {
     /// Pas sans réponse possible : pas encore venu, d'avant la mesure, ou dont le détail est effacé. `archives` :
     /// la lecture se complète des journées archivées, qui n'ont plus leurs heures.
-    fn unknown(&self, archives: bool) -> Vec<bool> {
+    pub fn unknown(&self, archives: bool) -> Vec<bool> {
         let steps = &self.buckets;
         let midnight = |day: NaiveDate| day.and_time(NaiveTime::MIN);
         let detailed = !archives || steps.interval == Interval::Hour;
@@ -111,7 +111,7 @@ impl Frame<'_> {
     }
 
     /// Premier jour que compte le total d'une lecture ; None si elle n'en connaît aucun.
-    fn since(&self, archives: bool) -> Option<NaiveDate> {
+    pub fn since(&self, archives: bool) -> Option<NaiveDate> {
         let first = self.kept.measured_from?.max(self.range.from);
         let first = self.kept.detail_from.filter(|_| !archives).map_or(first, |detailed| detailed.max(first));
         let begun = self.buckets.void.len() < self.buckets.starts.len();
@@ -129,22 +129,22 @@ impl Frame<'_> {
 
 /// Lecture en construction : les visites, avec leurs événements si une expression les demande, et la fiche de
 /// leurs personnes.
-struct Scan<'a> {
+pub(super) struct Scan<'a> {
     scope: &'a QueryContext,
-    frame: &'a Frame<'a>,
-    sql: Sql,
+    pub(super) frame: &'a Frame<'a>,
+    pub(super) sql: Sql,
     /// Conditions sur l'événement, vérifiées avant la jointure. None : les visites suffisent.
     events: Option<Vec<String>>,
     /// Conditions vérifiées après la jointure.
     visits: Vec<String>,
     /// Textes lus sur l'événement (`e.x0`…) et sur la personne (`p.x0`…) pour servir après la jointure.
-    read: Vec<String>,
-    person: Vec<String>,
+    pub(super) read: Vec<String>,
+    pub(super) person: Vec<String>,
 }
 
 /// Où s'écrit une expression : dans la lecture des événements, ou après la jointure des visites.
 #[derive(Clone, Copy, PartialEq)]
-enum At {
+pub(super) enum At {
     Event,
     Visit,
 }
@@ -158,6 +158,12 @@ pub fn number_sql(text: &str) -> String {
 }
 
 impl<'a> Scan<'a> {
+    /// Lecture vide, à construire.
+    pub(super) fn bare(scope: &'a QueryContext, frame: &'a Frame<'a>) -> Self {
+        let (events, visits, read, person) = (None, Vec::new(), Vec::new(), Vec::new());
+        Self { scope, frame, sql: Sql::new(), events, visits, read, person }
+    }
+
     /// Lecture de ce que vise une série, avec toutes ses conditions. `goal` : son objectif, déjà lu.
     fn new(
         scope: &'a QueryContext,
@@ -166,15 +172,7 @@ impl<'a> Scan<'a> {
         series: &Series,
         goal: Option<&Goal>,
     ) -> Result<Self, AppError> {
-        let mut scan = Scan {
-            scope,
-            frame,
-            sql: Sql::new(),
-            events: None,
-            visits: Vec::new(),
-            read: Vec::new(),
-            person: Vec::new(),
-        };
+        let mut scan = Scan::bare(scope, frame);
         let alone = |on: On| matches!(on, On::Session | On::Person);
         let conditions = frame.conditions.groups.iter().flat_map(|group| &group.filters).chain(&series.filters);
         let conditions = conditions.chain(frame.extra);
@@ -221,7 +219,7 @@ impl<'a> Scan<'a> {
     }
 
     /// Ce que vise la série, sur l'événement `e`.
-    fn target(&mut self, series: &Series, goal: Option<&Goal>) -> Result<String, AppError> {
+    pub(super) fn target(&mut self, series: &Series, goal: Option<&Goal>) -> Result<String, AppError> {
         Ok(match series.what() {
             What::Everything => "true".into(),
             What::Events(names) => format!("e.name = ANY({}::text[])", self.sql.bind(names.to_vec())),
@@ -266,7 +264,7 @@ impl<'a> Scan<'a> {
         })
     }
 
-    fn condition(&mut self, condition: &Condition, at: At) -> Result<String, AppError> {
+    pub(super) fn condition(&mut self, condition: &Condition, at: At) -> Result<String, AppError> {
         let text = self.text(condition.on, &condition.key, at)?;
         let values = &condition.values;
         let value = |rank: usize| values.get(rank).cloned().unwrap_or_default();
@@ -332,13 +330,13 @@ impl<'a> Scan<'a> {
     }
 
     /// Début du pas d'une visite, à l'heure du site.
-    fn step(&mut self) -> String {
+    pub(super) fn step(&mut self) -> String {
         let tz = self.sql.bind(self.scope.tz.name().to_string());
         format!("date_trunc('{}', s.anchor_at AT TIME ZONE {tz}::text)", self.frame.buckets.interval.name())
     }
 
     /// Valeurs de la répartition : `… AS l0, … AS l1, `.
-    fn labels(&mut self) -> Result<String, AppError> {
+    pub(super) fn labels(&mut self) -> Result<String, AppError> {
         let mut out = String::new();
         for (rank, one) in self.frame.by.iter().enumerate() {
             let text = self.text(one.on, &one.key, At::Visit)?;
@@ -349,9 +347,6 @@ impl<'a> Scan<'a> {
 
     /// `FROM … WHERE …`, une fois toutes les expressions écrites.
     fn source(&mut self) -> String {
-        let columns = |list: &[String]| {
-            list.iter().enumerate().map(|(rank, text)| format!(", {text} AS x{rank}")).collect::<String>()
-        };
         let mut out = match &self.events {
             Some(events) => format!(
                 "(SELECT e.session_id{} FROM events e WHERE {} OFFSET 0) e JOIN sessions s ON s.id = e.session_id",
@@ -360,15 +355,26 @@ impl<'a> Scan<'a> {
             ),
             None => "sessions s".into(),
         };
-        if !self.person.is_empty() {
-            let project = self.sql.bind(self.scope.id);
-            out.push_str(&format!(
-                " LEFT JOIN (SELECT q.id{} FROM persons q WHERE q.project_id = {project} OFFSET 0) p ON p.id = s.actor_id",
-                columns(&self.person)
-            ));
-        }
+        out.push_str(&self.people());
         format!("{out} WHERE {}", self.visits.join(" AND "))
     }
+
+    /// Jointure des fiches de personne dont une expression a lu une propriété ; vide s'il n'y en a pas.
+    pub(super) fn people(&mut self) -> String {
+        if self.person.is_empty() {
+            return String::new();
+        }
+        let project = self.sql.bind(self.scope.id);
+        format!(
+            " LEFT JOIN (SELECT q.id{} FROM persons q WHERE q.project_id = {project} OFFSET 0) p ON p.id = s.actor_id",
+            columns(&self.person)
+        )
+    }
+}
+
+/// Textes à lire d'avance, nommés `x0`, `x1`…
+pub(super) fn columns(list: &[String]) -> String {
+    list.iter().enumerate().map(|(rank, text)| format!(", {text} AS x{rank}")).collect()
 }
 
 /// Colonne d'une visite qui compte déjà ce que vise la série : tous ses événements, ou ses pages vues.
@@ -401,8 +407,12 @@ pub fn open(scope: &QueryContext, query: &insight::Query, extra: &[Condition]) -
         return Ok(());
     }
     let refused = |why: &str| Err(exempt::closed(why));
-    if query.kind() != "trends" {
-        return refused("l'assiduité et le cycle de vie suivent des personnes d'un jour à l'autre.");
+    match query {
+        insight::Query::Trends(_) => {}
+        insight::Query::Funnel(funnel) => return journeys::open(funnel, extra),
+        insight::Query::Stickiness(_) | insight::Query::Lifecycle(_) => {
+            return refused("l'assiduité et le cycle de vie suivent des personnes d'un jour à l'autre.");
+        }
     }
     if query.conditions().chain(extra).next().is_some() || !query.split().0.is_empty() {
         return refused("les conditions et les répartitions sont fermées, un croisement pourrait isoler un visiteur.");
@@ -518,7 +528,7 @@ fn from_list(scope: &QueryContext, series: &Series) -> bool {
 
 /// Les valeurs montrées d'une répartition, en SQL : celles qu'on donne, ou les premières de `hits` d'après
 /// `score`. Rend aussi la jointure qui range une ligne `h` sous l'une d'elles.
-fn ranked(scan: &mut Scan<'_>, labels: Option<&[Vec<String>]>, score: &str) -> (String, String) {
+pub(super) fn ranked(scan: &mut Scan<'_>, labels: Option<&[Vec<String>]>, score: &str) -> (String, String) {
     let count = scan.frame.by.len();
     let names = (0..count).map(|rank| format!("l{rank}")).collect::<Vec<_>>().join(", ");
     let top = match labels {

@@ -12,7 +12,7 @@ import { shareDialog } from './liens.js';
 import { allNotes, noteBook, readNotes, writeNote } from './notes.js';
 import { safeUrl } from './texte.js';
 import { HEIGHTS, WIDTHS, lane, tileCard } from './tuile.js';
-import { api, count, dateField, download, fileName, fr, h, packed, toDay, todayIn, unpacked, validDay } from './ui.js';
+import { api, count, cut, dateField, download, fileName, fr, h, packed, toDay, todayIn, unpacked, validDay } from './ui.js';
 
 /** Calculs demandés à la fois : ce que le serveur accorde à une organisation. */
 const AT_ONCE = 2;
@@ -685,7 +685,7 @@ export function board(ctx, body, saved, access, { editing = ctx.params.has('modi
     const next = movable();
     const left = tilesOf(content).length - tilesOf(next).length;
     try {
-      const done = await api(urlOf(project.id), { method: 'POST', body: { name: `${name.slice(0, 92)} (copie)`, content: next } });
+      const done = await api(urlOf(project.id), { method: 'POST', body: { name: `${cut(name, 92)} (copie)`, content: next } });
       if (ctx.stale()) return;
       if (left) sessionStorage.setItem('synalyse.dit', `Copie faite, sans ${count(left, 'tuile fermée ou supprimée', 'tuiles fermées ou supprimées')}.`);
       location.hash = `#p/${project.id}/tableaux?id=${done.id}&modifier=oui`;

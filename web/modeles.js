@@ -1,11 +1,11 @@
 // Modèles de tableaux de bord : ce qu'un site peut montrer sans rien régler. Rien ici ne touche à la page.
 
 import { LETTERS } from './definition.js';
-import { count } from './ui.js';
+import { count, cut } from './ui.js';
 
 /** Sites d'un même tableau, au plus : au-delà, il ne se lit plus d'un coup d'œil. */
 const SITES = 24;
-const sized = (text, most = 100) => (text.length > most ? `${text.slice(0, most - 1)}…` : text);
+const sized = (text, most = 100) => (text.length > most ? `${cut(text, most - 1)}…` : text);
 
 /** Modèles : [titre, ce qu'il montre, tableau prêt à créer]. Ils ne proposent que ce que le site peut montrer. */
 export function modelsOf(project, goals, { sites = [], writes = () => false, org = '' } = {}) {

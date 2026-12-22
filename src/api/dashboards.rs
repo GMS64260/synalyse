@@ -521,6 +521,7 @@ pub async fn list(
     responses(
         (status = 200, description = "Le tableau créé.", body = Dashboard),
         (status = 400, description = "Nom vide, contenu ou analyse invalide (`bad_request`).", body = ErrorBody),
+        (status = 503, description = "Trop de points à calculer (`too_heavy`) : la définition n'est pas enregistrée.", body = ErrorBody),
     ),
     security(("session" = []), ("jeton" = ["admin"]))
 )]

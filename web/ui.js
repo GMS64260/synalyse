@@ -107,6 +107,9 @@ export function csv(rows) {
 }
 
 /** Nom de fichier tiré d'un nom libre : des lettres, des chiffres et des tirets. */
+/** Le début d'un texte, sans jamais couper un emoji en deux : sa moitié seule fait échouer un envoi ou une image. */
+export const cut = (text, most) => text.slice(0, most).replace(/[\uD800-\uDBFF]$/, '');
+
 export const fileName = (text) => text.normalize('NFKD').replace(/\p{M}/gu, '').replace(/\W+/g, '-').replace(/^-+|-+$/g, '').toLowerCase();
 
 export const download = (name, text, type = 'text/csv') => save(name, new Blob([text], { type: `${type};charset=utf-8` }));
@@ -149,9 +152,17 @@ function afterwards(run) {
   const over = new AbortController();
   for (const type of ['pointerup', 'pointercancel']) document.addEventListener(type, () => { over.abort(); setTimeout(run); }, { capture: true, signal: over.signal });
 }
+/** Dates tapées, dans l'ordre, tant que le clavier reste dans des champs de date. */
+let waiting = [];
+async function flush() {
+  const all = waiting;
+  waiting = [];
+  for (const give of all) await give();
+}
 /**
  * Champ de date. Tapée au clavier, une date passe par d'autres avant d'être entière : elle n'est donnée à `done(jour)`
- * qu'avec Entrée, ou en quittant le champ ; choisie à la souris ou au doigt, tout de suite. '' : on l'a effacée. Une
+ * qu'avec Entrée, ou en quittant le champ ; choisie à la souris ou au doigt, tout de suite. Passer de « Du » à « Au » ne
+ * quitte rien : les deux partent ensemble, sans quoi l'écran se redessinerait sous la seconde. '' : on l'a effacée. Une
  * date incomplète ou hors bornes ne l'est pas : le champ reprend la dernière, ou `wrong()` dit quoi faire. `done` rend
  * false, ou sa promesse, quand la date n'a pas été gardée.
  */
@@ -168,10 +179,14 @@ export function dateField(attrs, done, wrong = null) {
     last = value;
     if (await done(value) === false) last = before;
   };
+  const now = () => { waiting.push(give); flush(); };
+  const dated = (event) => event.relatedTarget?.type === 'date';
   const field = h('input', { class: 'field', type: 'date', ...attrs,
-    onkeydown: (event) => { if (event.key === 'Enter') { event.preventDefault(); give(); } else if (event.key !== 'Tab') typed = true; },
-    onchange: () => { if (!typed) give(); },
-    onblur: () => { if (typed) afterwards(give); } });
+    // Ce qui attendait encore vient d'un écran qu'on a quitté.
+    onfocus: (event) => { if (!dated(event)) waiting = []; },
+    onkeydown: (event) => { if (event.key === 'Enter') { event.preventDefault(); now(); } else if (event.key !== 'Tab') typed = true; },
+    onchange: () => { if (!typed) now(); },
+    onblur: (event) => { if (typed) waiting.push(give); if (waiting.length && !dated(event)) afterwards(flush); } });
   return field;
 }
 

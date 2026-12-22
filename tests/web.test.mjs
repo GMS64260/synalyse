@@ -7,7 +7,7 @@ import { csvOf, emptiness, notes, placed, viewOf } from '../web/answer.js';
 import { composed, conditionText, fitsExempt } from '../web/definition.js';
 import { modelsOf } from '../web/modeles.js';
 import { blocks, inline, safeUrl } from '../web/texte.js';
-import { csv } from '../web/ui.js';
+import { csv, cut } from '../web/ui.js';
 
 test('la page d\'accueil est servie avec une politique de sécurité stricte', async () => {
   const res = await fetch(BASE + '/');
@@ -160,4 +160,12 @@ test('une note se range au pas qui contient sa date', () => {
   assert.deepEqual(at({ kind: 'lifecycle', interval: 'week', axis: ['2026-11-30', '2026-12-07'] }, '2026-12-06', '2026-12-07'), [[0, 1], [1, 1]]);
   assert.deepEqual(at({ kind: 'trends', interval: 'hour', axis: ['2026-12-01T00:00', '2026-12-01T01:00', '2026-12-01T02:00'] }, '2026-12-01T01:45', '2026-12-01'), [[0, 1], [1, 1]]);
   assert.deepEqual(at({ kind: 'stickiness', interval: 'day', axis: [1, 2, 3] }, '2026-12-01'), [], 'un axe sans dates');
+});
+
+test('un texte coupé ne garde jamais la moitié d\'un emoji', () => {
+  assert.equal(cut('ab🎉cd', 3), 'ab');
+  assert.equal(cut('ab🎉cd', 4), 'ab🎉');
+  assert.equal(cut('ab🎉', -1), 'ab');
+  assert.equal(cut('ab', 5), 'ab');
+  assert.doesNotThrow(() => encodeURIComponent(cut('Demandes devis 2🎉 reçues', 17)));
 });

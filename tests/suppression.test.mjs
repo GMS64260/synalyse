@@ -51,8 +51,8 @@ async function remains(project) {
   return Object.fromEntries(counts.split('\n').map((line) => line.split('|')).filter(([, n]) => n !== '0').map(([t, n]) => [t, Number(n)]));
 }
 
-/** La suppression date de dix minutes : l'attente avant l'effacement est passée. */
-const wait = (project) => sql(`UPDATE projects SET archived_at = archived_at - interval '10 minutes' WHERE id = ${project}`);
+/** La suppression date de dix minutes, et avant toutes celles qui attendent : l'attente est passée, son tour est venu. */
+const wait = (project) => sql(`UPDATE projects SET archived_at = (SELECT MIN(archived_at) FROM projects) - interval '10 minutes' WHERE id = ${project}`);
 
 test('un site supprimé se ferme aussitôt, puis il n\'en reste que le journal d\'audit', { skip }, async () => {
   const cookie = await login();

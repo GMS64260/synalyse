@@ -2,7 +2,7 @@
 
 import { placed } from './answer.js';
 import { dialog } from './dialogue.js';
-import { api, dayLabel, fr, h, longYear } from './ui.js';
+import { api, cut, dayLabel, fr, h, longYear } from './ui.js';
 
 const MOST = 400;
 /** Notes lues à la fois : l'API n'en donne pas plus. */
@@ -66,7 +66,7 @@ function row(book, note, { close, removed, done }) {
   const line = h('li', {}, h('p', { class: 'note-text', text: note.text }),
     h('p', { class: 'note-by', text: [when(note), note.created_by ? `par ${note.created_by}` : '', note.insight_id ? 'sur une seule analyse' : ''].filter(Boolean).join(', ') }));
   if (!book.canWrite) return line;
-  const about = fr(`la note « ${note.text.slice(0, 60)} »`);
+  const about = fr(`la note « ${cut(note.text, 60)} »`);
   // Une note supprimée l'est vraiment : le bouton demande une seconde fois, et l'oublie si l'on passe à autre chose.
   let sure = false;
   const say = (text) => { remove.textContent = text; remove.setAttribute('aria-label', `${text} ${about}`); };

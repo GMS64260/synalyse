@@ -2,7 +2,7 @@
 // en clair : ni l'écran, ni son thème, ni ce qu'on y a masqué n'y changent rien.
 
 import { briefText, chartOf, figures, legendText } from './answer.js';
-import { h, save, svg } from './ui.js';
+import { cut, h, save, svg } from './ui.js';
 
 const WIDTH = 960;
 const PLOT = 380;
@@ -26,7 +26,7 @@ function wrap(text, width, size, weight, lines = 3) {
   }
   const kept = out.slice(0, lines);
   if (out.length > lines) kept[lines - 1] += '…';
-  for (const i of kept.keys()) while (widthOf(kept[i], size, weight) > width && kept[i].length > 1) kept[i] = `${kept[i].replace(/…$/, '').slice(0, -1)}…`;
+  for (const i of kept.keys()) while (widthOf(kept[i], size, weight) > width && kept[i].length > 1) kept[i] = `${cut(kept[i].replace(/…$/, ''), -1)}…`;
   return kept;
 }
 

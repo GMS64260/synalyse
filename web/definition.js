@@ -3,7 +3,7 @@
 
 import { STEP_NAMES, propertyName, seriesName } from './answer.js';
 import { displayLabel } from './labels.js';
-import { count, dayLabel, longYear, validDay } from './ui.js';
+import { count, cut, dayLabel, longYear, validDay } from './ui.js';
 
 export const KIND_NAMES = { trends: 'Tendances', stickiness: 'Assiduité', lifecycle: 'Cycle de vie' };
 export const LETTERS = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'];
@@ -167,8 +167,8 @@ export function titleOf(draft, goals) {
   const what = names.length > 2 ? `${names[0]} et ${count(names.length - 1, 'autre série', 'autres séries')}` : names.join(' et ');
   const by = draft.kind === 'trends' && draft.by.length ? `, par ${draft.by.map((one) => propertyName(one).toLowerCase()).join(' et ')}` : '';
   const step = draft.interval ? ` par ${STEP_NAMES[draft.interval][0]}` : '';
-  if (draft.kind === 'trends') return `${what}${step}${by}`.slice(0, 100);
+  if (draft.kind === 'trends') return cut(`${what}${step}${by}`, 100);
   const all = draft.series.every((one) => one.what === 'site' && !one.label);
-  return `${KIND_NAMES[draft.kind]}${step}${all ? '' : ` : ${what}`}`.slice(0, 100);
+  return cut(`${KIND_NAMES[draft.kind]}${step}${all ? '' : ` : ${what}`}`, 100);
 }
 export const proposed = (query, goals) => (query ? titleOf(draftOf(query), goals) : 'Nouvelle analyse');

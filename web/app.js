@@ -10,7 +10,7 @@ import { siteShares } from './liens.js';
 import { noteBook, noteLinks, readNotes } from './notes.js';
 import { renderDashboards } from './tableaux.js';
 import {
-  addDays, api, change, count, dateField, dayLabel, daysBetween, duration, h, longDay, nf, pf, share, stepLabel, svg, todayIn, validDay,
+  addDays, api, change, count, cut, dateField, dayLabel, daysBetween, duration, h, longDay, nf, pf, share, stepLabel, svg, todayIn, validDay,
 } from './ui.js';
 
 const app = document.getElementById('app');
@@ -546,10 +546,14 @@ function shell(project, params, section, { dated = true, filtered = dated, title
     const value = event.target.value;
     update(value === 'custom' ? { period: 'custom', from: period.from, to: period.to } : { period: value, from: null, to: null });
   } }, PERIODS.map(([key, label]) => h('option', { value: key, text: label, selected: key === period.preset })));
-  const custom = period.preset === 'custom' ? [
-    dateField({ 'aria-label': 'Du', value: period.from, max: period.to, required: true }, (from) => update({ from })),
-    dateField({ 'aria-label': 'Au', value: period.to, min: period.from, required: true }, (to) => update({ to })),
-  ] : [];
+  let chosen = { from: period.from, to: period.to };
+  const day = (key, label) => dateField({ 'aria-label': label, value: period[key], min: '2000-01-01', max: '2100-12-31', required: true }, (value) => {
+    chosen = { ...chosen, [key]: value };
+    // Une date qui passe l'autre l'entraîne : la période reste toujours lisible.
+    if (chosen.from > chosen.to) chosen[key === 'from' ? 'to' : 'from'] = value;
+    update(chosen);
+  });
+  const custom = period.preset === 'custom' ? [day('from', 'Du'), day('to', 'Au')] : [];
   const projectPicker = me.projects.length > 1
     ? h('select', { class: 'field site', 'aria-label': 'Site', onchange: (e) => go(`p/${e.target.value}${section ? '/' + section : ''}`, new URLSearchParams([...shared()].filter(([key]) => ['period', 'from', 'to'].includes(key)))) },
       me.projects.map((p) => h('option', { value: p.id, text: p.name, selected: p.id === project.id })))
@@ -1100,7 +1104,7 @@ function drawPaths(container, data, onPick) {
       group.append(svg('rect', { x: node.x, y: node.y, width: nodeW, height: node.h, rx: 2 }));
       const name = svg('text', { x: node.x + nodeW + 8, y: node.y + Math.min(node.h / 2, 14) + 4, class: 'node-name' });
       const text = pathLabel(node.label);
-      name.textContent = text.length > 22 ? text.slice(0, 21) + '…' : text;
+      name.textContent = text.length > 22 ? `${cut(text, 21)}…` : text;
       const count = svg('text', { x: node.x + nodeW + 8, y: node.y + Math.min(node.h / 2, 14) + 20, class: 'node-count' });
       count.textContent = nf.format(node.sessions);
       const title = svg('title');

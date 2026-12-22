@@ -464,6 +464,7 @@ pub async fn list(
     responses(
         (status = 200, description = "L'analyse enregistrée.", body = Insight),
         (status = 400, description = "Nom vide ou définition invalide (`bad_request`).", body = ErrorBody),
+        (status = 503, description = "Trop de points à calculer (`too_heavy`) : la définition n'est pas enregistrée.", body = ErrorBody),
     ),
     security(("session" = []), ("jeton" = ["admin"]))
 )]
@@ -536,6 +537,7 @@ async fn saved(client: &impl GenericClient, project: i64, id: i64, lock: &str) -
         (status = 200, description = "L'analyse modifiée.", body = Insight),
         (status = 400, description = "Nom vide ou définition invalide (`bad_request`).", body = ErrorBody),
         (status = 409, description = "Enregistrée par une version plus récente de Synalyse (`conflict`).", body = ErrorBody),
+        (status = 503, description = "Trop de points à calculer (`too_heavy`) : la définition n'est pas enregistrée.", body = ErrorBody),
     ),
     security(("session" = []), ("jeton" = ["admin"]))
 )]

@@ -14,7 +14,7 @@ import { FILTER_NAMES, INTERVALS, PERIODS } from './labels.js';
 import { shareDialog } from './liens.js';
 import { savedList, signature } from './liste.js';
 import { noteBook, noteLinks, readNotes } from './notes.js';
-import { api, count, dateField, daysBetween, download, fileName, fr, h, packed, todayIn, unpacked } from './ui.js';
+import { api, count, cut, dateField, daysBetween, download, fileName, fr, h, packed, todayIn, unpacked } from './ui.js';
 
 const KINDS = [['trends', 'Tendances : un chiffre qui évolue'], ['stickiness', 'Assiduité : qui revient, et combien'], ['lifecycle', 'Cycle de vie : qui arrive, qui part']];
 const TARGETS = [['site', 'Tout le site'], ['page', 'Une page'], ['event', 'Un événement'], ['goal', 'Un objectif']];
@@ -97,7 +97,7 @@ async function listScreen(ctx, body, goals) {
     ['Ce mois-ci et le mois d’avant', 'Les visites jour après jour, comparées aux mêmes jours.', one({ math: 'sessions' }, { period: 'month', interval: 'day', compare: 'previous' })],
     goals.length ? ['Vos objectifs, mois par mois', 'Les visites qui atteignent chacun d’eux.', { kind: 'trends', series: goals.slice(0, 5).map((goal, i) => ({ id: LETTERS[i], goal: goal.id, math: 'sessions' })), ...monthly }] : null,
     project.exempt_mode || !goals.length ? null : ['Taux de conversion', `La part des visites qui atteignent « ${goals[0].name} ».`, { kind: 'trends', series: [{ id: 'A', goal: goals[0].id, math: 'sessions' }, { id: 'B', math: 'sessions' }],
-      formulas: [{ id: 'F1', expr: 'A/B*100', label: `Taux de « ${goals[0].name} »`.slice(0, 100) }], ...monthly, look: { format: 'percent' } }],
+      formulas: [{ id: 'F1', expr: 'A/B*100', label: cut(`Taux de « ${goals[0].name} »`, 100) }], ...monthly, look: { format: 'percent' } }],
     ...(project.exempt_mode ? [] : [
       ['D’où viennent les visites', 'Par canal, semaine après semaine.', one({ math: 'sessions' }, { period: '90d', interval: 'week', breakdown: { by: [{ on: 'session', key: 'channel' }], limit: 6 }, look: { chart: 'stacked' } })],
       ['Ordinateur ou mobile', 'La part de chaque appareil.', one({ math: 'sessions' }, { period: '90d', breakdown: { by: [{ on: 'session', key: 'device' }], limit: 4 }, look: { chart: 'shares' } })],
@@ -571,7 +571,7 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, focus = null, 
     const update = saved && !copy;
     // Seul ce qui a changé ici part : l'analyse a pu être modifiée ailleurs entre-temps.
     const change = update ? { ...(own !== saved.name ? { name: own } : {}), ...(JSON.stringify(query) !== reference ? { query } : {}) }
-      : { name: copy && own === saved?.name ? `${own.slice(0, 92)} (copie)` : own, query };
+      : { name: copy && own === saved?.name ? `${cut(own, 92)} (copie)` : own, query };
     const pressed = document.activeElement?.getAttribute('name');
     notice.textContent = '';
     // Un réglage changé pendant l'envoi serait perdu.

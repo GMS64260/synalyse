@@ -2,7 +2,7 @@
 // Les couleurs viennent des classes c1 à c8 (app.css), données par l'appelant : une série garde la sienne
 // quand une autre disparaît. c0 est le gris des « autres ».
 
-import { h, nf, svg } from './ui.js';
+import { cut, h, nf, svg } from './ui.js';
 
 const compact = new Intl.NumberFormat('fr-FR', { notation: 'compact', maximumFractionDigits: 1 });
 export const axisNumber = (value) => (Math.abs(value) >= 10000 ? compact : nf).format(value);
@@ -136,7 +136,7 @@ export function timeChart({
     const texts = ticks.map(axis);
     // Le nom au bout de chaque courbe, quand il y a la place : l'œil n'a pas à chercher la couleur dans la légende.
     const named = !bars && kind === 'line' && W >= 640 && shown.length > 1 && shown.length <= NAMED;
-    const short = (name) => (name.length > 18 ? `${name.slice(0, 17)}…` : name);
+    const short = (name) => (name.length > 18 ? `${cut(name, 17)}…` : name);
     const margin = named ? Math.max(...shown.map((s) => short(s.name).length)) * 7 + 16 : 12;
     const left = Math.max(...texts.map((t) => t.length)) * 7 + 14; const right = W - margin; const top = written ? 24 : 12; const bottom = H - 26;
     const band = (right - left) / steps.length;

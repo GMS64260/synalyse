@@ -471,8 +471,13 @@ test('une demande illisible, inconnue ou démesurée est refusée avec la raison
   await refused({ series, formulas: [{ expr: 'A/C' }] }, 400);
   await refused({ series, period: { from: '2026-11-30', to: '2026-11-01' } }, 400);
   for (const params of ['?from=2026-11-01', '?period=6w', '?navigateur=Firefox', '?period=7d&from=2026-11-01&to=2026-11-02', '?refresh=1']) await refused({ series }, 400, { params });
-  const heavy = await refused({ series: Array(10).fill({}), interval: 'day', period: { from: '2024-01-01', to: '2026-12-01' }, breakdown: { by: [{ on: 'session', key: 'os' }], limit: 50 } }, 503);
+  const points = { series: Array(10).fill({}), interval: 'day', period: { from: '2024-01-01', to: '2026-12-01' }, breakdown: { by: [{ on: 'session', key: 'os' }], limit: 50 } };
+  const heavy = await refused(points, 503);
   assert.deepEqual([heavy.body.error.code, heavy.headers.get('retry-after')], ['too_heavy', null]);
+  // Une définition que personne ne pourrait lire ne s'enregistre pas non plus.
+  const kept = await call('POST', url(site), { cookie, body: { name: 'Démesurée', query: { kind: 'trends', ...points } } });
+  assert.deepEqual([kept.status, kept.body.error.code], [503, 'too_heavy']);
+  assert.deepEqual((await call('GET', url(site, '?q=Démesurée'), { cookie })).body.insights, []);
   // Les conditions se comptent avant de se lire : cinq cents motifs ne sont pas compilés pour rien.
   const many = Array.from({ length: 500 }, () => ({ on: 'session', key: 'browser', op: 'matches', values: ['\\w{16}'] }));
   const start = performance.now();

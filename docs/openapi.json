@@ -4371,6 +4371,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Trop de points à calculer (`too_heavy`) : la définition n'est pas enregistrée.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -4750,6 +4760,16 @@
           },
           "500": {
             "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Trop de points à calculer (`too_heavy`) : la définition n'est pas enregistrée.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6517,6 +6537,16 @@
           },
           "500": {
             "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Trop de points à calculer (`too_heavy`) : la définition n'est pas enregistrée.",
             "content": {
               "application/json": {
                 "schema": {

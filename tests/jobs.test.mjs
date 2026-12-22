@@ -21,6 +21,7 @@ function run(command, args, { env = process.env, input, onStderr } = {}) {
   let stdout = '', stderr = '';
   child.stdout.on('data', (d) => { stdout += d; });
   child.stderr.on('data', (d) => { stderr += d; onStderr?.(stderr); });
+  child.stdin.on('error', () => {}); // un programme peut finir sans lire son entrée
   child.stdin.end(input ?? '');
   return new Promise((resolve) => child.on('close', (code) => resolve({ code, stdout, stderr })));
 }

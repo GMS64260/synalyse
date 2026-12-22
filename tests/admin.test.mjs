@@ -28,6 +28,7 @@ function run(command, args, { env = process.env, input } = {}) {
     child.stdout.on('data', (d) => { stdout += d; });
     child.stderr.on('data', (d) => { stderr += d; });
     child.on('close', (code) => resolve({ code, stdout, stderr }));
+    child.stdin.on('error', () => {}); // un programme peut finir sans lire son entrée
     child.stdin.end(input ?? '');
   });
 }

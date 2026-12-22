@@ -25,6 +25,17 @@ export async function call(method, path, { cookie, token, body, headers = {} } =
   return { status: res.status, body: parsed, headers: res.headers };
 }
 
+/** Import, rejoué sur 503 après son Retry-After, comme le contrat de l'API le demande : un autre essai
+ *  peut tenir au même moment la part du budget d'admission laissée aux envois en gros, ou une tâche de
+ *  fond une journée du projet. */
+export async function importEvents(auth, project, events) {
+  for (let i = 0; ; i += 1) {
+    const res = await call('POST', `${API}/projects/${project}/import`, { ...auth, body: { events } });
+    if (res.status !== 503 || i === 5) return res;
+    await new Promise((r) => setTimeout(r, Number(res.headers.get('retry-after') ?? 1) * 1000));
+  }
+}
+
 /** Requête dont seuls l'état et les en-têtes comptent. Le corps est lu jusqu'au bout : une réponse
  *  volumineuse laissée en plan garde sa connexion ouverte et empêche le programme de test de finir. */
 export async function probe(url, init) {

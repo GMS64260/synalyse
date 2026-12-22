@@ -4,7 +4,7 @@ import test, { before } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { generateVisits } from '../dev/fixtures.mjs';
-import { API, BASE, BROWSER, call, dayIn, eventually, login, newProject, newToken, probe, track } from './helpers.mjs';
+import { API, BASE, BROWSER, call, dayIn, eventually, importEvents, login, newProject, newToken, probe, track } from './helpers.mjs';
 
 const PSQL = process.env.SYNALYSE_TEST_PSQL?.split(' ').filter(Boolean);
 const CLI = process.env.SYNALYSE_TEST_CLI;
@@ -21,6 +21,7 @@ function run(command, args, input = '') {
   let stdout = ''; let stderr = '';
   child.stdout.on('data', (d) => { stdout += d; });
   child.stderr.on('data', (d) => { stderr += d; });
+  child.stdin.on('error', () => {}); // un programme peut finir sans lire son entrée
   child.stdin.end(input);
   return new Promise((resolve) => child.on('close', (code) => resolve({ code, stdout, stderr })));
 }
@@ -36,7 +37,7 @@ async function rows(text) {
 async function load(auth, project, events) {
   for (let i = 0; i < events.length; i += 2000) {
     const part = events.slice(i, i + 2000);
-    const res = await call('POST', url(project, '/import'), { ...auth, body: { events: part } });
+    const res = await importEvents(auth, project.id, part);
     assert.equal(res.body.accepted, part.length, JSON.stringify(res.body));
   }
 }

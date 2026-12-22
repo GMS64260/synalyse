@@ -5,7 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { API, BASE, BROWSER, call, eventually, login, newProject, probe, track } from './helpers.mjs';
+import { API, BASE, BROWSER, call, eventually, importEvents, login, newProject, probe, track } from './helpers.mjs';
 
 const PSQL = process.env.SYNALYSE_TEST_PSQL?.split(' ').filter(Boolean);
 const METRICS = process.env.SYNALYSE_TEST_METRICS;
@@ -21,16 +21,6 @@ function sql(text) {
     child.stderr.on('data', (d) => { err += d; });
     child.on('close', (code) => (code === 0 ? resolve(out.trim()) : reject(new Error(err))));
   });
-}
-
-/** Import rejoué sur 503 après son Retry-After, comme le contrat de l'API le demande (une tâche de
- * fond peut tenir une journée du projet). */
-async function importing(cookie, project, events) {
-  for (let i = 0; ; i += 1) {
-    const res = await call('POST', `${API}/projects/${project}/import`, { cookie, body: { events } });
-    if (res.status !== 503 || i === 5) return res;
-    await new Promise((r) => setTimeout(r, Number(res.headers.get('retry-after') ?? 1) * 1000));
-  }
 }
 
 async function counter(line) {
@@ -55,7 +45,7 @@ test('lot poison : seul l\'événement refusé par la base est écarté, les 4 9
   const refused = 'synalyse_ingest_rejected_total{reason="import"}';
   const lost = 'synalyse_ingest_lost_total{reason="data_error"}';
   const [refusedBefore, lostBefore] = [await counter(refused), await counter(lost)];
-  const first = await importing(cookie, p.id, events);
+  const first = await importEvents({ cookie }, p.id, events);
   assert.equal(first.status, 200, JSON.stringify(first.body));
   assert.deepEqual(first.body, { accepted: 4999, rejected: 1, duplicates: 0 });
   assert.equal(await sql(`SELECT count(*) FROM events WHERE project_id = ${p.id}`), '4999');
@@ -65,7 +55,7 @@ test('lot poison : seul l\'événement refusé par la base est écarté, les 4 9
   assert.ok(await counter(refused) >= refusedBefore + 1, 'l\'événement écarté est compté');
   assert.equal(await counter(lost), lostBefore, 'sans perte');
   // Rejoué : les 4 999 sont des doublons, le poison est de nouveau écarté.
-  const again = await importing(cookie, p.id, events);
+  const again = await importEvents({ cookie }, p.id, events);
   assert.deepEqual(again.body, { accepted: 0, rejected: 1, duplicates: 4999 });
   assert.equal(await sql(`SELECT count(*) FROM events WHERE project_id = ${p.id}`), '4999');
   // Les visites sont entières : leurs compteurs suivent les événements écrits.

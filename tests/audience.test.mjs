@@ -3,7 +3,7 @@
 import test, { before } from 'node:test';
 import assert from 'node:assert/strict';
 import { generateVisits, SITE } from '../dev/fixtures.mjs';
-import { call, login, newProject, newToken } from './helpers.mjs';
+import { call, importEvents, login, newProject, newToken } from './helpers.mjs';
 
 const RANGE = 'from=2026-11-01&to=2026-11-30';
 const visits = generateVisits();
@@ -36,7 +36,7 @@ before(async () => {
     ...(a.type === 'page' ? { ti: a.title } : { t: 'event', n: `${a.c} › ${a.a}` }),
   })));
   for (let i = 0; i < events.length; i += 2000) {
-    const res = await call('POST', `/api/v1/projects/${project.id}/import`, { token, body: { events: events.slice(i, i + 2000) } });
+    const res = await importEvents({ token }, project.id, events.slice(i, i + 2000));
     assert.equal(res.body.rejected, 0);
   }
 });

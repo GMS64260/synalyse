@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateVisits, siteDay, FIRST_DAY, DAYS } from '../dev/fixtures.mjs';
-import { BASE, call, login, newProject, newToken } from './helpers.mjs';
+import { BASE, call, importEvents, login, newProject, newToken } from './helpers.mjs';
 
 const visits = generateVisits();
 const toEvents = (v) => v.actions.map((a) => ({
@@ -22,7 +22,7 @@ test('le résumé par jour correspond au jeu d\'essai importé', async () => {
 
   const events = visits.flatMap(toEvents);
   for (let i = 0; i < events.length; i += 2000) {
-    const res = await call('POST', `/api/v1/projects/${project.id}/import`, { token, body: { events: events.slice(i, i + 2000) } });
+    const res = await importEvents({ token }, project.id, events.slice(i, i + 2000));
     assert.equal(res.status, 200);
     assert.equal(res.body.rejected, 0);
   }

@@ -77,7 +77,7 @@ pub fn router() -> Router<AppState> {
         .route("/orgs/{org_id}/status", get(admin::status))
         .route("/orgs/{org_id}/overview", get(stats::overview))
         .route("/orgs/{org_id}/projects", get(projects::list).post(projects::create))
-        .route("/projects/{project_id}", get(projects::get).patch(projects::update))
+        .route("/projects/{project_id}", get(projects::get).patch(projects::update).delete(projects::delete))
         .route("/projects/{project_id}/tokens", get(projects::list_tokens).post(projects::create_token))
         .route("/projects/{project_id}/tokens/{token_id}", delete(projects::revoke_token))
         .route("/projects/{project_id}/members", get(admin::list_members))

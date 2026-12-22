@@ -93,7 +93,7 @@ pub async fn step(tx: &Transaction<'_>, project: i64, now: DateTime<Utc>) -> Res
 ///
 /// Sans `wait` (import par l'API, écrit par le rédacteur partagé avec le direct), rien n'attend :
 /// None si une étape de `retention` tient le projet. L'import Matomo, dans son propre processus,
-/// attend.
+/// attend. Projet supprimé entre-temps : [`AppError::NotFound`].
 pub async fn sealed_days(
     tx: &Transaction<'_>,
     project: i64,
@@ -102,8 +102,9 @@ pub async fn sealed_days(
 ) -> Result<Option<HashSet<NaiveDate>>, AppError> {
     let lock = if wait { "FOR SHARE" } else { "FOR SHARE NOWAIT" };
     let sql = format!("SELECT id FROM projects WHERE id = $1 AND archived_at IS NULL {lock}");
-    match tx.query_one(&sql, &[&project]).await {
-        Ok(_) => {}
+    match tx.query_opt(&sql, &[&project]).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return Err(AppError::NotFound),
         Err(error) if error.code() == Some(&SqlState::LOCK_NOT_AVAILABLE) => return Ok(None),
         Err(error) => return Err(error.into()),
     }

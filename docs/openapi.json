@@ -1680,6 +1680,93 @@
           }
         ]
       },
+      "delete": {
+        "tags": [
+          "projets"
+        ],
+        "summary": "Supprimer un projet et ses données",
+        "description": "Le site se ferme aussitôt : plus rien n'y est reçu ni lu, et ses jetons ne servent plus. Une tâche de fond efface ensuite ses visites, ses personnes, ses enregistrements, ses archives et ses réglages, en moins de deux heures pour un site ordinaire. Rien ne permet d'y revenir ; les sauvegardes déjà faites gardent ces données jusqu'à leur propre suppression. Le journal d'audit garde la demande (`project.delete`) et la fin de l'effacement (`project.erase`). Réservé aux propriétaires de l'organisation ; aucun jeton ne le permet.",
+        "operationId": "projects_delete",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Site fermé, effacement en cours.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Deleted"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Paramètre ou corps illisible (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ]
+      },
       "patch": {
         "tags": [
           "projets"

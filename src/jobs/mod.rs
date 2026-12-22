@@ -2,9 +2,9 @@
 //! par projet pour `retention` : plusieurs serveurs peuvent les lancer, aucune n'est exécutée deux
 //! fois en même temps.
 //!
-//! - Une tâche à étapes courtes (`retention`, `salts_purge`, `recordings_purge`) prend sa ligne par
-//!   `FOR UPDATE SKIP LOCKED` dans la transaction même de chaque étape : le travail, le prochain
-//!   passage et le verrou sont validés ensemble.
+//! - Une tâche à étapes courtes (`retention`, `salts_purge`, `recordings_purge`, `projects_purge`)
+//!   prend sa ligne par `FOR UPDATE SKIP LOCKED` dans la transaction même de chaque étape : le
+//!   travail, le prochain passage et le verrou sont validés ensemble.
 //! - La tâche `partitions` ne tient pas dans une transaction (`DETACH … CONCURRENTLY`) : elle prend
 //!   un bail (`holder`, `lease_until`) avec un numéro de génération, le renouvelle avant chaque
 //!   opération et n'enregistre son avancement que si la génération n'a pas changé.
@@ -20,6 +20,7 @@
 //! `retention` ne retarde ni la purge du sel ni un mois demandé par un import.
 
 pub mod partitions;
+pub mod projects;
 pub mod retention;
 
 use std::collections::HashMap;
@@ -46,6 +47,8 @@ pub enum Task {
     SaltsPurge,
     /// Enregistrements de session expirés et leurs fichiers.
     RecordingsPurge,
+    /// Sites supprimés : toutes leurs données, par étapes.
+    ProjectsPurge,
     /// Journal d'audit : entrées et adresses IP expirées (§ 8.1), par la connexion propriétaire.
     AuditPurge,
 }
@@ -53,8 +56,14 @@ pub enum Task {
 impl Task {
     /// Ordre d'un passage de `synalyse jobs run` : les partitions, puis le sel (une seule
     /// requête), avant les tâches longues.
-    pub const ALL: [Task; 5] =
-        [Task::Partitions, Task::SaltsPurge, Task::Retention, Task::RecordingsPurge, Task::AuditPurge];
+    pub const ALL: [Task; 6] = [
+        Task::Partitions,
+        Task::SaltsPurge,
+        Task::Retention,
+        Task::RecordingsPurge,
+        Task::ProjectsPurge,
+        Task::AuditPurge,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -62,6 +71,7 @@ impl Task {
             Self::Retention => "retention",
             Self::SaltsPurge => "salts_purge",
             Self::RecordingsPurge => "recordings_purge",
+            Self::ProjectsPurge => "projects_purge",
             Self::AuditPurge => "audit_purge",
         }
     }
@@ -242,6 +252,7 @@ impl Runner {
         client
             .execute(
                 "INSERT INTO job_state (task, project_id, next_run) SELECT 'retention', id, now() FROM projects
+                  WHERE archived_at IS NULL
                  ON CONFLICT DO NOTHING",
                 &[],
             )
@@ -249,7 +260,7 @@ impl Runner {
         client
             .execute(
                 "DELETE FROM job_state j WHERE j.task = 'retention'
-                    AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.id = j.project_id)",
+                    AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.id = j.project_id AND p.archived_at IS NULL)",
                 &[],
             )
             .await?;
@@ -424,6 +435,7 @@ impl Runner {
                 });
                 Ok(Step { files, ..Step::new(Next::Interval, line) })
             }
+            Task::ProjectsPurge => projects::step(tx, &self.data_dir).await,
             Task::AuditPurge => audit::purge(&**tx, now).await,
             Task::Partitions => Err(AppError::Internal("la tâche « partitions » prend un bail".into())),
         }

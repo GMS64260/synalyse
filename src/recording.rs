@@ -754,6 +754,20 @@ pub async fn expired(client: &impl GenericClient, now: DateTime<Utc>) -> Result<
     Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
 }
 
+/// Supprime au plus `limit` enregistrements d'un projet (tâche `projects_purge`) ; renvoie leurs
+/// fichiers, à effacer une fois la transaction validée.
+pub async fn of_project(client: &impl GenericClient, project: i64, limit: i64) -> Result<Vec<(i64, String)>, AppError> {
+    let rows = client
+        .query(
+            "DELETE FROM recordings WHERE project_id = $1
+                AND id IN (SELECT id FROM recordings WHERE project_id = $1 LIMIT $2)
+             RETURNING project_id, id",
+            &[&project, &limit],
+        )
+        .await?;
+    Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
+}
+
 /// Âge (dernière écriture) à partir duquel un fichier sans ligne est orphelin. Le fichier est écrit
 /// avant sa ligne : un jour laisse une large marge sur la durée maximale d'un enregistrement (2 h).
 const ORPHAN_AGE: Duration = Duration::from_secs(24 * 3600);

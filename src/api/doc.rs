@@ -72,6 +72,7 @@ pub const PREFIX: &str = "/api/v1";
         super::projects::create,
         super::projects::get,
         super::projects::update,
+        super::projects::delete,
         super::projects::list_tokens,
         super::projects::create_token,
         super::projects::revoke_token,

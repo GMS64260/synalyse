@@ -2,6 +2,7 @@
 
 pub mod archive;
 pub mod audience;
+pub mod erase;
 pub mod goals;
 pub mod partitions;
 pub mod people;

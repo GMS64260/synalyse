@@ -75,7 +75,7 @@ const USAGE: &str = "Usage :
   synalyse jobs run [--now [<instant>]] [--allow-future] [--project <id>] [<tâche>…]
                                         lance les tâches de fond dues (toutes, ou celles nommées :
                                         partitions, salts_purge, retention, recordings_purge,
-                                        audit_purge) ; --now les lance même si elles ne sont pas
+                                        projects_purge, audit_purge) ; --now les lance même si elles ne sont pas
                                         dues, à l'heure donnée (RFC 3339) s'il y en a une. Un instant
                                         futur avance les suppressions : il demande --allow-future, ne
                                         vaut que pour partitions et retention, et --project pour
@@ -501,10 +501,7 @@ fn check_future(
         ));
     }
     let selected = request.selected();
-    if let Some(task) = selected
-        .iter()
-        .find(|t| matches!(t, jobs::Task::SaltsPurge | jobs::Task::RecordingsPurge | jobs::Task::AuditPurge))
-    {
+    if let Some(task) = selected.iter().find(|t| !matches!(t, jobs::Task::Partitions | jobs::Task::Retention)) {
         return Err(format!(
             "--now {instant} est dans le futur : refusé pour {}, qui effacerait des données encore conservées ; \
              nommez les tâches voulues (partitions, retention)",

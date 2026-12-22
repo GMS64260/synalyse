@@ -296,7 +296,8 @@ async function renderInstall(summary) {
     canAdmin ? exclusionSettings(project) : null,
     canAdmin ? matomoSettings(project) : null,
     canAdmin ? audienceSettings(project) : null,
-    canAdmin ? tokenSettings(`/api/v1/projects/${project.id}`) : null));
+    canAdmin ? tokenSettings(`/api/v1/projects/${project.id}`) : null,
+    summary.role === 'owner' ? deletionSettings(project) : null));
 }
 
 // Portées proposées à la création d'un jeton, dans l'ordre des droits (docs/api.md), et leur effet ;
@@ -511,6 +512,46 @@ function matomoSettings(project) {
     } },
     h('label', {}, 'Identifiant du site Matomo', site, h('small', { text: 'Laissez vide pour désactiver la collecte Matomo sur ce projet.' })),
     h('label', {}, 'Domaines autorisés', domains, h('small', { text: 'Séparez les domaines par une virgule.' })), result, save));
+}
+
+/** Suppression d'un site, pour ses propriétaires. Retaper son nom évite d'en effacer un pour un autre. */
+function deletionSettings(project) {
+  // Ce que l'écran ne montre pas, ou que le clavier ne donne pas : espaces doubles ou insécables, apostrophe courbe.
+  const plain = (text) => text.normalize('NFKC').replace(/’/g, "'").replace(/\s+/g, ' ').trim();
+  const name = h('input', { class: 'field', name: 'site_name', autocomplete: 'off', spellcheck: 'false', required: true });
+  const error = h('p', { class: 'error', role: 'alert' });
+  const remove = h('button', { class: 'btn quiet danger', type: 'submit', text: 'Supprimer le site et ses données' });
+  return h('details', { class: 'slab settings' }, h('summary', { text: 'Supprimer ce site' }),
+    h('form', { class: 'form', onsubmit: async (event) => {
+      event.preventDefault();
+      error.textContent = '';
+      if (plain(name.value) !== plain(project.name)) {
+        error.textContent = `Ce nom n’est pas celui du site : « ${project.name} ».`;
+        name.focus();
+        return;
+      }
+      remove.disabled = true;
+      try {
+        await api(`/api/v1/projects/${project.id}`, { method: 'DELETE' });
+        me.projects = me.projects.filter((p) => p.id !== project.id);
+        renderDeleted(project);
+      } catch (problem) {
+        error.textContent = problem.message;
+        remove.disabled = false;
+      }
+    } },
+    h('p', { class: 'hint flush', text: 'Synalyse cesse aussitôt de mesurer ce site, et ses jetons ne servent plus. Ses visites, ses utilisateurs, ses enregistrements et ses réglages sont ensuite effacés, sans retour possible ; les sauvegardes déjà faites les gardent jusqu’à leur propre suppression. Vos pages web, elles, restent en ligne.' }),
+    h('label', {}, 'Nom du site', name, h('small', { text: `Pour confirmer, tapez « ${project.name} ».` })),
+    error, remove));
+}
+
+function renderDeleted(project) {
+  const title = h('h1', { tabindex: '-1', text: `${project.name} est supprimé` });
+  mount(h('div', { class: 'screen' }, brand(), title,
+    h('p', { class: 'lead', text: 'Ses données s’effacent maintenant, en moins de deux heures pour un site ordinaire. Le journal d’audit en gardera la trace.' }),
+    h('p', { class: 'lead', text: 'Retirez aussi la ligne de Synalyse des pages de ce site.' }),
+    h('div', { class: 'row-actions' }, h('a', { class: 'btn', href: '#', text: me.projects.length ? 'Voir mes autres sites' : 'Ajouter un site' }))));
+  title.focus();
 }
 
 // ——— Cadre commun aux écrans d'un site : barre du haut, sections, période, filtres ———
@@ -1472,6 +1513,7 @@ const TASKS = {
   salts_purge: ['Renouvellement des sels', 'Efface les sels des jours passés : un visiteur anonyme n’est pas reconnu le lendemain.'],
   retention: ['Conservation des visites', 'Agrège puis supprime les visites détaillées au-delà du délai de chaque site.'],
   recordings_purge: ['Purge des enregistrements', 'Supprime les enregistrements expirés ou au-delà du plafond de stockage.'],
+  projects_purge: ['Effacement des sites supprimés', 'Efface par étapes toutes les données d’un site supprimé.'],
   audit_purge: ['Purge du journal', 'Applique les durées de garde du journal d’audit et de ses adresses IP.'],
 };
 const LOSSES = {
@@ -1702,7 +1744,7 @@ const AUDIT_FILTERS = [
 const AUDIT_ACTIONS = {
   'auth.login': 'Connexion', 'auth.login_failed': 'Connexion refusée', 'auth.login_blocked': 'Connexions bloquées', 'auth.logout': 'Déconnexion',
   'account.create': 'Compte créé', 'account.support': 'Compte du support', 'org.update': 'Organisation modifiée',
-  'project.create': 'Site ajouté', 'project.update': 'Site modifié', 'member.update': 'Rôle sur un site modifié',
+  'project.create': 'Site ajouté', 'project.update': 'Site modifié', 'project.delete': 'Site supprimé', 'project.erase': 'Données du site effacées', 'member.update': 'Rôle sur un site modifié',
   'token.create': 'Jeton d’API créé', 'token.revoke': 'Jeton d’API révoqué',
   'goal.create': 'Objectif créé', 'goal.update': 'Objectif modifié', 'goal.delete': 'Objectif supprimé',
   'funnel.create': 'Entonnoir créé', 'funnel.update': 'Entonnoir modifié', 'funnel.delete': 'Entonnoir supprimé',

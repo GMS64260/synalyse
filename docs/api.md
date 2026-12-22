@@ -29,7 +29,7 @@ Deux façons, décrites dans la description comme les schémas de sécurité `se
 | `read` | le projet et ses analyses (audience, objectifs, entonnoirs, parcours, rétention) |
 | `read_personal` | en plus, les personnes et les enregistrements de session |
 | `ingest` | l'import d'événements datés |
-| `admin` | tout le projet : réglages, jetons, objectifs, entonnoirs, données personnelles, suppression d'enregistrements |
+| `admin` | tout le projet : réglages, jetons, objectifs, entonnoirs, données personnelles, suppression d'enregistrements ; mais pas la suppression du projet, réservée à la session d'un propriétaire |
 
 **Jeton d'organisation** : il ouvre tous les projets de l'organisation, présents et à venir, dans sa portée. C'est celui d'un tableau de bord interne qui suit tous vos sites. Il se crée dans l'interface (« Journal », section « Jetons pour tous les sites »), par `POST /api/v1/orgs/{org_id}/tokens`, ou sur le serveur, sans afficher sa valeur :
 

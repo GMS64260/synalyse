@@ -65,6 +65,8 @@ pub enum Permission {
     ManageMembers,
     /// Administrer le projet : nom, domaines, fuseau, conservation, enregistrements, Matomo.
     AdminProject,
+    /// Supprimer le projet et toutes ses données.
+    DeleteProject,
     /// Voir l'organisation et ses projets.
     ReadOrganization,
     /// Créer un projet dans l'organisation.
@@ -81,7 +83,7 @@ pub enum Permission {
 
 impl Permission {
     #[cfg(test)]
-    pub const ALL: [Permission; 17] = [
+    pub const ALL: [Permission; 18] = [
         Self::ReadAccount,
         Self::ReadProject,
         Self::ReadAnalytics,
@@ -93,6 +95,7 @@ impl Permission {
         Self::ManageTokens,
         Self::ManageMembers,
         Self::AdminProject,
+        Self::DeleteProject,
         Self::ReadOrganization,
         Self::CreateProject,
         Self::AdminOrganization,
@@ -114,6 +117,7 @@ impl Permission {
             Self::ManageTokens => "manage_tokens",
             Self::ManageMembers => "manage_members",
             Self::AdminProject => "admin_project",
+            Self::DeleteProject => "delete_project",
             Self::ReadOrganization => "read_organization",
             Self::CreateProject => "create_project",
             Self::AdminOrganization => "admin_organization",
@@ -197,6 +201,8 @@ impl Role {
             DeleteRecordings | ManageDefinitions => self >= Role::Member,
             Ingest | ManageTokens | ManageMembers | AdminProject => self >= Role::Admin,
             CreateProject | AdminOrganization | ReadAudit | ManageSupport | ViewStatus => self >= Role::Admin,
+            // Sans retour possible : aux seuls propriétaires de l'organisation (un rôle de projet ne l'est jamais).
+            DeleteProject => self >= Role::Owner,
         }
     }
 }
@@ -211,8 +217,8 @@ pub fn token_allows(scope: Scope, permission: Permission) -> bool {
         Scope::Read => matches!(permission, ReadProject | ReadAnalytics),
         Scope::ReadPersonal => matches!(permission, ReadProject | ReadAnalytics | ViewPeople | ViewRecordings),
         Scope::Ingest => permission == Ingest,
-        // Un jeton ne donne jamais d'accès à une personne.
-        Scope::Admin => permission.level() == Level::Project && permission != ManageMembers,
+        // Un jeton ne donne jamais d'accès à une personne ; volé, il n'efface pas un site.
+        Scope::Admin => permission.level() == Level::Project && !matches!(permission, ManageMembers | DeleteProject),
     }
 }
 
@@ -671,6 +677,7 @@ mod tests {
         assert!(Role::Admin.allows(ManageTokens) && Role::Admin.allows(ManageMembers));
         assert!(!Role::Member.allows(ReadAudit) && Role::Admin.allows(ReadAudit) && Role::Owner.allows(ViewStatus));
         assert!(!Role::None.allows(ReadProject), "le rôle « none » ne lit rien");
+        assert!(Role::Owner.allows(DeleteProject) && !Role::Admin.allows(DeleteProject));
         for permission in Permission::ALL {
             assert!(!Role::Owner.allows(ReadAccount) || permission != ReadAccount);
         }
@@ -691,6 +698,7 @@ mod tests {
         assert!(!token_allows(Scope::Ingest, ReadAnalytics), "un jeton d'import ne lit pas les statistiques");
         assert!(token_allows(Scope::Admin, ManageTokens) && token_allows(Scope::Admin, Ingest));
         assert!(!token_allows(Scope::Admin, ManageMembers), "un jeton ne donne pas de rôle à une personne");
+        assert!(!token_allows(Scope::Admin, DeleteProject), "un jeton ne supprime pas un site");
         for permission in Permission::ALL.into_iter().filter(|p| p.level() != Level::Project) {
             assert!(!token_allows(Scope::Admin, permission), "{}", permission.name());
         }
@@ -727,6 +735,7 @@ mod tests {
         // Domaines, conservation, enregistrement des sessions : jamais au support.
         for never in [
             AdminProject,
+            DeleteProject,
             ManageTokens,
             ManageMembers,
             ManageSupport,

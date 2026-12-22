@@ -424,6 +424,45 @@ pub async fn update(
 }
 
 #[utoipa::path(
+    delete,
+    path = "/projects/{project_id}",
+    operation_id = "projects_delete",
+    tag = "projets",
+    summary = "Supprimer un projet et ses données",
+    description = "Le site se ferme aussitôt : plus rien n'y est reçu ni lu, et ses jetons ne servent plus. Une \
+                   tâche de fond efface ensuite ses visites, ses personnes, ses enregistrements, ses archives et \
+                   ses réglages, en moins de deux heures pour un site ordinaire. Rien ne permet d'y revenir ; les \
+                   sauvegardes déjà faites gardent ces données jusqu'à leur propre suppression. Le journal d'audit \
+                   garde la demande (`project.delete`) et la fin de l'effacement (`project.erase`). Réservé aux \
+                   propriétaires de l'organisation ; aucun jeton ne le permet.",
+    params(("project_id" = i64, Path, description = "Identifiant du projet")),
+    responses((status = 200, description = "Site fermé, effacement en cours.", body = doc::Deleted)),
+    security(("session" = []))
+)]
+pub async fn delete(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(project_id): Path<i64>,
+) -> Result<Json<Value>, AppError> {
+    let mut client = state.pool.get().await?;
+    let access =
+        authz::check(&**client, &principal, On::Project(project_id), Permission::DeleteProject, Resource::None).await?;
+    let tx = client.transaction().await?;
+    let row = tx
+        .query_opt(
+            "UPDATE projects SET archived_at = now() WHERE id = $1 AND archived_at IS NULL RETURNING name, domains",
+            &[&project_id],
+        )
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let before = json!({ "name": row.get::<_, String>(0), "domains": row.get::<_, Vec<String>>(1) });
+    audit::record(&*tx, access.audit("project.delete").target("project", project_id).before(before)).await?;
+    tx.commit().await?;
+    state.projects.invalidate();
+    Ok(Json(json!({ "deleted": project_id })))
+}
+
+#[utoipa::path(
     get,
     path = "/projects/{project_id}/tokens",
     operation_id = "projects_list_tokens",

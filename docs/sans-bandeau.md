@@ -32,7 +32,7 @@ Le mode **« Mesurer sans bandeau de consentement »** de Synalyse suit ces crit
 6. **S'en tenir à la mesure du site** : améliorer ses pages, son ergonomie, dimensionner le serveur. Rapprocher ces chiffres d'un fichier de clients ou d'une campagne publicitaire sort de la dispense.
 7. **Ouvrir les chiffres aux seules personnes qui en ont besoin**, surtout si le site reçoit quelques visites par jour ([les limites de l'anonymat](#ce-que-les-chiffres-disent-dune-personne)).
 8. **Régler les journaux du serveur web** placé devant Synalyse : les adresses IP qu'il écrit ne dépendent pas de Synalyse.
-9. **Si vous mesurez le site d'un client**, vous êtes son sous-traitant : proposez-lui un contrat conforme à l'article 28 du RGPD et un point de contact. Synalyse n'en fournit pas encore de modèle.
+9. **Si vous mesurez le site d'un client**, vous êtes son sous-traitant : signez avec lui un contrat conforme à l'article 28 du RGPD ([modèle à remplir](sous-traitance.md)) et donnez-lui un point de contact. Dans le texte du point 2, « notre serveur » devient « le serveur de [votre nom], qui le gère pour nous », et « ne sont transmis à personne » devient « ne sont transmis à personne d'autre ».
 
 ## Ce qui est gardé d'une visite
 
@@ -77,7 +77,7 @@ Les critères sont cités d'après l'outil de la CNIL. Les écarts avec une mesu
 | Finalité unique : la mesure de l'audience | Instructions pour désactiver toute fonctionnalité qui sort du cadre déterminé | – | Oui : tout est réuni dans un seul réglage, actif par défaut | Garder le mode actif |
 | | Les données collectées sont minimisées au regard de la finalité | En-têtes HTTP : version majeure du système et du navigateur, par exemple | Oui, en gardant moins : aucune version, aucun modèle, aucune taille d'écran | – |
 | | | Trois types d'événements au plus : page, usage d'une fonctionnalité, statistiques de chargement ou de défilement | Oui : deux types, la page vue et l'action, par son seul nom. Ni titre, ni libellé, ni destination d'un lien | Ne nommer personne dans les adresses de page ni les noms d'action |
-| Sous-traitance | Un accord de traitement des données standard, avec les mentions de l'article 28 du RGPD | – | Sans objet sur votre serveur pour vos sites : aucun prestataire n'a accès aux données | Si vous mesurez pour un client, lui proposer cet accord |
+| Sous-traitance | Un accord de traitement des données standard, avec les mentions de l'article 28 du RGPD | – | Sans objet sur votre serveur pour vos sites : aucun prestataire n'a accès aux données | Si vous mesurez pour un client, signer [cet accord](sous-traitance.md) avec lui |
 | | Aucune mise en commun de données brutes provenant de plusieurs clients | – | Oui : chaque site est isolé, avec ses propres empreintes. L'aperçu de plusieurs sites affiche leurs totaux côte à côte, sans rien rapprocher | – |
 | | Aucune réutilisation des données pour le propre compte du prestataire | – | Oui : Synalyse n'envoie rien à ses auteurs ni à personne | – |
 | | Un point de contact pour les questions et réclamations | – | Questions sur Synalyse : les [tickets du dépôt](https://github.com/GMS64260/synalyse/issues) ; failles : [SECURITY.md](../SECURITY.md) | Donner le vôtre à vos visiteurs et à vos clients |

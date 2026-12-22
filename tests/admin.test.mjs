@@ -566,7 +566,7 @@ test('l\'état du service se lit par l\'API des administrateurs et par « synaly
     assert.ok('queue' in srv.stats && 'lost' in srv.stats && 'bytes_in_flight' in srv.stats, JSON.stringify(srv.stats));
     assert.ok(!('written' in srv.stats) && !('imported' in srv.stats) && !('rejected' in srv.stats), JSON.stringify(srv.stats));
   }
-  assert.deepEqual(s.tasks.map((t) => t.task), ['partitions', 'salts_purge', 'retention', 'recordings_purge', 'audit_purge']);
+  assert.deepEqual(s.tasks.map((t) => t.task), ['partitions', 'salts_purge', 'retention', 'recordings_purge', 'projects_purge', 'audit_purge']);
   assert.ok(s.tasks.every((t) => t.holder === null));
   assert.deepEqual(s.partitions.map((x) => x.present), [true, true]);
   assert.equal(s.retention.projects, 1, 'les seuls projets de l\'organisation');

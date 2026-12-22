@@ -600,34 +600,36 @@ test('un fichier d\'enregistrement sans ligne (restauration, écriture en base m
 
 test('une journée déjà archivée qui revient après un changement de fuseau s\'ajoute à son archive', { skip }, async () => {
   const cookie = await login();
-  const project = await newProject(cookie, { timezone: 'Europe/Paris' });
+  // Deux fuseaux voisins où il est à peu près midi : à toute heure, `day` y est expirée et le lendemain gardé. Un
+  // passage sur tous les sites, lancé par un essai voisin, trouve donc la même chose que ceux d'ici.
+  const noon = 12 - new Date().getUTCHours();
+  const zone = (hours) => (hours === 0 ? 'Etc/GMT' : `Etc/GMT${hours > 0 ? '-' : '+'}${Math.abs(hours)}`);
+  const [east, west] = [zone(noon), zone(noon - 1)];
+  const project = await newProject(cookie, { timezone: east });
   const root = `/api/v1/projects/${project.id}`;
   await quiet(project.id);
   assert.equal((await call('PATCH', root, { cookie, body: { audience_retention_days: 2 } })).status, 200);
-  const day = dayIn('UTC', new Date(Date.now() - 10 * DAY));
-  const at = (time) => Date.parse(`${day}T${time}Z`);
-  // À Paris, la visite de 23 h 30 UTC est du lendemain.
+  const day = dayIn(west, new Date(Date.now() - 3 * DAY));
+  const at = (time) => Date.parse(`${day}T${time}Z`) - (noon - 1) * 3_600_000;
+  // À l'est, la visite de 23 h 30 est du lendemain.
   const imported = await call('POST', `${root}/import`, { cookie, body: { events: [
     { ts: at('10:00:00'), visitor: 'matin', ua: BROWSER, u: 'https://demo.test/matin' },
     { ts: at('23:30:00'), visitor: 'soir', ua: BROWSER, u: 'https://demo.test/soir' },
   ] } });
   assert.equal(imported.body.accepted, 2);
-  // Trois jours plus tard : seule la journée `day` (à Paris) est expirée.
-  const later = new Date(at('12:00:00') + 3 * DAY).toISOString();
-  const retention = () => cli(['jobs', 'run', '--now', later, '--project', String(project.id), 'retention']);
+  const retention = () => cli(['jobs', 'run', '--now', '--project', String(project.id), 'retention']);
   const archive = () => sql(`SELECT coalesce(string_agg(day || ' ' || sessions, ',' ORDER BY day), '')
     FROM audience_archive_days WHERE project_id = ${project.id}`);
-  const paris = await retention();
-  assert.equal(paris.code, 0, paris.stderr);
+  const first = await retention();
+  assert.equal(first.code, 0, first.stderr);
   assert.equal(await archive(), `${day} 1`);
   assert.equal(await sql(`SELECT count(*) FROM sessions WHERE project_id = ${project.id}`), '1');
 
-  // En UTC, la visite du soir tombe dans la journée déjà archivée : ses comptes s'y ajoutent, sans
-  // heurter la clé de l'archive ni bloquer la conservation.
-  assert.equal((await call('PATCH', root, { cookie, body: { timezone: 'UTC' } })).status, 200);
-  const utc = await retention();
-  assert.equal(utc.code, 0, utc.stderr);
-  assert.match(utc.stdout, new RegExp(`journée ${day} archivée`));
+  // Une heure plus à l'ouest, la visite du soir tombe dans la journée déjà archivée : ses comptes s'y
+  // ajoutent, sans heurter la clé de l'archive ni bloquer la conservation.
+  assert.equal((await call('PATCH', root, { cookie, body: { timezone: west } })).status, 200);
+  const second = await retention();
+  assert.equal(second.code, 0, second.stderr);
   assert.equal(await archive(), `${day} 2`);
   assert.equal(await sql(`SELECT count(*) FROM sessions WHERE project_id = ${project.id}`), '0');
   assert.equal(await sql(`SELECT last_error IS NULL FROM job_state WHERE task = 'retention' AND project_id = ${project.id}`), 't');

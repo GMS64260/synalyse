@@ -8,36 +8,36 @@
   var language = options.get('language');
   var english = /^en/i.test(language && language !== 'auto' ? language : d.documentElement.lang);
 
-  // Le refus se lit et s'écrit comme dans c.js.
-  function refusedByCookie() {
-    try {
-      return /(?:^|;\s*)(?:mtm_consent_removed|matomo_ignore)=[^;]/.test(d.cookie);
-    } catch (_) {
-      return false;
-    }
+  // ——— Refus du visiteur : le même bloc dans c.js, refus.js et matomo.js ———
+  // Un cookie le porte à tout le domaine, sous-domaines compris. Il a le nom de celui de Matomo, dont les refus
+  // restent valables. Le stockage local, propre à une adresse exacte, ne sert que si le cookie ne s'écrit pas ;
+  // il passe aussi la nouvelle aux autres onglets.
+  function cookies() {
+    try { return d.cookie; } catch (e) { return ''; }
   }
   function opposed() {
-    try {
-      if (w.localStorage.getItem('synalyse_optout') === '1') return true;
-    } catch (_) {}
-    return refusedByCookie();
+    try { if (w.localStorage.getItem('synalyse_optout') === '1') return true; } catch (e) {}
+    return /(?:^|;\s*)(?:mtm_consent_removed|matomo_ignore)=[^;]/.test(cookies());
   }
   function oppose(on) {
-    try {
-      if (on) w.localStorage.setItem('synalyse_optout', '1');
-      else w.localStorage.removeItem('synalyse_optout');
-    } catch (_) {}
-    var end = '; Path=/; SameSite=Lax' + (w.location.protocol === 'https:' ? '; Secure' : '');
+    var refusal = 'mtm_consent_removed=' + Date.now();
+    var written = on ? [refusal + '; Max-Age=31536000'] : ['mtm_consent_removed=; Max-Age=0', 'matomo_ignore=; Max-Age=0'];
+    // Du domaine le plus large au plus précis. Le navigateur écarte de lui-même un domaine trop large (« fr »).
     var labels = w.location.hostname.split('.');
     var domains = labels.map(function (_, i) { return '; Domain=' + labels.slice(i).join('.'); }).reverse().concat('');
+    var kept = domains.some(function (domain) {
+      try {
+        written.forEach(function (cookie) { d.cookie = cookie + '; Path=/; SameSite=Lax' + domain; });
+      } catch (e) {}
+      return on && cookies().indexOf(refusal) >= 0;
+    });
     try {
-      domains.some(function (domain) {
-        d.cookie = 'mtm_consent_removed=' + (on ? Date.now() + '; Max-Age=31536000' : '; Max-Age=0') + end + domain;
-        if (!on) d.cookie = 'matomo_ignore=; Max-Age=0' + end + domain;
-        return on && refusedByCookie();
-      });
-    } catch (_) {}
+      w.localStorage.setItem('synalyse_optout', on ? '1' : '0');
+      if (kept || !on) w.localStorage.removeItem('synalyse_optout');
+    } catch (e) {}
+    w.dispatchEvent(new Event('synalyse_optout'));
   }
+  // ——— Fin du refus ———
 
   function mount() {
     var root = d.getElementById(options.get('divId') || 'matomo-opt-out');
@@ -65,16 +65,19 @@
       status.textContent = english ? ' Your browser already asks not to be tracked: your visits are not counted.' :
         ' Votre navigateur demande déjà à ne pas être suivi : vos visites ne sont pas comptées.';
     }
+    function sync() {
+      input.checked = opposed();
+    }
     input.addEventListener('change', function () {
       var requested = input.checked;
       oppose(requested);
-      input.checked = opposed();
+      sync();
       status.textContent = input.checked === requested ? '' : (english ?
         ' Your browser could not save this choice.' : ' Votre navigateur n’a pas pu enregistrer ce choix.');
     });
-    w.addEventListener('storage', function (event) {
-      if (event.key === 'synalyse_optout' || event.key === null) input.checked = opposed();
-    });
+    // Refus donné ou retiré ailleurs : un autre onglet, une autre case, un bouton du site. Au retour sur une
+    // page, le navigateur remet aussi la case comme il l'avait laissée.
+    ['storage', 'synalyse_optout', 'pageshow'].forEach(function (name) { w.addEventListener(name, sync); });
     root.append(label, status);
   }
 

@@ -4,7 +4,7 @@ Synalyse recueille des données d'audience et des enregistrements de session : u
 
 ## Versions suivies
 
-Aucune version n'est encore publiée. En attendant, seule la branche `main` reçoit les correctifs.
+Les correctifs arrivent sur la branche `main`, puis dans une nouvelle version publiée.
 
 | Version | Correctifs de sécurité |
 |---|---|

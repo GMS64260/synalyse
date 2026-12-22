@@ -423,16 +423,20 @@ async fn write_live(
     hit: LiveHit,
 ) -> Result<(), AppError> {
     let now = Utc::now();
+    let count = hit.e.len() as u64;
     // Sel du jour introuvable (base arrêtée avant que ce serveur ne l'ait lu) : l'envoi est perdu, et
     // compté.
-    let page = hit.e.first().map_or("", |event| event.u.as_str());
-    let identity = normalize::identify(&state.salts, &state.pool, &project, &browser, hit.d.as_deref(), page, now)
-        .await
-        .inspect_err(|_| metrics::lose(metrics::Loss::WriteError, hit.e.len() as u64))?;
-    let ctx = VisitorContext {
+    let identify = async |distinct: Option<&str>, site: &str| {
+        normalize::identify(&state.salts, &state.pool, &project, &browser, distinct, site, now)
+            .await
+            .inspect_err(|_| metrics::lose(metrics::Loss::WriteError, count))
+    };
+    let mut site = hit.e.first().map_or_else(String::new, |event| normalize::site(&project, &event.u));
+    let identity = identify(hit.d.as_deref(), &site).await?;
+    let mut ctx = VisitorContext {
         lang: normalize::language(&project, hit.l.as_deref()),
         screen_w: normalize::screen_width(&project, hit.sw),
-        project,
+        project: project.clone(),
         visitor: identity.visitor,
         fallbacks: identity.fallbacks,
         identified: identity.distinct.is_some(),
@@ -443,6 +447,13 @@ async fn write_live(
     };
     let mut events = Vec::with_capacity(hit.e.len());
     for raw in hit.e {
+        // Un envoi peut mêler les domaines d'un site sans bandeau : il ne doit pas les relier.
+        let here = normalize::site(&project, &raw.u);
+        if here != site {
+            site = here;
+            let other = identify(None, &site).await?;
+            (ctx.visitor, ctx.fallbacks) = (other.visitor, other.fallbacks);
+        }
         let delay = raw.o.unwrap_or(0).min(MAX_CLIENT_DELAY_MS);
         let ts = now - chrono::Duration::milliseconds(delay as i64);
         match build_event(&ctx, ts, raw) {

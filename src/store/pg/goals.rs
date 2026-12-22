@@ -24,8 +24,8 @@ pub struct GoalReport {
 }
 
 /// Conversions de chaque objectif actif du projet, triés par nom. En mode sans bandeau, à la dizaine
-/// comme une ligne de liste, et rien sous cinq visites converties : un objectif peut viser n'importe
-/// quelle page, et se calcule aussi sur le passé.
+/// comme une ligne de liste, et rien sous cinq visiteurs : un objectif peut viser n'importe quelle page,
+/// et se calcule aussi sur le passé.
 pub async fn report(
     client: &impl GenericClient,
     scope: &QueryContext,
@@ -43,9 +43,10 @@ pub async fn report(
     // jamais un événement, même pour un objectif enregistré sous le nom « $pageview ».
     sql.text = format!(
         "WITH selected AS (SELECT id, name, kind, value FROM goals WHERE project_id = {project} AND deleted_at IS NULL),
-              visits AS (SELECT s.id FROM sessions s WHERE {filter}),
+              visits AS (SELECT s.id, s.actor_id FROM sessions s WHERE {filter}),
               conversions AS (
-                  SELECT g.id, COUNT(*) AS hits, COUNT(DISTINCT e.session_id) AS converted
+                  SELECT g.id, COUNT(*) AS hits, COUNT(DISTINCT e.session_id) AS converted,
+                         COUNT(DISTINCT v.actor_id) AS visitors
                   FROM events e JOIN visits v ON v.id = e.session_id
                   JOIN selected g ON CASE g.kind
                       WHEN 'page' THEN e.name = '{PAGEVIEW}' AND e.path = g.value
@@ -57,7 +58,7 @@ pub async fn report(
                   WHERE e.project_id = {project} AND e.ts >= {lower} AND e.ts < {upper}
                   GROUP BY g.id)
          SELECT g.id, g.name, g.kind, g.value, COALESCE(c.hits, 0), COALESCE(c.converted, 0),
-                (SELECT COUNT(*) FROM visits)
+                COALESCE(c.visitors, 0), (SELECT COUNT(*) FROM visits)
          FROM selected g LEFT JOIN conversions c ON c.id = g.id ORDER BY g.name, g.id"
     );
     Ok(client
@@ -65,16 +66,17 @@ pub async fn report(
         .await?
         .iter()
         .map(|r| {
-            let (hits, converted, sessions): (i64, i64, i64) = (r.get(4), r.get(5), r.get(6));
-            let shown = scope.rounded(converted);
+            let (visitors, sessions): (i64, i64) = (r.get(6), r.get(7));
+            let shown = |count: i64| if scope.hides(visitors) { 0 } else { scope.rounded(count) };
+            let converted = shown(r.get(5));
             GoalReport {
                 id: r.get(0),
                 name: r.get(1),
                 kind: r.get(2),
                 value: r.get(3),
-                hits: if scope.hides(converted) { 0 } else { scope.rounded(hits) },
-                converted: shown,
-                rate: if sessions > 0 { (shown as f64 / sessions as f64).min(1.0) } else { 0.0 },
+                hits: shown(r.get(4)),
+                converted,
+                rate: if sessions > 0 { (converted as f64 / sessions as f64).min(1.0) } else { 0.0 },
                 sessions,
             }
         })

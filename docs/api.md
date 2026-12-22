@@ -74,13 +74,13 @@ Un code nouveau n'apparaît qu'avec un statut nouveau ; un client qui reçoit un
 
 Un site créé sans rien préciser est mesuré sans bandeau de consentement : `exempt_mode` vaut `true` dans le projet, dans `GET /api/v1/me` et dans l'aperçu de l'organisation. `PATCH /api/v1/projects/{project_id}` le change. Ce que ce mode garde et pourquoi : [Mesurer sans bandeau](sans-bandeau.md). Dans l'API, quel que soit l'appelant :
 
-- **Fermé (`403`)** : tout filtre sur un rapport, les dimensions `channel` et `utm_…`, `interval=hour`, la rétention, les personnes et les enregistrements. Un enregistrement déjà pris reste supprimable.
-- **Arrondi** : `rounded` vaut `true` dans les répartitions, le temps réel, les objectifs, les entonnoirs et les parcours. Leurs nombres sont à la dizaine la plus proche ; leur ordre, leurs taux et leurs abandons se calculent sur ces nombres. Sous cinq visites, un objectif, une étape ou un passage vaut `0`. Une répartition réunit ses lignes de moins de cinq visiteurs, et celles qui dépassent `limit`, dans `others` : `labels` les compte, puis vient le nombre qui s'additionne, `sessions`, `pageviews` ou `count` selon la dimension.
-- **Exact** : les totaux d'une période et la série par jour. Dans les rapports arrondis, le nombre de visites de la période (`sessions` d'un objectif, `sessions_in_period` d'un entonnoir ou d'un parcours) et le temps médian entre deux étapes, donné à partir de cinq visites.
-- **`null` sous cinq visites** : `bounce_rate` et `avg_session_seconds`. Un client l'affiche comme « non donné », pas comme zéro.
+- **Fermé (`403`)** : tout filtre sur un rapport, les dimensions `channel` et `utm_…`, `interval=hour`, une étape d'entonnoir autre que `equals`, la rétention, les personnes et les enregistrements. Un enregistrement déjà pris reste supprimable.
+- **Arrondi** : `rounded` vaut `true` dans les répartitions, le temps réel, les objectifs, les entonnoirs et les parcours. Leurs nombres sont à la dizaine la plus proche ; leur ordre, leurs taux et leurs abandons se calculent sur ces nombres. Sous cinq visiteurs, un objectif, une étape ou un passage vaut `0`, quel que soit le nombre de visites. Une répartition réunit ses lignes de moins de cinq visiteurs, et celles qui dépassent `limit`, dans `others` : `labels` en donne le nombre, puis vient celui qui s'additionne, `sessions`, `pageviews` ou `count` selon la dimension. Tous deux sont à la dizaine : `0` ne veut pas dire que rien ne manque.
+- **Exact** : les totaux d'une période et la série par jour. Dans les rapports arrondis, le nombre de visites de la période (`sessions` d'un objectif, `sessions_in_period` d'un entonnoir ou d'un parcours) et le temps médian entre deux étapes, donné à partir de cinq visiteurs.
+- **`null` sous cinq visiteurs** : `bounce_rate` et `avg_session_seconds`. Un client l'affiche comme « non donné », pas comme zéro.
 - **À l'heure près** : `last_visit_at`.
 - **Refusé à l'écriture (`400`)** : une conservation de plus de 760 jours.
-- **Rapports compatibles Matomo** : mêmes règles ; `Referrers.getReferrerType` rend une liste vide.
+- **Rapports compatibles Matomo** : mêmes règles ; `Referrers.getReferrerType` rend une liste vide, et `nb_actions` compte aussi les conversions d'objectifs.
 
 ## Pagination
 

@@ -693,20 +693,14 @@ fn json_refusal(error: &serde_json::Error, rank: Option<usize>) -> AppError {
     }
 }
 
-/// Identifiant déterministe d'un événement importé : même visiteur, même utilisateur, même
-/// instant, même nom et même adresse donnent le même uuid.
-fn import_uuid(
-    project_id: i64,
-    visitor: &str,
-    user: Option<&str>,
-    ts: i64,
-    event: &ingest::CanonicalEvent,
-) -> ids::Uuid {
+/// Identifiant déterministe d'un événement importé : même visiteur, même instant, même nom et même
+/// adresse donnent le même uuid. Ni l'utilisateur, ni le mode, ni le fuseau du site n'y entrent : un
+/// import se rejoue après un changement de réglage, et l'utilisateur ne s'y retrouve pas par essais.
+fn import_uuid(project_id: i64, visitor: &str, ts: i64, event: &ingest::CanonicalEvent) -> ids::Uuid {
     ids::uuid_v8(&[
         b"synalyse:import",
         &project_id.to_be_bytes(),
         visitor.as_bytes(),
-        user.unwrap_or("").as_bytes(),
         &ts.to_be_bytes(),
         event.name.as_bytes(),
         event.host.as_bytes(),
@@ -948,6 +942,7 @@ async fn import_inner(
         let ctx = ingest::normalize::import_context(
             project.clone(),
             ts,
+            &item.u,
             item.user.as_deref(),
             &item.visitor,
             traits,
@@ -961,14 +956,7 @@ async fn import_inner(
             continue;
         };
         dropped += u64::from(props_dropped || cleaned_away);
-        event.uuid = Some(given.unwrap_or_else(|| {
-            // Sans bandeau, tiré de l'empreinte du jour : il ne doit rien dire de plus qu'elle.
-            if project.exempt {
-                import_uuid(project_id, &event.visitor.to_string(), None, item.ts, &event)
-            } else {
-                import_uuid(project_id, &item.visitor, item.user.as_deref(), item.ts, &event)
-            }
-        }));
+        event.uuid = Some(given.unwrap_or_else(|| import_uuid(project_id, &item.visitor, item.ts, &event)));
         need += metrics::event_bytes(&event) - std::mem::size_of::<ingest::CanonicalEvent>();
         if base + need > ceiling {
             return Err(fail(AppError::TooLarge(

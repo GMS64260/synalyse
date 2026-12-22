@@ -1,6 +1,6 @@
 //! Sous-ensemble de l’API de rapports Matomo utilisé par les intégrations existantes. Un site mesuré
 //! sans bandeau (`crate::exempt`) y rend les mêmes nombres que dans l'API : listes arrondies, sources
-//! vides, durées et rebonds nuls sous cinq visites.
+//! vides, durées et rebonds nuls sous cinq visiteurs.
 
 use std::collections::HashMap;
 
@@ -221,18 +221,20 @@ struct Totals {
     visitors: i64,
     pageviews: i64,
     actions: i64,
+    events: i64,
     bounces: i64,
     seconds: f64,
 }
 
 impl Totals {
-    /// `nb_actions` : pages vues, liens sortants, téléchargements et événements nommés, sans
-    /// les conversions d'objectifs (définition de `crate::store::is_action`).
+    /// `actions` : pages vues, liens sortants, téléchargements et événements nommés, sans les
+    /// conversions d'objectifs (définition de `crate::store::is_action`).
     fn add(&mut self, day: &AudienceDay) {
         self.visits += day.totals.sessions;
         self.visitors += day.totals.visitors;
         self.pageviews += day.totals.pageviews;
         self.actions += day.totals.actions;
+        self.events += day.totals.events;
         self.bounces += day.totals.bounces;
         self.seconds += day.totals.seconds;
     }
@@ -244,8 +246,11 @@ impl Totals {
             return json!({"nb_pageviews": self.pageviews});
         }
         let average = if self.visits > 0 { self.seconds / self.visits as f64 } else { 0.0 };
-        let shown = !scope.hides(self.visits);
-        let mut totals = json!({"nb_visits": self.visits, "nb_actions": self.actions, "nb_pageviews": self.pageviews,
+        let shown = !scope.hides(self.visitors);
+        // Sans bandeau, un nombre de conversions est arrondi : l'écart avec tous les événements, connus
+        // ailleurs, le donnerait exact. Les conversions sont donc comptées ici.
+        let actions = if scope.exempt { self.events } else { self.actions };
+        let mut totals = json!({"nb_visits": self.visits, "nb_actions": actions, "nb_pageviews": self.pageviews,
             "bounce_count": shown.then_some(self.bounces), "sum_visit_length": shown.then_some(self.seconds),
             "avg_time_on_site": shown.then_some(average)});
         if one_day {
@@ -301,7 +306,7 @@ mod tests {
     fn unique_visitors_are_given_for_a_single_day() {
         let day = |visitors| AudienceDay {
             day: NaiveDate::from_ymd_opt(2026, 11, 26).unwrap(),
-            totals: audience::Totals { sessions: 3, visitors, ..Default::default() },
+            totals: audience::Totals { sessions: 9, visitors, actions: 9, events: 10, ..Default::default() },
             archived: false,
         };
         let scope = |exempt| QueryContext::new(ProjectScope { id: 1, tz: chrono_tz::UTC }, exempt);
@@ -309,10 +314,12 @@ mod tests {
         total.add(&day(2));
         assert_eq!(total.json(&scope(false), false, true)["nb_uniq_visitors"], 2);
         assert_eq!(total.json(&scope(false), false, true)["bounce_count"], 0);
-        assert!(total.json(&scope(true), false, true)["bounce_count"].is_null(), "trois visites, sans bandeau");
-        total.add(&day(2));
+        assert!(total.json(&scope(true), false, true)["bounce_count"].is_null(), "deux visiteurs, sans bandeau");
+        // Une conversion d'objectif n'est pas une action ; sans bandeau, l'écart la dirait.
+        assert_eq!([false, true].map(|exempt| total.json(&scope(exempt), false, true)["nb_actions"].clone()), [9, 10]);
+        total.add(&day(3));
         assert!(total.json(&scope(false), false, false).get("nb_uniq_visitors").is_none());
-        assert_eq!(total.json(&scope(true), false, false)["nb_visits"], 6);
+        assert_eq!(total.json(&scope(true), false, false)["nb_visits"], 18);
         assert_eq!(total.json(&scope(true), false, false)["bounce_count"], 0);
     }
 

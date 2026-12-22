@@ -143,36 +143,43 @@ pub struct Identity {
 }
 
 /// Empreinte d'un visiteur sans consentement : dépend du jour, du projet, de l'adresse
-/// et du navigateur, et du site web en mode sans bandeau (`site`, vide sinon). L'adresse IP n'est ni
-/// stockée ni journalisée.
+/// et du navigateur, et du site web s'il est donné ([`site`]). L'adresse IP n'est ni stockée ni
+/// journalisée.
 pub fn fingerprint(salt: &[u8; 32], project_id: i64, site: &str, ip: IpAddr, user_agent: &str) -> i64 {
-    ids::hash_to_id(&[
-        salt,
-        &project_id.to_be_bytes(),
-        site.as_bytes(),
-        ip.to_string().as_bytes(),
-        user_agent.as_bytes(),
-    ])
+    let ip = ip.to_string();
+    hash_on(site, &[salt, &project_id.to_be_bytes(), ip.as_bytes(), user_agent.as_bytes()])
+}
+
+/// Site web dont dépend l'empreinte d'un visiteur en mode sans bandeau, d'après l'adresse d'une page ;
+/// vide pour un site ordinaire, où elle vaut pour tous les domaines du projet.
+pub fn site(project: &Project, page: &str) -> String {
+    let page = if project.exempt { referrer::parse_url(page) } else { None };
+    page.map_or_else(String::new, |url| project.site(&url.host).to_string())
+}
+
+/// Identifiant tiré de ces éléments, et du site web s'il n'est pas vide.
+fn hash_on(site: &str, parts: &[&[u8]]) -> i64 {
+    let mut parts = parts.to_vec();
+    parts.extend((!site.is_empty()).then_some(site.as_bytes()));
+    ids::hash_to_id(&parts)
 }
 
 /// Identité d'un visiteur du navigateur. L'empreinte anonyme est calculée dans tous les cas :
 /// pour un visiteur identifié, elle sert à retrouver la visite qu'il avait commencée avant de
 /// l'être. Le sel de la veille ne sert que jusqu'à 2 h UTC : une visite commencée avant minuit continue.
-/// En mode sans bandeau, l'identifiant envoyé par la page n'est pas lu, et l'empreinte change d'un
-/// domaine à l'autre : `page` est l'adresse de la page qui envoie.
+/// En mode sans bandeau, l'identifiant envoyé par la page n'est pas lu, et l'empreinte change d'un site
+/// web à l'autre (`site`).
 pub async fn identify(
     salts: &SaltStore,
     pool: &deadpool_postgres::Pool,
     project: &Project,
     browser: &Browser<'_>,
     distinct: Option<&str>,
-    page: &str,
+    site: &str,
     now: DateTime<Utc>,
 ) -> Result<Identity, AppError> {
     let project_id = project.id;
     let distinct = distinct.filter(|_| !project.exempt);
-    let page = if project.exempt { referrer::parse_url(page) } else { None };
-    let site = page.as_ref().map_or("", |url| project.site(&url.host));
     let salt = salts.today(pool, now).await?;
     let previous = salts.previous(pool, now).await?;
     let anonymous = fingerprint(&salt, project_id, site, browser.ip, browser.user_agent);
@@ -192,12 +199,14 @@ pub async fn identify(
 /// Contexte d'un événement importé par l'API (envoi serveur authentifié) : jamais d'empreinte.
 /// Avec un identifiant d'utilisateur, le visiteur est celui de cet identifiant, comme en direct ;
 /// sans, un identifiant stable tiré de l'identifiant de visiteur fourni. En mode sans bandeau,
-/// l'utilisateur n'est pas lu, et le même visiteur ne se reconnaît pas d'un jour à l'autre : seule une
-/// visite commencée la veille continue après minuit.
+/// l'utilisateur n'est pas lu, et le même visiteur ne se reconnaît ni d'un jour à l'autre, ni d'un site
+/// web à l'autre (`page` est l'adresse de la page) : seule une visite commencée la veille continue
+/// après minuit.
 #[allow(clippy::too_many_arguments)]
 pub fn import_context(
     project: Arc<Project>,
     ts: DateTime<Utc>,
+    page: &str,
     user: Option<&str>,
     visitor: &str,
     traits: Option<Value>,
@@ -210,8 +219,8 @@ pub fn import_context(
     let (visitor, fallbacks) = match &identity {
         Some((d, _)) => (ingest::stable_visitor(project.id, d), [None, None]),
         None if project.exempt => {
-            let day = ts.with_timezone(&project.tz).date_naive();
-            let on = |day: NaiveDate| day_visitor(b"import-visitor", project.id, day, visitor);
+            let (day, site) = (ts.with_timezone(&project.tz).date_naive(), site(&project, page));
+            let on = |day: NaiveDate| day_visitor(b"import-visitor", project.id, &site, day, visitor);
             (on(day), [day.pred_opt().map(on), None])
         }
         None => (ingest::stable_visitor(project.id, &format!("import:{visitor}")), [None, None]),
@@ -230,10 +239,10 @@ pub fn import_context(
     }
 }
 
-/// Visiteur d'une seule journée du site : le même identifiant ne relie jamais deux jours. `source`
-/// sépare les imports entre eux.
-pub(super) fn day_visitor(source: &[u8], project_id: i64, day: NaiveDate, visitor: &str) -> i64 {
-    ids::hash_to_id(&[source, &project_id.to_be_bytes(), day.to_string().as_bytes(), visitor.as_bytes()])
+/// Visiteur d'une seule journée du site, et d'un seul site web s'il est donné ([`site`]) : le même
+/// identifiant ne relie jamais deux jours. `source` sépare les imports entre eux.
+pub(super) fn day_visitor(source: &[u8], project_id: i64, site: &str, day: NaiveDate, visitor: &str) -> i64 {
+    hash_on(site, &[source, &project_id.to_be_bytes(), day.to_string().as_bytes(), visitor.as_bytes()])
 }
 
 /// Langue du navigateur, la première si l'envoi porte tout un en-tête `Accept-Language` : « fr-CA », ou
@@ -548,6 +557,9 @@ mod tests {
         assert_ne!(base, fingerprint(&s1, 1, "demo.test", ip, "UA"), "autre domaine d'un site sans bandeau");
         assert_ne!(base, fingerprint(&s1, 1, "", "203.0.113.8".parse().unwrap(), "UA"));
         assert_ne!(base, fingerprint(&s1, 1, "", ip, "UB"));
+        // Un site ordinaire garde l'empreinte des versions précédentes : une mise à jour ne coupe pas les
+        // visites du jour.
+        assert_eq!(base, ids::hash_to_id(&[&s1, &1i64.to_be_bytes(), b"203.0.113.7", b"UA"]));
     }
 
     #[test]
@@ -795,8 +807,8 @@ mod tests {
         assert_eq!(language(&closed, None), None);
     }
 
-    /// Un import ne relie pas les jours d'un visiteur d'un site en mode sans bandeau ; une visite
-    /// commencée la veille au soir continue, par l'identité de repli.
+    /// Un import ne relie ni les jours ni les domaines d'un visiteur d'un site en mode sans bandeau ; une
+    /// visite commencée la veille au soir continue, par l'identité de repli.
     #[test]
     fn an_exempt_import_knows_a_visitor_for_one_day() {
         let project = |exempt: bool| {
@@ -804,11 +816,12 @@ mod tests {
             Arc::get_mut(&mut ctx.project).unwrap().exempt = exempt;
             ctx.project
         };
-        let at = |project: &Arc<Project>, ts: &str, user: Option<&str>| {
+        let on = |project: &Arc<Project>, ts: &str, page: &str, user: Option<&str>| {
             let traits = Some(json!({"offre": "pro"}));
-            let agent = ua::parse("");
-            import_context(project.clone(), ts.parse().unwrap(), user, "v-1", traits, agent, Some("fr-CA"), Some(390))
+            let (ts, agent) = (ts.parse().unwrap(), ua::parse(""));
+            import_context(project.clone(), ts, page, user, "v-1", traits, agent, Some("fr-CA"), Some(390))
         };
+        let at = |project: &Arc<Project>, ts: &str, user| on(project, ts, "https://www.demo.test/a", user);
         let (open, closed) = (project(false), project(true));
         // 22 h 50 et 23 h 10 UTC : la veille et le lendemain, à Paris.
         let (before, after) = ("2026-12-05T22:50:00Z", "2026-12-05T23:10:00Z");
@@ -823,6 +836,11 @@ mod tests {
         assert!(!next.identified && !next.user && next.traits.is_none() && next.distinct.is_none());
         assert_eq!((next.lang.as_deref(), next.screen_w), (Some("fr"), None));
         assert_eq!(first.visitor, at(&closed, before, None).visitor, "l'utilisateur n'est pas lu");
+
+        let host = |project, host: &str| on(project, before, &format!("https://{host}/b"), None).visitor;
+        assert_eq!(host(&open, "demo.test"), host(&open, "autre.test"));
+        assert_eq!(host(&closed, "demo.test"), first.visitor);
+        assert_ne!(host(&closed, "autre.test"), first.visitor);
     }
 
     #[test]

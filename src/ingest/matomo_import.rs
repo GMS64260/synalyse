@@ -238,9 +238,11 @@ async fn save(
     visit_months.dedup();
     let session_id = -ids::hash_to_id(&[b"matomo-visit", &visit.site.to_be_bytes(), &visit.id.to_be_bytes()]);
     let visit_id = visit.id.to_string();
-    // Un visiteur historique reste anonyme. Le même identifiant ne relie jamais deux jours.
+    // Un visiteur historique reste anonyme. Le même identifiant ne relie jamais deux jours, ni deux sites
+    // web en mode sans bandeau : celui de la page d'entrée compte pour toute la visite.
     let visitor = visit.visitor.as_deref().filter(|id| !id.is_empty()).unwrap_or(&visit_id);
-    let visitor_id = normalize::day_visitor(b"matomo-visitor", project.id, day, visitor);
+    let site = if project.exempt { project.site(&entry.host) } else { "" };
+    let visitor_id = normalize::day_visitor(b"matomo-visitor", project.id, site, day, visitor);
     // En mode sans bandeau, ni campagne ni pays : mêmes règles qu'en direct.
     if project.exempt {
         entry.query.clear();

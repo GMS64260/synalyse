@@ -399,8 +399,12 @@ fn coarse(exact: Vec<BreakdownRow>, all: (i64, i64, i64)) -> Breakdown {
             label: row.label,
         });
     }
-    let others =
-        Others { labels: left.labels, sessions: exempt::rounded(left.sessions), hits: exempt::rounded(left.hits) };
+    // Le nombre de lignes tues aussi : exact, il dirait parfois combien de visites elles comptent.
+    let others = Others {
+        labels: exempt::rounded(left.labels),
+        sessions: exempt::rounded(left.sessions),
+        hits: exempt::rounded(left.hits),
+    };
     Breakdown { rows, others: Some(others) }
 }
 
@@ -463,7 +467,9 @@ mod tests {
         assert_eq!(shown, [("/z", 40, 50, 90), ("/b", 10, 20, 30), ("/a", 10, 10, 30)]);
         assert_eq!(read.rows.iter().map(BreakdownRow::bounce_rate).collect::<Vec<_>>(), [0.2, 0.0, 0.0], "10 sur 50");
         // 100 − 52 − 16 − 14 = 18 visites et 250 − 90 − 33 − 31 = 96 déclenchements.
-        assert_eq!(read.others, Some(Others { labels: 4, sessions: 20, hits: 100 }));
+        assert_eq!(read.others, Some(Others { labels: 0, sessions: 20, hits: 100 }), "quatre libellés réunis");
+        let cut = coarse(vec![row("/a", 41, 52, 90)], (12, 100, 250));
+        assert_eq!(cut.others.map(|others| others.labels), Some(10), "onze");
         let whole = coarse(vec![row("/a", 12, 12, 0), row("/b", 13, 13, 0)], (2, 25, 0));
         assert_eq!(whole.others, Some(Others { labels: 0, sessions: 0, hits: 0 }));
         assert_eq!(coarse(Vec::new(), (0, 0, 0)).rows, []);

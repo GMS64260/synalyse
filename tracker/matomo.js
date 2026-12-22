@@ -7,25 +7,53 @@
 
   var collector = new URL('matomo.php', d.currentScript.src);
   var enabled = true;
-  var siteId, customUrl, title, linkTracking;
+  var siteId, customUrl, referrer, title, linkTracking;
+  // Accord attendu (`requireConsent`) : les mesures de la page patientent ici et ne partent qu'une fois donné.
+  var waiting = false;
+  var held = [];
 
-  function optedOut() {
-    try {
-      if (w.localStorage.getItem('synalyse_optout') === '1') return true;
-    } catch (_) {}
-    try {
-      return /(?:^|;\s*)(?:mtm_consent_removed|matomo_ignore)=[^;]+/.test(d.cookie);
-    } catch (_) {
-      return false;
-    }
+  // ——— Refus du visiteur : le même bloc dans c.js, refus.js et matomo.js ———
+  // Un cookie le porte à tout le domaine, sous-domaines compris. Il a le nom de celui de Matomo, dont les refus
+  // restent valables. Le stockage local, propre à une adresse exacte, ne sert que si le cookie ne s'écrit pas ;
+  // il passe aussi la nouvelle aux autres onglets.
+  function cookies() {
+    try { return d.cookie; } catch (e) { return ''; }
   }
+  function opposed() {
+    try { if (w.localStorage.getItem('synalyse_optout') === '1') return true; } catch (e) {}
+    return /(?:^|;\s*)(?:mtm_consent_removed|matomo_ignore)=[^;]/.test(cookies());
+  }
+  function oppose(on) {
+    var refusal = 'mtm_consent_removed=' + Date.now();
+    var written = on ? [refusal + '; Max-Age=31536000'] : ['mtm_consent_removed=; Max-Age=0', 'matomo_ignore=; Max-Age=0'];
+    // Du domaine le plus large au plus précis. Le navigateur écarte de lui-même un domaine trop large (« fr »).
+    var labels = w.location.hostname.split('.');
+    var domains = labels.map(function (_, i) { return '; Domain=' + labels.slice(i).join('.'); }).reverse().concat('');
+    var kept = domains.some(function (domain) {
+      try {
+        written.forEach(function (cookie) { d.cookie = cookie + '; Path=/; SameSite=Lax' + domain; });
+      } catch (e) {}
+      return on && cookies().indexOf(refusal) >= 0;
+    });
+    try {
+      w.localStorage.setItem('synalyse_optout', on ? '1' : '0');
+      if (kept || !on) w.localStorage.removeItem('synalyse_optout');
+    } catch (e) {}
+    w.dispatchEvent(new Event('synalyse_optout'));
+  }
+  // ——— Fin du refus ———
 
   function send(action) {
-    if (!enabled || !siteId || optedOut() || navigator.globalPrivacyControl || navigator.doNotTrack === '1') return;
+    if (!enabled || !siteId) return;
     var hit = new URLSearchParams({ idsite: siteId, rec: '1', url: customUrl || w.location.href,
-      urlref: d.referrer, action_name: title || d.title, res: w.screen.width + 'x' + w.screen.height,
-      lang: navigator.language || '' });
+      urlref: referrer === undefined ? d.referrer : referrer, action_name: title || d.title,
+      res: w.screen.width + 'x' + w.screen.height, lang: navigator.language || '' });
     Object.keys(action).forEach(function (key) { hit.set(key, action[key]); });
+    if (waiting) held.push(hit); else post(hit);
+  }
+
+  function post(hit) {
+    if (opposed() || navigator.globalPrivacyControl || navigator.doNotTrack === '1') return;
     if (navigator.sendBeacon && navigator.sendBeacon(collector.href, hit.toString() + '&send_image=0')) return;
     hit.set('rand', String(Math.random()));
     var pixel = new Image(1, 1);
@@ -61,6 +89,14 @@
     d.addEventListener('auxclick', onLink, true);
   }
 
+  function consent() {
+    waiting = false;
+    held.splice(0).forEach(post);
+  }
+  function remember(seconds) {
+    try { d.cookie = 'mtm_consent=' + (seconds ? Date.now() : '') + '; Max-Age=' + seconds + '; Path=/; SameSite=Lax'; } catch (_) {}
+  }
+
   var commands = {
     setSiteId: function (id) { siteId = /^[1-9]\d*$/.test(String(id)) ? String(id) : null; },
     setTrackerUrl: function (address) {
@@ -68,6 +104,7 @@
       catch (_) { enabled = false; }
     },
     setCustomUrl: function (address) { customUrl = new URL(address, w.location.href).href; },
+    setReferrerUrl: function (address) { referrer = String(address); },
     setDocumentTitle: function (value) { title = value; },
     trackPageView: function (value) { send(value ? { action_name: value } : {}); },
     trackEvent: function (category, action, name, value) {
@@ -83,18 +120,33 @@
       send(hit);
     },
     trackLink: trackLink,
-    enableLinkTracking: enableLinkTracking
+    enableLinkTracking: enableLinkTracking,
+    // Refus et accord, pour un bouton ou un bandeau fait avec les commandes de Matomo. L'accord que le site
+    // répète à chaque page ne lève pas un refus ; celui qu'il fait retenir est un nouveau choix du visiteur.
+    optUserOut: function () { oppose(true); },
+    forgetUserOptOut: function () { oppose(false); },
+    isUserOptedOut: opposed,
+    requireConsent: function () { waiting = !/(?:^|;\s*)mtm_consent=[^;]/.test(cookies()); },
+    setConsentGiven: consent,
+    rememberConsentGiven: function (hours) { remember(hours > 0 ? hours * 3600 : 31536000); if (opposed()) oppose(false); consent(); },
+    forgetConsentGiven: function () { remember(0); waiting = true; held = []; oppose(true); }
   };
 
   function run(command) {
-    if (!Array.isArray(command) || !Object.hasOwn(commands, command[0])) return;
-    commands[command[0]].apply(null, command.slice(1));
+    if (!Array.isArray(command)) return;
+    var name = command[0];
+    // Une fonction confiée au traceur s'exécute avec lui : une case faite sur mesure y lit isUserOptedOut().
+    var action = typeof name === 'function' ? name : Object.hasOwn(commands, name) && commands[name];
+    try {
+      if (action) action.apply(commands, command.slice(1));
+    } catch (_) {} // Une commande fautive ne casse pas la page.
   }
 
   // Le snippet historique appelle parfois trackPageView avant setSiteId.
-  // Seule la configuration du collecteur précède la file. Les pages et leurs titres restent dans l’ordre.
+  // Seules la configuration du collecteur et l’attente d’un accord précèdent la file. Les pages et leurs titres
+  // restent dans l’ordre.
   var initial = queue.splice(0);
-  function config(command) { return Array.isArray(command) && ['setTrackerUrl', 'setSiteId'].includes(command[0]); }
+  function config(command) { return Array.isArray(command) && ['setTrackerUrl', 'setSiteId', 'requireConsent'].includes(command[0]); }
   initial.filter(config).forEach(run);
   queue.push = function () { Array.prototype.forEach.call(arguments, run); };
   initial.filter(function (command) { return !config(command); }).forEach(run);

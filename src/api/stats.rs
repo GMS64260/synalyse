@@ -141,10 +141,10 @@ fn figures(scope: &QueryContext, totals: &Totals) -> Value {
     out
 }
 
-/// Moyenne par visite ; zéro sans visite. En mode sans bandeau, rien sous cinq visites : la moyenne
-/// d'une seule en serait la durée.
+/// Moyenne par visite ; zéro sans visite. En mode sans bandeau, rien sous cinq visiteurs : la moyenne
+/// d'une seule visite en serait la durée.
 fn per_session(scope: &QueryContext, sum: f64, totals: &Totals) -> Option<f64> {
-    if scope.hides(totals.sessions) {
+    if scope.hides(totals.visitors) {
         return None;
     }
     Some(if totals.sessions > 0 { sum / totals.sessions as f64 } else { 0.0 })
@@ -280,9 +280,9 @@ pub struct PeriodFigures {
     pageviews: i64,
     /// Tous les événements, pages vues comprises.
     events: i64,
-    /// Null sous cinq visites pour un site mesuré sans bandeau.
+    /// Null sous cinq visiteurs pour un site mesuré sans bandeau.
     bounce_rate: Option<f64>,
-    /// Null sous cinq visites pour un site mesuré sans bandeau.
+    /// Null sous cinq visiteurs pour un site mesuré sans bandeau.
     avg_session_seconds: Option<f64>,
     /// Visiteurs additionnés sur plusieurs journées archivées : un majorant.
     visitors_estimated: bool,

@@ -90,8 +90,8 @@ pub struct Archived {
 /// rangées hier dans le lendemain tombent aujourd'hui dans ce jour) : ses comptes s'ajoutent à
 /// ceux de l'archive. Les visiteurs uniques de ce jour deviennent alors une estimation majorée.
 ///
-/// L'archive n'a pas de fin : en mode sans bandeau, elle ne garde que ce que le mode montre, et un jour
-/// de moins de cinq visites n'y laisse que ses totaux. Ses répartitions décriraient ses rares visiteurs.
+/// L'archive n'a pas de fin : en mode sans bandeau, elle ne garde ni canal ni campagne, et un jour de
+/// moins de cinq visiteurs n'y laisse que ses totaux. Ses répartitions décriraient ces rares personnes.
 pub async fn archive_day(
     client: &impl GenericClient,
     scope: &QueryContext,
@@ -100,8 +100,8 @@ pub async fn archive_day(
     let range = DayRange::new(day, day, scope.tz).ok_or_else(|| AppError::Internal(format!("jour {day} invalide")))?;
     let project = scope.id;
     let anchor = "s.project_id = $1 AND s.anchor_at >= $3 AND s.anchor_at < $4";
-    let archived = client
-        .query_opt(
+    client
+        .execute(
             &format!(
                 "INSERT INTO audience_archive_days AS a (project_id, day, sessions, visitors, pageviews, events,
                                                         bounces, seconds, actions)
@@ -110,16 +110,15 @@ pub async fn archive_day(
                      sessions = a.sessions + EXCLUDED.sessions, visitors = a.visitors + EXCLUDED.visitors,
                      pageviews = a.pageviews + EXCLUDED.pageviews, events = a.events + EXCLUDED.events,
                      bounces = a.bounces + EXCLUDED.bounces, seconds = a.seconds + EXCLUDED.seconds,
-                     actions = a.actions + EXCLUDED.actions
-                 RETURNING sessions"
+                     actions = a.actions + EXCLUDED.actions"
             ),
             &[&project, &day, &range.start, &range.end],
         )
         .await?;
     let bounds = client
         .query_one(
-            "SELECT MIN(started_at), MAX(last_at) FROM sessions s WHERE s.project_id = $1 AND s.anchor_at >= $2
-                AND s.anchor_at < $3",
+            "SELECT MIN(started_at), MAX(last_at), COUNT(DISTINCT actor_id) FROM sessions s
+              WHERE s.project_id = $1 AND s.anchor_at >= $2 AND s.anchor_at < $3",
             &[&project, &range.start, &range.end],
         )
         .await?;
@@ -128,7 +127,7 @@ pub async fn archive_day(
         let events = delete_sessionless(client, project, &range).await?;
         return Ok(Archived { sessions: false, events, rows: events });
     };
-    if archived.is_some_and(|row| !scope.hides(row.get(0))) {
+    if !scope.hides(bounds.get(2)) {
         let dims: Vec<String> =
             Dimension::session_dims(scope.exempt).map(|(name, expr)| format!("('{name}', {expr})")).collect();
         client

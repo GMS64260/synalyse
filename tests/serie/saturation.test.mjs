@@ -71,11 +71,11 @@ test('budget d\'admission : les envois lents ne tiennent que ce qu\'ils ont envo
     // se disputeraient la place, et ceux qui sont refusés en cours de lecture rendraient une part
     // que plus personne ne reprend.
     let bulk = await settled();
-    for (let i = 0; i < 9; i += 1) {
-      held.push(slow(`/r?k=${p.public_key}&rid=${rid()}`, 2 * MIB, 2 * MIB - 4 * KIB));
-      const now = await settled();
-      if (now <= bulk + 64 * KIB) break;
-      bulk = now;
+    for (let refused = false; !refused;) {
+      held.push(slow(`/r?k=${p.public_key}&rid=${rid()}`, 2 * MIB, 2 * MIB - 4 * KIB, () => { refused = true; }));
+      // Reçu en entier ou refusé : sur une machine lente, la jauge peut rester immobile entre les deux.
+      while (!refused && (await gauge('synalyse_ingest_admitted_bytes')) < bulk + 2 * MIB - 64 * KIB) await new Promise((r) => setTimeout(r, 50));
+      bulk = await settled();
     }
     assert.ok(bulk <= budget - FLOOR + 64 * KIB, `les morceaux laissent la part des traceurs : ${bulk} sur ${budget}`);
     assert.ok(bulk >= budget - FLOOR - 2 * MIB, `part des envois en gros remplie : ${bulk}`);

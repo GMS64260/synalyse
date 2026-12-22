@@ -14,16 +14,17 @@ use tokio_postgres::{GenericClient, Row};
 use utoipa::ToSchema;
 
 use super::doc;
-use super::stats::{Period, parse_period, project_scope, report_transaction};
+use super::stats::{parse_period, project_scope, report_transaction};
 use crate::AppState;
-use crate::analysis::funnel::{self, FunnelCalculator, Hit, StepDef};
+use crate::analysis::funnel::{self, FunnelCalculator, Hit, MatchOp, StepDef};
 use crate::analysis::paths::PathCalculator;
 use crate::audit;
 use crate::auth::Principal;
 use crate::authz::{self, On, Permission, Resource};
 use crate::error::{AppError, ErrorBody};
+use crate::exempt;
 use crate::store::QueryContext;
-use crate::store::pg::product::each_event;
+use crate::store::pg::product::{each_event, visits};
 
 fn funnel_json(row: &Row) -> Value {
     json!({
@@ -52,6 +53,16 @@ fn clean(body: FunnelBody) -> Result<(String, Vec<StepDef>), AppError> {
         return Err(AppError::bad("Donnez un nom à l'entonnoir."));
     }
     Ok((name, funnel::sanitize(body.steps).map_err(AppError::BadRequest)?))
+}
+
+/// En mode sans bandeau, une étape est une page ou une action précise. Un motif réunit des pages au choix
+/// de qui le saisit : en ajouter une à un ensemble connu ferait basculer l'arrondi, et trahirait une
+/// visite isolée.
+fn precise(scope: &QueryContext, steps: &[StepDef]) -> Result<(), AppError> {
+    if scope.exempt && steps.iter().any(|step| step.op != MatchOp::Equals) {
+        return Err(exempt::closed("une étape d'entonnoir y est une page ou un événement précis, pas un motif."));
+    }
+    Ok(())
 }
 
 /// Ce que le journal d'audit garde d'un entonnoir : son nom et ses étapes.
@@ -117,6 +128,7 @@ pub async fn create_funnel(
             .await?;
     let (name, steps) = clean(body)?;
     let tx = client.transaction().await?;
+    precise(&project_scope(&*tx, project_id).await?, &steps)?;
     let row = tx
         .query_one(
             &format!("INSERT INTO funnels (project_id, name, steps, created_by) VALUES ($1, $2, $3, $4) RETURNING {FUNNEL_COLUMNS}"),
@@ -161,6 +173,7 @@ pub async fn update_funnel(
     .await?;
     let (name, steps) = clean(body)?;
     let tx = client.transaction().await?;
+    precise(&project_scope(&*tx, project_id).await?, &steps)?;
     let before = tx
         .query_opt(
             &format!(
@@ -231,34 +244,6 @@ pub async fn delete_funnel(
     Ok(Json(json!({ "deleted": funnel_id })))
 }
 
-/// Lit les événements des visites de la période (filtres compris), groupés par visite et
-/// triés par date, et les passe un à un à `each`. Rend le contexte de lecture : le mode du site
-/// décide de la forme du résultat.
-async fn each_hit(
-    client: &impl GenericClient,
-    project_id: i64,
-    period: &Period,
-    query: &HashMap<String, String>,
-    pageviews_only: bool,
-    mut each: impl FnMut(&Hit),
-) -> Result<QueryContext, AppError> {
-    let scope = project_scope(client, project_id).await?;
-    let filters = scope.filters(query)?;
-    let range = period.range(&scope)?;
-    each_event(client, &scope, &range, &filters, pageviews_only, |event| {
-        let pageview = event.is_pageview();
-        each(&Hit {
-            session: event.session,
-            ts_ms: event.ts_ms,
-            pageview,
-            path: event.path,
-            name: (!pageview).then_some(event.name),
-        })
-    })
-    .await?;
-    Ok(scope)
-}
-
 async fn run_funnel(
     client: &impl GenericClient,
     project_id: i64,
@@ -266,10 +251,24 @@ async fn run_funnel(
     steps: &[StepDef],
 ) -> Result<Value, AppError> {
     let period = parse_period(query)?;
-    let mut calculator = FunnelCalculator::new(steps).map_err(AppError::BadRequest)?;
-    let scope = each_hit(client, project_id, &period, query, false, |hit| calculator.push(hit)).await?;
-    let result = if scope.exempt { calculator.finish_coarse() } else { calculator.finish() };
-    let mut report = serde_json::to_value(result).expect("rapport sérialisable");
+    let scope = project_scope(client, project_id).await?;
+    let filters = scope.filters(query)?;
+    precise(&scope, steps)?;
+    let range = period.range(&scope)?;
+    let mut calculator = FunnelCalculator::new(steps, scope.exempt).map_err(AppError::BadRequest)?;
+    each_event(client, &scope, &range, &filters, false, |event| {
+        let pageview = event.is_pageview();
+        calculator.push(&Hit {
+            session: event.session,
+            visitor: event.visitor,
+            ts_ms: event.ts_ms,
+            pageview,
+            path: event.path,
+            name: (!pageview).then_some(event.name),
+        })
+    })
+    .await?;
+    let mut report = serde_json::to_value(calculator.finish()).expect("rapport sérialisable");
     report["rounded"] = json!(scope.exempt);
     report["from"] = json!(period.from);
     report["to"] = json!(period.to);
@@ -387,13 +386,18 @@ pub async fn paths(
     let period = parse_period(&query)?;
     let mut client = state.pool.get().await?;
     authz::check(&**client, &principal, On::Project(project_id), Permission::ReadAnalytics, Resource::None).await?;
-    let number = |key: &str, default: usize| query.get(key).and_then(|v| v.parse().ok()).unwrap_or(default);
-    let mut calculator = PathCalculator::new(number("depth", 5), number("max_nodes", 6), query.get("start").cloned());
     let tx = report_transaction(&mut client).await?;
-    let scope = each_hit(&*tx, project_id, &period, &query, true, |hit| calculator.push(hit.session, hit.path)).await?;
+    let scope = project_scope(&*tx, project_id).await?;
+    let filters = scope.filters(&query)?;
+    let range = period.range(&scope)?;
+    let number = |key: &str, default: usize| query.get(key).and_then(|v| v.parse().ok()).unwrap_or(default);
+    let start = query.get("start").cloned();
+    let mut calculator = PathCalculator::new(number("depth", 5), number("max_nodes", 6), start, scope.exempt);
+    each_event(&*tx, &scope, &range, &filters, true, |event| calculator.push(event.session, event.visitor, event.path))
+        .await?;
+    let sessions = visits(&*tx, &scope, &range, &filters).await?;
     tx.commit().await?;
-    let result = if scope.exempt { calculator.finish_coarse() } else { calculator.finish() };
-    let mut result = serde_json::to_value(result).expect("parcours sérialisables");
+    let mut result = serde_json::to_value(calculator.finish(sessions.unsigned_abs())).expect("parcours sérialisables");
     result["rounded"] = json!(scope.exempt);
     result["from"] = json!(period.from);
     result["to"] = json!(period.to);

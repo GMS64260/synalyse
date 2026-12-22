@@ -607,9 +607,9 @@ pub struct Summary {
     archive_excluded: bool,
     /// Visiteurs additionnés sur plusieurs journées archivées : un majorant.
     visitors_estimated: bool,
-    /// Null sous cinq visites pour un site mesuré sans bandeau.
+    /// Null sous cinq visiteurs pour un site mesuré sans bandeau.
     bounce_rate: Option<f64>,
-    /// Null sous cinq visites pour un site mesuré sans bandeau.
+    /// Null sous cinq visiteurs pour un site mesuré sans bandeau.
     avg_session_seconds: Option<f64>,
     /// Série par jour (sans `interval=hour`).
     by_day: Option<Vec<DayPoint>>,
@@ -641,7 +641,7 @@ pub struct Breakdown {
 /// `sessions` ; `page` : `pageviews` ; `event` : `count`.
 #[derive(ToSchema)]
 pub struct BreakdownOthers {
-    /// Nombre de lignes réunies.
+    /// Nombre de lignes réunies, à la dizaine lui aussi : zéro veut dire aucune, ou moins de cinq.
     labels: i64,
     sessions: Option<i64>,
     pageviews: Option<i64>,
@@ -690,7 +690,7 @@ pub struct GoalReport {
     from: NaiveDate,
     to: NaiveDate,
     /// Site mesuré sans bandeau : conversions à la dizaine la plus proche, taux calculés sur elles ; zéro
-    /// veut dire moins de cinq visites converties.
+    /// veut dire moins de cinq visiteurs.
     rounded: bool,
     goals: Vec<GoalReportRow>,
 }
@@ -734,7 +734,7 @@ pub struct FunnelReport {
     #[serde(flatten)]
     result: FunnelResult,
     /// Site mesuré sans bandeau : nombres à la dizaine la plus proche, taux calculés sur eux, rien sous
-    /// cinq visites. `sessions_in_period` et les délais médians restent exacts.
+    /// cinq visiteurs. `sessions_in_period` et les délais médians restent exacts.
     rounded: bool,
     from: NaiveDate,
     to: NaiveDate,
@@ -749,7 +749,7 @@ pub struct FunnelReport {
 pub struct PathsReport {
     #[serde(flatten)]
     result: PathsResult,
-    /// Site mesuré sans bandeau : nombres à la dizaine la plus proche, pages de moins de cinq visites
+    /// Site mesuré sans bandeau : nombres à la dizaine la plus proche, pages de moins de cinq visiteurs
     /// réunies avec les autres. `sessions_in_period` reste exact.
     rounded: bool,
     from: NaiveDate,

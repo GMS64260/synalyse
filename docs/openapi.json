@@ -6503,7 +6503,7 @@
           "labels": {
             "type": "integer",
             "format": "int64",
-            "description": "Nombre de lignes réunies."
+            "description": "Nombre de lignes réunies, à la dizaine lui aussi : zéro veut dire aucune, ou moins de cinq."
           },
           "sessions": {
             "type": [
@@ -6926,7 +6926,7 @@
             "properties": {
               "rounded": {
                 "type": "boolean",
-                "description": "Site mesuré sans bandeau : nombres à la dizaine la plus proche, taux calculés sur eux, rien sous\ncinq visites. `sessions_in_period` et les délais médians restent exacts."
+                "description": "Site mesuré sans bandeau : nombres à la dizaine la plus proche, taux calculés sur eux, rien sous\ncinq visiteurs. `sessions_in_period` et les délais médians restent exacts."
               },
               "from": {
                 "type": "string",
@@ -7058,7 +7058,7 @@
           },
           "rounded": {
             "type": "boolean",
-            "description": "Site mesuré sans bandeau : conversions à la dizaine la plus proche, taux calculés sur elles ; zéro\nveut dire moins de cinq visites converties."
+            "description": "Site mesuré sans bandeau : conversions à la dizaine la plus proche, taux calculés sur elles ; zéro\nveut dire moins de cinq visiteurs."
           },
           "goals": {
             "type": "array",
@@ -7873,7 +7873,7 @@
             "properties": {
               "rounded": {
                 "type": "boolean",
-                "description": "Site mesuré sans bandeau : nombres à la dizaine la plus proche, pages de moins de cinq visites\nréunies avec les autres. `sessions_in_period` reste exact."
+                "description": "Site mesuré sans bandeau : nombres à la dizaine la plus proche, pages de moins de cinq visiteurs\nréunies avec les autres. `sessions_in_period` reste exact."
               },
               "from": {
                 "type": "string",
@@ -7959,7 +7959,7 @@
               "null"
             ],
             "format": "double",
-            "description": "Null sous cinq visites pour un site mesuré sans bandeau."
+            "description": "Null sous cinq visiteurs pour un site mesuré sans bandeau."
           },
           "avg_session_seconds": {
             "type": [
@@ -7967,7 +7967,7 @@
               "null"
             ],
             "format": "double",
-            "description": "Null sous cinq visites pour un site mesuré sans bandeau."
+            "description": "Null sous cinq visiteurs pour un site mesuré sans bandeau."
           },
           "visitors_estimated": {
             "type": "boolean",
@@ -8925,7 +8925,7 @@
             "items": {
               "$ref": "#/components/schemas/NextPage"
             },
-            "description": "Où sont allées les visites qui ont abandonné après cette étape."
+            "description": "Où sont allées les visites qui ont abandonné après cette étape, les cinq cas les plus fréquents.\nPour un site mesuré sans bandeau, les lignes dont la somme tient dans `dropped`."
           },
           "dropped_sessions": {
             "type": "array",
@@ -8994,7 +8994,7 @@
               "null"
             ],
             "format": "double",
-            "description": "Null sous cinq visites pour un site mesuré sans bandeau."
+            "description": "Null sous cinq visiteurs pour un site mesuré sans bandeau."
           },
           "avg_session_seconds": {
             "type": [
@@ -9002,7 +9002,7 @@
               "null"
             ],
             "format": "double",
-            "description": "Null sous cinq visites pour un site mesuré sans bandeau."
+            "description": "Null sous cinq visiteurs pour un site mesuré sans bandeau."
           },
           "by_day": {
             "type": [

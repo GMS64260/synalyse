@@ -103,9 +103,9 @@ impl QueryContext {
         Ok(filters)
     }
 
-    /// Un effectif trop petit pour être montré, en mode sans bandeau.
-    pub fn hides(&self, count: i64) -> bool {
-        self.exempt && count < exempt::MIN_COUNT
+    /// Trop peu de visiteurs pour être montrés, en mode sans bandeau.
+    pub fn hides(&self, visitors: i64) -> bool {
+        self.exempt && visitors < exempt::MIN_COUNT
     }
 
     /// Un effectif tel qu'il se montre : à la dizaine en mode sans bandeau.

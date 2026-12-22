@@ -13,9 +13,11 @@
 //! - **À la lecture** : aucun filtre ; pas de canal ni de campagne ; ni personne, ni enregistrement, ni
 //!   rétention ([`closed`]). Tout nombre qui porte un trait d'une visite (page, action, objectif,
 //!   provenance, appareil, étape) est arrondi à la dizaine, et rien ne se montre sous [`MIN_COUNT`]
-//!   ([`rounded`]) ; un ordre, un écart ou un taux se calcule sur les nombres arrondis et ne dit rien de
-//!   plus qu'eux. Seuls les totaux d'une période restent exacts.
-//! - **À l'archivage** : un jour de moins de cinq visites ne laisse que ses totaux (`store::pg::archive`).
+//!   visiteurs ([`rounded`], [`Crowd`]) : cinq visites peuvent être celles d'une seule personne. Un ordre,
+//!   un écart ou un taux se calcule sur les nombres arrondis et ne dit rien de plus qu'eux. Qui lit un
+//!   rapport ne choisit pas un ensemble de pages : y ajouter une page tue ferait basculer l'arrondi et la
+//!   trahirait. Seuls les totaux d'une période restent exacts.
+//! - **À l'archivage** : un jour de moins de cinq visiteurs ne laisse que ses totaux (`store::pg::archive`).
 //!
 //! Le mode s'applique à toute lecture, même de ce qui a été reçu avant lui ; il n'efface rien.
 
@@ -24,7 +26,7 @@ use serde_json::{Value, json};
 use crate::error::AppError;
 use crate::store::MATOMO_GOAL;
 
-/// Effectif en dessous duquel une ligne n'est pas montrée : son arrondi à la dizaine est nul.
+/// Nombre de visiteurs en dessous duquel rien n'est montré. L'arrondi à la dizaine y est nul.
 pub const MIN_COUNT: i64 = 5;
 
 /// Conservation la plus longue des visites détaillées, en jours : vingt-cinq mois.
@@ -38,6 +40,42 @@ pub fn rounded(count: i64) -> i64 {
 /// Comme [`rounded`], pour les moteurs d'analyse.
 pub fn rounded_u64(count: u64) -> u64 {
     count.saturating_add(MIN_COUNT.unsigned_abs()) / 10 * 10
+}
+
+/// Les visites qui partagent un trait, comptées par les moteurs d'analyse, et leurs premiers visiteurs :
+/// de quoi savoir s'ils sont [`MIN_COUNT`]. Sans visiteur donné (site ordinaire), un simple compteur.
+#[derive(Debug, Clone, Default)]
+pub struct Crowd {
+    pub visits: u64,
+    visitors: Vec<i64>,
+}
+
+impl Crowd {
+    pub fn add(&mut self, visitor: Option<i64>) {
+        self.visits += 1;
+        self.meet(visitor);
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.visits += other.visits;
+        other.visitors.iter().for_each(|visitor| self.meet(Some(*visitor)));
+    }
+
+    fn meet(&mut self, visitor: Option<i64>) {
+        if let Some(visitor) = visitor.filter(|v| !self.enough() && !self.visitors.contains(v)) {
+            self.visitors.push(visitor);
+        }
+    }
+
+    /// Vrai à partir de [`MIN_COUNT`] visiteurs différents.
+    pub fn enough(&self) -> bool {
+        self.visitors.len() as i64 >= MIN_COUNT
+    }
+
+    /// Visites telles qu'elles se montrent : à la dizaine, zéro sous [`MIN_COUNT`] visiteurs.
+    pub fn shown(&self) -> u64 {
+        if self.enough() { rounded_u64(self.visits) } else { 0 }
+    }
 }
 
 /// La seule propriété gardée d'un événement : le numéro d'un objectif Matomo, qu'un objectif du site
@@ -63,6 +101,26 @@ mod tests {
             assert_eq!(rounded_u64(exact.unsigned_abs()), shown.unsigned_abs(), "{exact}");
         }
         assert_eq!(rounded(MIN_COUNT - 1), 0, "sous le seuil, une ligne vaut zéro");
+    }
+
+    #[test]
+    fn five_visits_of_one_person_are_not_a_crowd() {
+        let crowd = |visitors: &[i64]| {
+            let mut crowd = Crowd::default();
+            visitors.iter().for_each(|visitor| crowd.add(Some(*visitor)));
+            crowd
+        };
+        assert_eq!((crowd(&[1; 30]).visits, crowd(&[1; 30]).shown()), (30, 0));
+        assert_eq!((crowd(&[1, 2, 3, 4, 4, 4]).shown(), crowd(&[1, 2, 3, 4, 5]).shown()), (0, 10));
+        assert_eq!(crowd(&[1, 2, 3, 4, 5, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7]).shown(), 20, "les visites, à la dizaine");
+        let mut both = crowd(&[1, 2, 3]);
+        both.merge(&crowd(&[3, 4]));
+        assert_eq!((both.visits, both.shown()), (5, 0), "quatre personnes en tout");
+        both.merge(&crowd(&[5]));
+        assert_eq!((both.visits, both.shown()), (6, 10));
+        let mut plain = Crowd::default();
+        plain.add(None);
+        assert_eq!((plain.visits, plain.shown()), (1, 0));
     }
 
     #[test]

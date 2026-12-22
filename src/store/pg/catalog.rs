@@ -16,7 +16,8 @@ use super::Sql;
 use super::audience::Dimension;
 use crate::analysis::insight::{MAX_VALUE_CHARS, On, Property};
 use crate::error::AppError;
-use crate::store::{PAGE_TITLE, PAGEVIEW, QueryContext};
+use crate::exempt::MIN_COUNT;
+use crate::store::{PAGE_TITLE, PAGEVIEW, QueryContext, day_start};
 
 const DAYS: i64 = 30;
 /// Événements, personnes ou visites lus pour des suggestions.
@@ -55,21 +56,33 @@ pub struct Value {
 }
 
 /// Noms des événements reçus, du plus fréquent au plus rare.
+///
+/// Les trente jours commencent à minuit, à l'heure du site : une fenêtre qui glisse à la minute donnerait, en mode
+/// sans bandeau, l'heure de l'action qui en sort. L'ordre y suit les nombres arrondis, comme dans
+/// `audience::breakdown`.
 pub async fn events(
     client: &impl GenericClient,
     scope: &QueryContext,
     now: DateTime<Utc>,
 ) -> Result<Vec<Event>, AppError> {
+    let first = now.with_timezone(&scope.tz).date_naive() - Duration::days(DAYS);
+    let start = day_start(first, scope.tz).unwrap_or(now - Duration::days(DAYS));
+    let (least, order) = if scope.exempt {
+        (MIN_COUNT, format!("(COUNT(*) + {MIN_COUNT}) / 10 DESC"))
+    } else {
+        (0, "COUNT(*) DESC".into())
+    };
     let rows = client
         .query(
-            "SELECT name, COUNT(*), COUNT(DISTINCT actor_id) FROM events
-              WHERE project_id = $1 AND ts >= $2 AND ts < $3
-              GROUP BY name ORDER BY 2 DESC, name COLLATE \"C\" LIMIT $4",
-            &[&scope.id, &(now - Duration::days(DAYS)), &(now + Duration::days(1)), &MAX_NAMES],
+            &format!(
+                "SELECT name, COUNT(*) FROM events WHERE project_id = $1 AND ts >= $2 AND ts < $3
+                  GROUP BY name HAVING COUNT(DISTINCT actor_id) >= {least}
+                  ORDER BY {order}, name COLLATE \"C\" LIMIT $4"
+            ),
+            &[&scope.id, &start, &(now + Duration::days(1)), &MAX_NAMES],
         )
         .await?;
-    let known = rows.iter().filter(|row| !scope.hides(row.get(2)));
-    Ok(known.map(|row| Event { name: row.get(0), count: scope.rounded(row.get(1)) }).collect())
+    Ok(rows.iter().map(|row| Event { name: row.get(0), count: scope.rounded(row.get(1)) }).collect())
 }
 
 /// `FROM` d'un échantillon : les derniers événements, d'un nom précis si `event` en donne un.

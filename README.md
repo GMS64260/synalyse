@@ -1,8 +1,8 @@
 # Synalyse
 
-Mesure d'audience et analyse produit auto-hébergées : entonnoirs, parcours, rétention, enregistrements de session et heatmaps. Un binaire Rust et un PostgreSQL, là où les plateformes équivalentes demandent une quarantaine de conteneurs.
+Mesure d'audience et analyse produit auto-hébergées : tendances, entonnoirs, parcours, rétention et enregistrements de session. Un binaire Rust et un PostgreSQL, là où les plateformes équivalentes demandent une quarantaine de conteneurs.
 
-> Projet jeune : la mesure d'audience, les entonnoirs, les parcours, la rétention, les fiches d'utilisateurs et les enregistrements de session fonctionnent, le reste de la feuille de route est à venir. Les versions publiées et leurs notes sont dans les [releases](https://github.com/GMS64260/synalyse/releases).
+> Projet jeune : la mesure d'audience, les [analyses](docs/analyses.md) (tendances, assiduité, cycle de vie), les entonnoirs, les parcours, la rétention, les fiches d'utilisateurs et les enregistrements de session fonctionnent, le reste de la feuille de route est à venir. Les versions publiées et leurs notes sont dans les [releases](https://github.com/GMS64260/synalyse/releases).
 
 ## Pourquoi
 
@@ -22,10 +22,11 @@ PostHog répond au besoin, mais son auto-hébergement demande 16 Go de RAM, Clic
 |---|---|---|
 | 0 | Socle : schéma, organisations et projets, comptes, ingestion, traceur | Fait |
 | 1 | Mesure d'audience et interface web | Fait |
-| 1 bis | Collecte et rapports compatibles Matomo, import des visites brutes et objectifs | Implémenté en développement. Pilote et copie de l’historique réel à valider |
+| 1 bis | Collecte et rapports compatibles Matomo, import des visites brutes et objectifs | Fait |
 | 2 | Entonnoirs et parcours des visiteurs | Fait |
 | 3 | Utilisateurs identifiés, fiches, rétention | Fait (cohortes enregistrées à venir) |
 | 4 | Enregistrements de session : consentement, masquage, lecteur | Fait |
+| 4 bis | Analyses : tendances, formules, répartitions, conditions, comparaison, assiduité, cycle de vie, fichier CSV | Fait |
 | 5 | Heatmaps | À venir |
 | 6 | Capture automatique des clics, erreurs JavaScript | À venir |
 | 7 | Feature flags, tests A/B, sondages | À venir |

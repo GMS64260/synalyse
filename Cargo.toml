@@ -1,6 +1,6 @@
 [package]
 name = "synalyse"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 description = "Mesure d'audience et analyse produit auto-hébergées, en Rust."
@@ -24,6 +24,8 @@ hyper = { version = "1.13.0", features = ["server", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "server", "http1", "server-graceful", "service"] }
 libc = "0.2"
 regex = "1.13.2"
+# Taille d'un motif, avant de le confier à PostgreSQL (src/analysis/pattern.rs). Déjà tiré par regex.
+regex-syntax = "0.8.12"
 # TLS vers PostgreSQL : rustls avec le fournisseur ring (architecture § 8.6), sans aws-lc.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.230", features = ["derive"] }

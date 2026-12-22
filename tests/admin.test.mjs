@@ -439,6 +439,21 @@ test('un rôle propre à un projet restreint, élargit ou ferme l\'accès d\'un 
   assert.equal(changes[0].target.id, String(m.user));
 });
 
+test('un site passé sans bandeau ne montre pas au support ce que son accès ne lui ouvrait pas', { skip }, async () => {
+  const o = await owner('bandeau');
+  const p = await project(o.cookie, o.org, 'Avant');
+  const email = unique('support');
+  assert.equal((await cli(['admin', 'create', '--email', email, '--support'], { SYNALYSE_ADMIN_PASSWORD: PASSWORD })).code, 0);
+  const s = await login(email);
+  const query = { kind: 'trends', series: [{ filters: [{ on: 'person', key: 'email', op: 'is', values: ['ana@exemple.test'] }] }] };
+  const { body: { id } } = await call('POST', `/api/v1/projects/${p.id}/insights`, { cookie: o.cookie, body: { name: 'Ana', query } });
+  assert.equal((await call('POST', `/api/v1/orgs/${o.org}/support`, { cookie: o.cookie, body: { project_id: p.id, hours: 1 } })).status, 200);
+  const read = async () => { const { status, body } = await call('GET', `/api/v1/projects/${p.id}/insights/${id}`, { cookie: s }); return [status, body.query, body.restricted]; };
+  assert.deepEqual(await read(), [200, null, true]);
+  assert.equal((await call('PATCH', `/api/v1/projects/${p.id}`, { cookie: o.cookie, body: { exempt_mode: true } })).status, 200);
+  assert.deepEqual(await read(), [200, null, true], 'fermé pour tous, et d\'abord pour qui n\'y avait pas droit');
+});
+
 test('le support ne voit une organisation que par un accès ouvert, borné, journalisé', { skip }, async () => {
   const o = await owner('client');
   const p = await project(o.cookie, o.org, 'Boutique');

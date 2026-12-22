@@ -8,7 +8,8 @@
 //   compressées ou non, réglages de compression ;
 // - lectures : les écrans d'analyse du projet (résumé, répartitions, filtre de page, temps réel,
 //   entonnoir, parcours, rétention, visiteurs, fiche et fil d'une personne, rapport Matomo) sur 7,
-//   30, 90 et 365 jours : première lecture et médiane de trois ;
+//   30, 90 et 365 jours, puis des analyses (docs/analyses.md) des plus simples aux plus lourdes,
+//   sans leur cache : première lecture et médiane de trois ;
 // - ingestion : banc de référence (tests/banc/rafale.mjs --reference --strict --projet <id>) dans le
 //   projet rempli, donc au milieu de ses index pleins, pendant qu'une exploration de 30 jours tourne
 //   en boucle sur ce projet (ventilation des pages, entonnoir, parcours, l'un après l'autre, comme un
@@ -194,6 +195,40 @@ async function reads() {
   if (busiest.length) {
     out.push(await timed('fiche de la personne la plus active', 'GET', `${base}/visitors/${busiest[0][0]}`));
     out.push(await timed('fil de la personne la plus active (100)', 'GET', `${base}/visitors/${busiest[0][0]}/events?limit=100`));
+  }
+  const quantity = { on: 'event', key: 'quantite' };
+  const analyses = {
+    'tout le site, visiteurs': { series: [{ math: 'visitors' }] },
+    'trois séries et une formule, comparées': { compare: 'previous', formulas: [{ expr: 'B/A*100' }],
+      series: [{ page: '/', math: 'sessions' }, { page: '/tarifs', math: 'sessions' }, { events: ['Formulaire envoyé'], math: 'visitors' }] },
+    'pages vues réparties par adresse': { series: [{ events: ['$pageview'] }], breakdown: { by: [{ on: 'page', key: 'path' }], limit: 10 } },
+    'visiteurs répartis par navigateur et appareil': { series: [{ math: 'visitors' }],
+      breakdown: { by: [{ on: 'session', key: 'browser' }, { on: 'session', key: 'device' }], limit: 25 } },
+    'somme d\'une propriété par module': { series: [{ events: ['saisie enregistrée', 'récolte saisie'], math: 'sum', property: quantity }],
+      breakdown: { by: [{ on: 'event', key: 'module' }], limit: 10 } },
+    'centile 95 d\'une propriété': { series: [{ events: ['saisie enregistrée'], math: 'p95', property: quantity }] },
+    'condition sur le titre et la visite': { series: [{ events: ['$pageview'], math: 'visitors' }], where: { match: 'any', groups: [
+      { match: 'all', filters: [{ on: 'page', key: 'title', op: 'contains', values: ['tarifs'] }] },
+      { match: 'all', filters: [{ on: 'session', key: 'channel', op: 'is', values: ['1'] }] }] } },
+    'actifs sur 7 et 30 jours': { series: [{ math: 'active_7d' }, { math: 'active_30d' }] },
+    'dix séries réparties': { series: Array.from({ length: 10 }, (_, i) => ({ events: ['$pageview'], math: i % 2 ? 'visitors' : 'total' })),
+      breakdown: { by: [{ on: 'page', key: 'path' }], limit: 50 } },
+    assiduité: { kind: 'stickiness', series: [{}] },
+    'cycle de vie': { kind: 'lifecycle', series: [{}] },
+  };
+  for (const [label, query] of Object.entries(analyses)) {
+    out.push(await timed(`analyse 30 j : ${label}`, 'POST', `${base}/insights/preview?refresh=true`,
+      { kind: 'trends', interval: 'day', period: { from: shift(yesterday, -29), to: yesterday }, ...query }));
+  }
+  for (const what of ['events', 'properties?on=event', 'values?on=event&key=module']) {
+    out.push(await timed(`catalogue ${what}`, 'GET', `${base}/insights/catalog/${what}`));
+  }
+  // Sans bandeau, le total des événements se compte nom par nom.
+  if ((await call('PATCH', base, { cookie, body: { exempt_mode: true } })).status === 200) {
+    for (const days of [30, 90]) out.push(await timed(`sans bandeau, résumé ${days} j`, 'GET', `${base}/stats/summary?${period(days)}`));
+    out.push(await timed('sans bandeau, analyse 90 j : tous les événements', 'POST', `${base}/insights/preview?refresh=true`,
+      { kind: 'trends', interval: 'week', period: { from: shift(yesterday, -89), to: yesterday }, series: [{}] }));
+    await call('PATCH', base, { cookie, body: { exempt_mode: false } });
   }
   // Rapport Matomo : site associé et jeton compatible, le temps de la mesure.
   const site = 900_000 + (PROJECT % 100_000);

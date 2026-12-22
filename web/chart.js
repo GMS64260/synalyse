@@ -8,6 +8,9 @@ const compact = new Intl.NumberFormat('fr-FR', { notation: 'compact', maximumFra
 export const axisNumber = (value) => (Math.abs(value) >= 10000 ? compact : nf).format(value);
 /** Courbes nommées à leur bout, en plus de la légende. */
 const NAMED = 4;
+/** Se lit après une date que la période, ou l'instant présent, coupe. */
+export const PARTLY = ' (en partie)';
+const given = (value) => value !== null && value !== undefined;
 
 /** Graduations d'un axe qui contient zéro : des nombres ronds, quatre ou cinq intervalles au plus. */
 export function graduations(min, max, whole = false) {
@@ -89,7 +92,7 @@ export function timeChart({
   const compared = series.some((s) => s.previous?.some((value) => value));
   const bars = kind === 'bars' || kind === 'stacked';
   // Un curseur (« slider ») reçoit les flèches même d'un lecteur d'écran, qui en garde l'usage sur un simple groupe.
-  const plot = h('div', { class: 'plot', tabindex: '0', role: 'slider', 'aria-label': `${label}, pas à pas`,
+  const plot = h('div', { class: 'plot', tabindex: '0', role: 'slider', 'aria-label': `${label}, valeur par valeur`,
     'aria-valuemin': 1, 'aria-valuemax': steps.length, 'aria-valuenow': steps.length, 'aria-valuetext': phrase(steps.length - 1, series) });
   const tip = h('div', { class: 'tip', 'aria-hidden': 'true', hidden: true });
   let width = 0; let scene = null; let at = null;
@@ -98,7 +101,7 @@ export function timeChart({
   function phrase(i, shown) {
     if (!steps[i]) return '';
     const read = shown.map((s) => `${s.name} ${say(s.values[i], s)}${s.previous && compared ? `, avant ${say(s.previous[i], s)}` : ''}`);
-    return `${steps[i].long}${steps[i].incomplete ? ' (incomplet)' : ''} : ${read.join(' ; ')}`;
+    return `${steps[i].long}${steps[i].incomplete ? PARTLY : ''} : ${read.join(' ; ')}`;
   }
 
   function draw() {
@@ -168,7 +171,8 @@ export function timeChart({
       text.textContent = `${goal.label ? `${goal.label} : ` : ''}${format(goal.value)}`;
       root.append(text);
     });
-    const topsOf = (s, rank) => (piled ? piled[rank].map(([, high]) => high) : s.values);
+    // Empilée ou non, une valeur inconnue interrompt sa courbe : la tracer à zéro la ferait lire « rien ».
+    const topsOf = (s, rank) => (piled ? piled[rank].map(([, high], i) => (given(s.values[i]) ? high : null)) : s.values);
     if (!bars) {
       shown.forEach((s, rank) => {
         const group = svg('g', { class: `c${s.color}` });
@@ -177,7 +181,7 @@ export function timeChart({
           const feet = piled ? piled[rank].map(([low]) => low) : s.values.map((value) => (value === null ? null : 0));
           group.append(svg('path', { class: 'fill', d: areaPath(tops, feet, x, y) }));
         }
-        if (s.previous && !piled) group.append(svg('path', { class: 'before', d: linePath(s.previous.slice(0, steps.length), x, y) }));
+        if (s.previous && !piled) group.append(svg('path', { class: shown.length > 1 ? 'before' : 'before alone', d: linePath(s.previous.slice(0, steps.length), x, y) }));
         // Un pas que la période ou l'instant présent coupe n'est pas une baisse : son trait est en pointillé.
         const whole = tops.map((value, i) => (steps[i].incomplete ? null : value));
         const partial = tops.map((value, i) => (steps[i].incomplete || steps[i - 1]?.incomplete || steps[i + 1]?.incomplete ? value : null));
@@ -202,11 +206,11 @@ export function timeChart({
     // Des valeurs qui se touchent ne se lisent plus : elles restent dans l'infobulle et le tableau.
     if (written && band >= 34 && (kind === 'stacked' || shown.length === 1)) {
       steps.forEach((step, i) => {
+        if (!shown.some((s) => given(s.values[i]))) return;
         const value = kind === 'stacked' ? shown.reduce((sum, s) => sum + (s.values[i] ?? 0), 0) : shown[0].values[i];
-        if (value === null || value === undefined) return;
         const head = kind === 'stacked' ? Math.max(0, ...shown.map((s, rank) => piled[rank][i][1])) : Math.max(0, value);
         const text = svg('text', { class: 'written', x: x(i), y: y(head) - 7, 'text-anchor': !bars && i === 0 ? 'start' : 'middle' });
-        text.textContent = kind === 'stacked' ? format(value) : say(value, shown[0]);
+        text.textContent = kind === 'stacked' && value ? format(value) : say(value, shown[0]);
         root.append(text);
       });
     }
@@ -235,7 +239,7 @@ export function timeChart({
     plot.setAttribute('aria-valuenow', at + 1);
     plot.setAttribute('aria-valuetext', phrase(at, shown));
     tip.replaceChildren(
-      h('span', { class: 'tip-when', text: `${steps[at].long}${steps[at].incomplete ? ', pas incomplet' : ''}` }),
+      h('span', { class: 'tip-when', text: `${steps[at].long}${steps[at].incomplete ? PARTLY : ''}` }),
       h('ul', {}, shown.map((s) => h('li', { class: `c${s.color}` }, h('i'), h('strong', { text: say(s.values[at], s) }),
         h('span', { text: s.name }), s.previous && compared ? h('em', { text: `avant : ${say(s.previous[at], s)}` }) : null))));
     tip.hidden = false;
@@ -284,8 +288,9 @@ export function timeChart({
   return h('div', { class: 'chart multi' }, legend, plot, tip);
 }
 
-/** Parts d'un tout, en anneau. items : [{ name, color, value }], déjà réunis au-delà de huit. */
-export function shareChart({ items, format = nf.format, percent, label }) {
+/** Parts d'un tout, en anneau. items : [{ name, color, value, text, vague }], déjà réunis au-delà de huit ; `text` :
+ *  la valeur telle qu'elle se lit ; `vague` : elle n'est pas donnée, sa part non plus. */
+export function shareChart({ items, percent, label }) {
   const kept = items.filter((item) => item.value > 0);
   const total = kept.reduce((sum, item) => sum + item.value, 0);
   const root = svg('svg', { viewBox: '-100 -100 200 200', role: 'img', 'aria-label': label });
@@ -302,5 +307,5 @@ export function shareChart({ items, format = nf.format, percent, label }) {
   }
   return h('div', { class: 'shares' }, root, h('ul', { class: 'keys blocks column' }, items.map((item) =>
     h('li', {}, h('span', { class: `key c${item.color}` }, h('i'), h('span', { text: item.name })),
-      h('strong', { text: format(item.value) }), h('span', { class: 'pct', text: total ? percent(item.value / total) : '—' })))));
+      h('strong', { text: item.text }), h('span', { class: 'pct', text: total && !item.vague ? percent(item.value / total) : '—' })))));
 }

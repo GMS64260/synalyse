@@ -1,10 +1,13 @@
 //! Mesure d'audience : totaux, séries, ventilations et temps réel, lus sur les visites
 //! détaillées et, sans filtre, complétés par les journées archivées.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, DurationRound, NaiveDate, Utc};
 use tokio_postgres::GenericClient;
 
 use super::{Sql, session_day, session_where};
+use crate::analysis::interval::Interval;
 use crate::error::AppError;
 use crate::exempt::{self, MIN_COUNT};
 use crate::store::{DayRange, Filters, PAGEVIEW, QueryContext, custom_sql};
@@ -55,24 +58,82 @@ impl Totals {
     }
 
     /// Les totaux tels qu'ils se montrent. Sans bandeau, visites, visiteurs et pages vues restent exacts ; les
-    /// événements sont à la dizaine, et nuls sous cinq visiteurs : ôter les pages vues d'un compte exact dirait
-    /// l'événement d'un visiteur seul.
-    fn shown(mut self, scope: &QueryContext) -> Self {
-        for count in [&mut self.events, &mut self.actions] {
-            *count = if scope.hides(self.visitors) { 0 } else { scope.rounded(*count) };
+    /// autres événements sont ceux que leur liste montre, `listed`. Un compte à part, même arrondi, dirait par
+    /// différence ce que la liste tait. Les conversions d'un objectif Matomo n'y sont pas distinguées des actions.
+    fn shown(mut self, scope: &QueryContext, listed: i64) -> Self {
+        if scope.exempt {
+            self.events = self.pageviews + listed;
+            self.actions = self.events;
         }
         self
     }
 }
 
-/// Totaux des visites détaillées de la période, filtres compris.
+/// Les événements autres que les pages vues, tels que leur liste (`Dimension::Event`) les montre à un site mesuré
+/// sans bandeau : chaque nom à la dizaine, aucun de moins de cinq visiteurs.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Listed {
+    /// Dans la liste de la période entière.
+    pub whole: i64,
+    /// Dans celle de chaque pas, par son premier jour.
+    pub steps: BTreeMap<NaiveDate, i64>,
+}
+
+/// Lit [`Listed`], détail et archives réunis comme le fait [`breakdown`].
+pub async fn listed(
+    client: &impl GenericClient,
+    scope: &QueryContext,
+    range: &DayRange,
+    interval: Interval,
+) -> Result<Listed, AppError> {
+    let mut sql = Sql::new();
+    let filter = session_where(&mut sql, scope, range, &Filters::default());
+    let day = session_day(&sql.bind(scope.tz.name().to_string()));
+    let (label, predicate) = Dimension::Event.event_sql().expect("dimension d'événement");
+    let (lower, upper) = (sql.bind(range.start), sql.bind(range.events_end()));
+    let (project, from, to) = (sql.bind(scope.id), sql.bind(range.from), sql.bind(range.to));
+    let step = |day: &str| format!("date_trunc('{}', {day}::timestamp)::date", interval.name());
+    sql.text = format!(
+        "WITH hits AS (
+            SELECT {} AS step, {label} AS label, s.actor_id AS who, COUNT(*) AS hits
+              FROM events e JOIN sessions s ON s.project_id = e.project_id AND s.id = e.session_id
+             WHERE {filter} AND s.events > s.pageviews AND e.ts >= {lower} AND e.ts < {upper} AND ({predicate})
+             GROUP BY 1, 2, 3
+         ), parts AS (
+            SELECT step, label, COUNT(DISTINCT who) AS visitors, SUM(hits) AS hits FROM hits
+             GROUP BY GROUPING SETS ((step, label), (label))
+            UNION ALL
+            SELECT step, label, SUM(visitors), SUM(hits)
+              FROM (SELECT {} AS step, a.label, a.visitors, a.hits FROM audience_archive_breakdowns a
+                     WHERE a.project_id = {project} AND a.day BETWEEN {from} AND {to} AND a.dimension = 'event') a
+             GROUP BY GROUPING SETS ((step, label), (label))
+         )
+         SELECT step, SUM(hits)::bigint
+           FROM (SELECT step, ((SUM(hits)::bigint + {MIN_COUNT}) / 10) * 10 AS hits FROM parts
+                  GROUP BY step, label HAVING SUM(visitors) >= {MIN_COUNT}) shown
+          GROUP BY step",
+        step(&day),
+        step("a.day")
+    );
+    let mut listed = Listed::default();
+    for row in client.query(&sql.text, &sql.refs()).await? {
+        match row.get(0) {
+            Some(step) => _ = listed.steps.insert(step, row.get(1)),
+            None => listed.whole = row.get(1),
+        }
+    }
+    Ok(listed)
+}
+
+/// Totaux des visites détaillées de la période, filtres compris. Un site sans bandeau n'a pas de filtre : il lit
+/// [`whole`].
 pub async fn totals(
     client: &impl GenericClient,
     scope: &QueryContext,
     range: &DayRange,
     filters: &Filters,
 ) -> Result<Totals, AppError> {
-    Ok(counted(client, scope, range, filters).await?.shown(scope))
+    Ok(counted(client, scope, range, filters).await?.shown(scope, 0))
 }
 
 /// Les mêmes, avant tout arrondi.
@@ -101,7 +162,7 @@ pub async fn daily(
     sql.text =
         format!("SELECT {day} AS bucket, {METRICS} FROM sessions s WHERE {filter} GROUP BY bucket ORDER BY bucket");
     let rows = client.query(&sql.text, &sql.refs()).await?;
-    Ok(rows.iter().map(|r| (r.get(0), Totals::from_row(r, 1).shown(scope))).collect())
+    Ok(rows.iter().map(|r| (r.get(0), Totals::from_row(r, 1).shown(scope, 0))).collect())
 }
 
 /// Série par heure locale (0 à 23) d'une journée.
@@ -119,7 +180,7 @@ pub async fn hourly(
            FROM sessions s WHERE {filter} GROUP BY bucket ORDER BY bucket"
     );
     let rows = client.query(&sql.text, &sql.refs()).await?;
-    Ok(rows.iter().map(|r| (r.get(0), Totals::from_row(r, 1).shown(scope))).collect())
+    Ok(rows.iter().map(|r| (r.get(0), Totals::from_row(r, 1).shown(scope, 0))).collect())
 }
 
 /// Journée lue soit sur les visites détaillées, soit sur les agrégats archivés.
@@ -137,8 +198,23 @@ pub async fn audience_days(
     range: &DayRange,
 ) -> Result<Vec<AudienceDay>, AppError> {
     let mut days = counted_days(client, scope, range).await?;
-    days.iter_mut().for_each(|day| day.totals = day.totals.shown(scope));
+    show(client, scope, range, &mut days).await?;
     Ok(days)
+}
+
+/// Arrondit chaque journée, et rend les autres événements que montre la liste de la période entière.
+async fn show(
+    client: &impl GenericClient,
+    scope: &QueryContext,
+    range: &DayRange,
+    days: &mut [AudienceDay],
+) -> Result<i64, AppError> {
+    let acted = scope.exempt && days.iter().any(|day| day.totals.events > day.totals.pageviews);
+    let listed = if acted { listed(client, scope, range, Interval::Day).await? } else { Listed::default() };
+    for day in days {
+        day.totals = day.totals.shown(scope, listed.steps.get(&day.day).copied().unwrap_or_default());
+    }
+    Ok(listed.whole)
 }
 
 /// Les mêmes, avant tout arrondi.
@@ -188,15 +264,13 @@ pub async fn whole(client: &impl GenericClient, scope: &QueryContext, range: &Da
     let detailed = sum.sessions;
     let mut days = counted_days(client, scope, range).await?;
     let mut archived_days = 0;
-    for day in &mut days {
-        if day.archived {
-            sum.add(&day.totals);
-            archived_days += 1;
-        }
-        day.totals = day.totals.shown(scope);
+    for day in days.iter().filter(|day| day.archived) {
+        sum.add(&day.totals);
+        archived_days += 1;
     }
+    let listed = show(client, scope, range, &mut days).await?;
     let estimated = archived_days > 1 || (archived_days == 1 && detailed > 0);
-    Ok(Audience { totals: sum.shown(scope), archived_days, estimated, days })
+    Ok(Audience { totals: sum.shown(scope, listed), archived_days, estimated, days })
 }
 
 /// Nombre de journées archivées dans la période.
@@ -490,6 +564,19 @@ mod tests {
             assert_eq!(Dimension::parse(name).unwrap().is_acquisition(), closed, "{name}");
         }
         assert!(!Dimension::Page.is_acquisition() && !Dimension::Event.is_acquisition());
+    }
+
+    /// Mode sans bandeau : le total ne compte que les événements que leur liste montre.
+    #[test]
+    fn a_rare_action_never_shows_in_the_totals() {
+        let scope = |exempt| QueryContext::new(crate::store::ProjectScope { id: 1, tz: chrono_tz::UTC }, exempt);
+        let day = Totals { visitors: 40, pageviews: 74, events: 119, actions: 120, ..Totals::default() };
+        let shown = |listed| {
+            let totals = day.shown(&scope(true), listed);
+            (totals.visitors, totals.pageviews, totals.events, totals.actions)
+        };
+        assert_eq!([shown(0), shown(40)], [(40, 74, 74, 74), (40, 74, 114, 114)]);
+        assert_eq!(day.shown(&scope(false), 0), day);
     }
 
     /// Mode sans bandeau : tout est à la dizaine, et les petites lignes sont réunies.

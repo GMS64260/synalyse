@@ -74,33 +74,32 @@ pub struct Buckets {
     pub starts: Vec<NaiveDateTime>,
     /// Rang des pas que la période ou l'instant présent coupe : leur valeur n'est pas entière.
     pub incomplete: Vec<usize>,
-    /// Le dernier pas court encore.
-    pub running: bool,
+    /// Rang des pas qui n'ont pas eu lieu : à venir, ou heure que le passage à l'heure d'été saute. Leur valeur
+    /// n'est pas zéro, elle n'existe pas.
+    pub void: Vec<usize>,
 }
 
 impl Buckets {
-    /// Pas de la période `from`-`to`, bornes comprises. Une heure que le passage à l'heure d'été saute
-    /// n'existe pas : elle n'a pas de pas, plutôt qu'un faux zéro.
+    /// Pas de la période `from`-`to`, bornes comprises. L'heure que saute le passage à l'heure d'été garde sa
+    /// place, sans quoi toutes les suivantes se compareraient à l'heure d'à côté.
     pub fn new(interval: Interval, from: NaiveDate, to: NaiveDate, tz: Tz, now: DateTime<Utc>) -> Self {
         let first = from.and_time(NaiveTime::MIN);
         let end = to.and_time(NaiveTime::MIN) + Duration::days(1);
         let now = now.with_timezone(&tz).naive_local();
-        let mut starts = Vec::new();
-        let mut incomplete = Vec::new();
-        let mut running = false;
+        let (mut starts, mut incomplete, mut void) = (Vec::new(), Vec::new(), Vec::new());
         let mut start = interval.start(first);
         while start < end {
             let next = interval.next(start);
-            if interval != Interval::Hour || tz.from_local_datetime(&start).earliest().is_some() {
-                running = start <= now && now < next;
-                if start < first || next > end || running {
-                    incomplete.push(starts.len());
-                }
-                starts.push(start);
+            let skipped = interval == Interval::Hour && tz.from_local_datetime(&start).earliest().is_none();
+            if skipped || start > now {
+                void.push(starts.len());
+            } else if start < first || next > end || now < next {
+                incomplete.push(starts.len());
             }
+            starts.push(start);
             start = next;
         }
-        Self { interval, starts, incomplete, running }
+        Self { interval, starts, incomplete, void }
     }
 
     /// Rang d'un pas, d'après son début.
@@ -163,9 +162,10 @@ mod tests {
         // Le 22 décembre à 11 h 30, heure de Paris.
         let now = "2026-12-22T10:30:00Z";
         let days = buckets(Interval::Day, "2026-12-20", "2026-12-22", now);
-        assert_eq!((days.incomplete, days.running), (vec![2], true));
-        assert!(!buckets(Interval::Day, "2026-12-20", "2026-12-21", now).running);
-        assert_eq!(buckets(Interval::Hour, "2026-12-22", "2026-12-22", now).incomplete, [11]);
+        assert_eq!((days.incomplete, days.void), (vec![2], vec![]));
+        assert_eq!(buckets(Interval::Day, "2026-12-20", "2026-12-21", now).incomplete, [0usize; 0]);
+        let hours = buckets(Interval::Hour, "2026-12-22", "2026-12-22", now);
+        assert_eq!((hours.incomplete, hours.void), (vec![11], (12..24).collect()), "le reste du jour est à venir");
         assert_eq!(buckets(Interval::Month, "2026-12-01", "2026-12-31", now).incomplete, [0]);
         // À 23 h 30 UTC, le jour de Paris est déjà le lendemain.
         assert_eq!(buckets(Interval::Day, "2026-12-21", "2026-12-22", "2026-12-21T23:30:00Z").incomplete, [1]);
@@ -176,9 +176,9 @@ mod tests {
         let later = "2027-06-01T10:00:00Z";
         // Le 29 mars 2026, 2 h n'existe pas à Paris.
         let spring = buckets(Interval::Hour, "2026-03-29", "2026-03-29", later);
-        assert_eq!(spring.starts.len(), 23);
-        assert_eq!(&spring.labels()[1..3], ["2026-03-29T01:00", "2026-03-29T03:00"]);
+        assert_eq!((spring.starts.len(), spring.void), (24, vec![2]));
         // Le 25 octobre, 2 h existe deux fois : un seul pas les réunit.
-        assert_eq!(buckets(Interval::Hour, "2026-10-25", "2026-10-25", later).starts.len(), 24);
+        let autumn = buckets(Interval::Hour, "2026-10-25", "2026-10-25", later);
+        assert_eq!((autumn.starts.len(), autumn.void), (24, vec![]));
     }
 }

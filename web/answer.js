@@ -1,9 +1,9 @@
 // Réponse d'une analyse : ses noms, son graphique, son tableau et son fichier. L'éditeur s'en sert, et tout écran
 // qui montrera une analyse enregistrée fera de même : un même calcul se lit partout pareil.
 
-import { axisNumber, shareChart, timeChart } from './chart.js';
+import { PARTLY, axisNumber, shareChart, timeChart } from './chart.js';
 import { FILTER_NAMES, displayLabel, eventLabel } from './labels.js';
-import { change, count, csv, dayLabel, duration, h, longYear, nf, pf, stepLabel } from './ui.js';
+import { change, count, csv, dayLabel, duration, fr, h, longYear, nf, share, stepLabel } from './ui.js';
 
 /** Courbes d'un graphique : au-delà, les couleurs ne se distinguent plus, et le tableau prend le relais. */
 const DRAWN = 8;
@@ -15,7 +15,9 @@ const COLUMNS = 24;
 
 const STAGES = { new: ['Nouveaux', 1], returning: ['Fidèles', 3], back: ['Revenus', 7], gone: ['Partis', 2] };
 export const STEP_NAMES = { hour: ['heure', 'heures'], day: ['jour', 'jours'], week: ['semaine', 'semaines'], month: ['mois', 'mois'] };
-const PER_STEP = { hour: 'par heure', day: 'par jour', week: 'par semaine', month: 'par mois' };
+export const PER_STEP = { hour: 'par heure', day: 'par jour', week: 'par semaine', month: 'par mois' };
+/** Affichages qui additionnent les séries ou les dates, tels que la liste des réglages les nomme. */
+export const SUMS = [['stacked', 'Barres empilées'], ['area', 'Aires'], ['cumulative', 'Cumul'], ['shares', 'Parts']];
 const NUMBER_MATHS = {
   sum: 'Somme de', avg: 'Moyenne de', min: 'Plus petite valeur de', max: 'Plus grande valeur de', median: 'Médiane de',
   p75: '75 % sont sous :', p90: '90 % sont sous :', p95: '95 % sont sous :', p99: '99 % sont sous :',
@@ -31,7 +33,7 @@ export function seriesName(one, goals = [], kind = 'trends') {
   if (one.label) return one.label;
   const events = (one.events ?? []).filter(Boolean);
   const views = events.length === 1 && events[0] === '$pageview';
-  const what = one.what === 'page' ? one.page : one.what === 'event' ? events.map(eventLabel).join(' ou ')
+  const what = one.what === 'page' ? one.page || '…' : one.what === 'event' ? events.map(eventLabel).join(' ou ')
     : one.what === 'goal' ? goals.find((goal) => String(goal.id) === String(one.goal))?.name ?? 'objectif supprimé' : '';
   const where = one.what === 'page' ? ` sur ${what}` : what ? ` avec « ${what} »` : '';
   if (NUMBER_MATHS[one.math]) return `${NUMBER_MATHS[one.math]} « ${one.property || '…'} »${what ? `, ${what}` : ''}`;
@@ -60,7 +62,7 @@ export function running(values) {
   });
 }
 
-/** Moyenne des derniers pas, celui-ci compris ; un pas inconnu ne compte pas. */
+/** Moyenne des dernières valeurs, celle-ci comprise ; une valeur inconnue ne compte pas. */
 export const smoothed = (values, size) => values.map((value, i) => {
   if (!known(value)) return null;
   const last = values.slice(Math.max(0, i + 1 - size), i + 1).filter(known);
@@ -93,7 +95,8 @@ export function viewOf(answer, draft, goals) {
   const { look } = draft;
   const lifecycle = answer.kind === 'lifecycle';
   const split = draft.by.length > 0;
-  const formulas = answer.kind === 'trends' && answer.lines.some((line) => line.id.startsWith('F'));
+  // Une formule se nomme F1 à F9 : « F » seul est la sixième série.
+  const formulas = answer.kind === 'trends' && answer.lines.some((line) => /^F\d$/.test(line.id));
   const many = new Set(answer.lines.map((line) => line.id)).size > 1;
 
   const lines = answer.lines.map((line) => {
@@ -116,7 +119,11 @@ export function viewOf(answer, draft, goals) {
     const cited = formula ? answer.lines.filter((one) => formula.expr.includes(one.id) && one.rest === line.rest && one.labels.join('\0') === line.labels.join('\0')) : [];
     const weight = cited.length ? [Math.min(...cited.map((one) => one.total ?? 0)), Math.min(...cited.map((one) => one.previous?.total ?? 0))] : undefined;
     const averaged = series && !['total', 'visitors', 'sessions', 'active_7d', 'active_30d', 'sum'].includes(series.math);
-    const gap = line.previous ? change(line.total, line.previous.total, { format, rounded: !exact, weight: weight ?? (averaged ? [Infinity, Infinity] : undefined) }) : null;
+    // Un maximum ne se soustrait pas : il se lit à côté, sans écart.
+    const loose = line.estimated || line.previous?.estimated;
+    const gap = !line.previous ? null
+      : loose ? (known(line.total) && known(line.previous.total) ? { text: `contre ${line.previous.estimated ? '≈ ' : ''}${say(line.previous.total)}`, tone: '' } : null)
+        : change(line.total, line.previous.total, { format, rounded: !exact, weight: weight ?? (averaged ? [Infinity, Infinity] : undefined) });
     // Une moyenne de nombres entiers n'a pas besoin de deux décimales, et celle de nombres arrondis, d'aucune.
     const middle = mean(line.values);
     const plain = !formula && (formulas || (look.format === 'number' && !look.decimals)) && line.values.every((value) => !known(value) || Number.isInteger(value));
@@ -154,7 +161,7 @@ export function periodText(from, to) {
   return from === to ? `le ${last}` : `du ${dayLabel(from, from.slice(0, 4) === to.slice(0, 4) ? longMonthDay : longYear)} au ${last}`;
 }
 
-const total = (line) => `${line.estimated && line.total ? '≈ ' : ''}${line.say(line.total)}`;
+const total = (line, of = line) => `${of?.estimated && of.total ? '≈ ' : ''}${line.say(of?.total)}`;
 const figureOf = (line, figure) => (figure === 'average' ? line.say(line.average) : figure === 'last' ? line.say(line.last) : total(line));
 
 /** Chiffres clés : un par série, tant qu'ils tiennent sur une rangée. */
@@ -168,18 +175,25 @@ export function figures(view, { large = false } = {}) {
       line.gap && figure === 'total' ? h('span', { class: `delta ${line.gap.tone}`, text: line.gap.text }) : null))));
 }
 
+/** Vrai quand l'affichage choisi additionne ce qui ne s'additionne pas : une courbe le remplace. */
+const replaced = (view) => !view.lifecycle && SUMS.some(([key]) => key === view.look.chart) && !addsUp(view) && !(view.look.chart === 'area' && view.drawn.length < 2);
+
+/** Vrai si lisser a un sens ici : une tendance au jour, dont le graphique suit les dates. */
+export const smooths = (view) => view.answer.kind === 'trends' && view.answer.interval === 'day' && ['line', 'bars', 'stacked', 'area'].includes(view.look.chart);
+
 /** Graphique de la réponse ; null quand l'affichage choisi n'en a pas. */
 export function chartOf(view, label) {
   const { answer, look, steps, lifecycle, drawn } = view;
-  const chart = lifecycle ? 'stacked' : ['cumulative', 'stacked', 'shares'].includes(look.chart) && !addsUp(view) ? 'line' : look.chart;
+  const chart = lifecycle ? 'stacked' : replaced(view) ? 'line' : look.chart;
   if (chart === 'number') return figures(view, { large: true });
   if (chart === 'table') return null;
   const format = drawn[0]?.format ?? nf.format;
   if (chart === 'shares' || chart === 'totals') {
-    const items = drawn.map((line) => ({ name: line.name, color: line.color, value: line.total ?? 0, line })).sort((a, b) => (a.line.rest - b.line.rest) || b.value - a.value);
-    return chart === 'shares' ? shareChart({ items, format, percent: (part) => pf.format(part), label }) : ranking(items);
+    const items = drawn.map((line) => ({ name: line.name, color: line.color, value: line.total ?? 0, text: total(line), vague: !known(line.total) || (!line.exact && !line.total), line }))
+      .sort((a, b) => (a.line.rest - b.line.rest) || b.value - a.value);
+    return chart === 'shares' ? shareChart({ items, percent: (part) => share(part, answer.rounded), label }) : ranking(items);
   }
-  const smooth = answer.interval === 'day' && look.smooth && chart !== 'cumulative' ? (values) => smoothed(values, look.smooth) : (values) => values;
+  const smooth = look.smooth && smooths(view) ? (values) => smoothed(values, look.smooth) : (values) => values;
   const shape = (values, line) => (chart === 'cumulative' ? running(values) : lifecycle && line.id === 'gone' ? values.map((value) => (value ? -value : value)) : smooth(values));
   const kind = chart === 'cumulative' ? 'line' : chart;
   const compare = drawn.length <= COMPARED && kind !== 'stacked';
@@ -189,7 +203,7 @@ export function chartOf(view, label) {
     whole: drawn.every((line) => line.values.every((value) => !known(value) || Number.isInteger(value))) && !look.smooth,
     say: (value, { line }) => line.say(value),
     series: drawn.map((line) => ({ line, name: line.name, color: line.color, values: shape(line.values, line), previous: compare && line.previous ? shape(line.previous.values, line) : null })),
-    previousLabel: 'Période d’avant',
+    previousLabel: view.draft.compare === 'year' ? 'Un an plus tôt' : 'Période d’avant',
   });
 }
 
@@ -206,6 +220,15 @@ function ranking(items) {
 
 const swatch = (line) => (line.color === null || line.color === undefined ? null : h('i', { class: `swatch c${line.color}` }));
 
+/** Montre la suite d'un tableau. Son bouton peut disparaître : le clavier reprend à la première ligne ajoutée. */
+function further(body, fill) {
+  const from = body.children.length;
+  fill();
+  const first = body.children[from]?.firstChild;
+  first?.setAttribute('tabindex', '-1');
+  first?.focus();
+}
+
 /** Une ligne par série : total, moyenne, période d'avant, écart. */
 export function summaryTable(view) {
   const { answer, lines } = view;
@@ -213,14 +236,14 @@ export function summaryTable(view) {
   const average = !people && answer.axis.length > 1;
   const compared = lines.some((line) => line.previous);
   const body = h('tbody');
-  const more = h('button', { class: 'link', type: 'button', onclick: () => fill() });
+  const more = h('button', { class: 'link', type: 'button', onclick: () => further(body, fill) });
   const fill = () => {
     const from = body.children.length;
     body.append(...lines.slice(from, from + ROWS).map((line) => h('tr', {},
       h('th', { scope: 'row' }, h('span', {}, swatch(line), line.name)),
       h('td', { text: total(line) }),
       average ? h('td', { class: 'mean', text: line.say(line.average) }) : null,
-      compared ? h('td', { text: line.say(line.previous?.total) }) : null,
+      compared ? h('td', { text: total(line, line.previous) }) : null,
       compared ? h('td', { class: `delta ${line.gap?.tone ?? ''}`, text: line.gap && !line.gap.text.startsWith('contre') ? line.gap.text : '—' }) : null)));
     const left = lines.length - body.children.length;
     more.hidden = left <= 0;
@@ -235,37 +258,39 @@ export function summaryTable(view) {
     body), more);
 }
 
-/** Valeurs pas à pas, construites à l'ouverture : une longue période répartie en cinquante valeurs pèse lourd. */
+/** Valeur de chaque date, construites à l'ouverture : une longue période répartie en cinquante valeurs pèse lourd. */
 export function detailTable(view) {
   const { steps, lines, answer } = view;
   const shown = lines.slice(0, COLUMNS);
   const box = h('div', { class: 'table-scroll' });
   const build = () => {
     const body = h('tbody');
-    const more = h('button', { class: 'link', type: 'button', onclick: () => fill() });
+    const more = h('button', { class: 'link', type: 'button', onclick: () => further(body, fill) });
     const fill = () => {
       const from = body.children.length;
       body.append(...steps.slice(from, from + ROWS).map((step, i) => h('tr', {},
-        h('th', { scope: 'row', text: `${step.long}${step.incomplete ? ' (incomplet)' : ''}` }), shown.map((line) => h('td', { text: line.say(line.values[from + i]) })))));
+        h('th', { scope: 'row', text: `${step.long}${step.incomplete ? PARTLY : ''}` }), shown.map((line) => h('td', { text: line.say(line.values[from + i]) })))));
       more.hidden = body.children.length >= steps.length;
       more.textContent = `Afficher ${count(Math.min(steps.length - body.children.length, ROWS), 'ligne', 'lignes')} de plus`;
     };
     fill();
-    box.replaceChildren(h('table', { class: 'figures-table' }, h('caption', { class: 'sr-only', text: 'Valeurs pas à pas' }),
+    box.replaceChildren(h('table', { class: 'figures-table' }, h('caption', { class: 'sr-only', text: 'Toutes les valeurs' }),
       h('thead', {}, h('tr', {}, h('th', { scope: 'col', text: answer.kind === 'stickiness' ? 'Présence' : 'Date' }), shown.map((line) => h('th', { scope: 'col' }, h('span', {}, swatch(line), line.name))))), body), more);
-    if (lines.length > shown.length) box.append(h('p', { class: 'hint', text: `Les ${lines.length - shown.length} autres séries sont dans le fichier CSV.` }));
+    const left = lines.length - shown.length;
+    if (left > 0) box.append(h('p', { class: 'hint', text: left > 1 ? `Les ${left} autres séries sont dans le fichier CSV.` : 'Une autre série est dans le fichier CSV.' }));
   };
   return h('details', { class: 'more', ontoggle: (event) => event.target.open && !box.firstChild && build() },
     h('summary', { text: answer.kind === 'stickiness' ? 'Détail par durée de présence' : 'Détail par date' }), box);
 }
 
-/** Le détail complet, pour un tableur. */
+/** Le détail complet, pour un tableur. Un nombre tu s'y dit comme à l'écran : zéro voudrait dire « rien ». */
 export function csvOf(view) {
   const { answer, lines } = view;
   const before = lines.filter((line) => line.previous);
-  const rows = answer.axis.map((start, i) => [start.replace('T', ' '), ...lines.map((line) => line.values[i]), ...before.map((line) => line.previous.values[i])]);
+  const cell = (line, value) => (value === 0 && !line.exact ? line.say(0) : value);
+  const rows = answer.axis.map((start, i) => [start.replace('T', ' '), ...lines.map((line) => cell(line, line.values[i])), ...before.map((line) => cell(line, line.previous.values[i]))]);
   return csv([[answer.kind === 'stickiness' ? 'Présence' : 'Date', ...lines.map((line) => line.name), ...before.map((line) => `${line.name} (avant)`)], ...rows,
-    ['Total', ...lines.map((line) => line.total), ...before.map((line) => line.previous.total)]]);
+    ['Total', ...lines.map((line) => cell(line, line.total)), ...before.map((line) => cell(line, line.previous.total))]]);
 }
 
 /** La réponse en une phrase, lue à voix haute à chaque nouveau résultat. */
@@ -273,28 +298,40 @@ export function sentence(view) {
   const { answer, lines } = view;
   const read = lines.slice(0, 3).map((line) => `${line.name} : ${total(line)}${line.gap ? ` (${line.gap.text})` : ''}`);
   const rest = lines.length > 3 ? `, et ${count(lines.length - 3, 'autre série', 'autres séries')} dans le tableau` : '';
-  return `Résultat ${periodText(answer.from, answer.to)}. ${read.join(' ; ')}${rest}.`;
+  return fr(`Résultat ${periodText(answer.from, answer.to)}. ${read.join(' ; ')}${rest}.`);
 }
 
-/** Période, pas et comparaison d'une réponse. */
+/** Période, découpage et comparaison d'une réponse. */
 export function legendText(view) {
   const { answer } = view;
   const { compared } = answer;
   const text = `${periodText(answer.from, answer.to)}, ${PER_STEP[answer.interval]}`;
   const until = compared?.until ? ', à la même heure' : '';
-  if (answer.kind === 'stickiness') return `${text[0].toUpperCase()}${text.slice(1)}. Chaque pas compte les personnes venues ce nombre de ${STEP_NAMES[answer.interval][1]}.`;
+  if (answer.kind === 'stickiness') {
+    const three = `3 ${STEP_NAMES[answer.interval][1]}`;
+    return fr(`${text[0].toUpperCase()}${text.slice(1)}. « ${three} » compte les personnes venues au cours de ${three} ${answer.interval === 'week' ? 'différentes' : 'différents'}.`);
+  }
   return `${text[0].toUpperCase()}${text.slice(1)}${compared ? `. Comparé à la période ${periodText(compared.from, compared.to).replace(/^le /, 'du ')}${until}` : ''}.`;
+}
+
+/** Ce que la période demandée a d'inconnu. */
+function unknowns({ answer }) {
+  const day = (text) => dayLabel(text, longYear);
+  return [
+    answer.measured_from > answer.from ? `Ce site est mesuré depuis le ${day(answer.measured_from)} : avant, rien n’est connu.` : '',
+    answer.detail_from > answer.from ? `Le détail des visites d’avant le ${day(answer.detail_from)} n’est plus conservé : seuls les totaux du site le sont.` : '',
+  ].filter(Boolean).map(fr);
 }
 
 /** Ce qu'il faut savoir pour ne pas se tromper en lisant ces nombres. */
 export function notes(view) {
   const { answer, draft, lines } = view;
-  const out = [];
-  const day = (text) => dayLabel(text, longYear);
-  if (answer.measured_from && answer.measured_from > answer.from) out.push(`Ce site est mesuré depuis le ${day(answer.measured_from)} : avant, rien n’est connu.`);
-  if (answer.detail_from && answer.detail_from > answer.from) out.push(`Le détail des visites d’avant le ${day(answer.detail_from)} n’est plus conservé : seuls les totaux du site le sont.`);
-  if (answer.compared && lines.some((line) => line.previous && !known(line.previous.total))) out.push('Pas d’écart : la période d’avant n’est pas entièrement connue.');
-  if (lines.some((line) => line.estimated)) out.push('Les visiteurs de plusieurs jours archivés sont additionnés : leur nombre est un maximum.');
+  const out = unknowns(view);
+  if (replaced(view)) out.push(`Ces nombres ne s’additionnent pas : une courbe remplace l’affichage « ${SUMS.find(([key]) => key === view.look.chart)[1]} ».`);
+  if (lines.some((line) => line.formula && !known(line.total) && line.values.some(known))) out.push('Le calcul n’a pas de total : ses séries ne sont pas connues sur les mêmes jours.');
+  if (answer.compared && lines.some((line) => known(line.total) && line.previous && !known(line.previous.total))) out.push('Écart non calculé : la période d’avant n’est pas entièrement connue.');
+  if (lines.some((line) => line.estimated || line.previous?.estimated)) out.push('Les visiteurs de plusieurs jours archivés sont additionnés : leur nombre est un maximum.');
+  if (view.lifecycle) out.push('Le total compte chaque personne une seule fois par état, même si elle y est passée plusieurs fois.');
   for (const { id, events } of answer.unread) {
     const series = draft.series.find((one) => one.id === id);
     out.push(`${count(events, 'événement laissé', 'événements laissés')} de côté : « ${series?.property} » n’y est pas un nombre.`);
@@ -303,16 +340,24 @@ export function notes(view) {
   if (visitors && answer.from !== answer.to) out.push('Sans accord ni compte, une même personne compte une fois par jour.');
   const undrawn = view.main.length - view.drawn.length;
   if (undrawn > 0) out.push(`Le graphique montre les ${DRAWN} plus grandes séries ; ${count(undrawn, 'autre est', 'autres sont')} dans le tableau.`);
-  if (view.look.smooth && answer.interval === 'day') out.push(`Courbe lissée : chaque point est la moyenne de ${view.look.smooth} jours.`);
+  if (view.look.smooth && smooths(view)) out.push(`Courbe lissée : chaque point est la moyenne de ${view.look.smooth} jours.`);
   if (answer.rounded) out.push('Site mesuré sans bandeau : les visites, les visiteurs et les pages vues de tout le site sont exacts ; les autres nombres sont à la dizaine.');
-  return out;
+  return out.map(fr);
 }
 
 /** Pourquoi une réponse ne montre rien, et ce qu'on peut y faire ; null si elle a quelque chose à montrer. */
 export function emptiness(view) {
+  const why = silence(view);
+  return why && { ...why, text: fr(why.text) };
+}
+
+function silence(view) {
   const { answer, draft, lines } = view;
   if (!answer.measured_from) return { text: 'Ce site n’a encore rien envoyé.', actions: ['install'] };
   if (lines.some((line) => line.total || line.values.some(Boolean))) return null;
+  // Rien n'est connu, ce qui ne veut pas dire que rien n'a eu lieu.
+  const missing = unknowns(view);
+  if (missing.length && lines.every((line) => !known(line.total) && !line.values.some(known))) return { text: missing.join(' '), actions: ['days', 'year'] };
   const people = answer.kind !== 'trends' || draft.series.every((one) => one.math.startsWith('active_'));
   if (people) {
     return { text: 'Aucune personne reconnue sur cette période. Cette analyse suit les visiteurs qui ont donné leur accord (synalyse(\'consent\', true)) et les utilisateurs connectés (synalyse(\'identify\', identifiant)) ; les autres sont anonymes d’un jour à l’autre.', actions: ['year'] };

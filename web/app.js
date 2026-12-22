@@ -56,8 +56,9 @@ function resolvePeriod(params, timezone) {
   const spans = {
     today: back(0), yesterday: [addDays(today, -1), addDays(today, -1)], '7d': back(6), '14d': back(13), '30d': back(29), '90d': back(89),
     month: [first, today], last_month: [earlier(first, 1), addDays(first, -1)], '12m': [earlier(first, 11), today], year: [`${today.slice(0, 4)}-01-01`, today],
-    // Deux dates incomplètes ou à l'envers : on retombe sur le défaut.
-    custom: picked.every(validDay) && picked[0] <= picked[1] ? picked : null,
+    // Deux dates incomplètes ou à l'envers : on retombe sur le défaut. Les jours à venir ne comptent pas : la
+    // période d'avant serait plus longue que ce qui s'est écoulé (src/analysis/period.rs).
+    custom: picked.every(validDay) && picked[0] <= picked[1] ? [picked[0], picked[0] > today ? picked[0] : picked[1] > today ? today : picked[1]] : null,
   };
   const asked = params.get('period');
   const preset = Object.hasOwn(spans, asked) && spans[asked] ? asked : '30d';
@@ -582,7 +583,7 @@ function shell(project, params, section, { dated = true, filtered = dated, title
     live.lastChild.replaceChildren(data.rounded ? 'Environ ' : '', h('b', { text: nf.format(n) }), n > 1 ? ' visiteurs en ce moment' : ' visiteur en ce moment');
   }).catch(() => {});
   const show = (...nodes) => {
-    const title = heading || `${[...SECTIONS, ...ADMIN_SECTIONS].find(([name]) => name === section)?.[1] ?? 'Audience'} de ${project.name}`;
+    const title = heading || `${[...SECTIONS, ...ADMIN_SECTIONS].find(([name]) => name === section)?.[1] ?? 'Audience'} : ${project.name}`;
     document.title = `${title} · Synalyse`;
     mount(h('a', { class: 'skip', href: '#contenu', text: 'Aller au contenu', onclick: (e) => { e.preventDefault(); document.getElementById('contenu').focus(); } }),
       topbar, h('main', { id: 'contenu', tabindex: '-1' }, h('h1', { class: 'sr-only', text: title }), nav, support, chips, ...nodes));
@@ -1648,7 +1649,7 @@ const AUDIT_FIELDS = {
   'recording.mask_text': 'Texte masqué', 'recording.max_mb': 'Plafond de stockage (Mo)',
   'excluded_ips.count': 'Adresses exclues', 'excluded_ips.changed': 'Liste des adresses exclues modifiée',
   scope: 'Portée', matomo_compatible: 'Compatible Matomo', kind: 'Règle', value: 'Valeur', steps: 'Étapes',
-  series: 'Séries', conditions: 'Propriétés filtrées', breakdown: 'Répartition', digest: 'Empreinte',
+  series: 'Séries', conditions: 'Propriétés filtrées', breakdown: 'Répartition', 'definition.changed': 'Définition modifiée',
   project_id: 'Site', hours: 'Durée (heures)', write: 'Modifications permises', personal_data: 'Personnes et enregistrements', reason: 'Motif',
   project_role: 'Rôle sur le site', role: 'Rôle', support_staff: 'Compte du support', permission: 'Permission demandée',
   'audit.ip': 'Adresse IP au journal', 'audit.ip_days': 'Garde des adresses (jours)', 'audit.retention_days': 'Garde du journal (jours)',

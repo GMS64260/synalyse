@@ -57,7 +57,7 @@ Le mode **« Mesurer sans bandeau de consentement »** de Synalyse suit ces crit
 | Chiffre | Présentation |
 |---|---|
 | Totaux d'une période : visites, visiteurs, pages vues, par jour | Exacts. Dès qu'un jour est archivé, les visiteurs d'une période de plusieurs jours sont estimés |
-| Nombre total d'événements, par jour | À la dizaine, zéro sous cinq visiteurs : son écart avec les pages vues dirait sinon l'action d'un visiteur seul |
+| Nombre total d'événements, par jour | Les pages vues, exactes, plus les autres événements tels que leur liste les montre, chacun à la dizaine et aucun de moins de cinq visiteurs : une seule demande de devis ne se voit pas, même à côté d'événements fréquents |
 | Durée moyenne, taux de rebond | Exacts à partir de cinq visiteurs, vides en dessous |
 | Pages, événements, sites de provenance, appareils, navigateurs, systèmes, langues | À la dizaine la plus proche ; les lignes de moins de cinq visiteurs ne sont pas nommées, mais comptées ensemble, à la dizaine aussi |
 | Objectifs, entonnoirs, parcours et [analyses](analyses.md) | À la dizaine, rien sous cinq visiteurs ; les taux et les abandons se calculent sur ces nombres. Le temps médian entre deux étapes est exact à partir de cinq visiteurs |

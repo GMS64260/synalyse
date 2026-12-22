@@ -35,6 +35,9 @@ export function duration(seconds) {
   return m < 60 ? `${m} min ${String(s % 60).padStart(2, '0')} s` : `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, '0')}`;
 }
 
+/** Phrase française composée ici : ses signes doubles et ses guillemets ne passent pas seuls à la ligne. */
+export const fr = (text) => text.replace(/« /g, '«\u00a0').replace(/ (?=[»:;?!%])/g, '\u00a0');
+
 export const count = (n, one, many) => `${nf.format(n)} ${Math.abs(n) >= 2 ? many : one}`;
 
 export class ApiError extends Error {
@@ -50,6 +53,9 @@ export async function api(path, { method = 'GET', body, signal } = {}) {
     headers: body === undefined ? {} : { 'content-type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
     credentials: 'same-origin',
+  }).catch((error) => {
+    // Sans réponse du tout, le navigateur donne sa propre phrase, en anglais.
+    throw error.name === 'AbortError' ? error : new ApiError(0, 'Le serveur est injoignable. Vérifiez votre connexion, puis réessayez.');
   });
   const data = await res.json().catch(() => null);
   if (!res.ok) {
@@ -88,13 +94,14 @@ export function change(now, before, { format = nf.format, weight = [now, before]
 // ——— Fichiers et adresses ———
 
 /** Texte d'un tableur : « ; » entre les colonnes, virgule décimale. Un nom vient du site, par une clé publique :
- *  une apostrophe empêche qu'il soit lu comme une formule. */
+ *  une apostrophe empêche qu'il soit lu comme une formule, et des guillemets qu'un tableur réglé sur la virgule ou
+ *  la tabulation le coupe en deux. */
 export function csv(rows) {
   const cell = (value) => {
     if (value === null || value === undefined) return '';
     if (typeof value === 'number') return String(value).replace('.', ',');
     const text = /^[\s]*[=+\-@]/.test(value) ? `'${value}` : value;
-    return /[;"\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+    return /[;,\t"\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
   };
   return `\ufeff${rows.map((row) => row.map(cell).join(';')).join('\r\n')}\r\n`;
 }

@@ -206,6 +206,24 @@ test('une visite qui passe minuit compte tout entière le jour où elle commence
   assert.deepEqual(body.lines.map((line) => line.values), [[null, 1, 0], [null, 2, 0]]);
   const hour = await answer(project, { period: { from: '2026-10-06', to: '2026-10-06' }, series: [{ page: '/suite' }] });
   assert.deepEqual([hour.interval, hour.axis.length, hour.axis[23], hour.lines[0].values[23]], ['hour', 24, '2026-10-06T23:00', 1]);
+  assert.deepEqual(hour.lines[0].values.slice(0, 23), Array(23).fill(0), 'le premier jour mesuré est connu d\'un bout à l\'autre');
+});
+
+test('une heure à venir est inconnue, et une journée de changement d\'heure garde ses vingt-quatre places', async () => {
+  const project = await newProject(cookie, { timezone: 'Europe/Paris' });
+  const now = Date.now();
+  await importEvents({ cookie }, project.id, [
+    { visitor: 'a', ts: now - 1_000 }, { visitor: 'b', ts: Date.parse('2026-03-28T04:30:00Z') }, { visitor: 'c', ts: Date.parse('2026-03-29T03:30:00Z') },
+  ].map((e) => ({ ...e, u: 'https://demo.test/', ua: BROWSER })));
+  const today = await answer(project, { period: 'today', series: [{ math: 'sessions' }] });
+  const hour = Number(new Intl.DateTimeFormat('en-GB', { hour: '2-digit', hourCycle: 'h23', timeZone: 'Europe/Paris' }).format(new Date(today.computed_at)));
+  assert.deepEqual(today.lines[0].values.map((value) => value === null), today.axis.map((at) => Number(at.slice(11, 13)) > hour));
+  assert.deepEqual([today.incomplete, today.lines[0].total], [[hour], 1]);
+  // Le 29 mars 2026, il n'est jamais 2 h : cette heure n'a pas de valeur, et celles d'après restent en face des mêmes.
+  const spring = await answer(project, { period: { from: '2026-03-29', to: '2026-03-29' }, interval: 'hour', compare: 'previous', series: [{ math: 'sessions' }] });
+  assert.deepEqual([spring.axis.length, spring.axis[2], spring.compared.axis.length], [24, '2026-03-29T02:00', 24]);
+  const [line] = spring.lines;
+  assert.deepEqual([line.values[2], line.values[5], line.previous.values[5]], [null, 1, 1]);
 });
 
 /** Personnes reconnues et leurs jours de venue, en décembre 2025, dans un site neuf. */
@@ -231,9 +249,14 @@ test('assiduité, cycle de vie et actifs glissants ne comptent que des personnes
   assert.deepEqual(sticky.lines[0].values, [1, 2, 3, 4].map((n) => known.filter((list) => weeks(list).size === n).length));
   assert.equal(sticky.lines[0].total, 4);
 
-  const cycle = await ask({ kind: 'lifecycle', series: {}, interval: 'week' });
+  const cycle = await ask({ kind: 'lifecycle', series: [{}], interval: 'week' });
   const stage = Object.fromEntries(cycle.lines.map((line) => [line.id, line.values]));
   assert.deepEqual(stage, { new: [3, 1, 0, 0], returning: [0, 2, 2, 1], back: [0, 0, 0, 1], gone: [0, 1, 1, 1] });
+  // Le total compte des personnes : trois fois fidèles ou partis, on ne l'est qu'une.
+  assert.deepEqual(Object.fromEntries(cycle.lines.map((line) => [line.id, [line.total, line.adds]])), { new: [4, true], returning: [2, false], back: [1, false], gone: [3, false] });
+  // Une période qui finit au milieu d'une semaine ne dit pas qui est parti cette semaine-là : elle n'est pas finie.
+  const cut = await ask({ kind: 'lifecycle', series: [{}], interval: 'week', period: { from: '2025-12-01', to: '2025-12-17' } });
+  assert.deepEqual([cut.incomplete, cut.lines.find((line) => line.id === 'gone').values], [[2], [0, 1, null]]);
   const active = [0, 1, 2, 3].map((week) => known.filter((list) => weeks(list).has(week)).length);
   active.forEach((n, i) => {
     assert.equal(stage.new[i] + stage.returning[i] + stage.back[i], n, `présents, semaine ${i}`);
@@ -246,6 +269,12 @@ test('assiduité, cycle de vie et actifs glissants ne comptent que des personnes
   assert.equal(rolling.lines[0].total, expected.at(-1));
   const weekly = await ask({ series: [{ math: 'active_7d' }], interval: 'week' });
   assert.deepEqual(weekly.lines[0].values, [6, 13, 20, 27].map((i) => expected[i]), 'une semaine vaut son dernier jour');
+  // La mesure commence le 1er : un rapport à d'autres séries garde son total, même si la période commence avant.
+  const share = await ask({ series: [{ math: 'active_7d' }, { math: 'sessions' }], formulas: [{ expr: 'A/B' }], interval: 'day', period: { from: '2025-11-20', to: '2025-12-28' } });
+  assert.equal(share.lines[2].total, share.lines[0].total / share.lines[1].total);
+  // Une fenêtre à moitié mesurée ne se compare pas : la hausse serait fausse. Mesurée en entier, si.
+  const before = async (math) => (await ask({ series: [{ math }], interval: 'day', compare: 'previous', period: { from: '2025-12-15', to: '2025-12-28' } })).lines[0].previous.total;
+  assert.deepEqual([await before('active_30d'), await before('active_7d')], [null, expected[13]]);
 });
 
 test('la période comparée répond pas à pas, et s\'arrête à la même heure si l\'autre court encore', async () => {
@@ -266,7 +295,7 @@ test('la période comparée répond pas à pas, et s\'arrête à la même heure 
   const { lines: [before] } = await answer(site, { period: { from: '2026-11-02', to: '2026-11-08' }, interval: 'day', series: [{ math: 'sessions' }] });
   assert.deepEqual(november.compared, { from: '2026-11-02', to: '2026-11-08', axis: axis({ from: '2026-11-02', to: '2026-11-08' }, 'day'), until: null });
   // Le premier jour de la mesure en fait partie : tout est connu, le total aussi.
-  assert.deepEqual(november.lines[0].previous, { values: before.values, total: before.total });
+  assert.deepEqual(november.lines[0].previous, { values: before.values, total: before.total, estimated: false });
   const early = await answer(site, { period: { from: '2026-11-04', to: '2026-11-10' }, interval: 'day', compare: 'previous', series: [{ math: 'sessions' }] });
   assert.equal(early.lines[0].previous.total, null, 'avant la mesure : pas de total, donc pas d\'écart');
 });
@@ -275,7 +304,7 @@ test('une journée archivée garde les totaux du site, et rien d\'autre', { skip
   const project = await newProject(cookie, { timezone: 'UTC' });
   const ago = (n) => dayIn('UTC', new Date(Date.now() - n * 86_400_000));
   const at = (day, visitor, extra = {}) => ({ visitor, ts: Date.parse(`${day}T00:03:00Z`), u: 'https://demo.test/', ua: BROWSER, ...extra });
-  await importEvents({ cookie }, project.id, [at(ago(4), 'a'), at(ago(4), 'a', { ts: Date.parse(`${ago(4)}T00:04:00Z`), t: 'event', n: 'Achat' }), at(ago(1), 'a'), at(ago(1), 'b')]);
+  await importEvents({ cookie }, project.id, [at(ago(5), 'a'), at(ago(4), 'a'), at(ago(4), 'a', { ts: Date.parse(`${ago(4)}T00:04:00Z`), t: 'event', n: 'Achat' }), at(ago(1), 'a'), at(ago(1), 'b')]);
   await call('PATCH', `${API}/projects/${project.id}`, { cookie, body: { audience_retention_days: 2 } });
   const archive = ['jobs', 'run', '--now', '--project', String(project.id), 'retention'];
   await promisify(execFile)(CLI, [process.env.SYNALYSE_TEST_CLI_PREFIX, ...archive].filter(Boolean));
@@ -288,22 +317,44 @@ test('une journée archivée garde les totaux du site, et rien d\'autre', { skip
   assert.deepEqual([line.C.total, line.D.total], [4, 3]);
   // Le détail de la journée est effacé : « on ne sait pas », et non zéro.
   assert.deepEqual([line.E.values[0], line.F.values[0], line.F.values[3]], [null, null, 2]);
+  // Une série connue sur deux jours, l'autre sur quatre : leur rapport n'a pas de total.
+  const rate = await answer(project, { period, interval: 'day', series: [{ page: '/', math: 'sessions' }, { math: 'sessions' }], formulas: [{ expr: 'A/B*100' }, { expr: 'B*2' }] });
+  assert.deepEqual(rate.lines.slice(2).map((one) => [one.values[3], one.total]), [[100, null], [4, 6]]);
+  // À l'heure, une journée archivée n'a plus que son total ; ni minuit, ni zéro.
+  const hours = await answer(project, { period: { from: ago(4), to: ago(4) }, interval: 'hour', series: [{ math: 'sessions' }] });
+  assert.deepEqual([hours.lines[0].values, hours.lines[0].total], [Array(24).fill(null), 1]);
+  // Le majorant d'une période comparée se dit aussi.
+  const later = await answer(project, { period: { from: ago(3), to: ago(2) }, interval: 'day', compare: 'previous', series: [{ math: 'visitors' }] });
+  assert.deepEqual([later.lines[0].previous.estimated, later.lines[0].previous.total], [true, 2], 'une seule personne, venue deux jours');
+  // Personne n'est reconnu dans un détail effacé : l'assiduité l'ignore, elle ne compte pas zéro.
+  const sticky = await answer(project, { kind: 'stickiness', series: [{}], interval: 'day', period: { from: ago(4), to: ago(4) } });
+  assert.deepEqual([sticky.lines[0].values, sticky.lines[0].total], [[null], null]);
 });
 
 test('sans bandeau : des nombres arrondis, et ni condition, ni répartition, ni personne', async () => {
   const project = await newProject(cookie, { exempt: true });
-  const events = Array.from({ length: 14 }, (_, i) => ['/', ...(i < 7 ? ['/devis'] : []), ...(i < 4 ? ['/rare'] : [])].map((path, minute) => ({
-    visitor: `v${i}`, ts: Date.parse(`2026-11-10T${String(8 + (i % 10)).padStart(2, '0')}:0${minute}:00Z`), u: `https://demo.test${path}`, ua: BROWSER,
-  }))).flat();
+  const at = (i, minute) => ({ visitor: `v${i}`, ts: Date.parse(`2026-11-10T${String(8 + (i % 10)).padStart(2, '0')}:0${minute}:00Z`), u: 'https://demo.test/', ua: BROWSER });
+  const events = Array.from({ length: 14 }, (_, i) => [
+    ...['/', ...(i < 7 ? ['/devis'] : []), ...(i < 4 ? ['/rare'] : [])].map((path, minute) => ({ ...at(i, minute), u: `https://demo.test${path}` })), { ...at(i, 5), t: 'event', n: 'Envoi' },
+  ]).flat();
   events.push(...['a', 'b', 'c', 'd', 'e'].map((v, i) => ({ visitor: `w${v}`, ts: Date.parse(`2026-11-10T12:3${i}:00Z`), u: 'https://demo.test/', t: 'event', n: i < 3 ? 'Rare' : 'Aussi rare', ua: BROWSER })));
   assert.equal((await importEvents({ cookie }, project.id, events)).body.accepted, events.length);
   const period = { from: '2026-11-09', to: '2026-11-10' };
-  const body = await answer(project, { period, interval: 'hour', compare: 'previous', series: [{ math: 'sessions' }, { events: ['$pageview'] }, {}, { page: '/devis' }, { page: '/rare' }, { page: '/', math: 'visitors' }], formulas: [{ expr: 'D/A*100' }] });
+  const body = await answer(project, { period, interval: 'hour', compare: 'previous', series: [{ math: 'sessions' }, { events: ['$pageview'] }, {}, { page: '/devis' }, { page: '/rare' }, { page: '/', math: 'visitors' }], formulas: [{ expr: 'D/A*100' }, { expr: 'C-B' }] });
   assert.deepEqual([body.rounded, body.interval, body.compared.until], [true, 'day', null], 'ni détail par heure, ni période coupée');
-  assert.deepEqual(body.lines.map((line) => line.total), [19, 25, 30, 10, 0, 10, (10 / 19) * 100]);
+  // Aux pages vues, exactes, s'ajoute ce que montre la liste des événements : dix envois. Il y a eu quatorze envois
+  // et cinq actions rares : leur somme, arrondie à part, dirait vingt, donc qu'il y a eu autre chose que des envois.
+  assert.deepEqual(body.lines.map((line) => line.total), [19, 25, 35, 10, 0, 10, (10 / 19) * 100, 10]);
+  assert.deepEqual(body.lines[2].values, [null, 35], 'la mesure commence le 10');
+  const { summary, list } = Object.fromEntries(await Promise.all([['summary', 'summary?'], ['list', 'breakdown?dim=event&']].map(async ([name, path]) => [name, (await call('GET', `${API}/projects/${project.id}/stats/${path}from=${period.from}&to=${period.to}`, { cookie })).body])));
+  assert.deepEqual([summary.events, summary.by_day.at(-1).events, list.rows.map((row) => [row.label, row.count])], [35, 35, [['Envoi', 10]]], 'l\'audience dit la même chose');
+  // Mêlée aux pages vues, l'action de trois visiteurs changerait l'arrondi : elle se compte à part.
+  const mixed = await preview(project, { period, series: [{ events: ['$pageview', 'Rare'] }] });
+  assert.equal(mixed.status, 403);
+  assert.match(mixed.body.error.message, /un seul événement/);
   for (const closed of [
     { series: [{ filters: [{ on: 'page', key: 'path', op: 'is', values: ['/'] }] }] }, { series: [{ math: 'per_visitor' }] }, { series: [{ math: 'active_7d' }] },
-    { series: [{}], breakdown: { by: [{ on: 'session', key: 'device' }] } }, { kind: 'stickiness', series: [{}] }, { kind: 'lifecycle', series: {} },
+    { series: [{}], breakdown: { by: [{ on: 'session', key: 'device' }] } }, { kind: 'stickiness', series: [{}] }, { kind: 'lifecycle', series: [{}] },
   ]) {
     const res = await preview(project, { period, ...closed });
     assert.equal(res.status, 403, JSON.stringify(closed));
@@ -355,6 +406,9 @@ test('une analyse s\'enregistre, se modifie, se calcule et se supprime, chacun s
 
   const { token } = await newToken(cookie, project.id, 'read');
   assert.equal((await call('GET', `${one}/report`, { token })).status, 200);
+  // Un jeton ne voit pas les membres : ni ici, ni dans la liste.
+  assert.equal((await call('GET', one, { token })).body.created_by, null);
+  assert.ok((await call('GET', url(project), { token })).body.insights.every((insight) => insight.created_by === null));
   for (const [method, path, sent] of [['POST', url(project), body], ['PATCH', one, { name: 'x' }], ['DELETE', one]]) assert.equal((await call(method, path, { token, body: sent })).status, 403, method);
   for (const [method, path] of [['GET', one], ['GET', `${one}/report`], ['DELETE', one], ['GET', url(project)]]) assert.equal((await call(method, path, { cookie: other })).status, 404, method);
   const second = await newProject(cookie);
@@ -383,6 +437,13 @@ test('une définition qui peut nommer quelqu\'un demande le droit de voir les pe
   const [trace] = entries.filter((e) => e.action === 'insight.create');
   assert.deepEqual(trace.after.conditions, ['person.email']);
   assert.ok(!JSON.stringify(trace.after).includes('ana@'), 'le journal ne garde pas la valeur');
+  // Ni rien qui permette de la vérifier : une empreinte se compare à celle d'une adresse qu'on soupçonne.
+  const other = { ...query, series: [{ events: ['Achat'], filters: [{ on: 'person', key: 'email', op: 'is', values: ['bob@exemple.test'] }] }] };
+  await call('PATCH', url(project, `/${id}`), { cookie, body: { query: other } });
+  const { entries: later } = (await call('GET', `${API}/orgs/${project.org_id}/audit?limit=20&project=${project.id}`, { cookie })).body;
+  const [edit] = later.filter((e) => e.action === 'insight.update');
+  assert.deepEqual([edit.before, edit.after], [null, { definition: { changed: true } }].map((side) => side ?? edit.before));
+  assert.ok(!/digest|[0-9a-f]{12}/.test(JSON.stringify([trace.after, edit.before, edit.after])));
 });
 
 test('la liste se lit par pages, et par nom', async () => {
@@ -412,6 +473,13 @@ test('une demande illisible, inconnue ou démesurée est refusée avec la raison
   for (const params of ['?from=2026-11-01', '?period=6w', '?navigateur=Firefox', '?period=7d&from=2026-11-01&to=2026-11-02', '?refresh=1']) await refused({ series }, 400, { params });
   const heavy = await refused({ series: Array(10).fill({}), interval: 'day', period: { from: '2024-01-01', to: '2026-12-01' }, breakdown: { by: [{ on: 'session', key: 'os' }], limit: 50 } }, 503);
   assert.deepEqual([heavy.body.error.code, heavy.headers.get('retry-after')], ['too_heavy', null]);
+  // Les conditions se comptent avant de se lire : cinq cents motifs ne sont pas compilés pour rien.
+  const many = Array.from({ length: 500 }, () => ({ on: 'session', key: 'browser', op: 'matches', values: ['\\w{16}'] }));
+  const start = performance.now();
+  assert.match((await refused({ series: [{ filters: many }] }, 400)).body.error.message, /30 conditions au plus/);
+  assert.ok(performance.now() - start < 1000);
+  // Des répétitions dans des répétitions occuperaient PostgreSQL des secondes, et des dizaines de Mio.
+  for (const pattern of ['((x?){100}){16}', '((((a{9}){9}){9}){9}){9}', '(x)\\1', '(?=x)', '[a', '/(blog', '[[a]b]']) await refused({ series: [{ filters: [{ on: 'page', key: 'path', op: 'matches', values: [pattern] }] }] }, 400);
   // PostgreSQL n'a pas à lire ce que Synalyse refuse, ni l'inverse : les expressions admises passent des deux côtés.
   for (const pattern of ['^/(a|b)+$', '\\d{2,3}', '[^/]+\\.html$', '\\bpro\\b', '(?:x|y)?z', 'é+', '\\/produits\\/']) await refused({ series: [{ filters: [{ on: 'page', key: 'path', op: 'matches', values: [pattern] }] }] }, 200);
 });

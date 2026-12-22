@@ -3,7 +3,7 @@
 import test, { before } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { generateVisits } from '../dev/fixtures.mjs';
+import { generateVisits, siteDay } from '../dev/fixtures.mjs';
 import { API, BASE, BROWSER, call, dayIn, eventually, importEvents, login, newProject, newToken, probe, track } from './helpers.mjs';
 
 const PSQL = process.env.SYNALYSE_TEST_PSQL?.split(' ').filter(Boolean);
@@ -97,11 +97,16 @@ test('les listes sont arrondies à la dizaine, les totaux exacts', async () => {
   const exact = await read();
   await setMode(cookie, site, true);
 
-  // Visites, visiteurs et pages vues sont exacts. Les événements, dont l'écart avec les pages vues dirait celui
-  // d'un visiteur seul, sont à la dizaine.
-  const whole = (one) => ({ ...one, events: one.visitors < 5 ? 0 : rounded(one.events) });
+  // Visites, visiteurs et pages vues sont exacts. Les autres actions s'y ajoutent telles que leur liste les montre :
+  // le total ne dit rien de plus qu'elle, sur la période comme chaque jour.
+  const listed = (list) => list.rows.reduce((sum, row) => sum + row.count, 0);
+  const daily = Object.fromEntries(await Promise.all(exact.summary.by_day.map(async ({ day }) => [day, listed(await stats(`breakdown?dim=event&limit=500&from=${day}&to=${day}`))])));
+  const whole = (one) => ({ ...one, events: one.pageviews + (one.day ? daily[one.day] : listed(shown.lists.event)) });
   assert.deepEqual(shown.summary, { ...whole(exact.summary), by_day: exact.summary.by_day.map(whole) });
-  assert.ok(shown.summary.by_day.some((d) => d.events === 0 && d.pageviews > 0));
+  assert.ok(shown.summary.events > shown.summary.pageviews, 'le jeu d\'essai a des actions fréquentes');
+  const quiet = exact.summary.by_day.filter((d) => d.visitors >= 5 && d.events > d.pageviews && daily[d.day] === 0).map((d) => d.day);
+  assert.ok(quiet.length > 0, 'le jeu d\'essai a un jour fréquenté dont les actions sont rares');
+  for (const { day, events, pageviews } of shown.summary.by_day.filter((d) => quiet.includes(d.day))) assert.equal(events, pageviews, day);
   for (const dim of DIMS) {
     const [list, reference] = [shown.lists[dim], exact.lists[dim]];
     const volume = dim === 'page' ? 'pageviews' : dim === 'event' ? 'count' : 'sessions';
@@ -261,7 +266,10 @@ test('après la conservation, un jour de moins de cinq visiteurs ne laisse que s
   const [quiet, busy] = [ago(5), ago(4)];
   const visit = (day, hour, visitor) => ({ ts: Date.parse(`${day}T${10 + hour}:00:00Z`), visitor: `v${visitor}`, ua: BROWSER, u: 'https://demo.test/a?utm_campaign=noel', r: 'https://exemple.test/' });
   // Reçues avant l'activation du mode, avec leur campagne : six visites d'une seule personne, puis de six.
-  await load({ cookie }, project, [0, 1, 2, 3, 4, 5].flatMap((i) => [visit(quiet, i, 0), visit(busy, i, i)]));
+  const act = (day, hour, visitor, name) => ({ ...visit(day, hour, visitor), ts: visit(day, hour, visitor).ts + 60_000, t: 'event', n: name });
+  await load({ cookie }, project, [
+    ...[0, 1, 2, 3, 4, 5].flatMap((i) => [visit(quiet, i, 0), visit(busy, i, i), act(busy, i, i, 'Envoi')]), act(quiet, 0, 0, 'Envoi'), act(busy, 0, 0, 'Rare'),
+  ]);
   await setMode(cookie, project, true);
   assert.equal((await call('PATCH', url(project), { cookie, body: { audience_retention_days: 2 } })).status, 200);
   const prefix = process.env.SYNALYSE_TEST_CLI_PREFIX ? [process.env.SYNALYSE_TEST_CLI_PREFIX] : [];
@@ -273,9 +281,14 @@ test('après la conservation, un jour de moins de cinq visiteurs ne laisse que s
   assert.deepEqual(await days(), [quiet, busy].map((day) => ({ day, sessions: 6, pageviews: 6 })));
   const kept = await rows(`SELECT day, dimension, label, visitors FROM audience_archive_breakdowns WHERE project_id = ${project.id} ORDER BY dimension`);
   assert.ok(kept.every((r) => r.day === busy), 'rien du jour creux');
-  assert.deepEqual(kept.map((r) => r.dimension), ['browser', 'device', 'entry', 'exit', 'lang', 'os', 'page', 'referrer'], 'ni canal, ni campagne');
+  assert.deepEqual(kept.map((r) => r.dimension), ['browser', 'custom_event', 'custom_event', 'device', 'entry', 'event', 'event', 'exit', 'lang', 'os', 'page', 'referrer'], 'ni canal, ni campagne');
   const pages = (await call('GET', url(project, `/stats/breakdown?dim=page&from=${quiet}&to=${busy}`), { cookie })).body;
   assert.deepEqual([pages.rows.map((r) => [r.label, r.pageviews]), pages.others], [[['/a', 10]], { labels: 0, pageviews: 0 }]);
+  // Le total des événements reste celui que montre leur liste, une fois les jours archivés.
+  const { body: summary } = await call('GET', url(project, `/stats/summary?from=${quiet}&to=${busy}`), { cookie });
+  assert.deepEqual([summary.pageviews, summary.events, summary.by_day.map((d) => d.events)], [12, 22, [6, 16]]);
+  const { body: analysis } = await call('POST', url(project, '/insights/preview'), { cookie, body: { kind: 'trends', series: [{}], interval: 'day', period: { from: quiet, to: busy } } });
+  assert.deepEqual([analysis.lines[0].total, analysis.lines[0].values], [22, [6, 16]]);
 });
 
 test('entonnoirs et parcours : à la dizaine, sans visite nommée ni page rare', async () => {
@@ -328,7 +341,7 @@ test('une visite reçue ne garde ni identité, ni campagne, ni propriété libre
   const today = dayIn('UTC');
   const summary = () => call('GET', url(project, `/stats/summary?from=${today}&to=${today}`), { cookie }).then((r) => r.body);
   const received = await eventually(summary, (s) => s.pageviews === 1);
-  assert.deepEqual([received.sessions, received.pageviews, received.events], [1, 1, 0]);
+  assert.deepEqual([received.sessions, received.pageviews, received.events], [1, 1, 1], 'ses deux actions sont tues');
 
   const [session] = await rows(`SELECT * FROM sessions WHERE project_id = ${project.id}`);
   assert.deepEqual(
@@ -534,5 +547,7 @@ test('les rapports compatibles Matomo suivent les mêmes règles', async () => {
   const days = await report('VisitsSummary.get', { period: 'day' });
   const averages = (day) => ['bounce_count', 'sum_visit_length', 'avg_time_on_site'].map((key) => days[day][key]);
   assert.deepEqual([days['2026-11-24'].nb_visits, ...averages('2026-11-24')], [1, null, null, null]);
+  const { by_day: byDay } = (await call('GET', url(site, `/stats/summary?${RANGE}`), { cookie })).body;
+  for (const { day, events } of byDay) assert.equal(days[day].nb_actions, events, `${day} : le nombre d'actions est celui de l'audience`);
   assert.ok(days['2026-11-02'].nb_visits >= 5 && averages('2026-11-02').every((n) => typeof n === 'number'));
 });

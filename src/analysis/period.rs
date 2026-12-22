@@ -103,14 +103,17 @@ impl Preset {
 impl Period {
     /// Refuse deux dates à l'envers, trop éloignées, ou au bord du calendrier.
     pub fn checked(self) -> Result<Self, String> {
-        match self {
-            Self::Days(span)
-                if span.days() < 1 || span.days() > MAX_DAYS || span.from.year() < 1970 || span.to.year() > 9000 =>
-            {
-                Err("Période invalide : le début précède la fin, de trois ans au plus.".into())
-            }
-            _ => Ok(self),
-        }
+        let Self::Days(span) = self else { return Ok(self) };
+        let refused = if span.days() < 1 {
+            "La période commence après sa fin."
+        } else if span.days() > MAX_DAYS {
+            "Cette période dépasse trois ans. Choisissez des dates plus proches."
+        } else if span.from.year() < 1970 || span.to.year() > 9000 {
+            "Cette période est hors du calendrier."
+        } else {
+            return Ok(self);
+        };
+        Err(refused.into())
     }
 
     /// Ses jours, sans dépasser aujourd'hui.

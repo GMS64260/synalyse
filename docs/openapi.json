@@ -8153,7 +8153,7 @@
               "null"
             ],
             "format": "double",
-            "description": "Valeur sur toute la période, calculée à part : des visiteurs ne s'additionnent pas."
+            "description": "Valeur sur toute la période, calculée à part : des visiteurs ne s'additionnent pas. Null si rien n'est\nconnu, ou si les séries d'une formule ne connaissent pas les mêmes jours."
           },
           "previous": {
             "oneOf": [
@@ -9627,7 +9627,7 @@
               "string",
               "null"
             ],
-            "description": "Nom de qui l'a créée ; null si un jeton l'a fait, ou si son compte n'existe plus."
+            "description": "Nom de qui l'a créée ; null si un jeton l'a fait, si son compte n'existe plus, ou si l'appelant est un\njeton : il ne voit pas les membres de l'organisation."
           },
           "created_at": {
             "type": "string",
@@ -9656,7 +9656,11 @@
         ],
         "properties": {
           "series": {
-            "$ref": "#/components/schemas/Series"
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Series"
+            },
+            "description": "Une seule série."
           },
           "interval": {
             "oneOf": [
@@ -10446,7 +10450,8 @@
       "Previous": {
         "type": "object",
         "required": [
-          "values"
+          "values",
+          "estimated"
         ],
         "properties": {
           "values": {
@@ -10466,6 +10471,10 @@
             ],
             "format": "double",
             "description": "Null si la période comparée n'est pas entièrement connue : l'écart serait faux."
+          },
+          "estimated": {
+            "type": "boolean",
+            "description": "Des visiteurs y sont additionnés d'un jour à l'autre : un majorant."
           }
         }
       },

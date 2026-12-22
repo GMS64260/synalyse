@@ -527,7 +527,8 @@ async fn support(
         return Err(AppError::NotFound);
     };
     let actor = Actor::Support { user, grant: first.id };
-    let granted = grants.iter().find(|g| !closed && g.allows(permission));
+    let allowed = grants.iter().find(|g| g.allows(permission));
+    let granted = allowed.filter(|_| !closed);
     let access = Access {
         org_id: Some(org),
         project_id: Some(project),
@@ -553,7 +554,8 @@ async fn support(
         audit::record(client, entry).await?;
     }
     if granted.is_none() {
-        return Err(if closed { people_closed() } else { AppError::Forbidden });
+        // Comme pour un membre ou un jeton : « fermé par le mode du site » ne se dit qu'à qui a le droit.
+        return Err(if allowed.is_some() { people_closed() } else { AppError::Forbidden });
     }
     Ok(access)
 }

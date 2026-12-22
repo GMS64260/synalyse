@@ -105,6 +105,24 @@ impl Formula {
         }
     }
 
+    /// Rang des séries qu'elle cite.
+    pub fn series(&self) -> Vec<usize> {
+        fn walk(node: &Node, ranks: &mut Vec<usize>) {
+            match node {
+                Node::Number(_) => {}
+                Node::Series(rank) => ranks.push(*rank),
+                Node::Negate(inner) => walk(inner, ranks),
+                Node::Binary(_, left, right) => {
+                    walk(left, ranks);
+                    walk(right, ranks);
+                }
+            }
+        }
+        let mut ranks = Vec::new();
+        walk(&self.0, &mut ranks);
+        ranks
+    }
+
     /// Valeur de la formule pour une valeur de chaque série, dans l'ordre des lettres.
     pub fn eval(&self, values: &[Option<f64>]) -> Option<f64> {
         fn walk(node: &Node, values: &[Option<f64>]) -> Option<f64> {
@@ -183,6 +201,7 @@ mod tests {
     fn a_letter_follows_its_series() {
         let values = [Some(3.0), Some(12.0)];
         assert_eq!(Formula::parse("C/D", "CD").unwrap().eval(&values), Some(0.25));
+        assert_eq!(Formula::parse("-(D+2)*D", "CD").unwrap().series(), [1, 1]);
         assert!(Formula::parse("A/C", "CD").unwrap_err().contains("série A"));
     }
 }

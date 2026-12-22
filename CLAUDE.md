@@ -6,7 +6,7 @@ Contexte, décisions, lots et pièges : vault, `/var/www/vault/Projets/synalyse/
 ## Avant d'agir
 
 - **Ne jamais compiler sur l'hôte** : passer par `bin/dev` (conteneur plafonné à 2,5 Go). Un build libre peut geler le VPS. Un seul build à la fois sur la machine : prévenir les autres sessions.
-- **Rien n'est en production.** La production de mesure d'audience reste Matomo (`/var/www/matomo`) : ne pas y toucher depuis ce projet.
+- **En production** : Synalyse mesure gleba.fr depuis le 22 décembre 2026 (`/opt/synalyse`, conteneurs `synalyse-prod*`), Matomo (`/var/www/matomo`) les autres sites. Ne rien publier, installer ni arrêter sans l'accord explicite de Guillaume ; ne jamais lancer `docker compose down -v` là-bas.
 - **Dépôt public** : aucun secret, aucune donnée de client, aucune adresse interne dans le code, les tests ou les messages de commit.
 - **Code original uniquement** : ne pas lire ni copier le code des extensions payantes de Matomo ni les dossiers `ee/` de PostHog.
 - Vie privée : l'adresse IP d'un visiteur ne doit jamais être stockée ni journalisée ; sans consentement, rien n'est écrit dans son navigateur.

@@ -18,7 +18,6 @@ use deadpool_postgres::Client;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tokio_postgres::{GenericClient, Row};
 use utoipa::{IntoParams, ToSchema};
 
@@ -50,7 +49,8 @@ pub struct InsightSummary {
     name: String,
     /// `trends`, `stickiness` ou `lifecycle`.
     kind: String,
-    /// Nom de qui l'a créée ; null si un jeton l'a fait, ou si son compte n'existe plus.
+    /// Nom de qui l'a créée ; null si un jeton l'a fait, si son compte n'existe plus, ou si l'appelant est un
+    /// jeton : il ne voit pas les membres de l'organisation.
     created_by: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
@@ -134,14 +134,15 @@ fn named(name: &str) -> Result<String, AppError> {
     if name.is_empty() { Err(AppError::bad("Donnez un nom à l'analyse.")) } else { Ok(name) }
 }
 
-fn summary(row: &Row) -> InsightSummary {
+fn summary(principal: &Principal, row: &Row) -> InsightSummary {
+    let member = matches!(principal, Principal::User { .. });
     InsightSummary {
         id: row.get(0),
         name: row.get(1),
         kind: row.get(2),
         created_at: row.get(4),
         updated_at: row.get(5),
-        created_by: row.get(6),
+        created_by: row.get::<_, Option<String>>(6).filter(|_| member),
     }
 }
 
@@ -154,7 +155,7 @@ fn definition(row: &Row) -> Result<insight::Query, AppError> {
 }
 
 /// Ce que le journal d'audit garde d'une analyse : ce qu'elle lit, sans les valeurs de ses conditions, qui peuvent
-/// nommer quelqu'un. L'empreinte trahit tout autre changement.
+/// nommer quelqu'un. Une empreinte de la définition les donnerait à qui en essaierait une liste.
 fn traced(name: &str, query: &insight::Query) -> Value {
     let read = |on: insight::On, key: &str| format!("{}.{key}", json!(on).as_str().unwrap_or_default());
     let series: Vec<Value> = query
@@ -169,15 +170,26 @@ fn traced(name: &str, query: &insight::Query) -> Value {
         .collect();
     let conditions: BTreeSet<String> = query.conditions().map(|one| read(one.on, &one.key)).collect();
     let by: Vec<String> = query.split().0.iter().map(|one| read(one.on, &one.key)).collect();
-    let digest = Sha256::digest(serde_json::to_vec(query).expect("définition sérialisable"));
     json!({
         "name": name,
         "kind": query.kind(),
         "series": series,
         "conditions": conditions,
         "breakdown": by,
-        "digest": digest[..6].iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
     })
+}
+
+/// Avant et après une modification, pour le journal ; None si rien ne change. Une valeur de condition qui change ne
+/// s'y lit pas, mais la modification se voit.
+fn edited(before: (&str, &insight::Query), after: (&str, &insight::Query)) -> Option<(Value, Value)> {
+    if before == after {
+        return None;
+    }
+    let (old, mut new) = (traced(before.0, before.1), traced(after.0, after.1));
+    if before.1 != after.1 {
+        new["definition"] = json!({ "changed": true });
+    }
+    Some((old, new))
 }
 
 /// Vérifie le droit de voir les personnes.
@@ -198,7 +210,7 @@ async fn shown(
     project: i64,
     row: &Row,
 ) -> Result<Insight, AppError> {
-    let (summary, query) = (summary(row), definition(row)?);
+    let (summary, query) = (summary(principal, row), definition(row)?);
     let restricted = query.reads_people()
         && match people(client, principal, project, Resource::Insight(summary.id)).await {
             // Le droit y est, mais le mode sans bandeau ferme les personnes : la définition reste corrigeable.
@@ -366,7 +378,7 @@ pub async fn list(
         .await?;
     let more = rows.len() as i64 > limit;
     rows.truncate(limit as usize);
-    let insights: Vec<InsightSummary> = rows.iter().map(summary).collect();
+    let insights: Vec<InsightSummary> = rows.iter().map(|row| summary(&principal, row)).collect();
     let next_cursor =
         insights.last().filter(|_| more).map(|last| Cursor::encode(List::Insights, last.updated_at, last.id));
     Ok(Json(InsightList { insights, next_cursor }))
@@ -410,7 +422,7 @@ pub async fn create(
     audit::record(&*tx, access.audit("insight.create").target("insight", id).after(traced(&name, &query))).await?;
     let row = tx.query_one(&format!("SELECT {COLUMNS} FROM {TABLE} WHERE i.id = $1"), &[&id]).await?;
     tx.commit().await?;
-    Ok(Json(Insight { summary: summary(&row), query: Some(query), restricted: false }))
+    Ok(Json(Insight { summary: summary(&principal, &row), query: Some(query), restricted: false }))
 }
 
 #[utoipa::path(
@@ -480,9 +492,8 @@ pub async fn update(
     let before = definition(&row)?;
     let (old, name) = (row.get::<_, String>(1), name.unwrap_or_else(|| row.get(1)));
     let query = query.unwrap_or_else(|| before.clone());
-    let (before, after) = (traced(&old, &before), traced(&name, &query));
     // Un enregistrement sans changement n'écrit rien, ni ici ni au journal.
-    if before != after {
+    if let Some((before, after)) = edited((&old, &before), (&name, &query)) {
         tx.execute(
             "UPDATE insights SET name = $2, kind = $3, query = $4, updated_at = now() WHERE id = $1",
             &[&id, &name, &query.kind(), &json!(query)],
@@ -768,8 +779,15 @@ mod tests {
         assert!(!one.to_string().contains("exemple"), "{one}");
         assert_eq!(one["series"], json!([["Commande"], { "goal": 3 }, "*"]));
         assert_eq!((&one["conditions"], &one["breakdown"]), (&json!(["person.email"]), &json!(["session.device"])));
-        assert_ne!(one["digest"], traced("Ventes", &query("b@exemple.fr", "line"))["digest"]);
-        assert_ne!(one["digest"], traced("Ventes", &query("a@exemple.fr", "bars"))["digest"]);
-        assert_eq!(one, traced("Ventes", &query("a@exemple.fr", "line")));
+        let before = query("a@exemple.fr", "line");
+        assert_eq!(edited(("Ventes", &before), ("Ventes", &before.clone())), None);
+        for (name, after, seen) in [
+            ("Ventes", query("b@exemple.fr", "line"), json!({ "definition": { "changed": true } })),
+            ("Ventes", query("a@exemple.fr", "bars"), json!({ "definition": { "changed": true } })),
+            ("Achats", before.clone(), json!({ "name": "Achats" })),
+        ] {
+            let (old, new) = edited(("Ventes", &before), (name, &after)).unwrap();
+            assert_eq!(audit::diff(&old, &new).1, seen);
+        }
     }
 }

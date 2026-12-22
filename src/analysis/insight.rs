@@ -20,6 +20,7 @@ use utoipa::ToSchema;
 
 use super::formula::Formula;
 use super::interval::Interval;
+use super::pattern;
 use super::period::{Compare, Period};
 
 pub const MAX_SERIES: usize = 10;
@@ -34,7 +35,6 @@ const DEFAULT_LABELS: i64 = 10;
 const MAX_NAME_CHARS: usize = 200;
 const MAX_LABEL_CHARS: usize = 100;
 pub const MAX_VALUE_CHARS: usize = 1000;
-const MAX_REGEX_CHARS: usize = 200;
 const MAX_PATH_CHARS: usize = 1024;
 const MAX_UNIT_CHARS: usize = 12;
 const MAX_TARGETS: usize = 5;
@@ -92,7 +92,8 @@ pub struct Stickiness {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Lifecycle {
-    pub series: Series,
+    /// Une seule série.
+    pub series: Vec<Series>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interval: Option<Interval>,
     #[serde(default, rename = "where", skip_serializing_if = "Where::is_empty")]
@@ -450,35 +451,25 @@ impl Property {
     }
 }
 
-/// Le motif tel que PostgreSQL le lit, None s'il ne passe pas partout. Un même motif doit dire la même chose
-/// dans chaque moteur : il se compile donc avec `regex`, sans groupe spécial, et seules passent les lettres
-/// échappées qui ont le même sens des deux côtés. Une limite de mot s'écrit `\b` ici et `\y` là-bas, où `\b`
-/// serait un retour arrière.
-///
-/// La taille compte autant que le sens : PostgreSQL déplie des répétitions imbriquées (`((a{1,255}){1,255}){1,255}`)
-/// jusqu'à plus de 160 Mio, de quoi faire tuer le serveur d'une petite machine. Le même dépliage est refusé ici.
-pub fn pattern(text: &str) -> Option<String> {
-    regex::RegexBuilder::new(text).case_insensitive(true).size_limit(1 << 20).build().ok()?;
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(c) = rest.chars().next() {
-        out.push(c);
-        rest = &rest[c.len_utf8()..];
-        if c == '(' && rest.starts_with('?') && !rest.starts_with("?:") {
-            return None;
-        }
-        if c == '\\' {
-            let escaped = rest.chars().next()?;
-            rest = &rest[escaped.len_utf8()..];
-            out.push(match escaped {
-                'b' => 'y',
-                'B' => 'Y',
-                c if "dwsDWS".contains(c) || !c.is_alphanumeric() => c,
-                _ => return None,
-            });
-        }
+/// Une propriété telle que l'écran la nomme.
+fn spoken(on: On, key: &str) -> &str {
+    match (on, key) {
+        (On::Page, "path") => "Page",
+        (On::Page, "host") => "Domaine",
+        (On::Page, "title") => "Titre de la page",
+        (On::Session, "channel") => "Canal",
+        (On::Session, "referrer") => "Site référent",
+        (On::Session, "utm_source") => "Source",
+        (On::Session, "utm_medium") => "Support",
+        (On::Session, "utm_campaign") => "Campagne",
+        (On::Session, "device") => "Appareil",
+        (On::Session, "browser") => "Navigateur",
+        (On::Session, "os") => "Système",
+        (On::Session, "lang") => "Langue",
+        (On::Session, "entry") => "Page d'entrée",
+        (On::Session, "exit") => "Page de sortie",
+        _ => key,
     }
-    Some(out)
 }
 
 impl Op {
@@ -496,7 +487,7 @@ impl Op {
 impl Condition {
     fn checked(self) -> Result<Self, String> {
         let Property { on, key } = Property { on: self.on, key: self.key }.checked()?;
-        let named = |why: &str| format!("Condition sur « {key} » : {why}.");
+        let named = |why: &str| format!("Condition sur « {} » : {why}.", spoken(on, &key));
         if !self.op.arity().contains(&self.values.len()) {
             return Err(named(match self.op {
                 Op::Set | Op::NotSet => "aucune valeur n'est attendue",
@@ -518,13 +509,13 @@ impl Condition {
             Op::Before | Op::After if date(first).is_none() => {
                 return Err(named("une date AAAA-MM-JJ est attendue"));
             }
-            Op::Matches | Op::NotMatches if first.chars().count() > MAX_REGEX_CHARS || pattern(first).is_none() => {
-                return Err(named("expression régulière trop longue ou illisible"));
-            }
             Op::Contains | Op::NotContains | Op::StartsWith | Op::EndsWith | Op::Matches | Op::NotMatches
                 if first.is_empty() =>
             {
                 return Err(named("la valeur est vide"));
+            }
+            Op::Matches | Op::NotMatches => {
+                pattern::portable(first).map_err(named)?;
             }
             _ => {}
         }
@@ -553,9 +544,10 @@ fn date(text: &str) -> Option<String> {
     (1..=9999).contains(&day.year()).then(|| day.format("%Y-%m-%d").to_string())
 }
 
-/// Nombre saisi, virgule décimale admise.
+/// Nombre saisi comme on l'écrit : virgule décimale, milliers séparés par une espace (simple, insécable ou fine).
 pub fn number(text: &str) -> Option<f64> {
-    text.trim().replace(',', ".").parse::<f64>().ok().filter(|n| n.is_finite())
+    let text: String = text.trim().chars().filter(|c| !matches!(c, ' ' | '\u{a0}' | '\u{202f}')).collect();
+    text.replace(',', ".").parse::<f64>().ok().filter(|n| n.is_finite())
 }
 
 /// Ce que vise une série.
@@ -708,6 +700,24 @@ pub fn letters(series: &[Series]) -> String {
 impl Query {
     /// Borne et normalise une définition reçue. Le message d'erreur est destiné à l'utilisateur.
     pub fn checked(self) -> Result<Self, String> {
+        // Avant de les lire une à une : une demande peut en porter mille.
+        if self.conditions().count() > MAX_CONDITIONS {
+            return Err(format!("{MAX_CONDITIONS} conditions au plus."));
+        }
+        // La lettre d'une série seule n'est écrite nulle part.
+        let alone = self.series().len() == 1;
+        self.bounded().map_err(|why| {
+            match why.split_once(" : ").filter(|(name, _)| alone && name.starts_with("Série ")) {
+                Some((_, why)) => {
+                    let first = why.chars().next().into_iter().flat_map(char::to_uppercase);
+                    first.chain(why.chars().skip(1)).collect()
+                }
+                None => why,
+            }
+        })
+    }
+
+    fn bounded(self) -> Result<Self, String> {
         let query = match self {
             Self::Trends(trends) => {
                 let series = series_checked(trends.series)?;
@@ -756,10 +766,11 @@ impl Query {
                 ..one
             }),
             Self::Lifecycle(one) => {
-                let mut series = one.series;
-                series.id = "A".into();
+                if one.series.len() != 1 {
+                    return Err("Un cycle de vie suit une seule série.".into());
+                }
                 Self::Lifecycle(Lifecycle {
-                    series: series.checked()?,
+                    series: series_checked(one.series)?,
                     conditions: one.conditions.checked()?,
                     period: one.period.checked()?,
                     look: one.look.checked()?,
@@ -770,8 +781,10 @@ impl Query {
         if !matches!(query, Self::Trends(_)) {
             query.series().iter().try_for_each(Series::counts_people)?;
         }
-        if query.conditions().count() > MAX_CONDITIONS {
-            return Err(format!("{MAX_CONDITIONS} conditions au plus."));
+        let patterns = query.conditions().filter(|one| matches!(one.op, Op::Matches | Op::NotMatches));
+        let size = patterns.flat_map(|one| &one.values).map(|text| pattern::size(text)).fold(0, u64::saturating_add);
+        if size > pattern::MAX_SIZE {
+            return Err("Les motifs de cette analyse répètent trop de choses à eux tous. Simplifiez-en un.".into());
         }
         Ok(query)
     }
@@ -789,7 +802,7 @@ impl Query {
         match self {
             Self::Trends(one) => &one.series,
             Self::Stickiness(one) => &one.series,
-            Self::Lifecycle(one) => std::slice::from_ref(&one.series),
+            Self::Lifecycle(one) => &one.series,
         }
     }
 
@@ -921,7 +934,7 @@ mod tests {
         assert_eq!((query.series()[0].what(), query.interval()), (What::Everything, None));
         assert_eq!(query.period(), Period::Named(Preset::Days30));
         let cycle =
-            checked(json!({"kind": "lifecycle", "series": {"events": ["$pageview"]}, "interval": "month"})).unwrap();
+            checked(json!({"kind": "lifecycle", "series": [{"events": ["$pageview"]}], "interval": "month"})).unwrap();
         assert_eq!((cycle.series()[0].id.as_str(), cycle.interval()), ("A", Some(Interval::Month)));
     }
 
@@ -931,7 +944,7 @@ mod tests {
         for bad in [
             json!({"kind": "trends", "series": [{}], "bidule": 1}),
             json!({"kind": "stickiness", "series": [{}], "breakdown": {"by": []}}),
-            json!({"kind": "lifecycle", "series": {}, "compare": "previous"}),
+            json!({"kind": "lifecycle", "series": [{}], "compare": "previous"}),
             one(json!({"bidule": 1})),
             one(json!({"property": {"on": "event", "key": "a", "bidule": 1}, "math": "sum"})),
             filtered(json!({"on": "event", "key": "a", "op": "set", "bidule": 1})),
@@ -967,22 +980,24 @@ mod tests {
 
     #[test]
     fn a_series_counts_one_thing() {
-        assert!(refused(one(json!({"events": []}))).contains("de un à vingt événements"), "un réglage commencé");
+        assert!(refused(one(json!({"events": []}))).contains("De un à vingt événements"), "un réglage commencé");
         assert!(refused(one(json!({"events": [""]}))).contains("vide"));
         assert!(refused(one(json!({"events": ["a"], "goal": 1}))).contains("un seul des trois"));
         assert!(refused(one(json!({"page": "/a", "goal": 1}))).contains("un seul des trois"));
         assert!(refused(one(json!({"page": "contact"}))).contains("commence par /"));
         assert!(refused(one(json!({"page": "/contact?a=1"}))).contains("sans paramètre"));
-        assert!(refused(one(json!({"math": "sum"}))).contains("choisissez la propriété"));
+        assert_eq!(refused(one(json!({"math": "sum"}))), "Choisissez la propriété à calculer.");
+        let two = refused(json!({"kind": "trends", "series": [{}, {"math": "sum"}]}));
+        assert_eq!(two, "Série B : choisissez la propriété à calculer.");
         assert!(refused(one(json!({"property": {"on": "event", "key": "a"}}))).contains("ne porte pas"));
         assert!(refused(one(json!({"math": "avg", "property": {"on": "person", "key": "a"}}))).contains("d'événement"));
         let twice = checked(one(json!({"events": ["a", "b", "a"]}))).unwrap();
         assert_eq!(twice.series()[0].what(), What::Events(&["a".to_string(), "b".to_string()]));
         for kind in ["stickiness", "lifecycle"] {
-            let series = json!({"math": "visitors"});
-            let series = if kind == "stickiness" { json!([series]) } else { series };
+            let series = json!([{"math": "visitors"}]);
             assert!(refused(json!({"kind": kind, "series": series})).contains("compte des personnes"), "{kind}");
         }
+        assert!(refused(json!({"kind": "lifecycle", "series": [{}, {}]})).contains("une seule série"));
     }
 
     #[test]
@@ -1020,7 +1035,8 @@ mod tests {
             (cond("event", "a", "gt", json!(["beaucoup"])), "un nombre est attendu"),
             (cond("event", "a", "between", json!(["1"])), "deux nombres"),
             (cond("event", "a", "after", json!(["2026-02-30"])), "une date"),
-            (cond("event", "a", "matches", json!(["("])), "expression régulière"),
+            (cond("event", "a", "matches", json!(["("])), "« a » : ce motif est incomplet"),
+            (cond("page", "path", "matches", json!(["((x?){100}){16}"])), "« Page » : ce motif répète trop"),
             (cond("session", "device", "contains", json!(["1"])), "choisissez dans la liste"),
             (cond("session", "channel", "is", json!(["direct"])), "valeur inconnue"),
             (cond("session", "device", "is", json!(["01"])), "valeur inconnue"),
@@ -1028,22 +1044,18 @@ mod tests {
             let said = refused(bad.clone());
             assert!(said.contains(why), "{bad} : {said}");
         }
-        let many: Vec<Value> = vec![json!({"on": "event", "key": "a", "op": "set"}); MAX_CONDITIONS + 1];
-        assert!(refused(one(json!({"filters": many}))).contains("conditions au plus"));
-    }
-
-    /// Un motif dit la même chose partout, ou il est refusé.
-    #[test]
-    fn patterns_are_portable() {
-        assert_eq!(pattern(r"^/blog/\d+$").as_deref(), Some(r"^/blog/\d+$"));
-        assert_eq!(pattern(r"\bprix\B").as_deref(), Some(r"\yprix\Y"));
-        assert_eq!(pattern(r"(?:a|b)\.html").as_deref(), Some(r"(?:a|b)\.html"));
-        assert_eq!(pattern("été").as_deref(), Some("été"));
-        for bad in
-            [r"(a)\1", r"(?i)a", r"(?=a)", r"(?P<n>a)", r"\x41", r"\pL", r"a\", "(", "((a{1,255}){1,255}){1,255}"]
-        {
-            assert_eq!(pattern(bad), None, "{bad}");
+        for typed in ["1200,5", " 1 200,5", "1\u{202f}200,5", "1\u{a0}200.5"] {
+            assert_eq!(number(typed), Some(1200.5), "{typed}");
         }
+        // Chacun se lit sans peine ; tous ensemble prendraient trop de place dans la base.
+        let search = |count| {
+            vec![json!({"on": "page", "key": "title", "op": "matches", "values": [".{0,200}devis.{0,200}"]}); count]
+        };
+        assert!(checked(one(json!({"filters": search(1)}))).is_ok());
+        assert!(refused(one(json!({"filters": search(3)}))).contains("à eux tous"));
+        // Comptées d'abord : la première est illisible, ce n'est pas elle qui est citée.
+        let many: Vec<Value> = vec![json!({"on": "event", "key": "a", "op": "matches"}); MAX_CONDITIONS + 1];
+        assert!(refused(one(json!({"filters": many}))).contains("conditions au plus"));
     }
 
     #[test]

@@ -5,6 +5,8 @@
 //! passe par ici ; les tableaux de bord et les alertes le feront aussi, pour qu'un même calcul ait une seule
 //! réponse.
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::Serialize;
 use tokio_postgres::GenericClient;
@@ -95,7 +97,8 @@ pub struct AnswerLine {
     estimated: bool,
     /// Une valeur par pas ; null quand elle n'existe pas (moyenne sans événement, détail effacé, avant la mesure).
     values: Vec<Option<f64>>,
-    /// Valeur sur toute la période, calculée à part : des visiteurs ne s'additionnent pas.
+    /// Valeur sur toute la période, calculée à part : des visiteurs ne s'additionnent pas. Null si rien n'est
+    /// connu, ou si les séries d'une formule ne connaissent pas les mêmes jours.
     total: Option<f64>,
     previous: Option<Previous>,
 }
@@ -105,6 +108,8 @@ pub struct Previous {
     values: Vec<Option<f64>>,
     /// Null si la période comparée n'est pas entièrement connue : l'écart serait faux.
     total: Option<f64>,
+    /// Des visiteurs y sont additionnés d'un jour à l'autre : un majorant.
+    estimated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -128,7 +133,11 @@ impl Plan {
         let mut goals = Vec::with_capacity(query.series().len());
         for series in query.series() {
             goals.push(match series.what() {
-                What::Goal(id) => Some(goal(client, &scope, &series.id, id).await?),
+                What::Goal(id) => {
+                    let name =
+                        if query.series().len() > 1 { format!("Série {} : ", series.id) } else { String::new() };
+                    Some(goal(client, &scope, &name, id).await?)
+                }
                 _ => None,
             });
         }
@@ -261,8 +270,7 @@ impl Plan {
         let current = self.draw(client, &frame, None).await?;
         let mut answer = self.answer(&frame);
         let mut before = None;
-        // Pas de la période comparée qui ont commencé avant l'instant où elle s'arrête.
-        let mut reached = usize::MAX;
+        let mut reach = Reach::default();
         if let Some(span) = self.reference {
             let whole = self.range(span)?;
             let cut = period::cut(whole, &range, self.scope.tz, self.now, self.scope.exempt)
@@ -271,9 +279,14 @@ impl Plan {
             let labels = current.first().map(|drawn| drawn.labels.as_slice());
             before = Some(self.draw(client, &frame, labels).await?);
             let until = (cut.end < whole.end).then_some(cut.end);
+            reach.from = Some(span.from);
             if let Some(until) = until {
                 let until = until.with_timezone(&self.scope.tz).naive_local();
-                reached = frame.buckets.starts.partition_point(|start| *start <= until);
+                reach.steps = frame.buckets.starts.partition_point(|start| *start <= until);
+                // Une journée archivée ne se coupe pas : la compter entière face à une matinée serait faux.
+                if kept.detail_from.is_some_and(|detailed| span.to < detailed) {
+                    reach = Reach { steps: reach.steps.saturating_sub(1), from: None };
+                }
             }
             let axis = frame.buckets.labels();
             answer.compared = Some(Compared { from: span.from, to: span.to, axis, until });
@@ -289,7 +302,7 @@ impl Plan {
         for (at, series) in self.query.series().iter().enumerate() {
             for rank in &ranks {
                 let line = pick(&current[at], *rank).clone();
-                let previous = before.as_ref().map(|all| previous(pick(&all[at], *rank), reached));
+                let previous = before.as_ref().map(|all| reach.previous(pick(&all[at], *rank)));
                 answer.lines.push(AnswerLine {
                     id: series.id.clone(),
                     labels: labels(*rank),
@@ -308,8 +321,15 @@ impl Plan {
         // Une formule se calcule sur les nombres montrés : elle n'apprend rien de plus qu'eux.
         let known = letters(self.query.series());
         let drawn = answer.lines.clone();
+        let since: Vec<Option<NaiveDate>> = current.iter().map(|one| pick(one, Some(0)).since).collect();
         for one in self.query.formulas() {
             let formula = Formula::parse(&one.expr, &known).map_err(AppError::BadRequest)?;
+            let cited = formula.series();
+            // Les visites d'une page dont le détail est effacé, divisées par celles de tout le site, dont les
+            // archives gardent le total : le taux serait celui de deux périodes. Des actifs n'ont pas de premier
+            // jour : leur total est celui du dernier.
+            let spans = cited.iter().filter(|rank| self.query.series()[**rank].math.window().is_none());
+            let same = spans.map(|rank| since[*rank]).collect::<HashSet<_>>().len() <= 1;
             for (place, rank) in ranks.iter().enumerate() {
                 let lines: Vec<&AnswerLine> = drawn.iter().skip(place).step_by(ranks.len()).collect();
                 let along = |values: &dyn Fn(&AnswerLine) -> Vec<Option<f64>>| -> Vec<Option<f64>> {
@@ -328,12 +348,15 @@ impl Plan {
                     labels: labels(*rank),
                     rest: rank.is_none(),
                     adds: false,
-                    estimated: lines.iter().any(|line| line.estimated),
+                    estimated: cited.iter().any(|rank| lines[*rank].estimated),
                     values: along(&|line| line.values.clone()),
-                    total: first(along(&|line| vec![line.total])),
+                    total: first(along(&|line| vec![line.total])).filter(|_| same),
                     previous: self.reference.map(|_| Previous {
                         values: along(&before),
                         total: first(along(&|line| vec![line.previous.as_ref().and_then(|p| p.total)])),
+                        estimated: cited
+                            .iter()
+                            .any(|rank| lines[*rank].previous.as_ref().is_some_and(|previous| previous.estimated)),
                     }),
                 });
             }
@@ -363,18 +386,19 @@ impl Plan {
             let stages = trends::lifecycle(client, &self.scope, &frame, series, goal).await?;
             let named =
                 [("new", stages.new), ("returning", stages.returning), ("back", stages.back), ("gone", stages.gone)];
-            answer.lines.extend(named.map(|(id, line)| single(id, line)));
+            // On n'est nouveau qu'une fois ; on revient, on reste et on part à plusieurs pas.
+            answer.lines.extend(named.map(|(id, line)| AnswerLine { adds: id == "new", ..single(id, line) }));
         }
         Ok(answer)
     }
 }
 
 /// Objectif d'une série. Une série dont l'objectif n'existe plus vaudrait zéro partout, comme si plus personne ne
-/// le remplissait : elle est refusée, par son nom.
+/// le remplissait : elle est refusée. `series` : son nom, quand il y en a plusieurs.
 async fn goal(client: &impl GenericClient, scope: &QueryContext, series: &str, id: i64) -> Result<Goal, AppError> {
-    let goal = goals::find(client, scope.id, id).await?.ok_or_else(|| {
-        AppError::bad(format!("Série {series} : cet objectif n'existe plus. Choisissez-en un autre."))
-    })?;
+    let goal = goals::find(client, scope.id, id)
+        .await?
+        .ok_or_else(|| AppError::bad(format!("{series}Objectif supprimé. Choisissez-en un autre.")))?;
     if scope.exempt && goal.kind == "page_prefix" {
         return Err(exempt::closed("un objectif qui vise un début de chemin n'y compte rien."));
     }
@@ -385,11 +409,27 @@ fn pick(drawn: &Drawn, rank: Option<usize>) -> &Line {
     rank.map_or(drawn.rest.as_ref(), |rank| drawn.lines.get(rank)).unwrap_or(&drawn.blank)
 }
 
-/// Ce qu'on garde d'une courbe de la période comparée : rien au-delà des `reached` premiers pas, et pas de total si
-/// des jours manquent.
-fn previous(line: &Line, reached: usize) -> Previous {
-    let values = line.values.iter().enumerate().map(|(step, value)| value.filter(|_| step < reached)).collect();
-    Previous { values, total: line.total.filter(|_| line.whole) }
+/// Ce qui se compare d'une période d'avant.
+#[derive(Clone, Copy)]
+struct Reach {
+    /// Pas qui ont commencé avant l'instant où elle s'arrête.
+    steps: usize,
+    /// Premier jour que son total doit connaître ; None s'il ne se compare pas.
+    from: Option<NaiveDate>,
+}
+
+impl Default for Reach {
+    fn default() -> Self {
+        Self { steps: usize::MAX, from: None }
+    }
+}
+
+impl Reach {
+    fn previous(&self, line: &Line) -> Previous {
+        let values = line.values.iter().enumerate().map(|(step, value)| value.filter(|_| step < self.steps)).collect();
+        let total = line.total.filter(|_| self.from.is_some() && line.since == self.from);
+        Previous { values, total, estimated: line.estimated }
+    }
 }
 
 fn single(id: &str, line: Line) -> AnswerLine {

@@ -7,8 +7,9 @@
 //! - **Un délai pour le calcul entier**, et non par requête : une analyse en lance jusqu'à vingt.
 //! - **Un abandon ferme la connexion.** Quand le navigateur s'en va, ou que le délai passe, le calcul est détruit
 //!   mais sa requête continue dans PostgreSQL, et le pool rendrait cette connexion occupée au suivant. Une demande
-//!   d'annulation arriverait quand elle peut, parfois sur la requête d'un autre. La connexion quitte donc le
-//!   pool et se ferme : PostgreSQL le voit en une seconde (`client_connection_check_interval`) et arrête tout.
+//!   d'annulation arriverait quand elle peut, parfois sur la requête d'un autre. Si la requête ne finit pas dans
+//!   l'instant, la connexion quitte donc le pool et se ferme : PostgreSQL le voit en une seconde
+//!   (`client_connection_check_interval`) et arrête tout. La place reste prise jusque-là.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -27,7 +28,10 @@ use crate::error::AppError;
 const LIMIT: Duration = Duration::from_secs(30);
 /// Attente d'une place.
 const WAIT: Duration = Duration::from_secs(10);
-/// Temps que garde sa place un calcul abandonné : celui que met PostgreSQL à l'arrêter.
+/// Temps laissé à un calcul abandonné pour finir de lui-même : la plupart sont brefs, et leur connexion ressert.
+const ENDING: Duration = Duration::from_millis(250);
+/// Temps que garde sa place un calcul plus long, une fois sa connexion fermée : celui que met PostgreSQL à
+/// l'arrêter.
 const CLOSING: Duration = Duration::from_secs(2);
 /// Connexions du pool laissées aux autres routes.
 const SPARE: usize = 2;
@@ -161,14 +165,20 @@ impl Report {
 impl Drop for Report {
     fn drop(&mut self) {
         let Some(client) = self.client.take() else { return };
-        drop(Object::take(client));
         let place = self.place.take();
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            drop(Object::take(client));
+            return;
+        };
+        runtime.spawn(async move {
+            // PostgreSQL ne lit ce ROLLBACK qu'une fois sa requête finie.
+            let ended = tokio::time::timeout(ENDING, client.batch_execute("ROLLBACK")).await;
+            if !matches!(ended, Ok(Ok(()))) {
+                drop(Object::take(client));
                 tokio::time::sleep(CLOSING).await;
-                drop(place);
-            });
-        }
+            }
+            drop(place);
+        });
     }
 }
 
@@ -183,7 +193,7 @@ async fn within<T>(work: impl Future<Output = Result<T, AppError>>) -> Result<T,
             SqlState::QUERY_CANCELED => heavy("Ce calcul dépasse trente secondes."),
             SqlState::CONFIGURATION_LIMIT_EXCEEDED => heavy("Ce calcul demande trop de place."),
             SqlState::INVALID_REGULAR_EXPRESSION => {
-                AppError::bad("Une expression régulière est trop longue ou illisible.")
+                AppError::bad("PostgreSQL ne sait pas lire le motif d'une condition. Écrivez-le autrement.")
             }
             _ => AppError::Database { state: Some(state), message },
         }),

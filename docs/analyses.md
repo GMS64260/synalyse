@@ -16,7 +16,7 @@ Une analyse répond à une question sur un site : combien de commandes par semai
 
 - **`trends`**, tendances : une à dix séries dans le temps, leur valeur sur la période, et des formules entre elles ;
 - **`stickiness`**, assiduité : combien de personnes ont fait un événement pendant un, deux, trois… pas de la période ;
-- **`lifecycle`**, cycle de vie : à chaque pas, les personnes nouvelles (`new`), présentes aussi au pas d'avant (`returning`), revenues après une absence (`back`), et parties (`gone`, présentes au pas d'avant et plus à celui-ci).
+- **`lifecycle`**, cycle de vie : à chaque pas, les personnes nouvelles (`new`), présentes aussi au pas d'avant (`returning`), revenues après une absence (`back`), et parties (`gone`, présentes au pas d'avant et plus à celui-ci). Une seule série.
 
 L'assiduité, le cycle de vie et les actifs glissants (`active_7d`, `active_30d`) ne comptent que des **personnes reconnues**, celles que le site a nommées par `identify`. L'empreinte d'un visiteur anonyme change chaque jour : il y compterait comme un nouveau venu à chaque visite.
 
@@ -75,7 +75,8 @@ Une condition lit une propriété de l'événement (`event`), de sa page (`page`
 - `is` et `is_not` comparent à l'identique, à une valeur ou à plusieurs ; la valeur vide désigne « non renseigné ». Les autres comparaisons ne regardent pas la casse.
 - Une comparaison négative retient aussi ce qui n'a pas la propriété : « `plan` n'est pas `essai` » garde les événements sans `plan`.
 - `gt`, `gte`, `lt`, `lte` et `between` comparent des nombres ; `before` et `after`, des dates `AAAA-MM-JJ`.
-- `matches` prend une expression régulière de 200 caractères au plus, sans référence arrière ni groupe spécial.
+- `gt` et les autres lisent un nombre comme on l'écrit : `1200.5`, `1200,5` ou `1 200,5`.
+- `matches` prend une expression régulière de 200 caractères au plus, sans référence arrière ni groupe spécial. Trop de répétitions l'une dans l'autre (`((a{99}){99}){9}`), ou de limites à la suite (`(\b|a){17}`), font refuser l'analyse : elles prendraient à la base une mémoire que tous les sites partagent. La limite vaut pour tous les motifs d'une analyse réunis.
 
 ### Répartition
 
@@ -83,7 +84,7 @@ Une condition lit une propriété de l'événement (`event`), de sa page (`page`
 
 ### Formules
 
-Quatre opérations, des parenthèses, des nombres et les lettres des séries : `(A-B)/A*100`. Une formule se calcule à chaque pas, pour chaque valeur de la répartition, et sur le total de la période. Une division par zéro n'a pas de résultat (`null`) : un taux de conversion n'est pas nul un jour sans visite.
+Quatre opérations, des parenthèses, des nombres et les lettres des séries : `(A-B)/A*100`. Une formule se calcule à chaque pas, pour chaque valeur de la répartition, et sur le total de la période. Une division par zéro n'a pas de résultat (`null`) : un taux de conversion n'est pas nul un jour sans visite. Son total est `null` aussi quand ses séries ne connaissent pas les mêmes jours, par exemple une page, dont le détail est effacé, et tout le site, dont les totaux restent.
 
 ### Période, pas et comparaison
 
@@ -91,28 +92,28 @@ Quatre opérations, des parenthèses, des nombres et les lettres des séries : `
 
 Sans `interval`, le serveur choisit : l'heure pour un jour, le jour jusqu'à un mois, la semaine jusqu'à six mois, puis le mois. `incomplete` donne les pas entamés.
 
-`compare` ajoute la période d'avant (`previous`) ou la même un an plus tôt (`year`). Les pas se répondent un à un : un mois se compare à un mois, des semaines entières à des semaines entières. Une période en cours se compare à la précédente **arrêtée à la même heure** (`until`).
+`compare` ajoute la période d'avant (`previous`) ou la même un an plus tôt (`year`). Les pas se répondent un à un : un mois se compare à un mois, des semaines entières à des semaines entières. Une période en cours se compare à la précédente **arrêtée à la même heure** (`until`). Une journée archivée ne se coupe pas : si la comparaison devait s'arrêter au milieu d'une telle journée, son total est `null`.
 
 ## Ce que disent les nombres
 
 - **Une visite compte au moment où elle commence**, avec tout ce qu'elle contient. Une commande passée à 0 h 05 dans une visite commencée à 23 h 50 est donc rangée la veille, comme dans l'audience et les objectifs : les trois rapports donnent le même nombre.
-- **Le total n'est pas la somme des pas** pour des visiteurs ou une moyenne : il est calculé à part, sur toute la période. `adds` dit si les valeurs d'une ligne s'additionnent.
-- **`null` veut dire « on ne sait pas »**, et zéro « rien n'a eu lieu ». Un pas est `null` avant le premier jour mesuré, pour une moyenne sans événement, ou quand le détail du jour a été effacé.
-- **Après la durée de conservation**, seuls restent les totaux du site : visites, visiteurs, événements et pages vues, sans condition ni répartition. Les visiteurs de plusieurs jours sont alors additionnés, donc majorés (`estimated`). `detail_from` donne le premier jour encore détaillé.
+- **Le total n'est pas la somme des pas** pour des visiteurs ou une moyenne : il est calculé à part, sur toute la période. `adds` dit si les valeurs d'une ligne s'additionnent. Celui d'un cycle de vie compte des personnes différentes : qui est parti trois fois compte pour un.
+- **`null` veut dire « on ne sait pas »**, et zéro « rien n'a eu lieu ». Un pas est `null` avant le premier jour mesuré, s'il n'a pas encore commencé, pour une moyenne sans événement, ou quand le détail du jour a été effacé. `gone` l'est aussi au dernier pas, tant que la période ne le couvre pas en entier : qui n'est pas encore venu cette semaine n'est pas parti.
+- **Après la durée de conservation**, seuls restent les totaux du site : visites, visiteurs, événements et pages vues, sans condition ni répartition. Les visiteurs de plusieurs jours sont alors additionnés, donc majorés (`estimated`, donné aussi pour la période comparée : l'écart de deux maximums ne dit rien). Une journée archivée n'a plus d'heures : au pas de l'heure, elle ne compte que dans le total. `detail_from` donne le premier jour encore détaillé.
 
 ## Droits
 
 Lire et calculer demande le droit de lire les rapports ; enregistrer, modifier et supprimer, celui de gérer les objectifs, les entonnoirs et les analyses (à partir du rôle de membre ; un jeton `read` ne l'a pas).
 
-Une définition qui lit une valeur choisie par le site (propriété d'événement ou de personne, titre de page) peut nommer quelqu'un. L'enregistrer ou la calculer demande donc **le droit de voir les personnes**. Sans lui, l'analyse reste dans la liste, avec `query` à `null` et `restricted` à `true`. Le journal d'activité garde le nom des propriétés utilisées, jamais la valeur d'une condition.
+Une définition qui lit une valeur choisie par le site (propriété d'événement ou de personne, titre de page) peut nommer quelqu'un. L'enregistrer ou la calculer demande donc **le droit de voir les personnes**. Sans lui, l'analyse reste dans la liste, avec `query` à `null` et `restricted` à `true`. Le journal d'activité garde le nom des propriétés utilisées, jamais la valeur d'une condition ni une empreinte qui permettrait de la vérifier. Un jeton ne voit pas qui a créé l'analyse.
 
 ## Site mesuré sans bandeau
 
-Restent ouverts : les tendances sur tout le site, des événements, une page ou un objectif, comptées en nombre de fois, en visiteurs ou en visites, avec les formules et la comparaison. Le pas le plus fin est le jour, et la période comparée est lue entière.
+Restent ouverts : les tendances sur tout le site, des événements, une page ou un objectif, comptées en nombre de fois, en visiteurs ou en visites, avec les formules et la comparaison. Le pas le plus fin est le jour, et la période comparée est lue entière. Une série y compte un seul événement : réuni aux pages vues, un événement rare se devinerait à l'arrondi de leur somme. Une formule additionne ce que chacune montre déjà.
 
 Sont fermés (`403`) : les conditions, les répartitions, les autres calculs, l'assiduité, le cycle de vie, et le catalogue des propriétés et des valeurs. Une telle définition ne se calcule pas et ne s'enregistre pas.
 
-Les nombres sont à la dizaine, et nuls sous cinq visiteurs, sauf ceux que l'audience montre aussi exacts : visites, visiteurs et pages vues de tout le site. Voir [Mesurer sans bandeau](sans-bandeau.md).
+Les nombres sont à la dizaine, et nuls sous cinq visiteurs, sauf ceux que l'audience montre aussi exacts : visites, visiteurs et pages vues de tout le site. Le nombre total d'événements est fait des pages vues, exactes, et des autres tels que leur liste les montre. Voir [Mesurer sans bandeau](sans-bandeau.md).
 
 ## Limites
 

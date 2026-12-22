@@ -18,11 +18,12 @@ use std::collections::BTreeMap;
 use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime};
 use tokio_postgres::GenericClient;
 
-use super::audience::Dimension;
+use super::audience::{self, Dimension};
 use super::goals::{self, Goal};
 use super::{Sql, session_where};
 use crate::analysis::insight::{self, Condition, Matching, Math, On, Op, Property, Series, What, Where};
-use crate::analysis::interval::Buckets;
+use crate::analysis::interval::{Buckets, Interval};
+use crate::analysis::pattern;
 use crate::error::AppError;
 use crate::exempt;
 use crate::store::{DayRange, Filters, PAGE_TITLE, PAGEVIEW, QueryContext, day_start};
@@ -55,8 +56,9 @@ pub struct Line {
     pub total: Option<f64>,
     /// Des visiteurs de journées archivées y sont additionnés : un majorant.
     pub estimated: bool,
-    /// Tous ses jours sont connus : son total est celui de la période.
-    pub whole: bool,
+    /// Premier jour que compte son total, None s'il n'y en a aucun : le détail des précédents est effacé, ou la
+    /// mesure n'avait pas commencé. Pour des actifs, None aussi si leur fenêtre n'est pas mesurée en entier.
+    pub since: Option<NaiveDate>,
 }
 
 /// Les courbes d'une série : une par valeur de la répartition, dans l'ordre de `labels`, ou une seule.
@@ -86,27 +88,40 @@ pub async fn kept(client: &impl GenericClient, scope: &QueryContext) -> Result<K
 }
 
 impl Frame<'_> {
-    /// Pas sans réponse possible : d'avant la mesure, ou dont le détail est effacé.
+    /// Pas sans réponse possible : pas encore venu, d'avant la mesure, ou dont le détail est effacé. `archives` :
+    /// la lecture se complète des journées archivées, qui n'ont plus leurs heures.
     fn unknown(&self, archives: bool) -> Vec<bool> {
         let steps = &self.buckets;
-        steps
+        let midnight = |day: NaiveDate| day.and_time(NaiveTime::MIN);
+        let detailed = !archives || steps.interval == Interval::Hour;
+        let mut unknown: Vec<bool> = steps
             .starts
             .iter()
             .map(|start| {
-                let end = steps.interval.next(*start).date();
-                self.kept.measured_from.is_none_or(|first| end <= first)
-                    || (!archives && self.kept.detail_from.is_some_and(|first| start.date() < first))
+                // Un pas que la période entame ne se lit qu'à partir d'elle.
+                let read = (*start).max(midnight(self.range.from));
+                self.kept.measured_from.is_none_or(|first| steps.interval.next(*start) <= midnight(first))
+                    || (detailed && self.kept.detail_from.is_some_and(|first| read < midnight(first)))
             })
-            .collect()
+            .collect();
+        steps.void.iter().for_each(|rank| unknown[*rank] = true);
+        unknown
+    }
+
+    /// Premier jour que compte le total d'une lecture ; None si elle n'en connaît aucun.
+    fn since(&self, archives: bool) -> Option<NaiveDate> {
+        let first = self.kept.measured_from?.max(self.range.from);
+        let first = self.kept.detail_from.filter(|_| !archives).map_or(first, |detailed| detailed.max(first));
+        let begun = self.buckets.void.len() < self.buckets.starts.len();
+        (begun && first <= self.range.to).then_some(first)
     }
 
     /// Courbe vide : zéro pour un compte, rien pour une moyenne, et rien là où l'on ne sait pas.
     fn blank(&self, math: Math, archives: bool) -> Line {
         let zero = math.counts().then_some(0.0);
-        let unknown = self.unknown(archives);
-        let whole = !unknown.contains(&true) && self.kept.measured_from.is_some_and(|first| first <= self.range.from);
-        let values = unknown.into_iter().map(|unknown| zero.filter(|_| !unknown)).collect();
-        Line { values, total: zero, estimated: false, whole }
+        let since = self.since(archives);
+        let values = self.unknown(archives).into_iter().map(|unknown| zero.filter(|_| !unknown)).collect();
+        Line { values, total: zero.filter(|_| since.is_some()), estimated: false, since }
     }
 }
 
@@ -261,7 +276,7 @@ impl<'a> Scan<'a> {
                 "({text} ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}' AND left({text}, 10) COLLATE \"C\" {sign} {day}::text)"
             )
         };
-        let pattern = |scan: &mut Self| scan.sql.bind(insight::pattern(&value(0)).unwrap_or_default());
+        let pattern = |scan: &mut Self| scan.sql.bind(pattern::portable(&value(0)).unwrap_or_default());
         Ok(match condition.op {
             Op::Is => format!("{text} = ANY({}::text[])", self.sql.bind(values.clone())),
             Op::IsNot => format!("{text} <> ALL({}::text[])", self.sql.bind(values.clone())),
@@ -387,23 +402,43 @@ pub fn open(scope: &QueryContext, query: &insight::Query) -> Result<(), AppError
     if query.conditions().next().is_some() || !query.split().0.is_empty() {
         return refused("les conditions et les répartitions sont fermées, un croisement pourrait isoler un visiteur.");
     }
+    // L'arrondi d'un total laisse voir l'événement rare qu'on y ajoute : 74 pages vues s'affichent 70, et 80 avec
+    // une seule demande de devis.
+    if query.series().iter().any(|one| matches!(one.what(), What::Events(names) if names.len() > 1)) {
+        return refused("une série y compte un seul événement. Mettez les autres à part, une formule les additionne.");
+    }
     if query.series().iter().any(|one| !matches!(one.math, Math::Total | Math::Visitors | Math::Sessions)) {
         return refused("une série y compte un nombre de fois, des visiteurs ou des visites.");
     }
     Ok(())
 }
 
-/// Un nombre tel qu'il se montre. En mode sans bandeau, seuls restent exacts les totaux du site que l'audience
-/// montre aussi (visites, visiteurs, pages vues) ; tout autre est à la dizaine, et nul sous cinq visiteurs.
-fn shown(scope: &QueryContext, series: &Series, value: f64, crowd: i64) -> f64 {
-    let exact = match series.what() {
-        What::Everything => series.math != Math::Total,
-        _ => visit_count(series).is_some() && series.math == Math::Total,
-    };
-    match (scope.exempt, exact) {
-        (false, _) | (true, true) => value,
-        _ if scope.hides(crowd) => 0.0,
-        _ => scope.rounded(value.round() as i64) as f64,
+/// Un nombre lu, pas encore tel qu'il se montre.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Count {
+    value: f64,
+    /// Visiteurs qui ont fait `value`, en mode sans bandeau.
+    crowd: i64,
+}
+
+impl Count {
+    fn add(self, other: Self) -> Self {
+        Self { value: self.value + other.value, crowd: self.crowd + other.crowd }
+    }
+
+    /// En mode sans bandeau, seuls restent exacts les totaux du site que l'audience montre aussi (visites,
+    /// visiteurs, pages vues) ; tout autre est à la dizaine, et nul sous cinq visiteurs.
+    fn shown(self, scope: &QueryContext, series: &Series) -> f64 {
+        let exact = match series.what() {
+            // Du nombre de tous les événements, il ne s'agit ici que des pages vues (`from_list`).
+            What::Everything => true,
+            _ => visit_count(series).is_some() && series.math == Math::Total,
+        };
+        match (scope.exempt, exact) {
+            (false, _) | (true, true) => self.value,
+            _ if scope.hides(self.crowd) => 0.0,
+            _ => scope.rounded(self.value.round() as i64) as f64,
+        }
     }
 }
 
@@ -451,6 +486,7 @@ fn shape(scan: &mut Scan<'_>, series: &Series) -> Result<Shape, AppError> {
     let by_person = matches!(series.math, Math::Visitors | Math::PerVisitor) || scan.scope.exempt;
     let apart = [by_person.then_some("s.actor_id AS who"), by_visit.then_some("s.id AS visit")];
     let kept = match counted {
+        Some(_) if from_list(scan.scope, series) => "SUM(s.pageviews) AS n".into(),
         Some(column) if series.math != Math::Sessions => format!("SUM({column}) AS n"),
         _ => "COUNT(*) AS n".into(),
     };
@@ -467,6 +503,12 @@ fn shape(scan: &mut Scan<'_>, series: &Series) -> Result<Shape, AppError> {
         value: value.into(),
         score: score.into(),
     })
+}
+
+/// Vrai pour le nombre de tous les événements d'un site sans bandeau : ses pages vues, exactes, plus les autres
+/// tels que leur liste les montre (`audience::listed`).
+fn from_list(scope: &QueryContext, series: &Series) -> bool {
+    scope.exempt && series.math == Math::Total && series.what() == What::Everything
 }
 
 /// Les valeurs montrées d'une répartition, en SQL : celles qu'on donne, ou les premières de `hits` d'après
@@ -502,14 +544,13 @@ fn ranked(scan: &mut Scan<'_>, labels: Option<&[Vec<String>]>, score: &str) -> (
     (top, on)
 }
 
-/// Une valeur lue, et le nombre de ses visiteurs en mode sans bandeau.
+/// Une valeur lue.
 struct Cell {
     /// Rang de la valeur ventilée ; None : le reste.
     rank: Option<i32>,
     /// Début du pas ; None : la période entière.
     at: Option<NaiveDateTime>,
-    value: Option<f64>,
-    crowd: i64,
+    count: Option<Count>,
 }
 
 /// Lignes lues, avant d'être rangées.
@@ -531,7 +572,8 @@ async fn read(client: &impl GenericClient, sql: &Sql) -> Result<Read, AppError> 
         if at.is_none() {
             out.unread += row.get::<_, i64>(4);
         }
-        out.cells.push(Cell { rank: row.get(0), at, value: row.get(2), crowd: row.get(3) });
+        let count = row.get::<_, Option<f64>>(2).map(|value| Count { value, crowd: row.get(3) });
+        out.cells.push(Cell { rank: row.get(0), at, count });
     }
     Ok(out)
 }
@@ -560,7 +602,7 @@ pub async fn lines(
     let grouped = if shape.grouped { format!("GROUP BY {keys}") } else { String::new() };
     let source = scan.source();
     let hits = format!("SELECT {split}{step} AS at{apart}, {} FROM {source} {grouped}", shape.kept);
-    let crowd = if scope.exempt { "COUNT(DISTINCT h.who)" } else { "0::int8" };
+    let crowd = if scope.exempt { "COUNT(DISTINCT h.who) FILTER (WHERE h.n > 0)" } else { "0::int8" };
     let unread = if shape.grouped { "0::int8" } else { "COUNT(*) FILTER (WHERE h.given AND h.v IS NULL)" };
     let cells = format!("h.at, ({})::float8, {crowd}, {unread}, NULL::text[]", shape.value);
     scan.sql.text = if frame.by.is_empty() {
@@ -572,7 +614,8 @@ pub async fn lines(
             "WITH hits AS ({hits}), top AS ({top})
              SELECT t.rank, {cells} FROM hits h LEFT JOIN top t ON {on} GROUP BY GROUPING SETS ((t.rank, h.at), (t.rank))
              UNION ALL
-             (SELECT t.rank, NULL::timestamp, NULL::float8, 0::int8, 0::int8, ARRAY[{names}] FROM top t ORDER BY t.rank)"
+             (SELECT t.rank, NULL::timestamp, NULL::float8, 0::int8, 0::int8, ARRAY[{names}]
+                FROM top t ORDER BY t.rank)"
         )
     };
     let read = read(client, &scan.sql).await?;
@@ -580,75 +623,79 @@ pub async fn lines(
     let blank = frame.blank(series.math, archives);
     let mut lines = vec![blank.clone(); labels.len()];
     let mut rest = None;
-    let mut crowds: BTreeMap<Option<usize>, i64> = BTreeMap::new();
+    let days = if archives { archived(client, scope, frame, series).await? } else { Vec::new() };
+    // Ce que les journées archivées ajoutent à chaque pas, et à la période.
+    let mut added: BTreeMap<Option<usize>, Count> = BTreeMap::new();
+    for (day, count) in &days {
+        let step = frame.buckets.rank(frame.buckets.interval.start(day.and_time(NaiveTime::MIN)));
+        for at in std::iter::once(None).chain(step.map(Some)) {
+            let sum = added.entry(at).or_default();
+            *sum = sum.add(*count);
+        }
+    }
     let unknown = frame.unknown(archives);
-    for Cell { rank, at, value, crowd } in read.cells {
+    let put = |line: &mut Line, step: Option<usize>, count: Count| match step {
+        None if line.since.is_some() => line.total = Some(count.shown(scope, series)),
+        Some(step) if !unknown[step] => line.values[step] = Some(count.shown(scope, series)),
+        _ => {}
+    };
+    let mut detailed = false;
+    for Cell { rank, at, count } in read.cells {
         let line = match rank {
             Some(rank) => lines.get_mut(rank as usize - 1),
             None => Some(rest.get_or_insert_with(|| blank.clone())),
         };
-        let (Some(line), Some(value)) = (line, value) else { continue };
-        let (step, cell) = match at {
-            None => (None, &mut line.total),
-            Some(at) => match frame.buckets.rank(at).filter(|step| !unknown[*step]) {
-                Some(step) => (Some(step), &mut line.values[step]),
-                None => continue,
-            },
-        };
-        // Avec des journées archivées, l'arrondi attend leur ajout.
-        *cell = Some(if archives { value } else { shown(scope, series, value, crowd) });
-        crowds.insert(step, crowd);
+        let (Some(line), Some(count)) = (line, count) else { continue };
+        detailed |= count.value > 0.0;
+        let step = at.map(|at| frame.buckets.rank(at));
+        if step != Some(None) {
+            let step = step.flatten();
+            put(line, step, count.add(added.remove(&step).unwrap_or_default()));
+        }
     }
-    if archives {
-        add_archives(client, scope, frame, series, &mut lines[0], crowds).await?;
+    added.into_iter().for_each(|(step, count)| put(&mut lines[0], step, count));
+    if from_list(scope, series) {
+        let listed = audience::listed(client, scope, &frame.range, frame.buckets.interval).await?;
+        let steps = listed.steps.iter().map(|(day, n)| (frame.buckets.rank(day.and_time(NaiveTime::MIN)), *n));
+        for (step, n) in steps {
+            if let Some(value) = step.and_then(|step| lines[0].values[step].as_mut()) {
+                *value += n as f64;
+            }
+        }
+        lines[0].total = lines[0].total.map(|total| total + listed.whole as f64);
     }
+    // Une même personne peut compter dans deux journées archivées, ou dans une et dans le détail.
+    lines[..days.len().min(1)].iter_mut().for_each(|line| {
+        line.estimated = series.math == Math::Visitors && (days.len() > 1 || detailed);
+    });
     Ok(Drawn { labels, lines, rest, blank, unread: read.unread })
 }
 
-/// Ajoute les journées archivées à une série du site entier.
-async fn add_archives(
+/// Ce que compte une série du site entier, chaque journée archivée.
+async fn archived(
     client: &impl GenericClient,
     scope: &QueryContext,
     frame: &Frame<'_>,
     series: &Series,
-    line: &mut Line,
-    mut crowds: BTreeMap<Option<usize>, i64>,
-) -> Result<(), AppError> {
-    let column = match (series.math, visit_count(series)) {
+) -> Result<Vec<(NaiveDate, Count)>, AppError> {
+    let value = match (series.math, visit_count(series)) {
         (Math::Visitors, _) => "visitors",
         (Math::Sessions, _) => "sessions",
         (_, Some("s.pageviews")) => "pageviews",
+        _ if from_list(scope, series) => "pageviews",
         _ => "events",
     };
-    let days = client
+    let rows = client
         .query(
             &format!(
-                "SELECT day, {column}, visitors FROM audience_archive_days
+                "SELECT day, {value}, visitors FROM audience_archive_days
                   WHERE project_id = $1 AND day BETWEEN $2 AND $3"
             ),
             &[&scope.id, &frame.range.from, &frame.range.to],
         )
         .await?;
-    // Une même personne peut compter dans deux journées archivées, ou dans une et dans le détail.
-    line.estimated = series.math == Math::Visitors
-        && (days.len() > 1 || (days.len() == 1 && line.total.is_some_and(|detailed| detailed > 0.0)));
-    for day in &days {
-        let (day, value, visitors): (NaiveDate, i64, i64) = (day.get(0), day.get(1), day.get(2));
-        let start = frame.buckets.interval.start(day.and_time(NaiveTime::MIN));
-        let step = frame.buckets.rank(start);
-        for (at, cell) in [(None, Some(&mut line.total)), (step, step.map(|rank| &mut line.values[rank]))] {
-            if let Some(cell) = cell {
-                *cell = Some(cell.unwrap_or_default() + value as f64);
-                *crowds.entry(at).or_default() += visitors;
-            }
-        }
-    }
-    let crowd = |at: Option<usize>| crowds.get(&at).copied().unwrap_or_default();
-    line.total = line.total.map(|value| shown(scope, series, value, crowd(None)));
-    for (rank, cell) in line.values.iter_mut().enumerate() {
-        *cell = cell.map(|value| shown(scope, series, value, crowd(Some(rank))));
-    }
-    Ok(())
+    let count = |row: &tokio_postgres::Row| Count { value: row.get::<_, i64>(1) as f64, crowd: row.get(2) };
+    Ok(rows.iter().map(|row| (row.get(0), count(row))).collect())
 }
 
 /// Personnes reconnues actives dans les `days` jours qui finissent chaque jour. Chaque venue ouvre un
@@ -707,9 +754,9 @@ async fn rolling(
     let read = read(client, &scan.sql).await?;
     let labels = if frame.by.is_empty() { vec![Vec::new()] } else { read.labels };
     let mut moves: BTreeMap<Option<i32>, BTreeMap<NaiveDate, f64>> = BTreeMap::new();
-    for Cell { rank, at, value, .. } in read.cells {
-        if let (Some(at), Some(value)) = (at, value) {
-            moves.entry(rank).or_default().insert(at.date(), value);
+    for Cell { rank, at, count } in read.cells {
+        if let (Some(at), Some(count)) = (at, count) {
+            moves.entry(rank).or_default().insert(at.date(), count.value);
         }
     }
     let empty = BTreeMap::new();
@@ -732,8 +779,12 @@ impl Frame<'_> {
             (!unknown && whole).then(|| on(last))
         });
         let values: Vec<Option<f64>> = values.collect();
-        let whole = values.iter().all(Option::is_some);
-        Line { total: values.last().copied().flatten(), values, estimated: false, whole }
+        // Le total est celui du dernier jour : il ne dépend que de sa fenêtre. Si la mesure a commencé pendant
+        // elle, il est juste, mais trop petit pour qu'on lui en compare un autre.
+        let total = values.last().copied().flatten();
+        let opened = self.range.to - Duration::days(days - 1);
+        let whole = self.kept.measured_from.is_some_and(|first| first <= opened);
+        Line { total, values, estimated: false, since: total.filter(|_| whole).map(|_| self.range.from) }
     }
 }
 
@@ -753,18 +804,21 @@ pub async fn stickiness(
         "SELECT steps, COUNT(*) FROM (SELECT COUNT(DISTINCT {step}) AS steps FROM {source} GROUP BY s.actor_id) people
           GROUP BY steps"
     );
-    let mut values = vec![0.0; frame.buckets.starts.len()];
-    for row in client.query(&scan.sql.text, &scan.sql.refs()).await? {
-        let (steps, people): (i64, i64) = (row.get(0), row.get(1));
-        if let Some(value) = values.get_mut(steps as usize - 1) {
-            *value = people as f64;
+    let since = frame.since(false);
+    let mut values = vec![since.map(|_| 0.0); frame.buckets.starts.len()];
+    if since.is_some() {
+        for row in client.query(&scan.sql.text, &scan.sql.refs()).await? {
+            let (steps, people): (i64, i64) = (row.get(0), row.get(1));
+            if let Some(value) = values.get_mut(steps as usize - 1) {
+                *value = Some(people as f64);
+            }
         }
     }
-    let total = values.iter().sum();
-    Ok(Line { values: values.into_iter().map(Some).collect(), total: Some(total), ..Line::default() })
+    Ok(Line { total: values.iter().copied().sum(), values, estimated: false, since })
 }
 
-/// Cycle de vie, pas par pas.
+/// Cycle de vie, pas par pas. Une même personne revient ou s'en va plusieurs fois : le total d'une étape compte
+/// les personnes différentes qui y sont passées.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Stages {
     /// Vues pour la première fois.
@@ -773,7 +827,8 @@ pub struct Stages {
     pub returning: Line,
     /// Revenues après une absence.
     pub back: Line,
-    /// Là au pas d'avant, plus à celui-ci. Sans valeur au pas en cours : elles peuvent encore revenir.
+    /// Là au pas d'avant, plus à celui-ci. Sans valeur à un pas que l'instant présent ou la période coupe : elles
+    /// ont pu y revenir plus tard.
     pub gone: Line,
 }
 
@@ -787,65 +842,68 @@ pub async fn lifecycle(
     goal: Option<&Goal>,
 ) -> Result<Stages, AppError> {
     let interval = frame.buckets.interval;
-    let first = interval.start_day(frame.range.from);
-    let early = interval.start_day(first - Duration::days(1));
-    let start = day_start(early, scope.tz).ok_or_else(|| AppError::bad("Date invalide."))?;
-    let mut scan = Scan::new(scope, frame, &DayRange { from: early, start, ..frame.range }, series, goal)?;
-    scan.visits.push("s.identified".into());
-    let (step, source) = (scan.step(), scan.source());
-    let (project, first, last) =
-        (scan.sql.bind(scope.id), scan.sql.bind(first), scan.sql.bind(interval.start_day(frame.range.to)));
-    let unit = interval.name();
-    let next = format!("(at + interval '1 {unit}')::date");
-    // `first_day` vient des seuls événements reconnus : une visite commencée anonyme à 23 h 50 et reconnue après
-    // minuit est active la veille de ce jour. D'où `>=` : personne n'est actif avant son premier jour autrement.
-    scan.sql.text = format!(
-        "WITH active AS (SELECT DISTINCT s.actor_id AS who, ({step})::date AS at FROM {source}),
-              seen AS (SELECT a.at, date_trunc('{unit}', b.first_day::timestamp)::date AS born,
-                              LAG(a.at) OVER w AS earlier, LEAD(a.at) OVER w AS later
-                         FROM active a LEFT JOIN persons b ON b.project_id = {project} AND b.id = a.who
-                       WINDOW w AS (PARTITION BY a.who ORDER BY a.at))
-         SELECT at::timestamp, stage, COUNT(*) FROM (
-             SELECT at, CASE WHEN earlier = (at - interval '1 {unit}')::date THEN 'returning'
-                             WHEN earlier IS NULL AND born >= at THEN 'new' ELSE 'back' END AS stage
-               FROM seen WHERE at >= {first}::date
-             UNION ALL
-             SELECT {next}, 'gone' FROM seen
-              WHERE later IS DISTINCT FROM {next} AND {next} BETWEEN {first}::date AND {last}::date
-         ) stages GROUP BY 1, 2"
-    );
-    // Le premier pas a besoin du précédent, qui doit être entier.
+    let previous = |day: NaiveDate| interval.start_day(day - Duration::days(1));
+    // Un pas a besoin du précédent, qui doit être entier.
     let unknown: Vec<bool> = frame
         .buckets
         .starts
         .iter()
         .zip(frame.unknown(false))
         .map(|(start, unknown)| {
-            let before = interval.start_day(start.date() - Duration::days(1));
-            unknown || frame.kept.detail_from.is_some_and(|first| before < first)
+            unknown || frame.kept.detail_from.is_some_and(|detailed| previous(start.date()) < detailed)
         })
         .collect();
     let blank: Vec<Option<f64>> = unknown.iter().map(|unknown| (!unknown).then_some(0.0)).collect();
-    let mut lines: BTreeMap<&str, Vec<Option<f64>>> =
-        ["new", "returning", "back", "gone"].into_iter().map(|stage| (stage, blank.clone())).collect();
-    for row in client.query(&scan.sql.text, &scan.sql.refs()).await? {
-        let (at, stage, people): (NaiveDateTime, String, i64) = (row.get(0), row.get(1), row.get(2));
-        if let (Some(values), Some(rank)) = (lines.get_mut(stage.as_str()), frame.buckets.rank(at))
-            && !unknown[rank]
-        {
-            values[rank] = Some(people as f64);
-        }
-    }
-    if let Some(values) = lines.get_mut("gone")
-        && let Some(last) = values.last_mut()
-        && frame.buckets.running
-    {
+    let mut lines: BTreeMap<&str, Line> = ["new", "returning", "back", "gone"]
+        .into_iter()
+        .map(|stage| (stage, Line { values: blank.clone(), since: frame.since(false), ..Line::default() }))
+        .collect();
+    let cut = frame.buckets.incomplete.last().is_some_and(|rank| rank + 1 == blank.len());
+    if let Some(last) = lines.get_mut("gone").and_then(|gone| gone.values.last_mut()).filter(|_| cut) {
         *last = None;
     }
-    let mut line = |stage: &str| {
-        let values = lines.remove(stage).unwrap_or_default();
-        Line { total: Some(values.iter().flatten().sum()), values, ..Line::default() }
-    };
+    let known = |line: &Line| line.values.iter().position(Option::is_some);
+    let day = |rank: usize| frame.buckets.starts[rank].date();
+    if let Some(first) = known(&lines["new"]) {
+        let last = lines["gone"].values.iter().rposition(Option::is_some).map_or(previous(day(first)), day);
+        let early = previous(frame.range.from);
+        let start = day_start(early, scope.tz).ok_or_else(|| AppError::bad("Date invalide."))?;
+        let mut scan = Scan::new(scope, frame, &DayRange { from: early, start, ..frame.range }, series, goal)?;
+        scan.visits.push("s.identified".into());
+        let (step, source) = (scan.step(), scan.source());
+        let (project, first, last) = (scan.sql.bind(scope.id), scan.sql.bind(day(first)), scan.sql.bind(last));
+        let unit = interval.name();
+        let next = format!("(at + interval '1 {unit}')::date");
+        // `first_day` vient des seuls événements reconnus : une visite commencée anonyme à 23 h 50 et reconnue
+        // après minuit est active la veille de ce jour. D'où `>=` : personne n'est actif avant son premier jour
+        // autrement.
+        scan.sql.text = format!(
+            "WITH active AS (SELECT DISTINCT s.actor_id AS who, ({step})::date AS at FROM {source}),
+                  seen AS (SELECT a.who, a.at, date_trunc('{unit}', b.first_day::timestamp)::date AS born,
+                                  LAG(a.at) OVER w AS earlier, LEAD(a.at) OVER w AS later
+                             FROM active a LEFT JOIN persons b ON b.project_id = {project} AND b.id = a.who
+                           WINDOW w AS (PARTITION BY a.who ORDER BY a.at))
+             SELECT at::timestamp, stage, COUNT(DISTINCT who) FROM (
+                 SELECT who, at, CASE WHEN earlier = (at - interval '1 {unit}')::date THEN 'returning'
+                                      WHEN earlier IS NULL AND born >= at THEN 'new' ELSE 'back' END AS stage
+                   FROM seen WHERE at >= {first}::date
+                 UNION ALL
+                 SELECT who, {next}, 'gone' FROM seen
+                  WHERE later IS DISTINCT FROM {next} AND {next} BETWEEN {first}::date AND {last}::date
+             ) stages GROUP BY GROUPING SETS ((at, stage), (stage))"
+        );
+        lines.values_mut().for_each(|line| line.total = known(line).map(|_| 0.0));
+        for row in client.query(&scan.sql.text, &scan.sql.refs()).await? {
+            let (at, stage, people): (Option<NaiveDateTime>, String, i64) = (row.get(0), row.get(1), row.get(2));
+            let Some(line) = lines.get_mut(stage.as_str()) else { continue };
+            match at.map(|at| frame.buckets.rank(at)) {
+                None => line.total = Some(people as f64),
+                Some(Some(rank)) if !unknown[rank] => line.values[rank] = Some(people as f64),
+                Some(_) => {}
+            }
+        }
+    }
+    let mut line = |stage: &str| lines.remove(stage).unwrap_or_default();
     Ok(Stages { new: line("new"), returning: line("returning"), back: line("back"), gone: line("gone") })
 }
 
@@ -943,9 +1001,44 @@ mod tests {
         let zero = Some(0.0);
         assert_eq!(frame.blank(Math::Total, true).values, [None, None, zero, zero, zero, zero], "avant la mesure");
         assert_eq!(frame.blank(Math::Total, false).values, [None, None, None, None, zero, zero], "détail effacé");
+        let since = |frame: &Frame<'_>, archives| frame.blank(Math::Total, archives).since;
+        assert_eq!([true, false].map(|a| since(&frame, a)), [Some(day("2026-12-01")), Some(day("2026-12-03"))]);
         assert_eq!(frame.blank(Math::Avg, false).values, [None; 6], "une moyenne n'existe pas sans événement");
+        frame.kept.detail_from = Some(day("2026-12-05"));
+        assert_eq!(frame.blank(Math::Total, true).total, zero, "les archives répondent encore");
+        assert_eq!(frame.blank(Math::Total, false).total, None, "plus un jour de détail : on ne sait pas");
         frame.kept = Kept::default();
-        assert_eq!(frame.blank(Math::Total, true).values, [None; 6], "site qui n'a encore rien reçu");
+        let blank = frame.blank(Math::Total, true);
+        assert_eq!((blank.values, blank.total), (vec![None; 6], None), "site qui n'a encore rien reçu");
+    }
+
+    /// Le premier jour mesuré garde ses heures ; celles d'une journée archivée ne sont plus connues.
+    #[test]
+    fn unknown_hours_have_no_value() {
+        let (filters, conditions) = (Filters::default(), Where::default());
+        let known = |kept: Kept, archives: bool| {
+            let frame = Frame { kept, ..frame("2026-12-01", "2026-12-02", Interval::Hour, &filters, &conditions) };
+            let values = frame.blank(Math::Total, archives).values;
+            [0..24, 24..48].map(|hours| values[hours].iter().flatten().count())
+        };
+        let kept = |measured: &str, detailed: Option<&str>| Kept {
+            measured_from: Some(day(measured)),
+            detail_from: detailed.map(day),
+        };
+        assert_eq!(known(kept("2026-12-01", None), true), [24, 24]);
+        assert_eq!(known(kept("2026-12-02", None), true), [0, 24], "la mesure commence le 2");
+        assert_eq!([true, false].map(|a| known(kept("2026-11-01", Some("2026-12-02")), a)), [[0, 24]; 2]);
+    }
+
+    /// Une semaine que la période entame se lit à partir d'elle : ses jours demandés sont tous là.
+    #[test]
+    fn a_step_is_known_from_its_first_day_read() {
+        let (filters, conditions) = (Filters::default(), Where::default());
+        let mut weeks = frame("2026-12-02", "2026-12-15", Interval::Week, &filters, &conditions);
+        weeks.kept.detail_from = Some(day("2026-12-02"));
+        assert_eq!(weeks.blank(Math::Total, false).values, [Some(0.0); 3]);
+        weeks.kept.detail_from = Some(day("2026-12-03"));
+        assert_eq!(weeks.blank(Math::Total, false).values, [None, Some(0.0), Some(0.0)]);
     }
 
     /// Un jour sans mouvement garde le nombre de la veille ; une semaine vaut son dernier jour.
@@ -960,6 +1053,11 @@ mod tests {
         assert_eq!(line.total, Some(3.0));
         let weeks = frame("2026-12-10", "2026-12-16", Interval::Week, &filters, &conditions);
         assert_eq!(weeks.actives(&changes, 7).values, [2.0, 3.0].map(Some), "dimanche 13, puis mercredi 16");
+        assert_eq!(line.since, Some(day("2026-12-10")), "la dernière fenêtre est mesurée en entier");
+        days.kept.measured_from = Some(day("2026-12-12"));
+        let young = days.actives(&changes, 7);
+        assert_eq!((young.total, young.since), (Some(3.0), None), "un total qui ne se compare pas");
+        days.kept.measured_from = Some(day("2026-01-01"));
         days.kept.detail_from = Some(day("2026-12-05"));
         assert_eq!(days.actives(&changes, 7).values[0], None, "la fenêtre commence le 4, effacé");
         assert_eq!(days.actives(&changes, 7).values[1], Some(2.0));
@@ -968,17 +1066,18 @@ mod tests {
     #[test]
     fn only_site_totals_stay_exact_without_a_banner() {
         let scope = context(true);
-        let show = |value: serde_json::Value, count: f64, crowd| shown(&scope, &series(value), count, crowd);
+        let show =
+            |value: serde_json::Value, count: f64, crowd| Count { value: count, crowd }.shown(&scope, &series(value));
         assert_eq!(show(json!({"math": "sessions"}), 3.0, 3), 3.0);
         assert_eq!(show(json!({"math": "visitors"}), 3.0, 3), 3.0);
         assert_eq!(show(json!({"events": ["$pageview"]}), 7.0, 3), 7.0);
-        // Tous les événements moins les pages vues diraient le seul événement du jour.
-        assert_eq!(show(json!({}), 7.0, 3), 0.0);
+        assert_eq!(show(json!({}), 74.0, 40), 74.0, "les pages vues ; le reste vient de la liste");
         assert_eq!(show(json!({"events": ["$pageview"], "math": "sessions"}), 7.0, 6), 10.0);
         for one in [json!({"events": ["Envoi"]}), json!({"page": "/contact"}), json!({"goal": 1})] {
             assert_eq!((show(one.clone(), 14.0, 5), show(one, 14.0, 4)), (10.0, 0.0));
         }
-        assert_eq!(shown(&context(false), &series(json!({"page": "/a"})), 3.0, 0), 3.0);
+        let plain = Count { value: 3.0, ..Count::default() };
+        assert_eq!(plain.shown(&context(false), &series(json!({"page": "/a"}))), 3.0);
     }
 
     #[test]
@@ -998,8 +1097,9 @@ mod tests {
             with(json!({"where": {"groups": [{"filters": [{"on": "page", "key": "path", "op": "set"}]}]}})),
             with(json!({"series": [{"math": "per_visitor"}]})),
             with(json!({"series": [{"math": "active_7d"}]})),
+            with(json!({"series": [{"events": ["$pageview", "Demande de devis"]}]})),
             json!({"kind": "stickiness", "series": [{}]}),
-            json!({"kind": "lifecycle", "series": {}}),
+            json!({"kind": "lifecycle", "series": [{}]}),
         ] {
             assert!(!check(closed.clone(), true) && check(closed.clone(), false), "{closed}");
         }

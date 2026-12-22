@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { BASE, BROWSER, call, dayIn, login, newProject, newToken } from './helpers.mjs';
+import { BASE, BROWSER, call, dayIn, login, newProject, newToken, siteOverview } from './helpers.mjs';
 
 const cli = process.env.SYNALYSE_TEST_CLI;
 const exec = promisify(execFile);
@@ -105,8 +105,7 @@ test('la purge conserve les rapports, retire les détails et refuse de rouvrir u
   assert.deepEqual([summary.sessions, summary.pageviews, summary.events, summary.archived_days, summary.visitors_estimated], [3, 3, 4, 1, true]);
   assert.deepEqual(summary.by_day.map(r => [r.day, r.sessions]), [[older, 2], [newer, 1]]);
   // L'aperçu de l'organisation compte les journées archivées comme le résumé.
-  const overview = async (from) => (await call('GET', `/api/v1/orgs/${project.org_id}/overview?from=${from}&to=${newer}&limit=100`, { cookie }))
-    .body.sites.find(s => s.project_id === project.id);
+  const overview = (from) => siteOverview(cookie, project, `from=${from}&to=${newer}`);
   const whole = await overview(older);
   assert.deepEqual(whole.current, Object.fromEntries(Object.keys(whole.current).map(key => [key, summary[key]])));
   assert.deepEqual(whole.by_day, summary.by_day);

@@ -413,6 +413,10 @@ pub async fn update(
                 error.into()
             }
         })?;
+    let shown = |row: &Row| (row.get::<_, String>("name"), row.get::<_, String>("timezone"));
+    if shown(&row) != shown(&before) && share::shows(&*tx, project_id).await? {
+        share::retain(&*tx, &principal, &access).await?;
+    }
     if row.get::<_, bool>(10) != before.get::<_, bool>(10) {
         share::cut(&*tx, &access, share::Cut::Mode(project_id)).await?;
     }

@@ -15,6 +15,8 @@ const AT_ONCE = 2;
 const AGAIN = 30 * 60 * 1000;
 /** Et réessaie plus tôt après une panne. */
 const SOON = 2 * 60 * 1000;
+/** Une réponse plus vieille que cela n'a pas pu être refaite à temps. */
+const LATE = 45 * 60 * 1000;
 
 // ——— Laissez-passer ———
 
@@ -40,9 +42,14 @@ const read = (path, options = {}) => api(`${root}${path}`, { ...options, headers
 // ——— Écrans ———
 
 let cards = [];
+/** Le tableau affiché, tel que le serveur l'a dit. */
+let current = null;
+/** Des chiffres restés d'avant : la page dit de quand ils datent, et redemande plus tôt. */
+const late = (card) => Boolean(card.view) && (card.failed || now() - Date.parse(card.answer.computed_at) > LATE);
 function show(...content) {
   for (const card of cards) card.stop();
   cards = [];
+  current = null;
   page.replaceChildren(...content.filter(Boolean));
   page.setAttribute('aria-busy', 'false');
 }
@@ -78,7 +85,8 @@ function locked(why = '') {
 }
 
 /** Le tableau. Ses groupes en onglets se suivent par l'adresse : le bouton Retour y revient. */
-function board({ name, tabs, groups }) {
+function board(content) {
+  const { name, tabs, groups } = content;
   document.title = name;
   const tiles = groups.flatMap((group) => group.tiles);
   const several = tiles.some((tile) => tile.insight?.site);
@@ -87,7 +95,7 @@ function board({ name, tabs, groups }) {
   const foot = h('div', { class: 'board-foot' });
   const drawFoot = () => {
     const all = [...new Set(cards.flatMap((card) => card.notes()))];
-    const oldest = cards.filter((card) => card.failed && card.view).map((card) => card.answer.computed_at).toSorted()[0];
+    const oldest = cards.filter(late).map((card) => card.answer.computed_at).toSorted()[0];
     foot.replaceChildren(...[
       all.length ? h('ul', { class: 'notes' }, all.map((text) => h('li', { text }))) : null,
       oldest ? h('p', { class: 'hint', role: 'status', text: fr(`La mise à jour n’a pas abouti : des chiffres datent du ${instant.format(new Date(oldest))}. Elle se refera seule.`) }) : null,
@@ -117,33 +125,47 @@ function board({ name, tabs, groups }) {
   const named = groups.length > 1 || Boolean(groups[0]?.name);
   const draw = () => {
     if (tabs && groups.length > 1) {
-      const current = groups.find((group) => `#${group.id}` === location.hash) ?? groups[0];
+      const open = groups.find((group) => `#${group.id}` === location.hash) ?? groups[0];
       const held = document.activeElement?.getAttribute('name');
-      stage.replaceChildren(h('nav', { class: 'tabs board-tabs', 'aria-label': 'Groupes' }, groups.map((group) => h('a', { href: `#${group.id}`, name: group.id, 'aria-current': group === current ? 'page' : null, text: nameOf(group) }))), grid(current));
+      stage.replaceChildren(h('nav', { class: 'tabs board-tabs', 'aria-label': 'Groupes' }, groups.map((group) => h('a', { href: `#${group.id}`, name: group.id, 'aria-current': group === open ? 'page' : null, text: nameOf(group) }))), grid(open));
       if (held) stage.querySelector(`[name="${CSS.escape(held)}"]`)?.focus();
     } else stage.replaceChildren(...groups.map((group) => (named ? h('details', { class: 'tile-group', open: true }, h('summary', {}, h('h2', { text: nameOf(group) })), grid(group)) : grid(group))));
     for (const card of cards) if (card.el.isConnected) card.ask();
   };
   show(h('h1', { class: alone ? 'sr-only' : 'insight-name', text: name }), tiles.length ? stage : h('p', { class: 'empty', text: 'Ce tableau est vide.' }), foot, h('p', { class: 'shared-by', text: 'Mesuré avec Synalyse' }));
   cards = [...made.values()];
+  current = JSON.stringify(content);
   window.onhashchange = draw;
   draw();
 }
 
+function shut(had) {
+  keep(null);
+  locked(had ? 'Le mot de passe est à redonner.' : '');
+}
 async function enter() {
   const had = pass();
   try {
     const { locked: closed, board: content } = await read('');
-    if (!closed) return board(content);
-    keep(null);
-    locked(had ? 'Le mot de passe est à redonner.' : '');
+    if (closed) shut(had); else board(content);
   } catch (error) { if (error.status === 404) dead(); else broken(error); }
 }
 
-setInterval(() => {
-  if (document.visibilityState !== 'visible') return;
-  for (const card of cards) if (card.at && card.el.isConnected && !card.busy() && now() - card.at >= (card.failed ? SOON : AGAIN)) card.load(false, { keep: true });
-}, 60 * 1000);
+/** Refait ce qui a vieilli. Le tableau d'abord : une analyse modifiée depuis se lirait sous son ancien nom. */
+async function follow() {
+  const due = () => cards.filter((card) => card.at && card.el.isConnected && !card.busy() && now() - card.at >= (late(card) || card.failed ? SOON : AGAIN));
+  if (document.visibilityState !== 'visible' || !due().length) return;
+  const before = current;
+  try {
+    const { locked: closed, board: content } = await read('');
+    if (current !== before) return;
+    if (closed) return shut(true);
+    if (JSON.stringify(content) !== before) return board(content);
+  } catch (error) { if (error.status === 404) return dead(); }
+  // Injoignable : les tuiles le diront, en gardant leurs chiffres.
+  for (const card of due()) card.load(false, { keep: true });
+}
+setInterval(follow, 60 * 1000);
 
 // Dans une page d'un autre site, le cadre peut prendre la hauteur de son contenu : il suffit d'écouter ce message.
 if (window !== window.parent) {

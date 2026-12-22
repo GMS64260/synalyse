@@ -6695,7 +6695,7 @@
           "tableaux de bord"
         ],
         "summary": "Supprimer un tableau de bord",
-        "description": "Ses analyses restent, sauf avec `insights=true` : celles qu'aucun autre tableau ne montre, sur les sites où l'appelant peut les supprimer, partent avec lui.",
+        "description": "Ses analyses restent, sauf avec `insights=true` : celles qu'aucun autre tableau ne montre, et que l'appelant peut supprimer, partent avec lui.",
         "operationId": "dashboards_delete",
         "parameters": [
           {

@@ -62,6 +62,17 @@ export async function newProject(cookie, { name = `Essai ${Date.now()}-${Math.ra
   return res.body;
 }
 
+/** Un site dans l'aperçu de son organisation : d'autres essais en créent pendant ce temps, il peut être sur une page suivante. */
+export async function siteOverview(cookie, project, range) {
+  for (let cursor = ''; ;) {
+    const { status, body } = await call('GET', `${API}/orgs/${project.org_id}/overview?${range}&limit=100${cursor}`, { cookie });
+    if (status !== 200) throw new Error(`aperçu ${status} ${JSON.stringify(body)}`);
+    const site = body.sites.find((one) => one.project_id === project.id);
+    if (site || !body.next_cursor) return site;
+    cursor = `&cursor=${body.next_cursor}`;
+  }
+}
+
 export async function newToken(cookie, projectId, scope) {
   const res = await call('POST', `${API}/projects/${projectId}/tokens`, { cookie, body: { name: `test ${scope}`, scope } });
   if (res.status !== 200) throw new Error(`création de jeton refusée : ${res.status}`);

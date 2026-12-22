@@ -14,7 +14,7 @@ import { FILTER_NAMES, INTERVALS, PERIODS } from './labels.js';
 import { shareDialog } from './liens.js';
 import { savedList, signature } from './liste.js';
 import { noteBook, noteLinks, readNotes } from './notes.js';
-import { api, count, cut, dateField, daysBetween, download, fileName, fr, h, packed, todayIn, unpacked } from './ui.js';
+import { api, count, cut, dateRange, daysBetween, download, fileName, fr, h, packed, todayIn, typedDates, unpacked } from './ui.js';
 
 const KINDS = [['trends', 'Tendances : un chiffre qui évolue'], ['stickiness', 'Assiduité : qui revient, et combien'], ['lifecycle', 'Cycle de vie : qui arrive, qui part']];
 const TARGETS = [['site', 'Tout le site'], ['page', 'Une page'], ['event', 'Un événement'], ['goal', 'Un objectif']];
@@ -374,17 +374,14 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, focus = null, 
     const people = draft.kind !== 'trends' || draft.series.some((one) => one.math.startsWith('active_'));
     const steps = INTERVALS.filter(([key]) => key !== 'hour' || (!exempt && !people));
     const charts = draft.kind === 'trends' ? [...CHARTS, ['Qui additionnent', SUMS]] : CHARTS.filter(([key]) => ['line', 'bars', 'table'].includes(key));
-    const day = (key, label) => h('label', { class: 'setting' }, h('span', { text: label }), dateField({ name: key, value: draft.period[key], min: '2000-01-01', max: '2100-12-31', required: true }, (value) => {
+    const days = custom ? dateRange(draft.period, (next) => {
       if (ctx.stale()) return;
-      const next = { ...draft.period, [key]: value };
-      // Une date qui passe l'autre l'entraîne : la période reste toujours lisible.
-      if (next.from > next.to) next[key === 'from' ? 'to' : 'from'] = value;
       draft.period = next;
-      touched(key, { shape: true });
-    }));
+      touched('days', { shape: true });
+    }) : null;
     controls.replaceChildren(...[
       pick('period', 'Période', PERIODS, custom ? 'custom' : draft.period, (value) => { draft.period = value === 'custom' ? { from: answer?.from ?? recentDay(30), to: answer?.to ?? recentDay(0) } : value; }),
-      custom ? day('from', 'Du') : null, custom ? day('to', 'Au') : null,
+      ...(days ? [h('label', { class: 'setting' }, h('span', { text: 'Du' }), days.from), h('label', { class: 'setting' }, h('span', { text: 'Au' }), days.to)] : []),
       pick('interval', 'Découpage', steps, draft.interval, (value) => { draft.interval = value; }),
       draft.kind === 'trends' ? pick('compare', 'Comparer à', COMPARES, draft.compare, (value) => { draft.compare = value; }) : null,
       draft.kind === 'lifecycle' ? null : pick('chart', 'Affichage', charts, draft.look.chart, (value) => { draft.look.chart = value; }),
@@ -559,6 +556,7 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, focus = null, 
   const stored = ({ dashboards }) => (dashboards ? `Enregistrée, aussi dans ${dashboards > 1 ? `les ${dashboards} tableaux qui la montrent` : 'le tableau qui la montre'}` : 'Enregistrée');
 
   async function save(copy) {
+    await typedDates();
     const { query, missing } = state();
     if (!query || missing.length) {
       open = true;

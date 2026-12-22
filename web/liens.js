@@ -2,7 +2,7 @@
 // les coupe ; les réglages d'un site donnent la liste de tous ceux qui le montrent.
 
 import { dialog } from './dialogue.js';
-import { api, count, dateField, dayLabel, fr, h, longYear, toDay } from './ui.js';
+import { afterwards, api, count, dateField, dayLabel, fr, h, longYear, toDay, typingIn } from './ui.js';
 
 const day = (at) => dayLabel(at.slice(0, 10), longYear);
 const address = (token) => `${location.origin}/partage/${token}`;
@@ -31,11 +31,9 @@ function surely(name, text, sure, run) {
   } });
   return button;
 }
-/** Rend le clavier à ce qui l'avait, une fois `box` redessiné ; sinon au premier des noms de `next` qui s'y trouve. */
-function refocus(box, held, ...next) {
-  [held, ...next].map((name) => name && box?.querySelector(`[name="${CSS.escape(name)}"]`)).find(Boolean)?.focus();
-}
-const heldIn = (box) => (box.contains(document.activeElement) ? document.activeElement.getAttribute('name') ?? '' : null);
+const BAD_DAY = (until) => (until.validity.badInput ? 'Complétez le dernier jour, ou effacez-le.' : 'Choisissez un jour à venir.');
+/** Bouton qu'un envoi occupe : il le montre, et garde le clavier. */
+const busy = (button, on) => { if (on) button.setAttribute('aria-disabled', 'true'); else button.removeAttribute('aria-disabled'); };
 
 /** Ce qu'il faut savoir d'un lien, en une ligne. */
 function summary(one) {
@@ -48,22 +46,38 @@ function summary(one) {
 
 /**
  * Un lien et ce qu'on peut en faire. `url` : son adresse dans l'API ; `changed(lien)` : il a changé, ou null s'il est
- * coupé. `memory` garde d'un dessin à l'autre ce que le serveur ne redira pas : les mots de passe qui viennent d'être
- * tirés ({ id, password }), et le nom qu'on est en train de taper.
+ * coupé. `memory` garde d'un dessin à l'autre le lien tel que le serveur l'a dit en dernier (`one`), et ce qu'il ne
+ * redira pas : les mots de passe qui viennent d'être tirés ({ id, password }), le nom qu'on est en train de taper, la
+ * raison d'un refus.
  */
 function card(one, { base, changed, memory, heading = null }) {
   const url = `${base}/${one.id}`;
-  const error = h('p', { class: 'error', role: 'alert' });
-  // Un envoi après l'autre. Rien ne se désactive pendant ce temps : ce qui a le clavier le perdrait.
-  const send = (path, options, then = changed) => {
+  const error = h('p', { class: 'error', role: 'alert', text: memory.problem ?? '' });
+  memory.one ??= one;
+  Object.assign(memory, { error, until: null, problem: '' });
+  // Plusieurs gestes rapprochés partent l'un après l'autre, et le lien se redessine après le dernier : redessiné entre
+  // deux, il montrerait un état que le geste suivant a déjà changé. Rien ne se désactive pendant ce temps : ce qui a le
+  // clavier le perdrait. `then(réponse)` rend le lien tel qu'il est maintenant.
+  const settle = () => {
+    if (memory.sending || memory.one === one) return;
+    if (typingIn(memory.part)) { memory.until.addEventListener('blur', () => afterwards(settle), { once: true }); return; }
+    changed(memory.one);
+  };
+  const say = (text) => { memory.problem = memory.error.textContent = text; };
+  const send = (path, options, then = (next) => next) => {
+    memory.sending = (memory.sending ?? 0) + 1;
+    say('');
     const run = async () => {
-      error.textContent = '';
-      try { then(await api(path, options)); return true; } catch (problem) { error.textContent = problem.message; return false; }
+      let done = false;
+      try { memory.one = then(await api(path, options)); done = true; } catch (problem) { say(problem.message); }
+      memory.sending -= 1;
+      settle();
+      return done;
     };
     memory.line = (memory.line ?? Promise.resolve()).then(run);
     return memory.line;
   };
-  const cut = surely('lien.couper', 'Couper ce lien', 'Couper pour de bon', () => send(url, { method: 'DELETE' }, () => changed(null)));
+  const cut = surely('lien.couper', 'Couper ce lien', 'Couper pour de bon', () => send(url, { method: 'DELETE' }, () => null));
   const box = h('section', { class: 'share' }, heading);
   if (!one.managed) {
     box.append(h('p', { class: 'hint share-sum', text: summary(one) }), h('p', { class: 'hint', text: 'Il montre aussi un site dont vous ne gérez pas les liens : vous pouvez le couper, pas le régler.' }), error, h('div', { class: 'share-acts' }, cut));
@@ -72,22 +86,31 @@ function card(one, { base, changed, memory, heading = null }) {
   const name = one.name ?? 'Synalyse';
   const tick = (key, text, small, attrs = {}) => {
     const input = h('input', { type: 'checkbox', name: `lien.${key}`, checked: one[key], ...attrs, onchange: async () => {
-      if (!await send(url, { method: 'PATCH', body: { [key]: input.checked } })) input.checked = one[key];
+      if (!await send(url, { method: 'PATCH', body: { [key]: input.checked } }) && memory.one) input.checked = memory.one[key];
     } });
     return h('label', { class: 'check' }, input, h('span', {}, text, h('small', { text: fr(small) })));
   };
   const until = dateField({ name: 'lien.until', value: one.until ?? '', min: toDay(new Date()), max: '2100-12-31' }, (value) => send(url, { method: 'PATCH', body: { until: value || null } }),
-    () => { error.textContent = until.validity.badInput ? 'Complétez le dernier jour, ou effacez-le.' : 'Choisissez un jour à venir.'; });
+    () => { say(BAD_DAY(until)); wrongDay = true; });
+  let wrongDay = false;
+  memory.until = until;
+  // Le reproche s'efface dès que le jour ne le mérite plus.
+  for (const type of ['input', 'blur']) until.addEventListener(type, () => { if (wrongDay && until.checkValidity()) { wrongDay = false; say(''); } });
   const note = h('input', { class: 'field', name: 'lien.note', maxlength: 100, autocomplete: 'off', placeholder: 'Pour qui, par exemple', 'aria-label': 'Pour qui est ce mot de passe', value: memory.note ?? '', oninput: () => { memory.note = note.value; } });
-  const draw = () => {
-    // Deux clics, ou deux appuis sur Entrée, ne donnent qu'un mot de passe.
-    if (Date.now() - (memory.drawn ?? 0) < 1000) return;
-    memory.drawn = Date.now();
+  const more = h('button', { class: 'btn quiet', type: 'button', name: 'lien.mot', text: 'Nouveau mot de passe', onclick: () => draw() });
+  busy(more, memory.drawing);
+  const draw = async () => {
+    // Deux clics, ou deux appuis sur Entrée, ne donnent qu'un mot de passe : le second peut tomber juste après la réponse.
+    if (memory.drawing || Date.now() - (memory.drawn ?? 0) < 1000) return;
+    memory.drawing = true;
+    busy(more, true);
     const whom = note.value.trim();
-    send(`${url}/passwords`, { method: 'POST', body: { note: whom } }, ({ id, password }) => {
-      Object.assign(memory, { secrets: [...memory.secrets ?? [], { id, password }], note: '', fresh: true });
-      changed({ ...one, passwords: [...one.passwords, { id, note: whom, created_at: new Date().toISOString(), created_by: null }] });
+    await send(`${url}/passwords`, { method: 'POST', body: { note: whom } }, ({ id, password }) => {
+      Object.assign(memory, { secrets: [...memory.secrets ?? [], { id, password }], note: memory.note?.trim() === whom ? '' : memory.note, fresh: true, drawing: false, drawn: Date.now() });
+      return { ...memory.one, passwords: [...memory.one.passwords, { id, note: whom, created_at: new Date().toISOString(), created_by: null }] };
     });
+    memory.drawing = false;
+    busy(more, false);
   };
   note.addEventListener('keydown', (event) => { if (event.key === 'Enter') { event.preventDefault(); draw(); } });
   const secrets = one.locked ? (memory.secrets ?? []).flatMap(({ id, password }) => one.passwords.filter((item) => item.id === id).map(({ note: whom }) => ({ id, password, whom }))) : [];
@@ -112,9 +135,9 @@ function card(one, { base, changed, memory, heading = null }) {
   if (one.locked) {
     box.append(h('h3', { text: 'Mots de passe' }), one.passwords.length ? h('ul', { class: 'share-list' }, one.passwords.map((item) => h('li', {},
       h('span', {}, item.note || 'Sans nom', h('small', { text: `Créé le ${day(item.created_at)}${item.created_by ? ` par ${item.created_by}` : ''}` })),
-      surely(`lien.retirer.${item.id}`, 'Retirer', 'Retirer pour de bon', () => send(`${url}/passwords/${item.id}`, { method: 'DELETE' }, () => changed({ ...one, passwords: one.passwords.filter((other) => other.id !== item.id) }))))))
+      surely(`lien.retirer.${item.id}`, 'Retirer', 'Retirer pour de bon', () => send(`${url}/passwords/${item.id}`, { method: 'DELETE' }, () => ({ ...memory.one, passwords: memory.one.passwords.filter((other) => other.id !== item.id) }))))))
       : h('p', { class: 'hint', text: 'Aucun : le lien ne s’ouvre à personne.' }),
-    h('div', { class: 'copy-line' }, note, h('button', { class: 'btn quiet', type: 'button', name: 'lien.mot', text: 'Nouveau mot de passe', onclick: draw })));
+    h('div', { class: 'copy-line' }, note, more));
   }
   box.append(error, h('div', { class: 'share-acts' }, h('a', { class: 'link', name: 'lien.voir', href: address(one.token), target: '_blank', rel: 'noopener noreferrer', text: 'Voir ce que montre ce lien' }), cut));
   return box;
@@ -124,9 +147,24 @@ function memories() {
   const all = new Map();
   return (id) => { if (!all.has(id)) all.set(id, {}); return all.get(id); };
 }
-/** Après un changement, le clavier va au mot de passe qui vient d'être tiré, une fois, ou reste où il était. */
-function follow(box, held, memory) {
-  if (memory.fresh) { memory.fresh = false; [...box.querySelectorAll('.token-reveal .field')].at(-1)?.focus(); } else if (held !== null) refocus(box, held, 'lien.note', 'lien.locked', 'lien.couper');
+/** Le clavier va au mot de passe qui vient d'être tiré, une fois. */
+function reveal(box, memory) {
+  const fresh = memory.fresh ? [...box.querySelectorAll('.token-reveal .field')].at(-1) : null;
+  memory.fresh = false;
+  fresh?.focus();
+  return Boolean(fresh);
+}
+/** Redessine un lien changé à sa place, seul : le reste de l'écran garde ce qu'on y tape. Le clavier y reste où il
+ *  était, curseur compris. */
+function swap(before, again, memory) {
+  const from = before.contains(document.activeElement) ? document.activeElement : null;
+  const caret = from?.type === 'text' ? [from.selectionStart, from.selectionEnd] : null;
+  before.replaceWith(again);
+  if (reveal(again, memory) || !from) return;
+  const name = from.getAttribute('name');
+  const held = [name, 'lien.note', 'lien.locked', 'lien.couper'].map((one) => one && again.querySelector(`[name="${CSS.escape(one)}"]`)).find(Boolean);
+  held?.focus();
+  if (caret && held?.name === name) held.setSelectionRange(...caret);
 }
 
 /**
@@ -149,17 +187,19 @@ export async function shareDialog({ root, what, name, exempt }) {
     const until = h('input', { class: 'field', type: 'date', name: 'until', min: toDay(new Date()), max: '2100-12-31' });
     const go = h('button', { class: 'btn', type: 'button', name: 'creer', text: 'Créer le lien', onclick: async () => {
       if (sending) return;
-      if (!until.checkValidity()) { error.textContent = until.validity.badInput ? 'Complétez le dernier jour, ou effacez-le.' : 'Choisissez un jour à venir.'; until.focus(); return; }
+      if (!until.checkValidity()) { error.textContent = BAD_DAY(until); until.focus(); return; }
       sending = true;
+      busy(go, true);
       error.textContent = '';
       try {
         const { share, password } = await api(base, { method: 'POST', body: { [key]: id, locked: locked.checked, notes: notes.checked, ...(until.value ? { until: until.value } : {}) } });
         shares = [share, ...shares];
         if (password) Object.assign(memory(share.id), { secrets: [{ id: share.passwords[0].id, password }], fresh: true });
+        maker = null;
         draw();
-        const made = box.querySelector('.share');
-        if (password) follow(made, null, memory(share.id)); else made.querySelector('.copy-line .field').focus();
-      } catch (problem) { error.textContent = problem.message; sending = false; }
+        const made = memory(share.id).part;
+        if (!reveal(made, memory(share.id))) made.querySelector('.copy-line .field').focus();
+      } catch (problem) { error.textContent = problem.message; sending = false; busy(go, false); }
     } });
     return h('section', { class: 'share' },
       h('p', { class: 'hint', text: fr(`Qui a l’adresse du lien voit ${key === 'dashboard_id' ? 'ce tableau' : 'cette analyse'} et ses chiffres, à jour, sans compte. Il ne peut rien y changer, ni voir le reste. Les conditions d’une analyse ne lui sont pas données : il lit seulement qu’elle ne compte qu’une partie des visites.`) }),
@@ -170,19 +210,23 @@ export async function shareDialog({ root, what, name, exempt }) {
       error, h('div', { class: 'row-actions' }, go));
   }
 
-  function draw({ making = false } = {}) {
-    const cards = shares.map((one, i) => card(one, {
-      base, memory: memory(one.id), heading: shares.length > 1 ? h('h3', { text: `Lien ${shares.length - i}` }) : null,
+  const place = (one) => {
+    const part = card(one, {
+      base, memory: memory(one.id), heading: shares.length > 1 ? h('h3', { text: `Lien ${shares.length - shares.indexOf(one)}` }) : null,
       changed: (next) => {
-        const held = heldIn(box);
         shares = next ? shares.map((other) => (other.id === next.id ? next : other)) : shares.filter((other) => other.id !== one.id);
-        draw();
-        if (next) follow(box.children[i], held, memory(one.id)); else box.querySelector('button')?.focus();
+        if (next) swap(memory(one.id).part, place(next), memory(one.id)); else { draw(); box.querySelector('button')?.focus(); }
       },
-    }));
-    const other = h('button', { class: 'link share-more', type: 'button', text: 'Créer un autre lien', onclick: () => draw({ making: true }) });
-    box.replaceChildren(...(making ? [form(), ...cards] : cards.length ? [...cards, other] : [form()]));
-    if (making) box.querySelector('input')?.focus();
+    });
+    memory(one.id).part = part;
+    return part;
+  };
+  /** Formulaire d'un lien de plus, ou null. Il reste ouvert, avec ce qu'on y a mis, quand un autre lien change. */
+  let maker = null;
+  function draw() {
+    const cards = shares.map(place);
+    const other = h('button', { class: 'link share-more', type: 'button', text: 'Créer un autre lien', onclick: () => { maker = form(); draw(); maker.querySelector('input:enabled')?.focus(); } });
+    box.replaceChildren(...(maker ? [maker, ...cards] : cards.length ? [...cards, other] : [form()]));
   }
 
   try {
@@ -202,16 +246,13 @@ export function siteShares(project) {
   /** Un lien, replié. Changé, lui seul se redessine : les autres restent ouverts ou fermés. */
   const item = (one) => {
     const where = `#p/${one.project_id}/${one.dashboard_id ? `tableaux?id=${one.dashboard_id}` : `analyses?id=${one.insight_id}`}`;
-    const part = h('details', { class: 'share-one' }, h('summary', {}, h('strong', { text: one.name ?? 'Tableau d’un site que vous ne voyez pas' }), h('span', { text: summary(one) })),
+    const part = h('details', { class: 'share-one', open: memory(one.id).part?.open ?? false }, h('summary', {}, h('strong', { text: one.name ?? 'Tableau d’un site que vous ne voyez pas' }), h('span', { text: summary(one) })),
       card(one, { base, memory: memory(one.id), heading: one.name ? h('p', { class: 'hint' }, h('a', { href: where, text: one.dashboard_id ? 'Ouvrir le tableau' : 'Ouvrir l’analyse' })) : null, changed: (next) => {
-        const held = heldIn(part);
         shares = next ? shares.map((other) => (other.id === next.id ? next : other)) : shares.filter((other) => other.id !== one.id);
-        if (!next) { part.remove(); tally(); title.focus(); return; }
-        const again = item(next);
-        again.open = true;
-        part.replaceWith(again);
-        follow(again, held, memory(one.id));
+        const before = memory(one.id).part;
+        if (next) swap(before, item(next), memory(one.id)); else { before.remove(); tally(); title.focus(); }
       } }));
+    memory(one.id).part = part;
     return part;
   };
   const tally = () => { title.textContent = shares.length ? `Liens de partage : ${count(shares.length, 'lien', 'liens')}` : 'Liens de partage : aucun'; };

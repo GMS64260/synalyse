@@ -147,47 +147,85 @@ function followPointer() {
   for (const [type, now] of [['pointerdown', true], ['pointerup', false], ['pointercancel', false]]) document.addEventListener(type, () => { pressed = now; }, true);
 }
 /** Attend que le clavier soit posé ailleurs, et le clic en cours fini : redessiner entre les deux le ferait manquer. */
-function afterwards(run) {
+export function afterwards(run) {
   if (!pressed) { setTimeout(run); return; }
   const over = new AbortController();
   for (const type of ['pointerup', 'pointercancel']) document.addEventListener(type, () => { over.abort(); setTimeout(run); }, { capture: true, signal: over.signal });
 }
-/** Dates tapées, dans l'ordre, tant que le clavier reste dans des champs de date. */
-let waiting = [];
-async function flush() {
-  const all = waiting;
-  waiting = [];
+/** Dates tapées, tant que le clavier reste dans des champs de date. */
+const waiting = new Set();
+const dates = new WeakSet();
+/** Le champ où une date se tape, pas encore donnée. */
+let typed = null;
+/** Vrai si une date de `box` est en train d'être tapée : la redessiner la perdrait. */
+export const typingIn = (box) => Boolean(typed) && box.contains(typed);
+/** Donne tout de suite les dates tapées : à appeler avant d'enregistrer, car le clic arrive avant elles. */
+export async function typedDates() {
+  const all = [...waiting];
+  waiting.clear();
   for (const give of all) await give();
+}
+/** Champ de date tapé, ou choisi à la souris ; `give()` lit sa valeur. */
+function dateInput(attrs, give) {
+  followPointer();
+  const now = () => { typed = null; waiting.add(give); typedDates(); };
+  const dated = (event) => dates.has(event.relatedTarget);
+  const field = h('input', { class: 'field', type: 'date', ...attrs,
+    // Ce qui attendait encore vient d'un écran qu'on a quitté.
+    onfocus: (event) => { if (!dated(event)) waiting.clear(); },
+    onkeydown: (event) => { if (event.key === 'Enter') { event.preventDefault(); now(); } else if (event.key !== 'Tab') typed = field; },
+    onchange: () => { if (typed !== field) now(); },
+    onblur: (event) => {
+      if (typed === field) { typed = null; waiting.add(give); }
+      if (!waiting.size || dated(event)) return;
+      // Un clic qui mène ailleurs l'emporte : ces dates étaient celles de l'écran quitté.
+      const { href } = location;
+      afterwards(() => { if (location.href === href) typedDates(); else waiting.clear(); });
+    } });
+  dates.add(field);
+  return field;
 }
 /**
  * Champ de date. Tapée au clavier, une date passe par d'autres avant d'être entière : elle n'est donnée à `done(jour)`
- * qu'avec Entrée, ou en quittant le champ ; choisie à la souris ou au doigt, tout de suite. Passer de « Du » à « Au » ne
- * quitte rien : les deux partent ensemble, sans quoi l'écran se redessinerait sous la seconde. '' : on l'a effacée. Une
+ * qu'avec Entrée, ou en quittant le champ ; choisie à la souris ou au doigt, tout de suite. '' : on l'a effacée. Une
  * date incomplète ou hors bornes ne l'est pas : le champ reprend la dernière, ou `wrong()` dit quoi faire. `done` rend
  * false, ou sa promesse, quand la date n'a pas été gardée.
  */
 export function dateField(attrs, done, wrong = null) {
-  followPointer();
   let last = attrs.value ?? '';
-  let typed = false;
-  const give = async () => {
-    typed = false;
+  const field = dateInput(attrs, async () => {
     const { value } = field;
     if (!field.checkValidity()) { if (wrong) wrong(); else field.value = last; return; }
     if (value === last) return;
     const before = last;
     last = value;
     if (await done(value) === false) last = before;
-  };
-  const now = () => { waiting.push(give); flush(); };
-  const dated = (event) => event.relatedTarget?.type === 'date';
-  const field = h('input', { class: 'field', type: 'date', ...attrs,
-    // Ce qui attendait encore vient d'un écran qu'on a quitté.
-    onfocus: (event) => { if (!dated(event)) waiting = []; },
-    onkeydown: (event) => { if (event.key === 'Enter') { event.preventDefault(); now(); } else if (event.key !== 'Tab') typed = true; },
-    onchange: () => { if (!typed) now(); },
-    onblur: (event) => { if (typed) waiting.push(give); if (waiting.length && !dated(event)) afterwards(flush); } });
+  });
   return field;
+}
+/**
+ * Les deux champs d'une période, { from, to }. Passer de l'un à l'autre ne quitte rien : leurs dates partent ensemble,
+ * à `done({ from, to })`, sans quoi l'écran se redessinerait sous la seconde. Une date qui passe l'autre l'entraîne : la
+ * période reste toujours lisible.
+ */
+export function dateRange(period, done, attrs = () => ({})) {
+  let last = { from: period.from, to: period.to };
+  let latest = 'from';
+  const give = () => {
+    const next = { ...last };
+    for (const [key, field] of Object.entries(fields)) if (field.checkValidity()) next[key] = field.value;
+    const changed = Object.keys(next).filter((key) => next[key] !== last[key]);
+    if (next.from > next.to) {
+      const kept = next[changed.length === 1 ? changed[0] : latest];
+      next.from = next.to = kept;
+    }
+    last = next;
+    for (const [key, field] of Object.entries(fields)) if (field.value !== next[key]) field.value = next[key];
+    return changed.length ? done({ ...next }) : null;
+  };
+  const input = (key) => dateInput({ name: key, value: last[key], min: '2000-01-01', max: '2100-12-31', required: true, oninput: () => { latest = key; }, ...attrs(key) }, give);
+  const fields = { from: input('from'), to: input('to') };
+  return fields;
 }
 
 export const shortDay = new Intl.DateTimeFormat('fr-FR', { day: 'numeric', month: 'short', timeZone: 'UTC' });

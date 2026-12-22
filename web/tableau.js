@@ -12,7 +12,7 @@ import { shareDialog } from './liens.js';
 import { allNotes, noteBook, readNotes, writeNote } from './notes.js';
 import { safeUrl } from './texte.js';
 import { HEIGHTS, WIDTHS, lane, tileCard } from './tuile.js';
-import { api, count, cut, dateField, download, fileName, fr, h, packed, toDay, todayIn, unpacked, validDay } from './ui.js';
+import { api, count, cut, dateRange, download, fileName, fr, h, packed, toDay, todayIn, typedDates, unpacked, validDay } from './ui.js';
 
 /** Calculs demandés à la fois : ce que le serveur accorde à une organisation. */
 const AT_ONCE = 2;
@@ -235,13 +235,7 @@ export function board(ctx, body, saved, access, { editing = ctx.params.has('modi
     const select = (key, label, choices, value, set) => h('label', { class: 'setting' }, h('span', { text: label }), h('select', { class: 'field', name: key, onchange: (event) => set(event.target.value) },
       choices.map(([one, text]) => h('option', { value: one, text, selected: one === value }))));
     const change = (more) => { const next = { ...common(), ...more }; for (const key of Object.keys(next)) if (!next[key] || next[key].length === 0) delete next[key]; setView(next); };
-    const day = (key, label) => h('label', { class: 'setting' }, h('span', { text: label }), dateField({ name: key, value: period[key], min: '2000-01-01', max: '2100-12-31', required: true }, (value) => {
-      if (ctx.stale()) return;
-      const next = { ...common().period, [key]: value };
-      // Une date qui passe l'autre l'entraîne : la période reste toujours lisible.
-      if (next.from > next.to) next[key === 'from' ? 'to' : 'from'] = value;
-      change({ period: next });
-    }));
+    const days = custom ? dateRange(period, (next) => { if (!ctx.stale()) change({ period: next }); }) : null;
     const analysed = !saved.restricted && tilesOf(content).some((tile) => tile.insight || tile.closed);
     bar.hidden = !analysed;
     if (!analysed) return bar.replaceChildren();
@@ -249,7 +243,7 @@ export function board(ctx, body, saved, access, { editing = ctx.params.has('modi
       select('periode', 'Période', [['', 'Celle de chaque analyse'], ...PERIODS], custom ? 'custom' : period, (value) => change({
         period: value === 'custom' ? { from: toDay(new Date(Date.now() - 29 * 86_400_000)), to: toDay(new Date()) } : value, ...(value ? {} : { interval: '' }),
       })),
-      custom ? day('from', 'Du') : null, custom ? day('to', 'Au') : null,
+      ...(days ? [h('label', { class: 'setting' }, h('span', { text: 'Du' }), days.from), h('label', { class: 'setting' }, h('span', { text: 'Au' }), days.to)] : []),
       period || interval ? select('decoupage', 'Découpage', INTERVALS, interval, (value) => change({ interval: value })) : null,
       h('div', { class: 'board-filters' }, filters.map((one, i) => h('span', { class: 'chip' }, h('b', { text: fr(conditionText(one)) }),
         h('button', { type: 'button', name: `condition.${i}`, 'aria-label': fr(`Retirer la condition : ${conditionText(one)}`), text: '×', onclick: () => change({ filters: filters.filter((_, n) => n !== i) }) }))),
@@ -265,8 +259,11 @@ export function board(ctx, body, saved, access, { editing = ctx.params.has('modi
     history.pushState(null, '', place());
     draw({ ask: true, focus });
   }
-  function keep() {
+  async function keep() {
+    await typedDates();
     const next = view;
+    // Les dates tapées ramenaient aux réglages du tableau : il n'y a plus rien à garder.
+    if (!next) return;
     view = null;
     history.replaceState(null, '', place());
     commit((one) => { one.settings = next; }, { focus: 'periode', said: 'Réglages gardés pour tous.' });
@@ -716,7 +713,7 @@ export function board(ctx, body, saved, access, { editing = ctx.params.has('modi
       if (to.exempt_mode) delete next.settings?.filters;
       const done = await api(urlOf(to.id), { method: 'POST', body: { name, content: next, insights: made } });
       if (left) sessionStorage.setItem('synalyse.dit', `${count(left, 'tuile n’a pas été reprise', 'tuiles n’ont pas été reprises')} : ${to.exempt_mode ? 'objectifs, conditions et répartitions' : 'les objectifs'} ne passent pas d’un site à l’autre.`);
-      return () => { location.hash = `#p/${to.id}/tableaux?id=${done.id}`; };
+      return () => { if (!ctx.stale()) location.hash = `#p/${to.id}/tableaux?id=${done.id}`; };
     } });
   }
   function remove() {
@@ -727,7 +724,7 @@ export function board(ctx, body, saved, access, { editing = ctx.params.has('modi
       only.length ? h('label', { class: 'check' }, too, h('span', { text: only.length > 1 ? `Supprimer aussi les ${only.length} analyses qu’aucun autre tableau ne montre` : 'Supprimer aussi l’analyse qu’aucun autre tableau ne montre' })) : null,
     ], { submit: 'Supprimer', danger: true, run: async () => {
       await api(`${url}${too.checked ? '?insights=true' : ''}`, { method: 'DELETE' });
-      return () => { location.hash = `#p/${project.id}/tableaux`; };
+      return () => { if (!ctx.stale()) location.hash = `#p/${project.id}/tableaux`; };
     } });
   }
 

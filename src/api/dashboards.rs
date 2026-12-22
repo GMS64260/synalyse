@@ -702,8 +702,8 @@ pub async fn update(
     operation_id = "dashboards_delete",
     tag = "tableaux de bord",
     summary = "Supprimer un tableau de bord",
-    description = "Ses analyses restent, sauf avec `insights=true` : celles qu'aucun autre tableau ne montre, sur les \
-                   sites où l'appelant peut les supprimer, partent avec lui.",
+    description = "Ses analyses restent, sauf avec `insights=true` : celles qu'aucun autre tableau ne montre, et que \
+                   l'appelant peut supprimer, partent avec lui.",
     params(
         ("project_id" = i64, Path, description = "Identifiant du projet"),
         ("dashboard_id" = i64, Path, description = "Identifiant du tableau"),
@@ -765,7 +765,11 @@ pub async fn delete(
     share::cut(&*tx, &access, share::Cut::Gone(Shown::Dashboard(id))).await?;
     let mut insights = Vec::new();
     for (insight, access) in alone {
-        insights::kept(&*tx, &principal, &access, insight).await?;
+        // Celle qu'un lien montre au public reste, pour qui n'en gère pas les liens.
+        match insights::kept(&*tx, &principal, &access, insight).await {
+            Err(AppError::Closed(_)) => continue,
+            kept => kept?,
+        }
         let row = tx
             .query_opt(
                 "UPDATE insights i SET deleted_at = now()

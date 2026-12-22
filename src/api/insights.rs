@@ -596,6 +596,8 @@ pub async fn delete(
         authz::check(&**client, &principal, On::Project(project), Permission::ManageDefinitions, Resource::Insight(id))
             .await?;
     let tx = client.transaction().await?;
+    // Une analyse d'un autre site n'existe pas, qu'un lien la montre ou non.
+    saved(&*tx, project, id, "FOR UPDATE OF i").await?;
     kept(&*tx, &principal, &access, id).await?;
     let row = tx
         .query_opt(

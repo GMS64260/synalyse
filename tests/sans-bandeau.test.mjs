@@ -4,7 +4,7 @@ import test, { before } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { generateVisits, siteDay } from '../dev/fixtures.mjs';
-import { API, BASE, BROWSER, call, dayIn, eventually, importEvents, login, newProject, newToken, probe, track } from './helpers.mjs';
+import { API, BASE, BROWSER, call, dayIn, eventually, importEvents, login, newProject, newToken, probe, siteOverview, track } from './helpers.mjs';
 
 const PSQL = process.env.SYNALYSE_TEST_PSQL?.split(' ').filter(Boolean);
 const CLI = process.env.SYNALYSE_TEST_CLI;
@@ -358,8 +358,7 @@ test('une visite reçue ne garde ni identité, ni campagne, ni propriété libre
 
   // Le temps réel et l'aperçu ne disent pas qu'une seule personne est là, ni à quelle minute.
   assert.deepEqual((await call('GET', url(project, '/stats/realtime'), { cookie })).body, { last_5_minutes: 0, last_30_minutes: 0, rounded: true });
-  const overview = (await call('GET', `${API}/orgs/${project.org_id}/overview?from=${today}&to=${today}&limit=100`, { cookie })).body;
-  const seen = overview.sites.find((s) => s.project_id === project.id);
+  const seen = await siteOverview(cookie, project, `from=${today}&to=${today}`);
   assert.deepEqual([seen.exempt_mode, seen.last_5_minutes, seen.current.sessions, seen.current.bounce_rate], [true, 0, 1, null]);
   assert.match(seen.last_visit_at, /T\d\d:00:00Z$/);
 });

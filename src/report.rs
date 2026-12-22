@@ -191,7 +191,8 @@ impl Reports {
     }
 
     /// Réponse à un lien public. Le calcul n'appartient pas à qui le demande : fermer la page ne l'arrête pas, et cent
-    /// lecteurs n'en lancent qu'un. Une réponse gardée, même périmée, passe avant un refus.
+    /// lecteurs n'en lancent qu'un. Une réponse gardée, même périmée, passe avant un refus : la page dit de quand elle
+    /// date.
     pub async fn publish<T: serde::Serialize + Send>(
         self: &Arc<Self>,
         pool: &Pool,
@@ -223,8 +224,10 @@ impl Reports {
         };
         // Une erreur dit que le calcul est fini : rien ne passe jamais dans ce canal.
         let _ = tokio::time::timeout(self.wait, done.changed()).await;
-        let kept = locked(&self.public.cache).last(&key);
-        kept.map_or_else(|| Err(busy()), published)
+        if let Some(body) = fresh() {
+            return published(body);
+        }
+        locked(&self.public.cache).last(&key).ok_or_else(busy)
     }
 
     /// Calcule la réponse d'un lien public, et la garde.
@@ -394,9 +397,9 @@ impl Cache {
         Self { limit, entries: HashMap::new(), order: VecDeque::new(), bytes: 0 }
     }
 
-    /// La dernière réponse connue, même périmée.
+    /// La dernière réponse connue, même périmée. Un calcul qui n'a pas abouti n'en est plus une, son échéance passée.
     fn last(&self, key: &Key) -> Option<Bytes> {
-        self.entries.get(key).map(|entry| entry.body.clone())
+        self.entries.get(key).map(|entry| entry.body.clone()).filter(|body| !body.is_empty())
     }
 
     fn get(&mut self, key: &Key, now: Instant, since: Option<Instant>) -> Option<Bytes> {
@@ -467,6 +470,10 @@ mod tests {
         assert_eq!(cache.get(&[1; 32], later, None).map(|body| body.len()), Some(1 << 20), "la réponse d'avant");
         cache.give_up([6; 32], later, after);
         assert_eq!(cache.get(&[6; 32], later, None), Some(Bytes::new()), "sans elle, une réponse vide");
+        assert!(
+            cache.last(&[6; 32]).is_none() && cache.last(&[1; 32]).is_some(),
+            "un refus périmé n'est pas une réponse"
+        );
     }
 
     #[tokio::test]

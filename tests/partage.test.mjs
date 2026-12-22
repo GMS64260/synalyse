@@ -322,6 +322,18 @@ test('ni jeton ni objectif ni note ne changent ce que lit le public, et ne suppr
   await ok('PUT', at(project, `goals/${free.id}`), written, auth);
   await refused(403, 'DELETE', at(project, `insights/${id}`), undefined, auth);
   await refused(403, 'DELETE', at(project, `dashboards/${board.id}`), undefined, auth);
+  // Le nom du site se lit sur les tuiles, et son fuseau décale les journées ; ses autres réglages ne se voient pas.
+  await refused(403, 'PATCH', at(project, '').slice(0, -1), { name: 'Site du jeton' }, auth);
+  await refused(403, 'PATCH', at(project, '').slice(0, -1), { timezone: 'Asia/Tokyo' }, auth);
+  await ok('PATCH', at(project, '').slice(0, -1), { domains: ['demo.test'] }, auth);
+  await ok('PATCH', at(project, '').slice(0, -1), { name: 'Site renommé' });
+  // Un tableau sans lien se supprime, sans l'analyse qu'un lien montre ; un autre site ne dit rien de cette analyse.
+  const loose = await create(project, [{ id: 'a', insight: await save(project, trends()) }, { id: 'b', insight: other }]);
+  await share(project, { insight_id: other });
+  const gone = await ok('DELETE', at(project, `dashboards/${loose.id}?insights=true`), undefined, auth);
+  assert.deepEqual([gone.insights.length, gone.insights.includes(other)], [1, false]);
+  const { token: stranger } = await newToken(cookie, site.id, 'admin');
+  await refused(404, 'DELETE', at(site, `insights/${id}`), undefined, { token: stranger });
   // Les notes ne sont retenues que si le lien les donne, et seulement là où il les donne.
   await ok('PUT', at(project, `annotations/${note.id}`), { at: '2026-11-05', text: 'Encore libre' }, auth);
   await ok('PATCH', at(project, `shares/${link.id}`), { notes: true });
@@ -346,6 +358,19 @@ test('supprimer ce que montre un lien le coupe, et n\'en garde aucun mot de pass
   await sql(`SELECT 1 / (CASE WHEN count(*) = 0 THEN 1 ELSE 0 END) FROM share_passwords WHERE share_id IN (${links.map((one) => one.id)});
     SELECT 1 / (CASE WHEN count(*) = 2 THEN 1 ELSE 0 END) FROM shares WHERE id IN (${links.map((one) => one.id)}) AND revoked_at IS NOT NULL;`);
   assert.deepEqual((await journal(project)).slice(0, 2).map((e) => [e.action, e.after]), Array(2).fill(['share.revoke', { reason: 'deleted' }]));
+});
+
+test('un mot de passe donné pendant qu\'on coupe le lien part avec lui', { skip: !PSQL }, async () => {
+  const project = await newProject(cookie);
+  const board = await create(project, [{ id: 'a', insight: await save(project, trends()) }]);
+  const { share: link } = await share(project, { dashboard_id: board.id, locked: true });
+  // Ce que fait la route qui en donne un, retenu deux secondes avant de valider.
+  const giving = sql(`BEGIN; SELECT 1 FROM shares WHERE id = ${link.id} FOR UPDATE;
+    INSERT INTO share_passwords (share_id, note, hash) VALUES (${link.id}, 'Ana', decode(repeat('ab', 32), 'hex')); SELECT pg_sleep(2); COMMIT;`);
+  await new Promise((resolve) => { setTimeout(resolve, 1000); });
+  await ok('DELETE', at(project, `dashboards/${board.id}`));
+  await giving;
+  await sql(`SELECT 1 / (CASE WHEN count(*) = 0 THEN 1 ELSE 0 END) FROM share_passwords WHERE share_id = ${link.id};`);
 });
 
 test('un lien d\'un site sans bandeau ne lit jamais la journée en cours, et montre « hier » comme l\'écran', async () => {

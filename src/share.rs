@@ -186,6 +186,12 @@ pub async fn counts(client: &impl GenericClient, project: i64, goal: i64) -> Res
     Ok(client.query_one(&text, &[&project, &goal]).await?.get(0))
 }
 
+/// Vrai si un lien vivant montre une analyse de ce site : son nom et ses journées s'y lisent.
+pub async fn shows(client: &impl GenericClient, project: i64) -> Result<bool, AppError> {
+    let text = format!("SELECT EXISTS (SELECT 1 {SHOWN} AND i.project_id = $1)");
+    Ok(client.query_one(&text, &[&project]).await?.get(0))
+}
+
 /// Vrai si un lien vivant donne à lire les notes de ce site, ou celles de cette seule analyse.
 pub async fn tells(client: &impl GenericClient, project: i64, insight: Option<i64>) -> Result<bool, AppError> {
     let text = format!(
@@ -245,12 +251,14 @@ pub async fn cut(client: &impl GenericClient, access: &Access, what: Cut) -> Res
         ),
     };
     let text = format!(
-        "WITH cut AS (UPDATE shares s SET revoked_at = now() WHERE s.revoked_at IS NULL AND {which} RETURNING s.id),
-              emptied AS (DELETE FROM share_passwords WHERE share_id IN (SELECT id FROM cut))
+        "WITH cut AS (UPDATE shares s SET revoked_at = now() WHERE s.revoked_at IS NULL AND {which} RETURNING s.id)
          SELECT id FROM cut ORDER BY id"
     );
-    for row in client.query(&text, &[&id]).await? {
-        let mut entry = access.audit("share.revoke").target("share", row.get::<_, i64>(0));
+    let cut: Vec<i64> = client.query(&text, &[&id]).await?.iter().map(|row| row.get(0)).collect();
+    // À part : dans la même requête, un mot de passe donné pendant qu'elle attendait le lien lui échapperait.
+    client.execute("DELETE FROM share_passwords WHERE share_id = ANY($1)", &[&cut]).await?;
+    for id in cut {
+        let mut entry = access.audit("share.revoke").target("share", id);
         if let Some(reason) = reason {
             entry = entry.after(json!({ "reason": reason }));
         }

@@ -51,7 +51,7 @@ export function writeNote(book, { note = null, day = '', insight = null, done })
     h('p', { class: 'hint', text: own ? 'Sinon, elle se lit sous tous les graphiques de ce site.' : 'Elle se lit sous tous les graphiques de ce site.' }),
   ], { submit: note ? 'Enregistrer' : 'Ajouter', run: async () => {
     if (!text.value.trim()) throw new Error('Écrivez ce qui s’est passé.');
-    if (!date.checkValidity()) { date.focus(); throw new Error(date.validity.badInput ? 'Complétez la date.' : 'Donnez une date.'); }
+    if (!date.checkValidity()) { date.focus(); throw new Error(date.validity.badInput ? 'Complétez la date.' : date.value ? 'Donnez une date entre 2000 et 2100.' : 'Donnez une date.'); }
     if (time.validity.badInput) { time.focus(); throw new Error('Complétez l’heure, ou effacez-la.'); }
     const body = { at: time.value ? `${date.value}T${time.value.slice(0, 5)}` : date.value, text: text.value, insight_id: only.checked ? own : null };
     await api(note ? `${book.url}/${note.id}` : book.url, { method: note ? 'PUT' : 'POST', body });

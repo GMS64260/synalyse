@@ -10,7 +10,7 @@ import { siteShares } from './liens.js';
 import { noteBook, noteLinks, readNotes } from './notes.js';
 import { renderDashboards } from './tableaux.js';
 import {
-  addDays, api, change, count, cut, dateField, dayLabel, daysBetween, duration, h, longDay, nf, pf, share, stepLabel, svg, todayIn, validDay,
+  addDays, api, change, count, cut, dateRange, dayLabel, daysBetween, duration, h, longDay, nf, pf, share, stepLabel, svg, todayIn, validDay,
 } from './ui.js';
 
 const app = document.getElementById('app');
@@ -542,18 +542,11 @@ function shell(project, params, section, { dated = true, filtered = dated, title
   const update = (changes) => { location.hash = href(changes); };
 
   const live = h('span', { class: 'live', role: 'status' }, h('i'), h('span', { text: 'Temps réel…' }));
-  const periodSelect = h('select', { class: 'field', 'aria-label': 'Période', onchange: (event) => {
+  const periodSelect = h('select', { class: 'field', name: 'period', 'aria-label': 'Période', onchange: (event) => {
     const value = event.target.value;
     update(value === 'custom' ? { period: 'custom', from: period.from, to: period.to } : { period: value, from: null, to: null });
   } }, PERIODS.map(([key, label]) => h('option', { value: key, text: label, selected: key === period.preset })));
-  let chosen = { from: period.from, to: period.to };
-  const day = (key, label) => dateField({ 'aria-label': label, value: period[key], min: '2000-01-01', max: '2100-12-31', required: true }, (value) => {
-    chosen = { ...chosen, [key]: value };
-    // Une date qui passe l'autre l'entraîne : la période reste toujours lisible.
-    if (chosen.from > chosen.to) chosen[key === 'from' ? 'to' : 'from'] = value;
-    update(chosen);
-  });
-  const custom = period.preset === 'custom' ? [day('from', 'Du'), day('to', 'Au')] : [];
+  const custom = period.preset === 'custom' ? Object.values(dateRange(period, (next) => { if (!stale()) update(next); }, (key) => ({ 'aria-label': key === 'from' ? 'Du' : 'Au' }))) : [];
   const projectPicker = me.projects.length > 1
     ? h('select', { class: 'field site', 'aria-label': 'Site', onchange: (e) => go(`p/${e.target.value}${section ? '/' + section : ''}`, new URLSearchParams([...shared()].filter(([key]) => ['period', 'from', 'to'].includes(key)))) },
       me.projects.map((p) => h('option', { value: p.id, text: p.name, selected: p.id === project.id })))
@@ -602,11 +595,14 @@ function shell(project, params, section, { dated = true, filtered = dated, title
   const show = (...nodes) => {
     const title = heading || `${[...SECTIONS, ...ADMIN_SECTIONS].find(([name]) => name === section)?.[1] ?? 'Audience'} : ${project.name}`;
     document.title = `${title} · Synalyse`;
+    // Changer de période refait l'écran : le clavier reste sur le champ qui l'avait.
+    const held = document.activeElement?.closest('.topbar') ? document.activeElement.getAttribute('name') : null;
     mount(h('a', { class: 'skip', href: '#contenu', text: 'Aller au contenu', onclick: (e) => { e.preventDefault(); document.getElementById('contenu').focus(); } }),
       topbar, h('main', { id: 'contenu', tabindex: '-1' }, h('h1', { class: 'sr-only', text: title }), nav, support, chips, ...nodes));
     // Sur un écran étroit, la barre des sections défile : la section affichée doit rester visible.
     const current = nav.querySelector('[aria-current]');
     if (current && nav.scrollWidth > nav.clientWidth) nav.scrollLeft = current.offsetLeft - (nav.clientWidth - current.offsetWidth) / 2;
+    if (held) topbar.querySelector(`[name="${CSS.escape(held)}"]`)?.focus({ preventScroll: true });
     refreshLive();
     liveTimer = setInterval(() => document.visibilityState === 'visible' && refreshLive(), 30000);
   };
@@ -1653,7 +1649,7 @@ function storagePanel(s) {
 
 const AUDIT_FILTERS = [
   ['', 'Toutes les actions'], ['auth.', 'Connexions'], ['support.', 'Support'], ['token.', 'Jetons d’API'], ['project.', 'Sites'],
-  ['member.', 'Rôles'], ['goal.', 'Objectifs'], ['funnel.', 'Entonnoirs'], ['insight.', 'Analyses'], ['dashboard.', 'Tableaux de bord'], ['annotation.', 'Notes'], ['recording.', 'Enregistrements'], ['org.', 'Organisation'],
+  ['member.', 'Rôles'], ['goal.', 'Objectifs'], ['funnel.', 'Entonnoirs'], ['insight.', 'Analyses'], ['dashboard.', 'Tableaux de bord'], ['annotation.', 'Notes'], ['share.', 'Liens de partage'], ['recording.', 'Enregistrements'], ['org.', 'Organisation'],
   ['account.', 'Comptes'], ['jobs.', 'Tâches de fond'], ['audit.', 'Purges du journal'],
 ];
 const AUDIT_ACTIONS = {

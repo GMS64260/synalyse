@@ -80,7 +80,7 @@ pub enum Loss {
     Partition,
     /// File d'écriture pleine.
     QueueFull,
-    /// Lot non écrit (erreur de la base).
+    /// Lot non écrit, ou envoi arrivé sans sel du jour à lire (erreur de la base).
     WriteError,
     /// Événement isolé par la bissection d'un lot : la base le refuse (« lot poison »).
     DataError,

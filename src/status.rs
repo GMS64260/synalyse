@@ -28,6 +28,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::Json;
@@ -42,6 +43,7 @@ use tokio::sync::Mutex;
 use tokio_postgres::GenericClient;
 
 use crate::error::AppError;
+use crate::ingest::SaltStore;
 use crate::{AppState, db, jobs, maint, metrics, store};
 
 /// Intervalle des battements.
@@ -865,6 +867,8 @@ pub struct Beat {
     pub data_dir: PathBuf,
     /// Pools dont les connexions inutilisées depuis `IDLE_CONNECTION` sont fermées.
     pub idle: Vec<Pool>,
+    /// Sels des visiteurs : celui du lendemain est préparé ici, même sans visite le soir.
+    pub salts: Arc<SaltStore>,
 }
 
 /// Une connexion inutilisée depuis ce délai est fermée : chaque processus de PostgreSQL garde
@@ -975,7 +979,12 @@ pub async fn heartbeat(beat: Beat, mut stop: tokio::sync::watch::Receiver<bool>)
         .await;
         match result {
             // Envoyés : le prochain envoi part de là. Sinon, ils repartent au battement suivant.
-            Ok(()) => sent = totals,
+            Ok(()) => {
+                sent = totals;
+                if !stopping && let Err(error) = beat.salts.prepare(&beat.pool, Utc::now()).await {
+                    tracing::warn!(%error, "sel du lendemain non préparé");
+                }
+            }
             Err(error) => tracing::warn!(%error, "battement du serveur non écrit"),
         }
         beats += 1;

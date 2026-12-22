@@ -907,6 +907,7 @@ async fn serve(migrate: bool) -> Result<(), String> {
         roles: roles.names(),
         data_dir: state.config.data_dir.clone(),
         idle: vec![state.pool.clone(), writer_pool],
+        salts: state.salts.clone(),
     };
     let heartbeat = tokio::spawn(status::heartbeat(beat, stopped.clone()));
     tokio::spawn(status::watch(state.pool.clone(), state.config.data_dir.clone(), stopped));
@@ -928,9 +929,13 @@ async fn serve(migrate: bool) -> Result<(), String> {
     {
         tracing::warn!("écoute des métriques non arrêtée en 5 s");
     }
-    // Les routeurs sont détruits : le canal se ferme et le rédacteur écrit ce qui reste.
+    // Les routeurs sont détruits : le canal se ferme et le rédacteur écrit ce qui reste. Base arrêtée,
+    // il l'attendrait sans fin.
     if tokio::time::timeout(Duration::from_secs(10), writer_task).await.is_err() {
-        tracing::warn!("arrêt avant la fin de l'écriture des derniers événements");
+        tracing::error!(
+            octets = admission::queue().used(),
+            "arrêt avant la fin de l'écriture : les événements encore en file sont perdus"
+        );
     }
     Ok(())
 }

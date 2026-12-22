@@ -13,11 +13,16 @@
 //!   (§ 3.3) : deux lots, de deux serveurs ou des deux files, ne s'interbloquent pas et n'ouvrent
 //!   pas deux visites pour la même personne. Ni `NOTIFY` ni DDL (P11) : un mois absent est demandé
 //!   à la tâche « partitions » hors de la transaction.
-//! - **Erreurs** ([`next_step`]) : une erreur passagère (interblocage, sérialisation, connexion
-//!   perdue, délai dépassé ou instruction annulée) donne un seul nouvel essai. Une tranche d'import
-//!   qui dépasse encore le délai après lui est coupée en deux, une fois ; une moitié qui le dépasse
-//!   encore fait répondre 503 à l'import, qui rejoue. Une erreur de données (classes SQLSTATE 22,
-//!   23 et 54) fait couper le lot en deux, récursivement, jusqu'à isoler l'événement que la base
+//! - **Base arrêtée ou injoignable** ([`unreachable`]) : en direct, le lot attend qu'elle réponde de
+//!   nouveau ([`await_database`]), puis il est réessayé ; les suivants attendent dans la file, qui
+//!   perd et compte (`queue_full`) ce qui n'y tient plus. Un lot que la base coupe pendant son
+//!   écriture [`OUTAGE_TRIES`] fois est perdu : il la fait peut-être tomber. Un import n'attend pas :
+//!   son client rejoue.
+//! - **Erreurs** ([`tries`], [`next_step`]) : une autre erreur passagère (interblocage,
+//!   sérialisation, délai dépassé ou instruction annulée) donne un seul nouvel essai. Une tranche
+//!   d'import qui dépasse encore le délai après lui est coupée en deux, une fois ; une moitié qui le
+//!   dépasse encore fait répondre 503 à l'import, qui rejoue. Une erreur de données (classes SQLSTATE
+//!   22, 23 et 54) fait couper le lot en deux, récursivement, jusqu'à isoler l'événement que la base
 //!   refuse : il est écarté et compté (`data_error`), le reste du lot est écrit. Une autre erreur, ou
 //!   une erreur passagère qui persiste en direct, perd la partie, comptée (`write_error`), et fait
 //!   échouer un import.
@@ -302,7 +307,7 @@ async fn run(pool: Pool, mut rx: mpsc::UnboundedReceiver<Msg>) {
         }
         let size = batch.len();
         // Les événements écrits sont comptés partie par partie, par `write_resilient`. Seule la
-        // recherche des partitions, avant toute écriture, échoue ici.
+        // recherche des partitions, avant toute écriture, échoue ici (base joignable, mais en erreur).
         if let Err(error) = write_resilient(&pool, &mut state, batch, None).await {
             metrics::lose(metrics::Loss::WriteError, size as u64);
             tracing::error!(%error, evenements = size, "lot d'événements non écrit");
@@ -327,8 +332,8 @@ async fn run_imports(pool: Pool, mut rx: mpsc::Receiver<Import>, forget: mpsc::W
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Failure {
     /// Interblocage, sérialisation, connexion perdue, base qui redémarre, instruction trop
-    /// longue (attente d'un verrou tenu par l'autre file ou un autre serveur) ou annulée : un
-    /// nouvel essai. Ce qui suit un second échec dépend de [`next_step`].
+    /// longue (attente d'un verrou tenu par l'autre file ou un autre serveur) ou annulée : [`tries`]
+    /// dit combien d'essais. Ce qui suit le dernier dépend de [`next_step`].
     Transient,
     /// La base refuse une valeur du lot : bissection jusqu'à l'événement fautif, écarté.
     Data,
@@ -339,17 +344,31 @@ enum Failure {
     Other,
 }
 
+/// La base est arrêtée, redémarre ou ne se laisse pas joindre : ce n'est pas l'affaire du lot, et rien
+/// ne s'écrira avant son retour. Sans code SQLSTATE, la connexion est perdue, refusée ou fermée.
+fn unreachable(error: &AppError) -> bool {
+    match error {
+        AppError::Database { state: Some(state), .. } => {
+            *state == SqlState::ADMIN_SHUTDOWN
+                || *state == SqlState::CRASH_SHUTDOWN
+                || *state == SqlState::CANNOT_CONNECT_NOW
+                || state.code().starts_with("08")
+        }
+        AppError::Database { state: None, .. } => true,
+        _ => false,
+    }
+}
+
 fn failure(error: &AppError) -> Failure {
+    if unreachable(error) {
+        return Failure::Transient;
+    }
     match error {
         AppError::Database { state: Some(state), .. } => {
             let code = state.code();
             if *state == SqlState::T_R_DEADLOCK_DETECTED
                 || *state == SqlState::T_R_SERIALIZATION_FAILURE
                 || *state == SqlState::QUERY_CANCELED
-                || *state == SqlState::ADMIN_SHUTDOWN
-                || *state == SqlState::CRASH_SHUTDOWN
-                || *state == SqlState::CANNOT_CONNECT_NOW
-                || code.starts_with("08")
             {
                 Failure::Transient
             } else if *state == SqlState::OUT_OF_MEMORY {
@@ -360,9 +379,22 @@ fn failure(error: &AppError) -> Failure {
                 Failure::Other
             }
         }
-        // Sans code : la connexion est perdue ou fermée.
-        AppError::Database { state: None, .. } => Failure::Transient,
         _ => Failure::Other,
+    }
+}
+
+/// Essais au plus d'une partie du direct que la base coupe pendant qu'elle s'écrit. Un redémarrage
+/// en coûte un ; un lot qui la ferait tomber à chaque fois ne la fait pas tomber sans fin.
+const OUTAGE_TRIES: u8 = 5;
+/// Pause entre deux essais de joindre une base arrêtée.
+const OUTAGE_PAUSE: Duration = Duration::from_secs(1);
+
+/// Essais au plus d'une partie en échec sur `error`, le premier compris.
+fn tries(error: &AppError, import: bool) -> u8 {
+    match failure(error) {
+        Failure::Transient if !import && unreachable(error) => OUTAGE_TRIES,
+        Failure::Transient => 2,
+        _ => 1,
     }
 }
 
@@ -412,12 +444,12 @@ fn next_step(kind: Failure, late: bool, import: bool, len: usize, timeout_splits
     }
 }
 
-/// Écrit un lot : une erreur passagère donne un nouvel essai, puis la suite de [`next_step`] :
-/// une erreur de données ou de capacité fait couper le lot en deux jusqu'à isoler les événements
-/// refusés, un délai encore dépassé coupe une tranche d'import une fois. Une autre erreur perd la
-/// partie en cours en direct (comptée), ou interrompt un import : les parties déjà écrites le
+/// Écrit un lot : une erreur passagère donne un nouvel essai ([`write_part`]), puis la suite de
+/// [`next_step`] : une erreur de données ou de capacité fait couper le lot en deux jusqu'à isoler les
+/// événements refusés, un délai encore dépassé coupe une tranche d'import une fois. Une autre erreur
+/// perd la partie en cours en direct (comptée), ou interrompt un import : les parties déjà écrites le
 /// restent (un import rejoué les compte comme doublons). Un import interrompu par le délai reçoit
-/// 503 et `Retry-After`.
+/// 503 et `Retry-After`. En direct, une base injoignable est attendue.
 async fn write_resilient(
     pool: &Pool,
     state: &mut State,
@@ -431,7 +463,13 @@ async fn write_resilient(
         event.uuid.get_or_insert_with(ids::uuid_v7);
     }
     if imported_project.is_none() {
-        drop_missing_months(pool, state, &mut batch).await?;
+        // Rien n'est encore écrit : la recherche se reprend telle quelle au retour de la base.
+        while let Err(error) = drop_missing_months(pool, state, &mut batch).await {
+            if !unreachable(&error) {
+                return Err(error);
+            }
+            pause(&error).await;
+        }
     }
     let mut total = Written::default();
     // Parties à écrire, la prochaine en dernier : l'ordre chronologique est gardé. Un import s'écrit
@@ -454,26 +492,7 @@ async fn write_resilient(
     parts.reverse();
     let mut splits = 0;
     while let Some((part, timeout_splits)) = parts.pop() {
-        state.touched.clear();
-        let mut result = timed_write(pool, state, &part, imported_project).await;
-        if let Err(error) = &result
-            && failure(error) == Failure::Transient
-        {
-            state.forget_attempt();
-            metrics::retried();
-            // En direct, une validation à l'issue inconnue (connexion perdue pendant le COMMIT)
-            // a pu passer : la partie est alors en base, entière. Un import le voit seul, ses
-            // événements déjà présents comptant comme doublons.
-            if imported_project.is_none() && committed(pool, &part).await {
-                tracing::warn!(%error, evenements = part.len(), "lot validé malgré l'erreur passagère");
-                result = Ok(Written { events: part.len(), duplicates: 0, refused: 0 });
-            } else {
-                tracing::warn!(%error, evenements = part.len(), "lot interrompu par une erreur passagère : nouvel essai");
-                state.touched.clear();
-                result = timed_write(pool, state, &part, imported_project).await;
-            }
-        }
-        let error = match result {
+        let error = match write_part(pool, state, &part, imported_project).await {
             Ok(written) => {
                 metrics::written(written.events as u64, imported_project.is_some());
                 total.add(written);
@@ -481,7 +500,6 @@ async fn write_resilient(
             }
             Err(error) => error,
         };
-        state.forget_attempt();
         let kind = failure(&error);
         // Délai encore dépassé après le nouvel essai : le travail de la partie plutôt qu'une attente
         // de verrou. Le délai borne chaque instruction ; sous la charge de référence, dans une base
@@ -534,6 +552,39 @@ async fn write_resilient(
     Ok(total)
 }
 
+/// Écrit une partie, nouveaux essais compris ([`tries`]). En échec, les visites que la partie avait
+/// mises en cache sont oubliées.
+async fn write_part(
+    pool: &Pool,
+    state: &mut State,
+    part: &[CanonicalEvent],
+    imported_project: Option<i64>,
+) -> Result<Written, AppError> {
+    let import = imported_project.is_some();
+    let mut done = 0;
+    loop {
+        state.touched.clear();
+        let error = match timed_write(pool, state, part, imported_project).await {
+            Ok(written) => return Ok(written),
+            Err(error) => error,
+        };
+        state.forget_attempt();
+        done += 1;
+        if done >= tries(&error, import) {
+            return Err(error);
+        }
+        metrics::retried();
+        tracing::warn!(%error, evenements = part.len(), "lot interrompu par une erreur passagère : nouvel essai");
+        // En direct, une validation à l'issue inconnue (connexion perdue pendant le COMMIT) a pu
+        // passer : la partie est alors en base, entière. Un import le voit seul, ses événements déjà
+        // présents comptant comme doublons.
+        if !import && await_database(pool, part).await {
+            tracing::warn!(evenements = part.len(), "lot validé malgré l'erreur passagère");
+            return Ok(Written { events: part.len(), duplicates: 0, refused: 0 });
+        }
+    }
+}
+
 /// `write_batch`, sa durée comptée.
 async fn timed_write(
     pool: &Pool,
@@ -550,16 +601,51 @@ async fn timed_write(
 /// Journaux que des envois forgés pourraient multiplier : une ligne par intervalle au plus.
 static REFUSED_LOG: metrics::Throttle = metrics::Throttle::new();
 static QUEUE_FULL_LOG: metrics::Throttle = metrics::Throttle::new();
+static OUTAGE_LOG: metrics::Throttle = metrics::Throttle::new();
+
+/// Attend que la base réponde (tout de suite si elle est joignable), et dit si la partie y est déjà.
+async fn await_database(pool: &Pool, part: &[CanonicalEvent]) -> bool {
+    let started = std::time::Instant::now();
+    let mut waited = false;
+    loop {
+        match committed(pool, part).await {
+            Err(error) if unreachable(&error) => {
+                waited = true;
+                pause(&error).await;
+            }
+            result => {
+                if waited {
+                    tracing::info!(
+                        secondes = started.elapsed().as_secs(),
+                        octets_en_file = admission::queue().used(),
+                        "la base répond de nouveau, l'écriture reprend"
+                    );
+                }
+                // Base joignable mais en erreur : le nouvel essai tranchera.
+                return result.unwrap_or(false);
+            }
+        }
+    }
+}
+
+/// Base injoignable : le journal le dit, une fois par minute au plus, avant l'essai suivant.
+async fn pause(error: &AppError) {
+    if let Some(skipped) = OUTAGE_LOG.allow() {
+        tracing::warn!(
+            %error,
+            octets_en_file = admission::queue().used(),
+            autres = skipped,
+            "base injoignable : les événements attendent dans la file"
+        );
+    }
+    tokio::time::sleep(OUTAGE_PAUSE).await;
+}
 
 /// Vrai si la partie est déjà en base : ses événements sont écrits ensemble ou pas du tout, le
-/// premier suffit. En cas de doute (base injoignable), faux : le nouvel essai tranchera.
-async fn committed(pool: &Pool, part: &[CanonicalEvent]) -> bool {
-    let Some(first) = part.first() else { return false };
-    let Some(uuid) = first.uuid else { return false };
-    match pool.get().await {
-        Ok(client) => write::event_present(&**client, first.project_id, first.ts, uuid).await.unwrap_or(false),
-        Err(_) => false,
-    }
+/// premier suffit.
+async fn committed(pool: &Pool, part: &[CanonicalEvent]) -> Result<bool, AppError> {
+    let Some((first, uuid)) = part.first().and_then(|e| Some((e, e.uuid?))) else { return Ok(false) };
+    write::event_present(&**pool.get().await?, first.project_id, first.ts, uuid).await
 }
 
 /// Réglage d'essai des tests du rédacteur (`SYNALYSE_TEST_POISON_PATH`, binaire de développement
@@ -1000,6 +1086,34 @@ mod tests {
             assert!(!timed_out(&db(other.clone())), "{other:?}");
         }
         assert!(!timed_out(&AppError::Database { message: "connexion perdue".into(), state: None }));
+    }
+
+    /// Base arrêtée ou injoignable : attendue en direct, avec un nombre d'essais borné ; un seul
+    /// nouvel essai pour une autre erreur passagère et à l'import, aucun pour le reste.
+    #[test]
+    fn a_stopped_database_is_waited_for() {
+        let db = |state: Option<SqlState>| AppError::Database { message: "essai".into(), state };
+        for state in [
+            None,
+            Some(SqlState::ADMIN_SHUTDOWN),
+            Some(SqlState::CRASH_SHUTDOWN),
+            Some(SqlState::CANNOT_CONNECT_NOW),
+            Some(SqlState::CONNECTION_FAILURE),
+        ] {
+            let error = db(state);
+            assert!(unreachable(&error), "{error}");
+            assert_eq!(failure(&error), Failure::Transient, "{error}");
+            assert_eq!((tries(&error, false), tries(&error, true)), (OUTAGE_TRIES, 2), "{error}");
+        }
+        for state in [SqlState::T_R_DEADLOCK_DETECTED, SqlState::T_R_SERIALIZATION_FAILURE, SqlState::QUERY_CANCELED] {
+            let error = db(Some(state));
+            assert!(!unreachable(&error), "{error}");
+            assert_eq!((tries(&error, false), tries(&error, true)), (2, 2), "{error}");
+        }
+        for error in [db(Some(SqlState::UNIQUE_VIOLATION)), db(Some(SqlState::OUT_OF_MEMORY)), stopped()] {
+            assert!(!unreachable(&error), "{error}");
+            assert_eq!((tries(&error, false), tries(&error, true)), (1, 1), "{error}");
+        }
     }
 
     /// Suite d'une partie en échec : coupe sur délai à l'import seulement, une fois par tranche et

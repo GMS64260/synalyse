@@ -393,7 +393,11 @@ async fn write_live(
     hit: LiveHit,
 ) -> Result<(), AppError> {
     let now = Utc::now();
-    let identity = normalize::identify(&state.salts, &state.pool, project.id, &browser, hit.d.as_deref(), now).await?;
+    // Sel du jour introuvable (base arrêtée avant que ce serveur ne l'ait lu) : l'envoi est perdu, et
+    // compté.
+    let identity = normalize::identify(&state.salts, &state.pool, project.id, &browser, hit.d.as_deref(), now)
+        .await
+        .inspect_err(|_| metrics::lose(metrics::Loss::WriteError, hit.e.len() as u64))?;
     let ctx = VisitorContext {
         project,
         visitor: identity.visitor,

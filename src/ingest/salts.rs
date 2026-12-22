@@ -11,6 +11,10 @@
 //!   `salts_purge`, programmée à 2 h UTC sur le serveur de rôle `worker`, et, même sans lui, par
 //!   chaque processus qui reçoit des événements, au premier événement après 2 h UTC (et au
 //!   premier après son démarrage).
+//! - Chaque serveur prépare le sel du lendemain dans les six dernières heures du jour
+//!   ([`SaltStore::prepare`], appelé par le battement) : une base arrêtée à minuit UTC n'arrête pas la
+//!   collecte, dont les envois attendent son retour dans la file d'écriture. Une panne commencée
+//!   plus tôt, et qui passe minuit, fait encore refuser les envois jusqu'à son retour.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, RwLock};
@@ -24,6 +28,10 @@ use crate::ids;
 
 /// Durée de vie du sel de la veille après minuit UTC.
 const KEPT_AFTER_MIDNIGHT_HOURS: i64 = 2;
+/// Avance de la préparation du sel du lendemain sur minuit UTC.
+const READY_BEFORE_MIDNIGHT_HOURS: i64 = 6;
+/// Délai entre deux essais d'effacement, tant qu'ils échouent.
+const PURGE_RETRY_SECONDS: i64 = 60;
 
 /// Plus ancien jour dont le sel sert encore à `now`.
 pub fn oldest_kept(now: DateTime<Utc>) -> NaiveDate {
@@ -54,8 +62,16 @@ pub async fn purge(client: &impl GenericClient, now: DateTime<Utc>) -> Result<u6
 #[derive(Default)]
 pub struct SaltStore {
     salts: RwLock<HashMap<NaiveDate, Option<[u8; 32]>>>,
-    /// Plus ancien jour gardé lors du dernier effacement fait par ce processus.
-    purged: Mutex<Option<NaiveDate>>,
+    purge: Mutex<Purge>,
+}
+
+/// Effacements faits par ce processus.
+#[derive(Default)]
+struct Purge {
+    /// Plus ancien jour gardé lors du dernier effacement.
+    kept: Option<NaiveDate>,
+    /// Dernier essai.
+    tried: Option<DateTime<Utc>>,
 }
 
 impl SaltStore {
@@ -79,23 +95,27 @@ impl SaltStore {
 
     /// Si ce processus doit effacer les sels expirés (jamais fait, ou un jour de plus a expiré
     /// depuis : premier appel après 2 h UTC), le marque fait et rend l'état précédent, à remettre
-    /// si l'effacement échoue.
+    /// si l'effacement échoue. Après un échec, une minute de répit : base arrêtée, les envois ne
+    /// l'attendent pas l'un après l'autre et ne remplissent pas le journal.
     fn claim_purge(&self, now: DateTime<Utc>) -> Option<Option<NaiveDate>> {
         let oldest = oldest_kept(now);
-        let mut purged = self.purged.lock().expect("verrou de l'effacement");
-        if purged.is_some_and(|day| day >= oldest) {
+        let mut purge = self.purge.lock().expect("verrou de l'effacement");
+        if purge.kept.is_some_and(|day| day >= oldest)
+            || purge.tried.is_some_and(|last| now - last < chrono::Duration::seconds(PURGE_RETRY_SECONDS))
+        {
             return None;
         }
-        Some(purged.replace(oldest))
+        purge.tried = Some(now);
+        Some(purge.kept.replace(oldest))
     }
 
     /// Efface les sels expirés au premier événement qui suit leur expiration. Un échec est
-    /// journalisé et retenté à l'événement suivant, sans bloquer la collecte.
+    /// journalisé et retenté au premier événement une minute plus tard, sans bloquer la collecte.
     async fn purge_when_due(&self, pool: &Pool, now: DateTime<Utc>) {
         let Some(previous) = self.claim_purge(now) else { return };
         let result = async { purge(&**pool.get().await?, now).await }.await;
         if let Err(error) = result {
-            *self.purged.lock().expect("verrou de l'effacement") = previous;
+            self.purge.lock().expect("verrou de l'effacement").kept = previous;
             tracing::warn!(%error, "effacement des sels expirés");
         }
     }
@@ -104,9 +124,28 @@ impl SaltStore {
     pub async fn today(&self, pool: &Pool, now: DateTime<Utc>) -> Result<[u8; 32], AppError> {
         self.purge_when_due(pool, now).await;
         let day = now.date_naive();
-        if let Some(Some(salt)) = self.cached(day, now) {
-            return Ok(salt);
+        match self.cached(day, now) {
+            Some(Some(salt)) => Ok(salt),
+            _ => self.draw(pool, day).await,
         }
+    }
+
+    /// Tire et garde en mémoire le sel du lendemain, dans les dernières heures du jour. Sans effet s'il
+    /// est déjà là.
+    pub async fn prepare(&self, pool: &Pool, now: DateTime<Utc>) -> Result<(), AppError> {
+        if let Some(day) = self.to_prepare(now) {
+            self.draw(pool, day).await?;
+        }
+        Ok(())
+    }
+
+    fn to_prepare(&self, now: DateTime<Utc>) -> Option<NaiveDate> {
+        let day = (now + chrono::Duration::hours(READY_BEFORE_MIDNIGHT_HOURS)).date_naive();
+        (day != now.date_naive() && self.cached(day, now).is_none()).then_some(day)
+    }
+
+    /// Tire le sel de `day`, ou lit celui qu'un autre serveur a déjà tiré.
+    async fn draw(&self, pool: &Pool, day: NaiveDate) -> Result<[u8; 32], AppError> {
         let client = pool.get().await?;
         let candidate = ids::random_bytes::<32>();
         client
@@ -177,7 +216,27 @@ mod tests {
         assert_eq!(after, Some(Some("2026-12-04".parse().unwrap())), "premier événement après 2 h");
         assert!(store.claim_purge(at("2026-12-05T02:00:01Z")).is_none(), "une seule fois");
         assert!(store.claim_purge(at("2026-12-05T23:59:59Z")).is_none());
-        assert!(store.claim_purge(at("2026-12-06T02:00:00Z")).is_some(), "le lendemain à 2 h");
+        let kept = store.claim_purge(at("2026-12-06T02:00:00Z")).expect("le lendemain à 2 h");
+        // Effacement en échec : retenté, mais pas à chaque envoi.
+        store.purge.lock().unwrap().kept = kept;
+        assert!(store.claim_purge(at("2026-12-06T02:00:59Z")).is_none());
+        assert_eq!(store.claim_purge(at("2026-12-06T02:01:00Z")), Some(kept));
+        assert!(store.claim_purge(at("2026-12-06T02:02:00Z")).is_none(), "réussi");
+    }
+
+    /// Le sel du lendemain est préparé à partir de 18 h UTC, une fois, et sert dès minuit.
+    #[test]
+    fn tomorrow_is_ready_before_midnight() {
+        let store = SaltStore::default();
+        let tomorrow: NaiveDate = "2026-12-06".parse().unwrap();
+        assert_eq!(store.to_prepare(at("2026-12-05T00:10:00Z")), None);
+        assert_eq!(store.to_prepare(at("2026-12-05T17:59:59Z")), None);
+        assert_eq!(store.to_prepare(at("2026-12-05T18:00:00Z")), Some(tomorrow));
+        store.remember(tomorrow, Some([3; 32]));
+        assert_eq!(store.to_prepare(at("2026-12-05T23:59:59Z")), None, "déjà prêt");
+        assert_eq!(store.cached(tomorrow, at("2026-12-06T00:00:00Z")), Some(Some([3; 32])));
+        assert_eq!(store.to_prepare(at("2026-12-06T00:00:00Z")), None);
+        assert_eq!(store.to_prepare(at("2026-12-06T18:00:00Z")), Some("2026-12-07".parse().unwrap()));
     }
 
     #[test]

@@ -58,6 +58,9 @@ pub fn portable(text: &str) -> Result<String, &'static str> {
             let escaped = rest.chars().next().ok_or("ce motif finit par une barre oblique inverse seule")?;
             rest = &rest[escaped.len_utf8()..];
             out.push(match escaped {
+                // `\b{start}`, `\<` et `\>` sont ici des limites de mot, là-bas des caractères.
+                'b' if rest.starts_with('{') => return Err(FOREIGN),
+                '<' | '>' => return Err(FOREIGN),
                 'b' => 'y',
                 'B' => 'Y',
                 c if "dwsDWS".contains(c) || !c.is_alphanumeric() => c,
@@ -222,6 +225,8 @@ mod tests {
             "a{2}+b",
             "^*",
             r"\b+",
+            r"\<a\>",
+            r"\b{start}a",
         ] {
             assert!(portable(bad).unwrap_err().contains("pas admise"), "{bad}");
         }

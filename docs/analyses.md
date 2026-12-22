@@ -137,7 +137,8 @@ Deux événements du même instant, fréquents après un import à la seconde, s
 
 - une étape qui visait des événements par une partie de leur nom est devenue la liste des vingt noms les plus reçus dans les 90 jours précédents ;
 - un motif que les analyses n'admettent pas est resté tel quel : l'analyse dit pourquoi, et ne se calcule pas ;
-- sur un site mesuré sans bandeau, une page reçue sous deux adresses, avec et sans « / » à la fin, n'en garde qu'une, la plus suivie.
+- un motif qui répète un nombre de fois donné (`{2,5}`) est peut-être refusé par les analyses, ou lu autrement ;
+- sur un site mesuré sans bandeau, une page reçue sous deux adresses, avec et sans « / » à la fin, n'en garde qu'une, la plus suivie. De même pour `download` et `$download`, `outlink` et `$outlink`.
 
 Sans que le nom le dise, une adresse comparée en partie ne regarde plus les majuscules, comme toutes les conditions d'analyse.
 

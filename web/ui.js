@@ -76,15 +76,16 @@ const ROUNDED_FEW = 100;
  * weight : ce que comptent les deux périodes, quand la valeur est une moyenne ou un taux ; par défaut, elle-même.
  * rounded : valeurs à la dizaine, où une visite de plus peut en montrer dix.
  * points : la valeur est un pourcentage, dont l'écart se dit en points et non en pourcentage de pourcentage.
+ * whole : les deux valeurs s'écrivent sans décimale, leur écart aussi.
  */
-export function change(now, before, { format = nf.format, weight = [now, before], rounded = false, points = false, lowerIsBetter = false } = {}) {
+export function change(now, before, { format = nf.format, weight = [now, before], rounded = false, points = false, whole = false, lowerIsBetter = false } = {}) {
   if (now === null || before === null || now === undefined || before === undefined) return null;
   const small = Math.min(...weight) < (rounded ? ROUNDED_FEW : FEW);
   if (rounded && small) return { text: `contre ${format(before)}`, tone: '' };
-  const gap = now - before;
+  const gap = whole ? Math.round(now) - Math.round(before) : now - before;
   const sign = gap > 0 ? '+' : gap < 0 ? '−' : '';
   if (points && !small) {
-    const size = rounded ? Math.round(Math.abs(gap)) : Math.round(Math.abs(gap) * 10) / 10;
+    const size = Math.round(Math.abs(gap) * 10) / 10;
     return size ? { text: `${sign}${count(size, 'point', 'points')}`, tone: (gap < 0) === lowerIsBetter ? 'up' : 'down' } : { text: 'stable', tone: '' };
   }
   if (small || before === 0) {

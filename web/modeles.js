@@ -13,7 +13,8 @@ const sized = (text, most = 100) => (text.length > most ? `${cut(text, most - 1)
 export function funnelsFor({ pages, events, goals, exempt }) {
   const funnel = (...steps) => ({ kind: 'funnel', series: steps.map((step, i) => ({ id: LETTERS[i], ...step })), period: '90d' });
   const [home, any] = [{ page: '/' }, { events: ['$pageview'] }];
-  const event = (pattern) => events.find((name) => !name.startsWith('$') && pattern.test(name));
+  // « orderCompleted » se lit « order Completed ».
+  const event = (pattern) => events.find((name) => !name.startsWith('$') && pattern.test(name.replace(/(\p{Ll})(?=\p{Lu})/gu, '$1 ')));
   const page = (pattern) => pages.find((path) => path !== '/' && pattern.test(path));
   const [cart, order] = [event(/panier|add.?to.?cart|(?<![a-z])cart(?![a-z])/i), event(/commande|achat|paiement|(?<![a-z])orders?(?![a-z])|purchase|payment/i)];
   const joined = event(/inscription|compte cr|sign.?up|register/i);

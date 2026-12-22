@@ -107,6 +107,9 @@ const crowded = ({ order, series }) => order === 'any' && series.length > ANY_OR
 /** D'où vient la valeur d'une répartition. Sans ordre, aucune étape n'est la première ni la troisième. */
 export const attributionOf = ({ order, attribution }) => (order === 'any' && attribution === 'step' ? 'first' : attribution);
 
+/** Vrai si la valeur d'une répartition peut changer d'une étape à l'autre d'un entonnoir. */
+export const wavers = ({ by, across }) => by.some((one) => ['event', 'page'].includes(one.on) || (one.on === 'session' && across === 'visitor'));
+
 /** La définition prête à partir, et ce qu'il reste à compléter : un réglage commencé ne part pas. */
 export function queryOf(draft) {
   const missing = [];

@@ -126,9 +126,11 @@ export function viewOf(answer, draft, goals) {
     const averaged = series && !['total', 'visitors', 'sessions', 'active_7d', 'active_30d', 'sum'].includes(series.math);
     // Un maximum ne se soustrait pas : il se lit à côté, sans écart.
     const loose = line.estimated || line.previous?.estimated;
-    const gap = !line.previous ? null
+    // Un taux tiré d'un nombre tu ne se compare pas ; un nombre tu se dit comme à l'écran.
+    const hushed = !exact && line.previous && (line.previous.total === 0 || line.total === 0);
+    const gap = !line.previous || (hushed && (formula || funnel)) ? null
       : loose ? (known(line.total) && known(line.previous.total) ? { text: `contre ${line.previous.estimated ? '≈ ' : ''}${say(line.previous.total)}`, tone: '' } : null)
-        : change(line.total, line.previous.total, { format, rounded: !exact, points: look.format === 'percent' && (!formulas || Boolean(formula)), weight: weight ?? (averaged ? [Infinity, Infinity] : undefined) });
+        : change(line.total, line.previous.total, { format: hushed ? say : format, rounded: !exact, whole: funnel && !exact, points: look.format === 'percent' && (!formulas || Boolean(formula)), weight: weight ?? (averaged ? [Infinity, Infinity] : undefined) });
     // Une moyenne de nombres entiers n'a pas besoin de deux décimales, et celle de nombres arrondis, d'aucune.
     const middle = mean(line.values);
     const plain = !formula && (formulas || (look.format === 'number' && !look.decimals)) && line.values.every((value) => !known(value) || Number.isInteger(value));
@@ -149,7 +151,7 @@ export function viewOf(answer, draft, goals) {
     ? answer.axis.map((n) => ({ short: n, long: `${count(Number(n), ...STEP_NAMES[answer.interval])} de présence`, incomplete: false }))
     : answer.axis.map((start, i) => ({ ...stepLabel(start, answer.interval), incomplete: answer.incomplete.includes(i) }));
   const view = { answer, draft, look, lines, main, drawn: main.filter((line) => line.color !== null), steps, lifecycle, split };
-  return funnel ? { ...view, funnel: funnelOf(answer, draft, goals, lines) } : view;
+  return funnel ? { ...view, goals, funnel: funnelOf(answer, draft, goals, lines) } : view;
 }
 
 function mean(values) {

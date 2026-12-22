@@ -4,6 +4,7 @@
 import { briefText, chartOf, csvOf, emptiness, figures, notes, propertyName, sentence, summaryTable, viewOf } from './answer.js';
 import { giveBack } from './chart.js';
 import { composed, conditionText, lookOf } from './definition.js';
+import { stepName } from './entonnoir.js';
 import { richText, safeUrl } from './texte.js';
 import { fr, h } from './ui.js';
 
@@ -32,8 +33,9 @@ const CLOSED = {
   unshared: 'Ce lien ne la montre pas.',
 };
 
-/** Séries d'une analyse partagée qui ne comptent qu'une partie des visites : le lien le dit, sans dire laquelle. */
-const partial = (insight, view) => (view.funnel ? view.funnel.names.filter((_, i) => insight.partial?.includes(view.funnel.steps[i])) : [...new Set(view.lines.filter((line) => insight.partial?.includes(line.id)).map((line) => line.name))]);
+/** Séries d'une analyse partagée qui ne comptent qu'une partie des visites : le lien le dit, sans dire laquelle. Sans
+ *  ordre, les lignes d'un entonnoir comptent des étapes faites : l'étape se nomme elle-même. */
+const partial = (insight, view) => (view.funnel ? view.draft.series.map((one, i) => [one, view.draft.order === 'any' ? stepName(one, view.goals) : view.funnel.names[i]]).filter(([one]) => insight.partial?.includes(one.id)).map(([, name]) => name) : [...new Set(view.lines.filter((line) => insight.partial?.includes(line.id)).map((line) => line.name))]);
 
 /** Ce que des conditions laissent de côté, dit en une phrase ; vide sans condition. */
 function scope({ query, filtered, ...insight }, filters, view) {

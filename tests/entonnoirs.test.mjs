@@ -442,3 +442,25 @@ test('un lien de partage ne dit rien d\'une exclusion, et son objectif reste gar
   const change = await call('DELETE', `${API}/projects/${site.id}/goals/${goal.id}`, { token: admin });
   assert.equal(change.status, 403, JSON.stringify(change.body));
 });
+
+test('un lien de partage ne laisse pas retrouver la durée d\'une seule visite', async () => {
+  const shop = await newProject(cookie);
+  const firefox = 'Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0';
+  const base = Date.now() - 86_400_000;
+  const visit = (who, ua, seconds) => [['/', 0], ['/fin', seconds]].map(([path, after]) => ({ visitor: `v${who}`, ts: base + who * 1000 + after * 1000, u: `https://demo.test${path}`, ua }));
+  const sent = [...Array.from({ length: 11 }, (_, i) => visit(i, BROWSER, 30 + i)), visit(20, firefox, 437)].flat();
+  assert.equal((await importEvents({ cookie }, shop.id, sent)).body.rejected, 0);
+  const shared = async (query) => {
+    const saved = await call('POST', url(shop), { cookie, body: { name: 'Durées', query: { kind: 'funnel', series: [{ events: ['$pageview'] }, { events: ['$pageview'] }], period: '30d', ...query } } });
+    assert.equal(saved.status, 200, JSON.stringify(saved.body));
+    const link = await call('POST', `${API}/projects/${shop.id}/shares`, { cookie, body: { locked: false, insight_id: saved.body.id } });
+    assert.equal(link.status, 200, JSON.stringify(link.body));
+    const open = await call('GET', `${API}/shared/${link.body.share.token}`);
+    return (await call('GET', `${API}/shared/${link.body.share.token}/tiles/${open.body.board.groups[0].tiles[0].id}/report`)).body.answer.funnel;
+  };
+  const split = await shared({ breakdown: { by: [{ on: 'session', key: 'browser' }] } });
+  assert.deepEqual(split.lines.map((line) => [line.labels, line.reached, line.average[0]]), [[[], [12, 12], null], [['Chrome'], [11, 11], 35]]);
+  assert.ok(split.lines[0].median[0] > 0, 'une médiane ne se soustrait pas');
+  const whole = await shared({});
+  assert.ok(whole.lines[0].average[0] > 60, 'sans répartition, rien ne se retrouve');
+});

@@ -7,7 +7,7 @@ import {
 import { giveBack } from './chart.js';
 import { addToBoard } from './ajout.js';
 import { nextText, stepName } from './entonnoir.js';
-import { ANY_ORDER, KIND_NAMES, LETTERS, NUMBERS, attributionOf, blankCondition, blankSeries, blankStep, canonical, draftOf, marksOf, onProperty, proposed, queryOf, titleOf, usualWindow } from './definition.js';
+import { ANY_ORDER, KIND_NAMES, LETTERS, NUMBERS, attributionOf, blankCondition, blankSeries, blankStep, canonical, draftOf, marksOf, onProperty, proposed, queryOf, titleOf, usualWindow, wavers } from './definition.js';
 import { entry, menu } from './dialogue.js';
 import { SESSION_KEYS, catalogue, conditionFields, formFields, suggestions } from './fields.js';
 import { saveImage } from './image.js';
@@ -527,8 +527,10 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
     const rank = (id) => draft.series.findIndex((one) => one.id === id);
     const [first, last] = [draft.series[0].id, draft.series.at(-1).id];
     const right = (from, to) => rank(from) >= 0 && rank(from) < rank(to);
-    for (const one of draft.exclude) if (!right(one.after, one.before)) Object.assign(one, { after: first, before: last });
-    if (draft.timing && !right(draft.timing.from, draft.timing.to)) draft.timing = null;
+    // La fin retirée revient à la dernière étape ; le début qui lui reste se garde.
+    const kept = (from, to) => rank(to) < 0 && right(from, last);
+    for (const one of draft.exclude) if (!right(one.after, one.before)) Object.assign(one, { after: kept(one.after, one.before) ? one.after : first, before: last });
+    if (draft.timing && !right(draft.timing.from, draft.timing.to)) draft.timing = kept(draft.timing.from, draft.timing.to) ? { from: draft.timing.from, to: last } : null;
     if (draft.attribution === 'step' && rank(draft.at) < 0) Object.assign(draft, { attribution: 'first', at: '' });
   }
 
@@ -712,7 +714,7 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
           draft.by.push({ on: 'session', key: free });
         }, `par.${draft.by.length}`) : null,
         draft.by.length ? pick('par.limite', 'Valeurs montrées', [3, 5, 10, 20, 50].concat([3, 5, 10, 20, 50].includes(draft.limit) ? [] : [draft.limit]).map((n) => [n, `Les ${n} premières`]), draft.limit, (value) => { draft.limit = Number(value); }) : null,
-        funnel && (attributionOf(draft) !== 'first' || draft.by.some((one) => ['event', 'page'].includes(one.on) || (one.on === 'session' && draft.across === 'visitor'))) ? pick('par.etape', 'Valeur prise', [['first', 'À la première étape qui la donne'], ['last', 'À la dernière étape qui la donne'], ['every', 'La même à toutes les étapes'],
+        funnel && (attributionOf(draft) !== 'first' || wavers(draft)) ? pick('par.etape', 'Valeur prise', [['first', 'À la première étape qui la donne'], ['last', 'À la dernière étape qui la donne'], ['every', 'La même à toutes les étapes'],
           ...(draft.order === 'any' ? [] : draft.series.map((one, i) => [`step:${one.id}`, `À l’étape ${i + 1}`]))], attributionOf(draft) === 'step' ? `step:${draft.at}` : attributionOf(draft), (value) => {
           const [attribution, at = ''] = value.split(':');
           Object.assign(draft, { attribution, at });

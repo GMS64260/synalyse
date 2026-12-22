@@ -198,10 +198,23 @@ impl FunnelAnswer {
     /// Ce qui en sort par un lien de partage : rien de ce qui ne porte que sur quelques visites.
     fn shared(mut self) -> Self {
         let few = |count: u64| count < exempt::MIN_COUNT.unsigned_abs();
+        // Une moyenne tue se retrouverait par différence entre celle de l'ensemble et celles des autres valeurs.
+        let hidden = |rank: usize, lines: &[FunnelLine]| {
+            let mut values = lines.iter().filter(|line| !line.whole()).map(|line| line.reached[rank + 1]);
+            values.any(|reached| reached > 0 && few(reached))
+        };
+        let hidden: Vec<bool> = (1..self.steps.len()).map(|rank| hidden(rank - 1, &self.lines)).collect();
         self.lines.retain(|line| line.whole() || !few(line.reached.first().copied().unwrap_or_default()));
         for line in &mut self.lines {
             for (rank, _) in line.reached.iter().skip(1).enumerate().filter(|(_, reached)| few(**reached)) {
                 (line.median[rank], line.average[rank]) = (None, None);
+            }
+            if line.whole() {
+                line.average
+                    .iter_mut()
+                    .zip(&hidden)
+                    .filter(|(_, hidden)| **hidden)
+                    .for_each(|(average, _)| *average = None);
             }
         }
         let durations = std::mem::take(&mut self.durations);

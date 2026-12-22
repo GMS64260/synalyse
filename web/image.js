@@ -100,7 +100,7 @@ export async function saveImage(view, { name, site, file }) {
     } else if (drawn.classList.contains('etapes')) {
       const { funnel: { names, whole, values, unit, say: told, rate } } = view;
       const rows = values.filter((row) => row.color !== null);
-      const say = (row, i) => `${told(row.reached[i])}${i ? ` · ${rate(row.reached[i], row.reached[0])}` : rows.length ? '' : ` ${unit[row.reached[i] > 1 || !row.reached[i] ? 1 : 0]}`}`;
+      const say = (row, i) => `${told(row.reached[i])}${i ? ` · ${rate(row.reached[i], row.reached[0])}` : rows.length ? '' : ` ${unit[row.reached[i] > 1 || (view.answer.rounded && !row.reached[i]) ? 1 : 0]}`}`;
       names.forEach((name, i) => {
         y += 18;
         write(wrap(`${i + 1}. ${name}`, inner - 200, 15, 700, 1)[0], PAD, 15, { weight: 700 });

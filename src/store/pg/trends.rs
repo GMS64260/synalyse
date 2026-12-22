@@ -277,7 +277,10 @@ impl<'a> Scan<'a> {
                 "({text} ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}' AND left({text}, 10) COLLATE \"C\" {sign} {day}::text)"
             )
         };
-        let pattern = |scan: &mut Self| scan.sql.bind(pattern::portable(&value(0)).unwrap_or_default());
+        // Une définition enregistrée par une autre version peut porter un motif refusé : il ne doit pas tout accepter.
+        let pattern = |scan: &mut Self| {
+            pattern::portable(&value(0)).map(|text| scan.sql.bind(text)).map_err(|why| AppError::bad(format!("{why}.")))
+        };
         Ok(match condition.op {
             Op::Is => format!("{text} = ANY({}::text[])", self.sql.bind(values.clone())),
             Op::IsNot => format!("{text} <> ALL({}::text[])", self.sql.bind(values.clone())),
@@ -288,8 +291,8 @@ impl<'a> Scan<'a> {
                 let end = format!("lower({}::text)", self.sql.bind(value(0)));
                 format!("right(lower({text}), length({end})) = {end}")
             }
-            Op::Matches => format!("{text} ~* {}::text", pattern(self)),
-            Op::NotMatches => format!("{text} !~* {}::text", pattern(self)),
+            Op::Matches => format!("{text} ~* {}::text", pattern(self)?),
+            Op::NotMatches => format!("{text} !~* {}::text", pattern(self)?),
             Op::Gt | Op::Gte | Op::Lt | Op::Lte => {
                 let sign = match condition.op {
                     Op::Gt => ">",
@@ -528,7 +531,7 @@ fn from_list(scope: &QueryContext, series: &Series) -> bool {
 
 /// Les valeurs montrées d'une répartition, en SQL : celles qu'on donne, ou les premières de `hits` d'après
 /// `score`. Rend aussi la jointure qui range une ligne `h` sous l'une d'elles.
-pub(super) fn ranked(scan: &mut Scan<'_>, labels: Option<&[Vec<String>]>, score: &str) -> (String, String) {
+pub(super) fn ranked(scan: &mut Scan<'_>, labels: Option<&[Vec<String>]>, score: &str, limit: i64) -> (String, String) {
     let count = scan.frame.by.len();
     let names = (0..count).map(|rank| format!("l{rank}")).collect::<Vec<_>>().join(", ");
     let top = match labels {
@@ -547,7 +550,7 @@ pub(super) fn ranked(scan: &mut Scan<'_>, labels: Option<&[Vec<String>]>, score:
         }
         None => {
             let order = (0..count).map(|rank| format!("l{rank} COLLATE \"C\"")).collect::<Vec<_>>().join(", ");
-            let limit = scan.sql.bind(scan.frame.limit);
+            let limit = scan.sql.bind(limit);
             format!(
                 "SELECT {names}, (ROW_NUMBER() OVER (ORDER BY score DESC NULLS LAST, {order}))::int4 AS rank
                    FROM (SELECT {names}, {score} AS score FROM hits h GROUP BY {names}) scored
@@ -630,7 +633,7 @@ pub async fn lines(
     scan.sql.text = if frame.by.is_empty() {
         format!("WITH hits AS ({hits}) SELECT 1::int4, {cells} FROM hits h GROUP BY GROUPING SETS ((h.at), ())")
     } else {
-        let (top, on) = ranked(&mut scan, labels, &shape.score);
+        let (top, on) = ranked(&mut scan, labels, &shape.score, frame.limit);
         let names = (0..frame.by.len()).map(|rank| format!("t.l{rank}")).collect::<Vec<_>>().join(", ");
         format!(
             "WITH hits AS ({hits}), top AS ({top})
@@ -749,7 +752,7 @@ async fn rolling(
         ("SELECT 1::int4 AS rank".to_string(), "true".to_string(), String::new())
     } else {
         let score = format!("COUNT(DISTINCT h.who) FILTER (WHERE h.day >= {from}::date)");
-        let (top, on) = ranked(&mut scan, labels, &score);
+        let (top, on) = ranked(&mut scan, labels, &score, frame.limit);
         let names = (0..frame.by.len()).map(|rank| format!("t.l{rank}")).collect::<Vec<_>>().join(", ");
         (top, on, names)
     };

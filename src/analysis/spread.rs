@@ -28,8 +28,7 @@ pub struct Bin {
     pub from: u64,
     /// Borne exclue.
     pub to: Option<u64>,
-    /// Null si moins de cinq, dans un lien de partage.
-    pub count: Option<u64>,
+    pub count: u64,
 }
 
 fn rank_of(seconds: u32) -> usize {
@@ -55,12 +54,28 @@ impl Spread {
             return;
         }
         for seconds in std::mem::take(&mut self.exact).into_iter().chain([seconds]) {
-            let rank = rank_of(seconds);
-            if self.coarse.len() <= rank {
-                self.coarse.resize(rank + 1, 0);
-            }
-            self.coarse[rank] += 1;
+            self.gather(rank_of(seconds), 1);
         }
+    }
+
+    fn gather(&mut self, rank: usize, count: u32) {
+        if self.coarse.len() <= rank {
+            self.coarse.resize(rank + 1, 0);
+        }
+        self.coarse[rank] += count;
+    }
+
+    /// Réunit les durées d'une autre lecture aux siennes.
+    pub fn merge(&mut self, other: &Self) {
+        let (count, sum) = (self.count + other.count, self.sum + other.sum);
+        if !other.coarse.is_empty() {
+            for seconds in std::mem::take(&mut self.exact) {
+                self.gather(rank_of(seconds), 1);
+            }
+            other.coarse.iter().enumerate().for_each(|(rank, count)| self.gather(rank, *count));
+        }
+        other.exact.iter().for_each(|seconds| self.add(u64::from(*seconds)));
+        (self.count, self.sum) = (count, sum);
     }
 
     pub fn average(&self) -> Option<f64> {
@@ -118,10 +133,10 @@ impl Spread {
         }
         let mut bins: Vec<Bin> = (0..wanted)
             .zip(counts)
-            .map(|(rank, count)| Bin { from: rank * width, to: Some((rank + 1) * width), count: Some(count) })
+            .map(|(rank, count)| Bin { from: rank * width, to: Some((rank + 1) * width), count })
             .collect();
         if most >= wanted * width {
-            bins.push(Bin { from: wanted * width, to: None, count: Some(beyond) });
+            bins.push(Bin { from: wanted * width, to: None, count: beyond });
         }
         bins
     }
@@ -166,15 +181,15 @@ mod tests {
         let bins = one.bins();
         assert_eq!((bins[0].from, bins[0].to), (0, Some(60)), "95 % sous onze minutes : des tranches d'une minute");
         assert!(bins.len() as u64 <= MOST_BINS + 1);
-        assert_eq!(bins.iter().filter_map(|bin| bin.count).sum::<u64>(), 100);
+        assert_eq!(bins.iter().map(|bin| bin.count).sum::<u64>(), 100);
         let far = spread(1000, (0..99).map(|_| 5).chain([400_000]));
         let bins = far.bins();
         assert_eq!(
             bins.last().map(|bin| (bin.to, bin.count)),
-            Some((None, Some(1))),
+            Some((None, 1)),
             "une durée hors norme n'écrase pas les autres"
         );
-        assert_eq!(bins.iter().filter_map(|bin| bin.count).sum::<u64>(), 100);
-        assert_eq!(spread(10, [0, 0]).bins(), [Bin { from: 0, to: Some(1), count: Some(2) }]);
+        assert_eq!(bins.iter().map(|bin| bin.count).sum::<u64>(), 100);
+        assert_eq!(spread(10, [0, 0]).bins(), [Bin { from: 0, to: Some(1), count: 2 }]);
     }
 }

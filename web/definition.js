@@ -100,6 +100,13 @@ export function conditionOf({ on, key, op, values, unset }) {
   return { on, key, op, values: given };
 }
 
+/** Étapes d'un entonnoir sans ordre, au plus (src/insights.rs). Celles d'après restent dans le brouillon : revenir à un
+ *  autre ordre les rend. */
+export const ANY_ORDER = 8;
+const crowded = ({ order, series }) => order === 'any' && series.length > ANY_ORDER;
+/** D'où vient la valeur d'une répartition. Sans ordre, aucune étape n'est la première ni la troisième. */
+export const attributionOf = ({ order, attribution }) => (order === 'any' && attribution === 'step' ? 'first' : attribution);
+
 /** La définition prête à partir, et ce qu'il reste à compléter : un réglage commencé ne part pas. */
 export function queryOf(draft) {
   const missing = [];
@@ -134,6 +141,7 @@ export function queryOf(draft) {
   if (groups.length) query.where = { ...(draft.match === 'any' ? { match: 'any' } : {}), groups };
   if (funnel) {
     if (draft.series.length < 2) missing.push('une seconde étape');
+    if (crowded(draft)) missing.push(`la liste des étapes (${ANY_ORDER} au plus dans n’importe quel ordre)`);
     const steps = draft.series.map((one) => one.id);
     if (draft.across !== 'visit') query.across = draft.across;
     if (draft.order !== 'loose') query.order = draft.order;
@@ -165,7 +173,7 @@ export function queryOf(draft) {
     const by = draft.by.filter((one) => one.key).map(({ on, key }) => ({ on, key }));
     if (by.length < draft.by.length) missing.push('la propriété de la répartition');
     if (by.length) query.breakdown = { by, limit: draft.limit };
-    if (by.length && funnel && draft.attribution !== 'first') {
+    if (by.length && funnel && attributionOf(draft) !== 'first') {
       query.attribution = draft.attribution;
       if (draft.attribution === 'step') query.at = draft.at;
     }
@@ -176,11 +184,12 @@ export function queryOf(draft) {
   const look = funnel ? { values: rest.values } : rest;
   const kept = Object.fromEntries(Object.entries(look).filter(([, value]) => value !== null && value !== undefined && value !== '' && value !== false).sort(([a], [b]) => (a < b ? -1 : 1)));
   const marks = marksOf(draft.look);
-  if (marks.length < targets.length) missing.push('la valeur du repère');
+  // Un entonnoir ne trace ses repères que sur son évolution : ailleurs, leur champ n'est pas à l'écran.
+  if (marks.length < targets.length && (!funnel || chart === 'line')) missing.push('la valeur du repère');
   query.look = { ...(chart !== (funnel ? 'steps' : 'line') ? { chart } : {}), ...(format !== 'number' && !funnel ? { format } : {}), ...kept, ...(marks.length ? { targets: marks } : {}) };
   if (!Object.keys(query.look).length) delete query.look;
   // Un entonnoir dont une étape manque en serait un autre : il attend.
-  return { query: series.length && (!funnel || series.length === draft.series.length && series.length > 1) ? query : null, missing };
+  return { query: series.length && (!funnel || (series.length === draft.series.length && series.length > 1 && !crowded(draft))) ? query : null, missing };
 }
 
 /** Réglages d'une tuile : les siens, puis ceux du tableau, comme le serveur les compose (src/analysis/board.rs). */

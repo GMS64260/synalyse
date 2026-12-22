@@ -49,7 +49,7 @@ const MAX_NAME_CHARS: usize = 100;
 pub struct InsightSummary {
     id: i64,
     name: String,
-    /// `trends`, `stickiness` ou `lifecycle`.
+    /// `trends`, `stickiness`, `lifecycle` ou `funnel`.
     kind: String,
     /// Nom de qui l'a créée ; null si un jeton l'a fait, si son compte n'existe plus, ou si l'appelant est un
     /// jeton : il ne voit pas les membres de l'organisation.
@@ -708,7 +708,8 @@ pub async fn preview(
     tag = "analyses",
     summary = "Où vont ceux qui s'arrêtent à une étape",
     description = "La page que voient ensuite, dans la même visite, ceux qui franchissent cette étape d'un entonnoir et \
-                   pas la suivante. La répartition de l'entonnoir n'y compte pas.",
+                   pas la suivante ; sans ordre, ceux qui ont fait autant d'étapes que la lettre a de rang. La répartition de \
+                   l'entonnoir n'y compte pas. Fermé sur un site mesuré sans bandeau (403).",
     params(
         ("project_id" = i64, Path, description = "Identifiant du projet"),
         ("step" = String, Query, description = "Lettre de l'étape, sauf la dernière."),

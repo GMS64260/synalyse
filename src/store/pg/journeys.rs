@@ -4,12 +4,10 @@
 //!
 //! Les conditions communes choisissent la visite où l'on entre ; celles d'une étape portent sur son événement.
 
-use std::collections::HashMap;
-
 use chrono::{DateTime, Duration, NaiveDateTime, Utc};
 use futures_util::{TryStreamExt, pin_mut};
 use serde::Serialize;
-use tokio_postgres::GenericClient;
+use tokio_postgres::{GenericClient, Row};
 use utoipa::ToSchema;
 
 use super::goals::Goal;
@@ -19,11 +17,15 @@ use crate::analysis::insight::{Condition, Matching, On, Op, Series, What};
 use crate::analysis::journey::{Calculator, Hit, Outcome, Stop};
 use crate::analysis::steps::{Across, Attribution, Funnel, Order, Window};
 use crate::error::AppError;
-use crate::exempt::{self, Crowd};
+use crate::exempt;
 use crate::store::{PAGEVIEW, QueryContext, action_sql};
 
 /// Pages montrées à la suite d'une étape.
-const NEXT_PAGES: usize = 5;
+const NEXT_PAGES: i64 = 5;
+/// Visites ou personnes arrêtées à une étape, dont on cherche la page suivante : au plus une dizaine de Mio.
+const MAX_STOPS: usize = 300_000;
+/// Lignes lues avant de rendre la main : le délai d'une demande se vérifie alors.
+const BREATH: usize = 256;
 
 /// Un entonnoir sur les jours d'un `Frame`.
 pub struct Reading<'a> {
@@ -182,14 +184,17 @@ pub async fn read(
 ) -> Result<(Vec<Vec<String>>, Outcome), AppError> {
     let Reading { funnel, goals, labels, now, stop } = *asked;
     let person = funnel.across == Across::Visitor;
+    // La base ne sait pas quel chemin sera retenu : elle propose plus de valeurs qu'il n'en faut, et le calcul choisit.
+    let most = frame.limit as usize;
     let limit = match labels {
         Some(labels) => labels.len(),
-        None if frame.by.is_empty() => 0,
-        None => frame.limit as usize,
+        None if funnel.attribution == Attribution::Every => most + 1,
+        None => (most * 2).max(20),
     };
+    let values = (!frame.by.is_empty()).then_some(limit);
     let rules = funnel.rules(scope.exempt);
     let mut calculator =
-        Calculator::new(rules, !person, limit, frame.buckets.starts.len(), now.timestamp_millis(), scope.exempt)
+        Calculator::new(rules, !person, values, frame.buckets.starts.len(), now.timestamp_millis(), scope.exempt)
             .stopping(stop);
     if frame.buckets.void.len() == frame.buckets.starts.len() {
         return Ok((labels.map(<[_]>::to_vec).unwrap_or_default(), calculator.finish()));
@@ -246,6 +251,7 @@ pub async fn read(
     // Une suite commence à sa première étape ; sans ordre, à n'importe laquelle.
     let first = if funnel.order == Order::Any { every } else { 1 };
     let useful = if funnel.order == Order::Strict { "true" } else { "(h.mask <> 0 OR h.barred <> 0)" };
+    // Au même instant, dans l'ordre des étapes.
     let place = "CASE WHEN h.mask = 0 THEN 2147483647 ELSE h.mask & -h.mask END";
     let columns =
         "h.who, h.visitor, h.known, (EXTRACT(EPOCH FROM h.ts) * 1000)::int8 AS ms, h.mask, h.barred, h.at, h.visit";
@@ -254,11 +260,11 @@ pub async fn read(
         format!(
             "WITH hits AS ({hits})
              SELECT {columns}, 0::int4 AS rank, false AS blank, NULL::text[] AS labels
-               FROM hits h WHERE {kept} ORDER BY h.who, h.known, h.ts, {place}, h.uuid"
+               FROM hits h WHERE {kept} ORDER BY h.who, h.known, h.ts, {place}, h.mask, h.uuid"
         )
     } else {
         let score = score(funnel, every);
-        let (top, on) = ranked(&mut scan, labels, &score);
+        let (top, on) = ranked(&mut scan, labels, &score, limit as i64);
         let shown = (0..frame.by.len()).map(|rank| format!("t.l{rank}")).collect::<Vec<_>>().join(", ");
         let blank = (0..frame.by.len()).map(|rank| format!("h.l{rank} = ''")).collect::<Vec<_>>().join(" AND ");
         // Les valeurs montrées d'abord, dans leur ordre.
@@ -272,14 +278,19 @@ pub async fn read(
                  UNION ALL
                  SELECT {columns}, COALESCE(t.rank, 0), {blank}, NULL::text[], h.ts, {place}, h.uuid
                    FROM hits h LEFT JOIN top t ON {on} WHERE {kept}) u
-              ORDER BY labels IS NULL, who, known, ts, place, uuid"
+              ORDER BY labels IS NULL, who, known, ts, place, mask, uuid"
         )
     };
 
     let mut values = Vec::new();
     let rows = client.query_raw(&scan.sql.text, scan.sql.refs()).await?;
     pin_mut!(rows);
+    let mut lines = 0;
     while let Some(row) = rows.try_next().await? {
+        lines += 1;
+        if lines % BREATH == 0 {
+            tokio::task::yield_now().await;
+        }
         if let Some(labels) = row.get::<_, Option<Vec<String>>>(10) {
             values.push(labels);
             continue;
@@ -297,6 +308,10 @@ pub async fn read(
             blank: row.get(9),
         });
     }
+    if labels.is_none() {
+        let mut found: Vec<Option<Vec<String>>> = values.into_iter().map(Some).collect();
+        values = calculator.top(most).into_iter().filter_map(|rank| found.get_mut(rank)?.take()).collect();
+    }
     Ok((values, calculator.finish()))
 }
 
@@ -304,14 +319,15 @@ pub async fn read(
 #[derive(Debug, Clone, Serialize, ToSchema)]
 #[schema(as = FunnelNext)]
 pub struct Next {
-    /// Combien franchissent cette étape sans franchir la suivante.
+    /// Combien franchissent cette étape sans franchir la suivante. Sans ordre : combien en ont fait autant que le rang de
+    /// celle-ci, et pas une de plus.
     stopped: u64,
     /// Ceux dont la visite finit sans autre page.
     left: u64,
     /// La page qu'ils voient ensuite dans la même visite, de la plus à la moins suivie.
     pages: Vec<NextPage>,
-    /// Ceux qui voient une autre page que celles-là ; null pour un site mesuré sans bandeau.
-    others: Option<u64>,
+    /// Ceux qui voient une autre page que celles-là.
+    others: u64,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -328,61 +344,57 @@ pub async fn next(
     frame: &Frame<'_>,
     asked: &Reading<'_>,
 ) -> Result<Next, AppError> {
-    let (_, Outcome { stops, .. }) = read(client, scope, frame, asked).await?;
-    let mut visitors = HashMap::with_capacity(stops.len());
-    let (mut visits, mut instants) = (Vec::with_capacity(stops.len()), Vec::with_capacity(stops.len()));
-    for Stop { visit, visitor, ts } in stops {
-        visitors.insert(visit, visitor);
-        visits.push(visit);
-        instants.push(ts);
+    // L'étape suivante est au choix de qui demande : une page que presque personne n'a vue s'y trahirait.
+    if scope.exempt {
+        return Err(exempt::closed("la suite d'une étape dépend de la suivante, et pourrait trahir une page peu vue."));
     }
+    let (_, Outcome { stops, .. }) = read(client, scope, frame, asked).await?;
+    if stops.len() > MAX_STOPS {
+        return Err(AppError::TooHeavy(
+            "Trop de visites s'arrêtent à cette étape pour les suivre toutes : choisissez une période plus courte."
+                .into(),
+        ));
+    }
+    let stopped = stops.len() as u64;
+    let (visits, instants): (Vec<i64>, Vec<i64>) = stops.into_iter().map(|Stop { visit, ts }| (visit, ts)).unzip();
     let mut sql = Sql::new();
     let (project, start) = (sql.bind(scope.id), sql.bind(frame.range.start));
     let (last, visits, instants) = (sql.bind(asked.end(frame)), sql.bind(visits), sql.bind(instants));
     sql.text = format!(
-        "SELECT DISTINCT ON (p.visit) p.visit, e.path
-           FROM unnest({visits}::int8[], {instants}::int8[]) AS p(visit, ms)
-           JOIN events e ON e.session_id = p.visit AND (EXTRACT(EPOCH FROM e.ts) * 1000)::int8 > p.ms
-          WHERE e.project_id = {project} AND e.ts >= {start} AND e.ts < {last} AND e.name = '{PAGEVIEW}'
-          ORDER BY p.visit, e.ts, e.uuid"
+        "SELECT path, COUNT(*), (SUM(COUNT(*)) OVER ())::int8 FROM (
+             SELECT DISTINCT ON (p.visit) e.path
+               FROM unnest({visits}::int8[], {instants}::int8[]) AS p(visit, ms)
+               JOIN events e ON e.session_id = p.visit AND (EXTRACT(EPOCH FROM e.ts) * 1000)::int8 > p.ms
+              WHERE e.project_id = {project} AND e.ts >= {start} AND e.ts < {last} AND e.name = '{PAGEVIEW}'
+              ORDER BY p.visit, e.ts, e.uuid) seen
+          GROUP BY path ORDER BY 2 DESC, path COLLATE \"C\" LIMIT {NEXT_PAGES}"
     );
-    let mut stopped = Crowd::default();
-    let mut left = visitors.clone();
-    let mut pages: HashMap<String, Crowd> = HashMap::new();
-    let met = |visitor: i64| scope.exempt.then_some(visitor);
-    visitors.values().for_each(|visitor| stopped.add(met(*visitor)));
-    let rows = client.query_raw(&sql.text, sql.refs()).await?;
-    pin_mut!(rows);
-    while let Some(row) = rows.try_next().await? {
-        if let Some(visitor) = left.remove(&row.get(0)) {
-            pages.entry(row.get(1)).or_default().add(met(visitor));
-        }
-    }
-    let mut out = Crowd::default();
-    left.values().for_each(|visitor| out.add(met(*visitor)));
-
-    let shown = |crowd: &Crowd| if scope.exempt { crowd.shown() } else { crowd.visits };
-    let mut pages: Vec<NextPage> = pages
-        .into_iter()
-        .map(|(path, crowd)| NextPage { count: shown(&crowd), path })
-        .filter(|one| one.count > 0)
-        .collect();
-    // L'ordre suit les nombres montrés : il ne dit rien de plus qu'eux.
-    pages.sort_by(|one, other| other.count.cmp(&one.count).then_with(|| one.path.cmp(&other.path)));
-    let others = (!scope.exempt).then(|| pages.iter().skip(NEXT_PAGES).map(|one| one.count).sum());
-    pages.truncate(NEXT_PAGES);
-    Ok(Next { stopped: shown(&stopped), left: shown(&out), pages, others })
+    let rows = client.query(&sql.text, &sql.refs()).await?;
+    let count = |row: &Row, column: usize| row.get::<_, i64>(column).unsigned_abs();
+    let went = rows.first().map_or(0, |row| count(row, 2));
+    let pages: Vec<NextPage> = rows.iter().map(|row| NextPage { path: row.get(0), count: count(row, 1) }).collect();
+    let others = went - pages.iter().map(|one| one.count).sum::<u64>();
+    Ok(Next { stopped, left: stopped.saturating_sub(went), pages, others })
 }
 
-/// Ce qui classe les valeurs d'une répartition : combien de visites ou de personnes la portent là où elle compte.
+/// Ce qui classe les valeurs proposées : combien de visites ou de personnes portent chacune là où elle peut compter.
+/// Jamais moins que ce qu'elle comptera.
 fn score(funnel: &Funnel, every: i32) -> String {
     let by = funnel.breakdown.as_ref().map(|one| &one.by[..]).unwrap_or_default();
-    // Une propriété d'événement peut n'être donnée qu'à une étape suivante.
-    let always = by.iter().all(|one| one.on != On::Event);
+    // Ce qui ne change pas d'une étape à l'autre se lit à la première.
+    let fixed = by.iter().all(|one| match one.on {
+        On::Event => false,
+        // Une page a toujours une adresse, pas toujours un titre.
+        On::Page => funnel.attribution == Attribution::First && one.key != "title",
+        On::Session => funnel.across == Across::Visit,
+        On::Person => true,
+    });
     let at = funnel.at.as_ref().and_then(|at| funnel.series.iter().position(|one| one.id == *at));
     let steps = match funnel.attribution {
         Attribution::Step => 1 << at.unwrap_or_default(),
-        Attribution::First if always && funnel.order != Order::Any => 1,
+        Attribution::First | Attribution::Last if fixed && funnel.order != Order::Any => 1,
+        // La même valeur à toutes les étapes l'est à la première.
+        Attribution::Every if funnel.order != Order::Any => 1,
         _ => every,
     };
     let entry = if steps == 1 { " AND h.at IS NOT NULL" } else { "" };

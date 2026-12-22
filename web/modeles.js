@@ -15,7 +15,7 @@ export function funnelsFor({ pages, events, goals, exempt }) {
   const [home, any] = [{ page: '/' }, { events: ['$pageview'] }];
   const event = (pattern) => events.find((name) => !name.startsWith('$') && pattern.test(name));
   const page = (pattern) => pages.find((path) => path !== '/' && pattern.test(path));
-  const [cart, order] = [event(/panier|cart/i), event(/commande|achat|paiement|order|purchase|payment/i)];
+  const [cart, order] = [event(/panier|add.?to.?cart|(?<![a-z])cart(?![a-z])/i), event(/commande|achat|paiement|(?<![a-z])orders?(?![a-z])|purchase|payment/i)];
   const joined = event(/inscription|compte cr|sign.?up|register/i);
   const contact = page(/contact|devis|rendez-vous|reserv/i);
   const second = pages.find((path) => path !== '/' && path !== contact);

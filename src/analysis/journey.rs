@@ -5,9 +5,10 @@
 //!
 //! - **Le chemin retenu est le plus profond ; à égalité, le premier arrivé ; puis celui dont la première étape est la plus
 //!   tardive ; puis chaque étape au plus tôt.** Un événement n'y sert qu'une fois.
+//! - **Au même instant, rien ne dit quel événement est venu d'abord** : ils se répartissent entre les étapes au mieux.
 //! - **Une personne compte une fois dans l'ensemble, et une fois par pas où elle entre** : ses pas ne s'additionnent pas. Un
 //!   chemin unique rangerait les abandons à leur première entrée et les réussites à la dernière : le taux paraîtrait monter.
-//! - **Une exclusion n'influence pas le choix du chemin** ; elle fait sortir la personne en entier.
+//! - **Une exclusion n'influence pas le choix du chemin** ; elle fait sortir la personne en entier, de tous ses pas.
 //! - **Site sans bandeau : les nombres d'une étape ne dépendent que d'elle et des étapes d'avant** ([`Rules::earliest`]).
 //!   Sans quoi, ajouter à la fin une page que personne ne voit changerait les durées d'avant, et trahirait qui l'a vue.
 
@@ -71,8 +72,8 @@ struct Place {
     ts: i64,
     visit: i64,
     /// Ordre de lecture : deux événements peuvent avoir le même instant.
-    seq: u64,
-    rank: usize,
+    seq: u32,
+    rank: u16,
     blank: bool,
 }
 
@@ -97,7 +98,7 @@ impl Path {
 
     /// Vrai si la première étape de celui-ci est plus tardive.
     fn starts_after(&self, other: &Self) -> bool {
-        self.places[0].seq > other.places[0].seq
+        self.places[0].ts > other.places[0].ts
     }
 }
 
@@ -124,28 +125,50 @@ struct Machine {
     kept: Path,
     /// Ordre libre : pour chaque étape, le chemin qui y mène en partant le plus tard.
     best: Vec<Path>,
+    /// Événements de l'instant en cours : leurs étapes, et s'ils peuvent commencer une suite.
+    tied: Vec<(u16, Place, bool)>,
+    /// Ce que cet instant a changé, à défaire si un autre événement y arrive : un chemin par étape, et celui retenu.
+    undo: Vec<(usize, Option<Path>)>,
+    before: Path,
     /// Ordre strict : étapes atteintes par l'événement d'avant, et les derniers événements.
     reached: u16,
     recent: VecDeque<Place>,
     /// Sans ordre : pour chaque ensemble d'étapes, le chemin qui les réunit en partant le plus tard.
     sets: Vec<Path>,
-    used: Vec<usize>,
+}
+
+/// Donne une étape à l'un des événements d'un même instant, quitte à en déplacer d'autres. `given` : l'événement de
+/// chaque étape.
+fn give(tied: &[(u16, Place, bool)], step: usize, given: &mut [usize; MAX_STEPS], seen: &mut u128) -> bool {
+    for (one, (mask, _, start)) in tied.iter().enumerate() {
+        if mask >> step & 1 == 0 || (step == 0 && !start) || *seen >> one & 1 == 1 {
+            continue;
+        }
+        *seen |= 1 << one;
+        let holder = given.iter().position(|other| *other == one);
+        if holder.is_none_or(|holder| give(tied, holder, given, seen)) {
+            given[step] = one;
+            return true;
+        }
+    }
+    false
 }
 
 impl Machine {
     fn clear(&mut self) {
         self.kept = Path::default();
         self.best.clear();
+        self.tied.clear();
+        self.undo.clear();
+        self.before = Path::default();
         self.reached = 0;
         self.recent.clear();
-        for set in self.used.drain(..) {
-            self.sets[set] = Path::default();
-        }
+        self.sets.fill(Path::default());
     }
 
     /// `start` : une suite peut commencer à cet événement.
-    fn push(&mut self, rules: &Rules, hit: &Hit, seq: u64, start: bool) {
-        let place = Place { ts: hit.ts, visit: hit.visit, seq, rank: hit.rank, blank: hit.blank };
+    fn push(&mut self, rules: &Rules, hit: &Hit, seq: u32, start: bool) {
+        let place = Place { ts: hit.ts, visit: hit.visit, seq, rank: hit.rank as u16, blank: hit.blank };
         match rules.order {
             Order::Loose => self.loose(rules, hit, place, start),
             Order::Strict => self.strict(rules, hit, place, start),
@@ -167,18 +190,57 @@ impl Machine {
         }
     }
 
-    /// De la dernière étape à la première : un événement n'en valide qu'une.
     fn loose(&mut self, rules: &Rules, hit: &Hit, place: Place, start: bool) {
-        for rank in (0..rules.steps).rev().filter(|rank| hit.mask >> rank & 1 == 1) {
-            let path = match rank.checked_sub(1).map(|before| self.best.get(before)) {
-                None if start => Path::default().and(place),
-                Some(Some(path)) if rules.within(path.places[0].ts, place.ts) => path.and(place),
+        if hit.mask == 0 {
+            return;
+        }
+        if self.tied.first().is_some_and(|(_, one, _)| one.ts == place.ts) {
+            for (rank, path) in self.undo.drain(..).rev() {
+                match path {
+                    Some(path) => self.best[rank] = path,
+                    None => self.best.truncate(rank),
+                }
+            }
+            self.kept = self.before;
+        } else {
+            self.tied.clear();
+            self.undo.clear();
+            self.before = self.kept;
+        }
+        // Au-delà d'un par étape, deux événements pareils ne servent à rien de plus.
+        let same = self.tied.iter().filter(|(mask, _, from)| (*mask, *from) == (hit.mask, start)).count();
+        if same < rules.steps && self.tied.len() < 128 {
+            self.tied.push((hit.mask, place, start));
+        }
+        let all = self.tied.iter().fold(0, |all, (mask, ..)| all | mask);
+        let mut found = [None::<Path>; MAX_STEPS];
+        for from in (0..rules.steps).filter(|rank| all >> rank & 1 == 1) {
+            let base = match from.checked_sub(1).map(|before| self.best.get(before)) {
+                None => Path::default(),
+                Some(Some(path)) if rules.within(path.places[0].ts, place.ts) => *path,
                 _ => continue,
             };
+            let mut given = [usize::MAX; MAX_STEPS];
+            for rank in from..rules.steps {
+                if !give(&self.tied, rank, &mut given, &mut 0) {
+                    break;
+                }
+                let path = given[from..=rank].iter().fold(base, |path, one| path.and(self.tied[*one].1));
+                if found[rank].is_none_or(|old| rules.earliest || !old.starts_after(&path)) {
+                    found[rank] = Some(path);
+                }
+            }
+        }
+        for (rank, path) in found.into_iter().enumerate().filter_map(|(rank, path)| Some((rank, path?))) {
             match self.best.get_mut(rank) {
-                Some(old) if !rules.earliest && path.starts_after(old) => *old = path,
+                Some(old) if !rules.earliest && path.starts_after(old) => {
+                    self.undo.push((rank, Some(std::mem::replace(old, path))));
+                }
                 Some(_) => {}
-                None => self.best.push(path),
+                None => {
+                    self.undo.push((rank, None));
+                    self.best.push(path);
+                }
             }
             self.keep(path);
         }
@@ -217,22 +279,15 @@ impl Machine {
             self.sets = vec![Path::default(); 1 << rules.steps];
         }
         // Du plus grand ensemble au plus petit : celui qu'un événement agrandit est déjà passé, il n'y sert pas deux fois.
-        let mut known = self.used.clone();
-        known.sort_unstable_by(|one, other| other.cmp(one));
-        for set in known.into_iter().map(Some).chain([None]) {
-            let path = match set {
-                Some(set) if rules.within(self.sets[set].places[0].ts, place.ts) => self.sets[set],
-                None if start => Path::default(),
-                _ => continue,
-            };
-            let set = set.unwrap_or_default();
+        for set in (0..self.sets.len()).rev() {
+            let path = self.sets[set];
+            let follows = if set == 0 { start } else { path.len > 0 && rules.within(path.places[0].ts, place.ts) };
+            if !follows {
+                continue;
+            }
             for rank in (0..rules.steps).filter(|rank| hit.mask >> rank & 1 == 1 && set >> rank & 1 == 0) {
-                let (bigger, path) = (set | 1 << rank, path.and(place));
-                let old = &mut self.sets[bigger];
-                if old.len == 0 {
-                    self.used.push(bigger);
-                    *old = path;
-                } else if path.starts_after(old) {
+                let (old, path) = (&mut self.sets[set | 1 << rank], path.and(place));
+                if old.len == 0 || path.starts_after(old) {
                     *old = path;
                 }
                 self.keep(path);
@@ -249,8 +304,33 @@ struct Unit {
     settled: Machine,
     /// Un pas d'entrée, l'instant de sa dernière première étape, et la suite qui y commence.
     live: VecDeque<(usize, i64, Machine)>,
+    /// Ce qu'ont donné les pas d'entrée déjà quittés, une fois chacun.
+    done: Vec<Entry>,
     /// Pas d'entrée d'une visite.
     entry: Option<usize>,
+    /// Instant de la dernière première étape.
+    last: Option<i64>,
+}
+
+/// Le meilleur chemin commencé dans un pas, réduit à ce qui s'en compte.
+#[derive(Debug, Clone, Copy)]
+struct Entry {
+    bucket: usize,
+    len: usize,
+    out: bool,
+    /// Rang de sa valeur ; None : il n'en a pas.
+    value: Option<usize>,
+}
+
+impl Unit {
+    /// Deux suites d'un même pas n'en font qu'une : la plus profonde, ou la première.
+    fn shelve(&mut self, one: Entry) {
+        match self.done.iter_mut().find(|old| old.bucket == one.bucket) {
+            Some(old) if one.len > old.len => *old = one,
+            Some(_) => {}
+            None => self.done.push(one),
+        }
+    }
 }
 
 /// Ce que compte une ligne : l'ensemble, une valeur, ou le reste.
@@ -274,6 +354,15 @@ impl Tally {
             converted: vec![Crowd::default(); buckets],
         }
     }
+
+    fn merge(&mut self, other: &Self) {
+        let crowds = |all: &mut Vec<Crowd>, more: &[Crowd]| all.iter_mut().zip(more).for_each(|(a, b)| a.merge(b));
+        crowds(&mut self.reached, &other.reached);
+        crowds(&mut self.entered, &other.entered);
+        crowds(&mut self.converted, &other.converted);
+        self.settled.iter_mut().zip(&other.settled).for_each(|(all, more)| *all += more);
+        self.gaps.iter_mut().zip(&other.gaps).for_each(|(all, more)| all.merge(more));
+    }
 }
 
 /// Une ligne lue.
@@ -294,7 +383,6 @@ pub struct Reading {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Stop {
     pub visit: i64,
-    pub visitor: i64,
     pub ts: i64,
 }
 
@@ -317,6 +405,8 @@ pub struct Outcome {
     pub valued_at: Vec<u64>,
     /// Vide si aucune étape n'est choisie.
     pub stops: Vec<Stop>,
+    /// D'autres valeurs existent, qui ne sont ni montrées ni dans le reste ([`Attribution::Every`]).
+    pub more: bool,
 }
 
 pub struct Calculator {
@@ -325,6 +415,8 @@ pub struct Calculator {
     single: bool,
     now: i64,
     exempt: bool,
+    /// Vrai avec une répartition, même si aucune valeur n'en est montrée.
+    split: bool,
     whole: Tally,
     values: Vec<Tally>,
     rest: Tally,
@@ -336,9 +428,10 @@ pub struct Calculator {
     /// Étape dont on veut savoir qui s'y arrête.
     stop: Option<usize>,
     stops: Vec<Stop>,
+    more: bool,
     current: Option<(i64, bool)>,
     visitor: i64,
-    seq: u64,
+    seq: u32,
     unit: Unit,
     /// Une même valeur du début à la fin ([`Attribution::Every`]) : une suite par valeur.
     each: BTreeMap<usize, Unit>,
@@ -347,11 +440,13 @@ pub struct Calculator {
 }
 
 impl Calculator {
-    /// `values` : valeurs d'une répartition ; `buckets` : pas de la période ; `now` : instant de la demande.
-    pub fn new(rules: Rules, single: bool, values: usize, buckets: usize, now: i64, exempt: bool) -> Self {
+    /// `values` : valeurs d'une répartition, s'il y en a une ; `buckets` : pas de la période ; `now` : instant de la
+    /// demande.
+    pub fn new(rules: Rules, single: bool, values: Option<usize>, buckets: usize, now: i64, exempt: bool) -> Self {
         Self {
+            split: values.is_some(),
             whole: Tally::new(&rules, buckets, EXACT),
-            values: vec![Tally::new(&rules, buckets, EXACT_VALUE); values],
+            values: vec![Tally::new(&rules, buckets, EXACT_VALUE); values.unwrap_or_default()],
             rest: Tally::new(&rules, buckets, EXACT_VALUE),
             timing: Spread::new(EXACT),
             unknown: 0,
@@ -360,6 +455,7 @@ impl Calculator {
             valued_at: vec![0; rules.steps],
             stop: None,
             stops: Vec::new(),
+            more: false,
             current: None,
             visitor: 0,
             seq: 0,
@@ -392,9 +488,9 @@ impl Calculator {
         self.visitor = hit.visitor;
         self.seq += 1;
         let mut unit = std::mem::take(&mut self.unit);
-        self.advance(&mut unit, hit, 0);
+        self.advance(&mut unit, hit);
         self.unit = unit;
-        if self.rules.attribution != Attribution::Every || self.values.is_empty() {
+        if self.rules.attribution != Attribution::Every || !self.split {
             return;
         }
         if hit.mask != 0 && (1..=self.values.len()).contains(&hit.rank) {
@@ -404,18 +500,20 @@ impl Calculator {
         let mut each = std::mem::take(&mut self.each);
         for (rank, unit) in &mut each {
             let mask = if *rank == hit.rank { hit.mask } else { 0 };
-            self.advance(unit, &Hit { mask, ..*hit }, *rank);
+            self.advance(unit, &Hit { mask, ..*hit });
         }
         self.each = each;
     }
 
-    /// `line` : la valeur que suit cette suite ; 0 pour l'ensemble.
-    fn advance(&mut self, unit: &mut Unit, hit: &Hit, line: usize) {
+    fn advance(&mut self, unit: &mut Unit, hit: &Hit) {
         let (rules, seq) = (&self.rules, self.seq);
         if hit.mask == 0 && hit.excluded == 0 && rules.order != Order::Strict {
             return;
         }
         let begins = hit.entry.is_some() && (hit.mask & 1 == 1 || (rules.order == Order::Any && hit.mask != 0));
+        if begins {
+            unit.last = Some(hit.ts);
+        }
         unit.whole.push(rules, hit, seq, hit.entry.is_some());
         if let Some(window) = rules.window {
             unit.settled.push(rules, hit, seq, hit.entry.is_some() && hit.ts + window <= self.now);
@@ -428,12 +526,14 @@ impl Calculator {
         let over = |last: i64| window.is_some_and(|window| hit.ts - last > window);
         while unit.live.front().is_some_and(|(_, last, _)| over(*last)) {
             let (bucket, _, machine) = unit.live.pop_front().expect("il vient d'être lu");
-            self.bucket(bucket, machine, line);
+            unit.shelve(self.entry(bucket, &machine.kept));
+            self.free(machine);
         }
         if let Some(bucket) = hit.entry.filter(|_| begins) {
-            match unit.live.back_mut() {
-                Some((same, last, _)) if *same == bucket => *last = hit.ts,
-                _ => unit.live.push_back((bucket, hit.ts, self.spare.pop().unwrap_or_default())),
+            // Deux visites peuvent se croiser : le pas de l'une n'est pas toujours le dernier ouvert.
+            match unit.live.iter_mut().find(|(same, ..)| *same == bucket) {
+                Some((_, last, _)) => *last = hit.ts,
+                None => unit.live.push_back((bucket, hit.ts, self.spare.pop().unwrap_or_default())),
             }
         }
         for (bucket, _, machine) in &mut unit.live {
@@ -441,82 +541,96 @@ impl Calculator {
         }
     }
 
-    /// Range une suite sous sa ligne, et sous celle de sa valeur.
-    fn lines(&mut self, path: &Path, line: usize) -> Vec<&mut Tally> {
-        if line > 0 {
-            return self.values.get_mut(line - 1).into_iter().collect();
-        }
-        let split = !self.values.is_empty();
-        let place = self.rules.valued(path).filter(|_| split);
-        let value = place.map(|step| match path.places[step].rank {
-            0 => &mut self.rest,
-            rank => self.values.get_mut(rank - 1).unwrap_or(&mut self.rest),
-        });
-        [Some(&mut self.whole), value].into_iter().flatten().collect()
+    /// Rang de la valeur d'un chemin ; None : il n'en a pas.
+    fn value(&self, path: &Path) -> Option<usize> {
+        let step = self.rules.valued(path).filter(|_| self.split && path.len > 0)?;
+        Some(usize::from(path.places[step].rank))
     }
 
-    fn bucket(&mut self, bucket: usize, mut machine: Machine, line: usize) {
-        let (path, steps) = (machine.kept, self.rules.steps);
-        let visitor = self.exempt.then_some(self.visitor);
-        if path.len > 0 && !path.out {
-            for tally in self.lines(&path, line) {
-                tally.entered[bucket].add(visitor);
-                if path.len == steps {
-                    tally.converted[bucket].add(visitor);
-                }
-            }
-        }
+    fn entry(&self, bucket: usize, path: &Path) -> Entry {
+        Entry { bucket, len: path.len, out: path.out, value: self.value(path) }
+    }
+
+    fn free(&mut self, mut machine: Machine) {
         machine.clear();
         self.spare.push(machine);
     }
 
-    /// Compte ce qu'a fait une personne, une fois lue en entier.
-    fn count(&mut self, unit: &mut Unit, line: usize) {
-        let path = unit.whole.kept;
-        let visitor = self.exempt.then_some(self.visitor);
-        if path.len > 0 && path.out {
-            self.excluded += u64::from(line == 0);
-        } else if path.len > 0 {
-            let steps = path.steps().to_vec();
-            let gap = |from: usize, to: usize| ((steps[to].ts - steps[from].ts).max(0) / 1000).unsigned_abs();
-            for tally in self.lines(&path, line) {
-                for (rank, _) in steps.iter().enumerate() {
-                    tally.reached[rank].add(visitor);
-                    if let Some(before) = rank.checked_sub(1) {
-                        tally.gaps[before].add(gap(before, rank));
-                    }
-                }
-            }
-            if line == 0 {
-                if let Some(Place { visit, ts, .. }) = steps.last().filter(|_| self.stop == Some(steps.len() - 1)) {
-                    self.stops.push(Stop { visit: *visit, visitor: self.visitor, ts: *ts });
-                }
-                let open = self.rules.window.is_some_and(|window| steps[0].ts + window > self.now);
-                self.running += u64::from(open && steps.len() < self.rules.steps);
-                let (from, to) = self.rules.timing;
-                if steps.len() > to {
-                    self.timing.add(gap(from, to));
-                }
-                if let Some(step) = self.rules.valued(&path) {
-                    self.valued_at[step] += 1;
-                }
-            }
+    /// Les lignes où se compte une suite. `line` : la valeur qu'elle suit ; 0 pour l'ensemble, et la valeur de son
+    /// chemin.
+    fn lines(&mut self, value: Option<usize>, line: usize) -> Vec<&mut Tally> {
+        if line > 0 {
+            return self.values.get_mut(line - 1).into_iter().collect();
         }
-        let settled = unit.settled.kept;
-        if !settled.out && settled.len > 0 {
-            for tally in self.lines(&settled, line) {
-                tally.settled[..settled.len].iter_mut().for_each(|count| *count += 1);
-            }
+        let value = value.map(|rank| match rank.checked_sub(1) {
+            Some(rank) if rank < self.values.len() => &mut self.values[rank],
+            _ => &mut self.rest,
+        });
+        [Some(&mut self.whole), value].into_iter().flatten().collect()
+    }
+
+    /// Compte ce qu'a fait une personne, une fois lue en entier. `line` : la valeur que suit cette suite ; 0 pour
+    /// l'ensemble.
+    fn count(&mut self, unit: &mut Unit, line: usize) {
+        let (path, settled) = (unit.whole.kept, unit.settled.kept);
+        while let Some((bucket, _, machine)) = unit.live.pop_front() {
+            unit.shelve(self.entry(bucket, &machine.kept));
+            self.free(machine);
         }
         if let Some(bucket) = unit.entry.take() {
-            self.bucket(bucket, Machine { kept: path, ..Machine::default() }, line);
-            self.spare.clear();
-        }
-        while let Some((bucket, _, machine)) = unit.live.pop_front() {
-            self.bucket(bucket, machine, line);
+            unit.shelve(self.entry(bucket, &path));
         }
         unit.whole.clear();
         unit.settled.clear();
+        let (done, last) = (std::mem::take(&mut unit.done), unit.last.take());
+        if path.len == 0 {
+            return;
+        }
+        // Une exclusion la fait sortir partout : ses pas aussi.
+        if path.out {
+            self.excluded += u64::from(line == 0);
+            return;
+        }
+        let visitor = self.exempt.then_some(self.visitor);
+        let steps = path.steps();
+        let gap = |from: usize, to: usize| ((steps[to].ts - steps[from].ts).max(0) / 1000).unsigned_abs();
+        for tally in self.lines(self.value(&path), line) {
+            for rank in 0..steps.len() {
+                tally.reached[rank].add(visitor);
+                if let Some(before) = rank.checked_sub(1) {
+                    tally.gaps[before].add(gap(before, rank));
+                }
+            }
+        }
+        let whole = self.rules.steps;
+        for one in done.iter().filter(|one| one.len > 0 && !one.out) {
+            for tally in self.lines(one.value, line) {
+                tally.entered[one.bucket].add(visitor);
+                if one.len == whole {
+                    tally.converted[one.bucket].add(visitor);
+                }
+            }
+        }
+        if settled.len > 0 && !settled.out {
+            for tally in self.lines(self.value(&settled), line) {
+                tally.settled[..settled.len].iter_mut().for_each(|count| *count += 1);
+            }
+        }
+        if line > 0 {
+            return;
+        }
+        if let Some(Place { visit, ts, .. }) = steps.last().filter(|_| self.stop == Some(steps.len() - 1)) {
+            self.stops.push(Stop { visit: *visit, ts: *ts });
+        }
+        let open = self.rules.window.zip(last).is_some_and(|(window, last)| last + window > self.now);
+        self.running += u64::from(open && steps.len() < self.rules.steps);
+        let (from, to) = self.rules.timing;
+        if steps.len() > to {
+            self.timing.add(gap(from, to));
+        }
+        if let Some(step) = self.rules.valued(&path) {
+            self.valued_at[step] += 1;
+        }
     }
 
     fn close(&mut self) {
@@ -529,6 +643,24 @@ impl Calculator {
         for (rank, mut unit) in std::mem::take(&mut self.each) {
             self.count(&mut unit, rank);
         }
+    }
+
+    /// Garde les valeurs qui comptent le plus, dans cet ordre, et réunit les autres au reste. Rend le rang qu'avait
+    /// chacune.
+    pub fn top(&mut self, most: usize) -> Vec<usize> {
+        self.close();
+        let entered = |one: &Tally| one.reached[0].visits;
+        let mut order: Vec<usize> = (0..self.values.len()).filter(|rank| entered(&self.values[*rank]) > 0).collect();
+        order.sort_by_key(|rank| std::cmp::Reverse(entered(&self.values[*rank])));
+        let others = order.split_off(most.min(order.len()));
+        if self.rules.attribution == Attribution::Every {
+            // Une personne peut y être sous plusieurs valeurs : elles ne s'additionnent pas.
+            self.more = !others.is_empty();
+        } else {
+            others.iter().for_each(|rank| self.rest.merge(&self.values[*rank]));
+        }
+        self.values = order.iter().map(|rank| self.values[*rank].clone()).collect();
+        order
     }
 
     /// Les nombres tels qu'ils se montrent : en mode sans bandeau, à la dizaine, et rien sous cinq visiteurs.
@@ -558,6 +690,7 @@ impl Calculator {
             running: self.running,
             valued_at: self.valued_at,
             stops: self.stops,
+            more: self.more,
         }
     }
 }
@@ -598,7 +731,8 @@ mod tests {
     }
 
     fn run(rules: &Rules, single: bool, values: usize, buckets: usize, now: i64, hits: &[Hit]) -> Outcome {
-        let mut calculator = Calculator::new(rules.clone(), single, values, buckets, now, false);
+        let mut calculator =
+            Calculator::new(rules.clone(), single, (values > 0).then_some(values), buckets, now, false);
         hits.iter().for_each(|hit| calculator.push(hit));
         calculator.finish()
     }
@@ -611,6 +745,17 @@ mod tests {
                 Hit { mask: (dice.below(1 << steps)) as u16, ..at(second, &[]) }
             })
             .collect()
+    }
+
+    /// La même chose, avec des événements du même instant.
+    fn tied(dice: &mut Dice, steps: usize, count: u64) -> Vec<Hit> {
+        let mut second = 0;
+        let mut hits = random(dice, steps, count);
+        for hit in &mut hits {
+            second += dice.below(2) as i64;
+            hit.ts = second * 1000;
+        }
+        hits
     }
 
     /// Toutes les suites possibles, une par une : des rangs d'événements, un par étape.
@@ -652,7 +797,7 @@ mod tests {
 
     fn kept(rules: &Rules, hits: &[Hit]) -> Vec<usize> {
         let mut machine = Machine::default();
-        hits.iter().enumerate().for_each(|(rank, hit)| machine.push(rules, hit, rank as u64 + 1, true));
+        hits.iter().enumerate().for_each(|(rank, hit)| machine.push(rules, hit, rank as u32 + 1, true));
         machine.kept.steps().iter().map(|place| place.seq as usize - 1).collect()
     }
 
@@ -677,6 +822,76 @@ mod tests {
         }
     }
 
+    /// Au même instant, dans un ordre inconnu : la profondeur est celle du meilleur ordre.
+    #[test]
+    fn events_of_one_instant_go_where_they_serve_best() {
+        fn deepest(rules: &Rules, hits: &[Hit], path: &mut Vec<usize>) -> usize {
+            let mut best = path.len();
+            for (rank, hit) in hits.iter().enumerate() {
+                let follows = path.last().is_none_or(|last| hits[*last].ts <= hit.ts);
+                let near = path.first().is_none_or(|first| rules.within(hits[*first].ts, hit.ts));
+                if path.len() < rules.steps
+                    && hit.mask >> path.len() & 1 == 1
+                    && follows
+                    && near
+                    && !path.contains(&rank)
+                {
+                    path.push(rank);
+                    best = best.max(deepest(rules, hits, path));
+                    path.pop();
+                }
+            }
+            best
+        }
+        let mut dice = Dice(7);
+        for _ in 0..6000 {
+            let steps = 2 + dice.below(4) as usize;
+            let window = (dice.below(2) > 0).then(|| dice.below(3) as i64 * 1000);
+            let rules = Rules { window, earliest: window.is_none() && dice.below(2) > 0, ..rules(steps, Order::Loose) };
+            let hits = tied(&mut dice, steps, 7);
+            let masks: Vec<(i64, u16)> = hits.iter().map(|hit| (hit.ts / 1000, hit.mask)).collect();
+            assert_eq!(kept(&rules, &hits).len(), deepest(&rules, &hits, &mut Vec::new()), "{window:?} {masks:?}");
+        }
+    }
+
+    #[test]
+    fn a_person_counts_once_in_a_step_even_after_the_window() {
+        let rules = Rules { window: Some(10_000), exclude: vec![(0, 1)], ..rules(2, Order::Loose) };
+        let on = |bucket: usize, hit: Hit| Hit { entry: Some(bucket), ..hit };
+        let read = |hits: &[Hit]| {
+            let whole = run(&rules, false, 0, 2, i64::MAX, hits).whole;
+            (whole.reached, whole.entered, whole.converted)
+        };
+        let twice = [on(0, at(1, &[0])), on(0, at(50, &[0])), on(0, at(55, &[1]))];
+        assert_eq!(read(&twice), (vec![1, 1], vec![1, 0], vec![1, 0]));
+        // Deux visites qui se croisent de part et d'autre d'un pas.
+        let crossed = [on(0, at(1, &[0])), on(1, at(2, &[0])), on(0, at(3, &[0]))];
+        assert_eq!(read(&crossed), (vec![1, 0], vec![1, 1], vec![0, 0]));
+        // Écartée par une exclusion, elle sort de tous ses pas.
+        let out =
+            [on(0, at(1, &[0])), on(1, at(50, &[0])), Hit { excluded: 1, ..on(1, at(51, &[])) }, on(1, at(52, &[1]))];
+        assert_eq!(read(&out), (vec![0, 0], vec![0, 0], vec![0, 0]));
+    }
+
+    #[test]
+    fn the_values_shown_are_those_that_count_most() {
+        let given = rules(2, Order::Loose);
+        let of = |who: i64, rank: usize, step: usize| Hit { who, visitor: who, rank, ..at(step as i64 + 1, &[step]) };
+        // La valeur 1 n'est jamais retenue ; la 3 l'est deux fois, la 2 une fois, la 4 aussi.
+        let mut calculator = Calculator::new(given, true, Some(4), 1, 0, false);
+        for hit in [of(1, 3, 0), of(1, 1, 1), of(2, 3, 0), of(3, 2, 0), of(3, 1, 1), of(4, 4, 0), of(5, 0, 0)] {
+            calculator.push(&hit);
+        }
+        assert_eq!(calculator.top(2), [2, 1]);
+        let outcome = calculator.finish();
+        let reached: Vec<_> = outcome.values.iter().map(|one| one.reached.clone()).collect();
+        assert_eq!((reached, outcome.rest.reached, outcome.more), (vec![vec![2, 1], vec![1, 1]], vec![2, 0], false));
+        // Sans valeur à montrer, tout est dans le reste.
+        let mut none = Calculator::new(rules(2, Order::Loose), true, Some(0), 1, 0, false);
+        none.push(&of(1, 0, 0));
+        assert_eq!(none.finish().rest.reached, [1, 0]);
+    }
+
     /// Mode sans bandeau : ajouter une étape à la fin ne change aucun nombre des étapes d'avant.
     #[test]
     fn a_step_added_at_the_end_says_nothing_of_the_others() {
@@ -684,11 +899,11 @@ mod tests {
         for _ in 0..300 {
             let mut hits: Vec<Hit> = Vec::new();
             for who in 0..30 {
-                hits.extend(random(&mut dice, 4, 10).into_iter().map(|hit| Hit { who, visitor: who, ..hit }));
+                hits.extend(tied(&mut dice, 4, 10).into_iter().map(|hit| Hit { who, visitor: who, ..hit }));
             }
             let read = |steps: usize| {
                 let rules = Rules { earliest: true, ..rules(steps, Order::Loose) };
-                let mut calculator = Calculator::new(rules, true, 0, 1, i64::MAX, true);
+                let mut calculator = Calculator::new(rules, true, None, 1, i64::MAX, true);
                 let all = (1 << steps) - 1;
                 hits.iter().for_each(|hit| calculator.push(&Hit { mask: hit.mask & all, ..*hit }));
                 calculator.finish().whole
@@ -755,8 +970,8 @@ mod tests {
         let late = run(&rules, false, 0, 1, 15_000, &[at(1, &[0]), at(12, &[0])]);
         assert_eq!(
             (late.whole.reached, late.whole.settled, late.running),
-            (vec![1, 0], vec![1, 0], 0),
-            "entrée aussi avant"
+            (vec![1, 0], vec![1, 0], 1),
+            "sa première entrée est passée, la seconde court encore"
         );
         let only = run(&rules, false, 0, 1, 15_000, &[at(12, &[0])]);
         assert_eq!((only.whole.reached, only.whole.settled, only.running), (vec![1, 0], vec![0, 0], 1));

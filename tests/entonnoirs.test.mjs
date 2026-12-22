@@ -270,6 +270,75 @@ test('où vont ceux qui s\'arrêtent à une étape', async () => {
   assert.equal((await next('A', { auth: { token }, query: secret })).status, 403);
 });
 
+/** Un site neuf et ses événements : [visiteur, jours et secondes avant maintenant, page ou événement, le reste]. */
+async function shopWith(events) {
+  const shop = await newProject(cookie);
+  const now = Math.floor(Date.now() / 86_400_000) * 86_400_000 - 43_200_000;
+  const res = await importEvents({ cookie }, shop.id, events.map(([who, days, seconds, what, more = {}]) => ({
+    visitor: `v-${who}-${days}`, user: who, ts: now - days * 86_400_000 + seconds * 1000, u: `https://demo.test${what.startsWith('/') ? what : '/'}`, ua: BROWSER,
+    ...(what.startsWith('/') ? {} : { t: 'event', n: what }), ...more,
+  })));
+  assert.equal(res.body.rejected, 0, JSON.stringify(res.body));
+  return { shop, day: (days) => siteDay((now - days * 86_400_000) / 1000) };
+}
+const crowd = (n, make) => Array.from({ length: n }, (_, i) => make(`p${i}`)).flat();
+
+test('une personne compte une fois par pas, même entrée deux fois à plus d\'un délai', async () => {
+  const { shop, day } = await shopWith(crowd(8, (who) => [[who, 30, 0, '/essai'], [who, 10, 0, '/essai'], [who, 9, 0, '/achat']]));
+  const query = { series: [page('/essai'), page('/achat')], across: 'visitor', window: { n: 3, unit: 'day' } };
+  const [whole] = (await answer(shop, { ...query, period: { from: day(30), to: day(0) }, interval: 'month' })).funnel.lines;
+  assert.deepEqual(whole.reached, [8, 8]);
+  // Les deux entrées tombent dans un mois ou dans deux, selon le jour de l'essai.
+  const months = new Set([day(30), day(10)].map((one) => one.slice(0, 7))).size;
+  assert.equal(whole.entered.reduce((n, one) => n + (one ?? 0), 0), 8 * months);
+  assert.equal(whole.converted.reduce((n, one) => n + (one ?? 0), 0), 8);
+  // Entré il y a longtemps et hier : il a encore le temps.
+  const again = await shopWith(crowd(6, (who) => [[who, 25, 0, '/essai'], [who, 1, 0, '/essai']]));
+  const body = await answer(again.shop, { ...query, period: '30d' });
+  assert.deepEqual([body.funnel.running, body.funnel.lines[0].settled], [6, [6, 0]]);
+});
+
+test('au même instant, une étape large ne prend pas la place d\'une autre', async () => {
+  const { shop } = await shopWith(crowd(40, (who) => [[who, 5, 0, 'Ouverture'], [who, 5, 0, '/merci'], [who, 5, 0, 'Commande']]));
+  const steps = async (...list) => (await answer(shop, { series: list, period: '30d' })).funnel.lines[0].reached;
+  const [open, thanks, order] = [{ events: ['Ouverture'] }, page('/merci'), { events: ['Commande'] }];
+  for (const list of [[open, thanks, order], [{}, thanks, order], [order, {}, open], [{ events: ['Ouverture', '$pageview'] }, thanks], [{}, {}, {}]]) {
+    assert.deepEqual(await steps(...list), list.map(() => 40), JSON.stringify(list));
+  }
+  assert.deepEqual(await steps({}, {}, {}, {}), [40, 40, 40, 0], 'un événement ne sert qu\'une fois');
+});
+
+test('une répartition montre les valeurs qui comptent le plus d\'entrées', async () => {
+  const { shop } = await shopWith([
+    ...crowd(20, (who) => [[who, 8, 0, '/essai'], [who, 6, 0, '/achat', { u: 'https://demo.test/achat?utm_campaign=noel' }]]),
+    ...Array.from({ length: 12 }, (_, n) => [0, 1].map((i) => [`petit${n}-${i}`, 8, 0, '/essai', { u: `https://demo.test/essai?utm_campaign=petite${n}` }])).flat(),
+    // Jamais entrés : ils ne prennent la place de personne.
+    ...Array.from({ length: 12 }, (_, n) => [0, 1, 2].map((i) => [`dehors${n}-${i}`, 8, 0, '/achat', { u: `https://demo.test/achat?utm_campaign=dehors${n}` }])).flat(),
+  ]);
+  const query = { series: [page('/essai'), page('/achat')], across: 'visitor', period: '30d', breakdown: { by: [{ on: 'session', key: 'utm_campaign' }], limit: 3 } };
+  const body = await answer(shop, query);
+  const [whole, first, ...others] = body.funnel.lines;
+  assert.deepEqual([whole.reached, first.labels, first.reached], [[44, 20], ['noel'], [20, 20]]);
+  assert.equal(others.length, 3);
+  assert.ok(others.every((line) => line.rest || line.labels[0].startsWith('petite')), JSON.stringify(others));
+  assert.equal(others.at(-1).rest, true);
+  assert.equal([first, ...others].reduce((n, line) => n + line.reached[0], 0), 44);
+  assert.equal(body.funnel.more_values, false);
+  const every = await answer(shop, { ...query, attribution: 'every' });
+  assert.ok(every.funnel.more_values && every.funnel.lines.every((line) => !line.rest), JSON.stringify(every.funnel.lines));
+  // Rien sur la période, tout sur celle d'avant : l'écart se lit quand même.
+  const past = await answer(shop, { ...query, period: '7d', compare: 'previous', across: 'visit' });
+  assert.ok(past.lines.length > 0 && past.funnel.lines[0].previous[0] > 0, JSON.stringify(past.funnel.lines));
+});
+
+test('une exclusion fait aussi sortir de l\'évolution', async () => {
+  const { shop } = await shopWith(crowd(8, (who) => [[who, 12, 0, '/essai'], [who, 12, 60, 'Remboursement'], [who, 2, 0, '/essai']]));
+  const body = await answer(shop, { series: [page('/essai'), page('/achat')], across: 'visitor', period: '30d', interval: 'day', exclude: [{ what: { events: ['Remboursement'] } }] });
+  const [whole] = body.funnel.lines;
+  assert.equal(whole.reached[0] + body.funnel.excluded, 8);
+  assert.equal(whole.entered.reduce((n, one) => n + (one ?? 0), 0), whole.reached[0]);
+});
+
 test('la liste des analyses se lit par type', async () => {
   const shop = await newProject(cookie);
   for (const [name, query] of [['Suite', { kind: 'funnel', series: [page('/a'), page('/b')] }], ['Courbe', { kind: 'trends', series: [{}] }]]) {
@@ -331,10 +400,7 @@ test('sans bandeau : des nombres à la dizaine, et aucun réglage qui isole quel
     assert.deepEqual(shorter.funnel.lines[0].reached, whole.reached.slice(0, 2));
     assert.deepEqual(shorter.funnel.lines[0].median, whole.median.slice(0, 1), 'l\'étape ajoutée ne change rien aux autres');
     const onward = await call('POST', url(site, '/next?step=B'), { cookie, body: { kind: 'funnel', period: NOVEMBER, series: series(names) } });
-    assert.equal(onward.status, 200, JSON.stringify(onward.body));
-    assert.equal(onward.body.others, null);
-    assert.ok([onward.body.stopped, onward.body.left, ...onward.body.pages.map((one) => one.count)].every((n) => n % 10 === 0));
-    assert.ok(onward.body.pages.every((one) => one.count > 0));
+    assert.equal(onward.status, 403, 'la suite d\'une étape dirait si une page a été vue');
     const two = series(['home', 'cart']);
     for (const more of [
       { across: 'visitor' }, { order: 'any' }, { order: 'strict' }, { window: { n: 1, unit: 'hour' } }, { timing: { from: 'A', to: 'B' } },

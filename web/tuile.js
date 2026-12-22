@@ -37,9 +37,9 @@ const partial = (insight, view) => (view.funnel ? view.funnel.names.filter((_, i
 
 /** Ce que des conditions laissent de côté, dit en une phrase ; vide sans condition. */
 function scope({ query, filtered, ...insight }, filters, view) {
-  if (filtered) return 'Une partie des visites seulement.';
-  const some = partial(insight, view);
-  if (some.length) return view.lines.length === 1 && !view.funnel ? 'Une partie des visites seulement.' : `Une partie des visites seulement pour ${some.map((name) => `« ${name} »`).join(', ')}.`;
+  const some = partial(insight, view).map((name) => `« ${name} »`).join(', ');
+  if (filtered) return `Une partie des visites seulement${some ? `, et moins encore pour ${some}` : ''}.`;
+  if (some) return view.lines.length === 1 && !view.funnel ? 'Une partie des visites seulement.' : `Une partie des visites seulement pour ${some}.`;
   const groups = query.where?.groups ?? [];
   const all = [...groups.flatMap((group) => group.filters), ...filters];
   if (!all.length) return '';
@@ -137,7 +137,9 @@ export function tileCard({ ask, queue, goalsOf, marksOf, open, href, done, lost 
       if (request !== mine) return;
       const marks = await marksOf(insight, answer);
       if (request !== mine) return;
-      Object.assign(card, { answer, goals, filters, marks, view: viewOf(answer, lookOf(insight.query), goals) });
+      const shown = lookOf(insight.query);
+      for (const one of shown.series) one.partial = insight.partial?.includes(one.id);
+      Object.assign(card, { answer, goals, filters, marks, view: viewOf(answer, shown, goals) });
       draw();
     } catch (error) {
       if (request !== mine || error.name === 'AbortError') return;

@@ -94,7 +94,7 @@ Quatre opérations, des parenthèses, des nombres et les lettres des séries : `
 
 `period` est un nom (`today`, `yesterday`, `7d`, `14d`, `30d`, `90d`, `month`, `last_month`, `12m`, `year`) ou deux dates, trois ans au plus. À la lecture, `period`, ou `from` et `to`, remplacent la période de la définition, et les filtres des autres rapports (`browser`, `page`…) s'ajoutent à ses conditions.
 
-Sans `interval`, le serveur choisit : l'heure pour un jour, le jour jusqu'à un mois, la semaine jusqu'à six mois, puis le mois. `incomplete` donne les pas entamés.
+Sans `interval`, le serveur choisit : l'heure pour un jour, le jour jusqu'à un mois, la semaine jusqu'à six mois, puis le mois. Un entonnoir prend des pas plus larges, un taux demandant du monde : le jour jusqu'à quatorze jours, la semaine jusqu'à quatre-vingt-douze, puis le mois ; jamais l'heure, qui devient le jour. `incomplete` donne les pas entamés.
 
 `compare` ajoute la période d'avant (`previous`) ou la même un an plus tôt (`year`). Les pas se répondent un à un : un mois se compare à un mois, des semaines entières à des semaines entières. Une période en cours se compare à la précédente **arrêtée à la même heure** (`until`). Une journée archivée ne se coupe pas : si la comparaison devait s'arrêter au milieu d'une telle journée, son total est `null`.
 
@@ -121,17 +121,25 @@ Une étape est une série sans calcul : une page, des événements, un objectif,
 
 - **`across`** dit qui doit aller au bout : une même visite (`visit`, par défaut), ou une même personne d'une visite à l'autre (`visitor`). Seules les personnes reconnues se suivent ainsi ; les anonymes qui ont fait la première étape sont comptés à part, dans `unknown_visitors`.
 - **`order`** : dans l'ordre, avec autre chose permis entre deux étapes (`loose`) ; à la suite, chaque étape étant l'action qui suit la précédente (`strict`) ; dans n'importe quel ordre (`any`, huit étapes au plus). Sans ordre, `reached` donne combien ont fait au moins une étape, deux, trois…
-- **`window`**, le délai pour aller au bout après la première étape, de 90 jours au plus : quatorze jours pour une personne, toute la visite pour une visite. La suite compte même si elle a lieu après la période, jamais après l'instant du calcul. `running` dit combien ont encore le temps d'aboutir, et `settled` donne les étapes sans les entrées dont le délai court.
-- **`exclude`** fait sortir de l'entonnoir, première étape comprise, qui fait `what` entre deux étapes. `excluded` les compte. Demande l'ordre `loose`.
+- **`window`**, le délai pour aller au bout après la première étape, de 90 jours au plus : quatorze jours pour une personne, toute la visite pour une visite. La suite compte même si elle a lieu après la période, jamais après l'instant du calcul. `running` dit combien ne sont pas au bout mais en ont encore le temps depuis leur dernière entrée, et `settled` donne les étapes sans les entrées dont le délai court : qui est entré il y a un mois et hier compte dans les deux.
+- **`exclude`** fait sortir de l'entonnoir, première étape et évolution comprises, qui fait `what` entre deux étapes. `excluded` les compte. Demande l'ordre `loose`.
 - **Les conditions de l'analyse** (`where`) choisissent la visite où l'on entre. Une condition de page ou d'événement est remplie dès qu'un événement de cette visite la remplit ; négative, si aucun ne la contredit. Pour ne garder que certains événements, mettez la condition sur l'étape.
 
-**Chacun compte une fois.** Quelqu'un peut commencer plusieurs fois : on retient le chemin qui va le plus loin, puis celui qui finit le premier, puis celui qui part le plus tard. Les durées (`median`, `average`, `durations`) sont celles de ce chemin. L'évolution, elle, range chaque départ au pas où il a lieu : `entered` et `converted` peuvent compter une même personne dans plusieurs pas.
+**Chacun compte une fois.** Quelqu'un peut commencer plusieurs fois : on retient le chemin qui va le plus loin, puis celui qui finit le premier, puis celui qui part le plus tard. Les durées (`median`, `average`, `durations`) sont celles de ce chemin. L'évolution, elle, range chaque départ au pas où il a lieu : `entered` et `converted` peuvent compter une même personne dans plusieurs pas, une fois dans chacun. Le taux d'un pas est `null` sous cinq entrées.
 
-**Répartition.** `attribution` dit d'où vient la valeur : de la première étape où elle est renseignée (`first`), de la dernière (`last`), d'une étape choisie (`step`, avec `at`), ou de toutes à la fois (`every` : une étape d'une autre valeur ne compte pas). Une propriété qui n'existe qu'à une étape tardive ne se connaît que chez ceux qui l'atteignent : le taux de ses valeurs est alors trop haut. `valued_at` dit combien tiennent leur valeur de chaque étape.
+Deux événements du même instant, fréquents après un import à la seconde, se répartissent entre les étapes au mieux : rien ne dit lequel est venu d'abord.
 
-**Où vont-ils ensuite ?** `insights/next` prend la même définition et la lettre d'une étape, sauf la dernière. Parmi ceux qui s'y arrêtent, il donne les cinq pages les plus vues juste après dans la même visite, `others` pour le reste, et `left`, ceux dont la visite finit sans autre page.
+**Répartition.** `attribution` dit d'où vient la valeur : de la première étape où elle est renseignée (`first`), de la dernière (`last`), d'une étape choisie (`step`, avec `at`), ou de toutes à la fois (`every` : une étape d'une autre valeur ne compte pas). Une propriété qui n'existe qu'à une étape tardive ne se connaît que chez ceux qui l'atteignent : le taux de ses valeurs est alors trop haut. `valued_at` dit combien tiennent leur valeur de chaque étape. Les valeurs montrées sont celles qui comptent le plus d'entrées ; les autres sont réunies, sauf avec `every`, où une même personne peut compter sous plusieurs : `more_values` dit alors que la liste est coupée.
 
-**Les routes `/funnels`** restent servies, avec leurs propres entonnoirs : par visite, dans l'ordre, sans délai. À la version 0.4.0, ceux qui existaient ont été copiés en analyses, sous le même numéro. Depuis, les deux listes vivent chacune de leur côté, et l'interface ne montre que les analyses. Une étape qui visait des événements par une partie de leur nom est devenue la liste des noms reçus dans les 90 jours précédents : son entonnoir se nomme « … (à revoir) ».
+**Où vont-ils ensuite ?** `insights/next` prend la même définition et la lettre d'une étape, sauf la dernière. Parmi ceux qui s'y arrêtent, il donne les cinq pages les plus vues juste après dans la même visite, `others` pour le reste, et `left`, ceux dont la visite finit sans autre page. Sans ordre, une lettre désigne un nombre d'étapes faites : la première, ceux qui n'en ont fait qu'une. Fermé sur un site mesuré sans bandeau : la réponse dépend de l'étape suivante, et y mettre une page que presque personne n'a vue la trahirait.
+
+**Les routes `/funnels`** restent servies, avec leurs propres entonnoirs : par visite, dans l'ordre, sans délai. À la version 0.4.0, ceux qui existaient ont été copiés en analyses, sous le même numéro. Depuis, les deux listes vivent chacune de leur côté, et l'interface ne montre que les analyses. Un nom qui finit par « (à revoir) » signale une copie qui ne compte peut-être plus la même chose :
+
+- une étape qui visait des événements par une partie de leur nom est devenue la liste des vingt noms les plus reçus dans les 90 jours précédents ;
+- un motif que les analyses n'admettent pas est resté tel quel : l'analyse dit pourquoi, et ne se calcule pas ;
+- sur un site mesuré sans bandeau, une page reçue sous deux adresses, avec et sans « / » à la fin, n'en garde qu'une, la plus suivie.
+
+Sans que le nom le dise, une adresse comparée en partie ne regarde plus les majuscules, comme toutes les conditions d'analyse.
 
 ## Ce que disent les nombres
 
@@ -162,13 +170,13 @@ Une définition qui lit une valeur choisie par le site (propriété d'événemen
 
 Restent ouverts : les tendances sur tout le site, des événements, une page ou un objectif, comptées en nombre de fois, en visiteurs ou en visites, avec les formules et la comparaison ; et les entonnoirs par visite, dans l'ordre, dont chaque étape est une page, un événement ou un objectif. Le pas le plus fin est le jour, et la période comparée est lue entière. Une série y compte un seul événement : réuni aux pages vues, un événement rare se devinerait à l'arrondi de leur somme. Une formule additionne ce que chacune montre déjà.
 
-Sont fermés (`403`) : les conditions, les répartitions, les autres calculs, l'assiduité, le cycle de vie, et, dans un entonnoir, le suivi d'une personne, le délai, les autres ordres, les exclusions et les durées entre deux étapes choisies ; et le catalogue des propriétés et des valeurs. Une telle définition ne se calcule pas et ne s'enregistre pas.
+Sont fermés (`403`) : les conditions, les répartitions, les autres calculs, l'assiduité, le cycle de vie, et, dans un entonnoir, le suivi d'une personne, le délai, les autres ordres, les exclusions, les durées entre deux étapes choisies et « Où vont-ils ensuite ? » ; et le catalogue des propriétés et des valeurs. Une telle définition ne se calcule pas et ne s'enregistre pas.
 
 Les nombres sont à la dizaine, et nuls sous cinq visiteurs, sauf ceux que l'audience montre aussi exacts : visites, visiteurs et pages vues de tout le site. Le nombre total d'événements est fait des pages vues, exactes, et des autres tels que leur liste les montre. Voir [Mesurer sans bandeau](sans-bandeau.md).
 
 ## Limites
 
 - Dix séries, ou douze étapes, vingt événements par série, cinq formules, cinquante valeurs de répartition.
-- Quarante mille points par réponse et trente secondes de calcul : au-delà, `503` avec le code `too_heavy`. La même demande échouerait encore ; réduisez la période, la répartition ou le nombre de séries.
+- Quarante mille points par réponse et trente secondes de calcul ; pour « Où vont-ils ensuite ? », trois cent mille visites arrêtées. Au-delà, `503` avec le code `too_heavy`. La même demande échouerait encore ; réduisez la période, la répartition ou le nombre de séries.
 - Quelques analyses se calculent à la fois, les autres attendent dix secondes au plus avant un `503` avec `Retry-After`.
 - Une réponse est gardée une minute, et dix minutes si sa période est close. `refresh=true` la refait ; `computed_at` dit quand elle a été calculée.

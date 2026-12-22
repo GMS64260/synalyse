@@ -84,7 +84,7 @@ export function change(now, before, { format = nf.format, weight = [now, before]
   const gap = now - before;
   const sign = gap > 0 ? '+' : gap < 0 ? '−' : '';
   if (points && !small) {
-    const size = Math.round(Math.abs(gap) * 10) / 10;
+    const size = rounded ? Math.round(Math.abs(gap)) : Math.round(Math.abs(gap) * 10) / 10;
     return size ? { text: `${sign}${count(size, 'point', 'points')}`, tone: (gap < 0) === lowerIsBetter ? 'up' : 'down' } : { text: 'stable', tone: '' };
   }
   if (small || before === 0) {

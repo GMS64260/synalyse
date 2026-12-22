@@ -18,7 +18,7 @@ use crate::analysis::interval::{Buckets, Interval};
 use crate::analysis::journey::{self, Outcome};
 use crate::analysis::period::{self, Period, Span};
 use crate::analysis::spread::Bin;
-use crate::analysis::steps::{Across, Funnel, FunnelChart};
+use crate::analysis::steps::{Across, Attribution, Funnel, FunnelChart, Order, Window};
 use crate::error::AppError;
 use crate::exempt;
 use crate::report;
@@ -29,6 +29,8 @@ use crate::store::{DayRange, Filters, QueryContext, day_start};
 
 /// Valeurs d'une réponse au plus, période comparée comprise : environ 400 Kio.
 const MAX_POINTS: usize = 40_000;
+/// Suites gardées pour une seule personne d'un entonnoir, au plus : environ 30 Mio.
+const MAX_PATHS: usize = 100_000;
 
 /// Analyse prête à calculer.
 pub struct Plan {
@@ -162,10 +164,12 @@ pub struct FunnelAnswer {
     unknown_visitors: Option<u64>,
     /// Sorties par une exclusion ; null sans exclusion.
     excluded: Option<u64>,
-    /// Entrées qui ne sont pas au bout, mais en ont encore le temps ; null sans délai.
+    /// Combien ne sont pas au bout, mais en ont encore le temps depuis leur dernière entrée ; null sans délai.
     running: Option<u64>,
     /// Combien tiennent leur valeur de chaque étape. Vide sans répartition.
     valued_at: Vec<u64>,
+    /// D'autres valeurs existent, qui ne sont pas dans `lines`. Toujours faux quand une ligne réunit le reste.
+    more_values: bool,
     #[serde(skip)]
     chart: FunnelChart,
 }
@@ -200,10 +204,10 @@ impl FunnelAnswer {
                 (line.median[rank], line.average[rank]) = (None, None);
             }
         }
-        if self.chart != FunnelChart::Durations {
-            self.durations.clear();
+        let durations = std::mem::take(&mut self.durations);
+        if self.chart == FunnelChart::Durations {
+            self.durations = gathered(durations, few);
         }
-        self.durations.iter_mut().for_each(|bin| bin.count = bin.count.filter(|count| *count == 0 || !few(*count)));
         self
     }
 
@@ -211,6 +215,23 @@ impl FunnelAnswer {
     fn shows(&self, line: &AnswerLine) -> bool {
         self.lines.iter().any(|one| one.labels == line.labels && one.rest == line.rest)
     }
+}
+
+/// Réunit chaque tranche trop petite à ses voisines, vides comprises : ses bornes diraient la durée de quelqu'un.
+fn gathered(bins: Vec<Bin>, few: impl Fn(u64) -> bool) -> Vec<Bin> {
+    let mut out: Vec<Bin> = Vec::new();
+    let mut open: Option<Bin> = None;
+    for bin in bins {
+        let one = match open.take() {
+            Some(before) => Bin { from: before.from, to: bin.to, count: before.count + bin.count },
+            None => bin,
+        };
+        if few(one.count) { open = Some(one) } else { out.push(one) }
+    }
+    if let (Some(rest), Some(last)) = (open, out.last_mut()) {
+        (last.to, last.count) = (rest.to, last.count + rest.count);
+    }
+    out
 }
 
 impl FunnelLine {
@@ -340,12 +361,31 @@ impl Plan {
         };
         let lines = drawn * if by.is_empty() { 1 } else { limit as usize + 1 };
         let steps = self.buckets(self.span).starts.len() * if self.reference.is_some() { 2 } else { 1 };
-        if lines * steps > MAX_POINTS {
+        if lines * steps > MAX_POINTS || self.paths() > MAX_PATHS {
             return Err(AppError::TooHeavy(
                 "Trop de points à calculer : passez à la semaine ou au mois, ou montrez moins de valeurs.".into(),
             ));
         }
         Ok(())
+    }
+
+    /// Suites qu'un entonnoir garde en même temps pour une seule personne, au plus.
+    fn paths(&self) -> usize {
+        let Query::Funnel(funnel) = &self.query else { return 0 };
+        let days = match self.interval {
+            Interval::Hour | Interval::Day => 1,
+            Interval::Week => 7,
+            Interval::Month => 28,
+        };
+        // Une personne peut entrer dans un nouveau pas alors que le délai des précédents court encore.
+        let window = funnel.window.map_or(0, Window::millis) / 86_400_000 / days;
+        let open = match funnel.across {
+            Across::Visit => 2,
+            Across::Visitor => self.buckets(self.span).starts.len().min(window.unsigned_abs() as usize + 2) + 2,
+        };
+        let one = if funnel.order == Order::Any { 1 << funnel.series.len() } else { funnel.series.len() };
+        let values = if funnel.attribution == Attribution::Every { self.query.split().1 as usize + 2 } else { 1 };
+        one * open * values
     }
 
     fn buckets(&self, span: Span) -> Buckets {
@@ -696,6 +736,7 @@ impl Plan {
             excluded: (!funnel.exclude.is_empty()).then_some(current.excluded),
             running: funnel.window.map(|_| current.running),
             valued_at: if frame.by.is_empty() { Vec::new() } else { current.valued_at },
+            more_values: current.more,
             chart: funnel.look.chart,
         });
         Ok(answer)

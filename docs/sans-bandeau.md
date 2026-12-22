@@ -64,7 +64,7 @@ Le mode **« Mesurer sans bandeau de consentement »** de Synalyse suit ces crit
 | Visiteurs en ce moment | À la dizaine ; la dernière visite, à l'heure près |
 | [Liens de partage](partage.md) | Les mêmes nombres, avec un mot de passe obligatoire, et sans la journée en cours |
 
-Sont fermés, pour tout le monde et quel que soit le rôle : les filtres (donc tout croisement entre une page, un appareil, une provenance), les canaux et les campagnes, le détail par heure, les étapes d'entonnoir définies par un motif (« commence par », « contient »…), les objectifs posés sur un début de chemin, la rétention, les fiches de visiteurs et les enregistrements. Dans les analyses : les conditions, les répartitions, les calculs sur une propriété, l'assiduité, le cycle de vie, et tout entonnoir qui suivrait une personne d'une visite à l'autre. Changer de mode coupe les liens de partage qui montrent le site. L'API répond `403` et dit pourquoi ([API](api.md)).
+Sont fermés, pour tout le monde et quel que soit le rôle : les filtres (donc tout croisement entre une page, un appareil, une provenance), les canaux et les campagnes, le détail par heure, les étapes d'entonnoir définies par un motif (« commence par », « contient »…), les objectifs posés sur un début de chemin, la rétention, les fiches de visiteurs et les enregistrements. Dans les analyses : les conditions, les répartitions, les calculs sur une propriété, l'assiduité, le cycle de vie, tout entonnoir qui suivrait une personne d'une visite à l'autre, et ce que voient ensuite ceux qui s'y arrêtent. Changer de mode coupe les liens de partage qui montrent le site. L'API répond `403` et dit pourquoi ([API](api.md)).
 
 ## Fiche d'auto-évaluation
 

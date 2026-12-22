@@ -7,7 +7,7 @@ import {
 import { giveBack } from './chart.js';
 import { addToBoard } from './ajout.js';
 import { nextText, stepName } from './entonnoir.js';
-import { KIND_NAMES, LETTERS, NUMBERS, blankCondition, blankSeries, blankStep, canonical, draftOf, marksOf, onProperty, proposed, queryOf, titleOf, usualWindow } from './definition.js';
+import { ANY_ORDER, KIND_NAMES, LETTERS, NUMBERS, attributionOf, blankCondition, blankSeries, blankStep, canonical, draftOf, marksOf, onProperty, proposed, queryOf, titleOf, usualWindow } from './definition.js';
 import { entry, menu } from './dialogue.js';
 import { SESSION_KEYS, catalogue, conditionFields, formFields, suggestions } from './fields.js';
 import { saveImage } from './image.js';
@@ -28,7 +28,7 @@ const FUNNEL_CHARTS = [['steps', 'Étapes'], ['line', 'Évolution du taux'], ['d
 const ACROSS_CHOICES = [['visit', 'Une même visite'], ['visitor', 'Une personne reconnue']];
 const ORDERS = [['loose', 'Dans l’ordre'], ['strict', 'À la suite, sans rien entre deux'], ['any', 'Dans n’importe quel ordre']];
 const WINDOW_UNITS = [['minute', 'minutes'], ['hour', 'heures'], ['day', 'jours']];
-const LIMITS = { steps: 12, anyOrder: 8, exclude: 5, series: 10, formulas: 5, conditions: 30, criteria: 3, values: 20, targets: 5 };
+const LIMITS = { steps: 12, anyOrder: ANY_ORDER, exclude: 5, series: 10, formulas: 5, conditions: 30, criteria: 3, values: 20, targets: 5 };
 const GUIDE = 'https://github.com/GMS64260/synalyse/blob/main/docs/sans-bandeau.md';
 /** Jours d'une période, au plus (src/analysis/period.rs : trois ans). */
 const LONGEST = 1096;
@@ -37,8 +37,8 @@ const LONG_LINK = 2000;
 
 /** Ce que dit l'écran, selon qu'il montre toutes les analyses ou un seul type. */
 const WORDS = {
-  all: { fresh: 'Nouvelle analyse', every: 'Toutes les analyses', saved: 'Analyses enregistrées', none: 'Aucune analyse enregistrée. Partez d’un modèle, ou créez la vôtre.', lost: ['Analyse introuvable', 'Elle a été supprimée, ou vous n’y avez pas accès.'] },
-  funnel: { fresh: 'Nouvel entonnoir', every: 'Tous les entonnoirs', saved: 'Entonnoirs enregistrés', none: 'Aucun entonnoir enregistré. Un entonnoir suit une suite d’étapes, par exemple accueil, fiche produit, commande, et compte ceux qui franchissent chacune. Partez d’un modèle, ou créez le vôtre.', lost: ['Entonnoir introuvable', 'Il a été supprimé, ou vous n’y avez pas accès.'] },
+  all: { one: 'Analyse', the: 'l’analyse', e: 'e', fresh: 'Nouvelle analyse', every: 'Toutes les analyses', saved: 'Analyses enregistrées', none: 'Aucune analyse enregistrée. Partez d’un modèle, ou créez la vôtre.', lost: ['Analyse introuvable', 'Elle a été supprimée, ou vous n’y avez pas accès.'] },
+  funnel: { one: 'Entonnoir', the: 'l’entonnoir', e: '', fresh: 'Nouvel entonnoir', every: 'Tous les entonnoirs', saved: 'Entonnoirs enregistrés', none: 'Aucun entonnoir enregistré. Un entonnoir suit une suite d’étapes, par exemple accueil, fiche produit, commande, et compte ceux qui franchissent chacune.', lost: ['Entonnoir introuvable', 'Il a été supprimé, ou vous n’y avez pas accès.'] },
 };
 
 /** Point de départ : les visites de tout le site, ou l'accueil et une étape à choisir. Les filtres posés sur un autre
@@ -97,25 +97,33 @@ async function listScreen(ctx, body, goals, kind) {
   const words = WORDS[kind ?? 'all'];
   const link = (query) => ctx.href({ id: null, def: packed(query) });
   const models = h('ul', { class: 'models' });
+  const offered = h('h2', { class: 'part-title', hidden: true, text: 'Partir d’un modèle' });
   const list = savedList(ctx, {
     url: `${root}/insights${kind ? `?kind=${kind}` : ''}`, key: 'insights', name: words.saved, search: 'Chercher par nom',
-    row: (one) => [h('strong', {}, h('a', { href: ctx.href({ id: one.id, def: null }), text: one.name })), kind ? null : h('span', { class: 'fig', text: KIND_NAMES[one.kind] ?? one.kind }), ...signature(one, 'Modifiée')],
+    row: (one) => [h('strong', {}, h('a', { href: ctx.href({ id: one.id, def: null }), text: one.name })), kind ? null : h('span', { class: 'fig', text: KIND_NAMES[one.kind] ?? one.kind }), ...signature(one, `Modifié${words.e}`)],
     none: words.none, missing: (text) => `Aucun nom ne contient « ${text} ».`,
   });
   body.replaceChildren(
     h('div', { class: 'toolbar' }, h('a', { class: 'btn', href: link(starter(ctx, kind)), text: words.fresh }), list.finder),
     ...list.el,
-    h('h2', { class: 'part-title', text: 'Partir d’un modèle' }), models);
+    offered, models);
   await list.load();
 
-  const add = (choices) => models.append(...choices.filter(Boolean).map(([title, why, query]) => h('li', {}, h('a', { href: link(query), text: fr(title) }), h('span', { text: fr(why) }))));
+  const add = (choices) => {
+    models.append(...choices.filter(Boolean).map(([title, why, query]) => h('li', {}, h('a', { href: link(query), text: fr(title) }), h('span', { text: fr(why) }))));
+    offered.hidden = !models.firstChild;
+  };
   const one = (series, more_ = {}) => ({ kind: 'trends', series: [{ id: 'A', ...series }], ...more_ });
   const known = catalogue(ctx);
   const follow = async () => {
     const [pages, events] = await Promise.all([known.pages(), known.events()]);
     if (!ctx.stale()) add(funnelsFor({ pages, events, goals, exempt: project.exempt_mode }));
   };
-  if (kind === 'funnel') return follow();
+  if (kind === 'funnel') {
+    await follow();
+    if (!ctx.stale() && offered.hidden) models.replaceWith(h('p', { class: 'hint', text: 'Des modèles se proposeront ici quand le site aura envoyé quelques pages.' }));
+    return;
+  }
   const monthly = { period: '12m', interval: 'month' };
   const bars = { look: { chart: 'bars' } };
   add([
@@ -332,8 +340,9 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
     month: () => quick('Compter par mois', () => { draft.interval = 'month'; }),
     days: () => (draft.period === '30d' ? null : quick('Voir les 30 derniers jours', () => { draft.period = '30d'; draft.interval = ''; })),
     unfilter: () => quick('Retirer les conditions', () => { draft.groups = []; draft.series.forEach((one) => { one.filters = []; }); }),
+    include: () => quick('Retirer les exclusions', () => { draft.exclude = []; }),
     unsplit: () => (draft.by.length ? quick('Retirer la répartition', () => { draft.by = []; }) : null),
-    visits: () => quick('Suivre une même visite', () => { draft.across = 'visit'; draft.window = null; }),
+    visits: () => quick('Suivre une même visite', () => follow('visit')),
     total: () => quick('Compter le nombre de fois', () => { draft.series.forEach((one) => { if (onProperty(one.math)) one.math = 'total'; }); }),
     retry: () => h('button', { class: 'btn quiet', type: 'button', text: 'Réessayer', onclick: () => compute() }),
     list: () => h('a', { class: 'btn quiet', href: ctx.href({ id: null, def: null }), text: words.every }),
@@ -354,7 +363,11 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
     drawActions();
   }
 
-  const shownView = () => viewOf(answer, { ...source, look: { ...draft.look, targets: marksOf(draft.look) } }, goals);
+  /** La réponse, avec l'affichage choisi depuis ; celui d'un autre type d'analyse attend la sienne. */
+  const shownView = () => {
+    const look = draft.kind === source.kind ? draft.look : source.look;
+    return viewOf(answer, { ...source, look: { ...look, targets: marksOf(look) } }, goals);
+  };
 
   function drawAnswer() {
     const { query } = state();
@@ -379,19 +392,23 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
     /** À la demande : la page que voient ensuite ceux qui s'arrêtent à cette étape. */
     const after = (rank) => {
       const [on, { query }] = [answer, queryOf(source)];
-      const said = h('span', { role: 'status' });
-      const ask = h('button', { class: 'link', type: 'button', text: 'Où vont-ils ensuite ?', 'aria-label': `Où vont ceux qui s’arrêtent à l’étape ${rank + 1} ?`, onclick: async () => {
-        ask.disabled = true;
+      const said = h('span', { role: 'status', tabindex: '-1' });
+      let asking = false;
+      const ask = h('button', { class: 'link', type: 'button', text: fr('Où vont-ils ensuite ?'), 'aria-label': fr(`Où vont-ils ensuite ? Étape ${rank + 1}`), onclick: async () => {
+        // Désactivé, le bouton perdrait le clavier.
+        if (asking) return;
+        asking = true;
         said.textContent = 'Calcul…';
         try {
           const next = await api(`${root}/insights/next?step=${on.funnel.steps[rank]}`, { method: 'POST', body: query });
           said.textContent = fr(nextText(next));
+          if (document.activeElement === ask) said.focus();
           ask.remove();
-        } catch (error) { said.textContent = error.message; ask.disabled = false; }
+        } catch (error) { said.textContent = error.message; asking = false; }
       } });
       return [ask, ' ', said];
     };
-    const chart = chartOf(view, titleOf(source, goals), { after, marks, open: (some) => readNotes(book, some, { done: remark }), read: (step) => { lastRead = step; } });
+    const chart = chartOf(view, titleOf(source, goals), { after: exempt ? null : after, marks, open: (some) => readNotes(book, some, { done: remark }), read: (step) => { lastRead = step; } });
     const day = () => (lastRead === null ? todayIn(ctx.project.timezone) : answer.axis[lastRead].slice(0, 10));
     const read = notes(view);
     present(
@@ -449,7 +466,7 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
 
   const drawTodo = (query, missing) => { todo.textContent = missing.length ? fr(`À compléter : ${[...new Set(missing)].join(' ; ')}.${query ? ' Le reste est calculé.' : ''}`) : ''; };
 
-  const conditionCount = () => draft.groups.reduce((n, group) => n + group.filters.length, 0) + draft.series.reduce((n, one) => n + one.filters.length, 0);
+  const conditionCount = () => [...draft.groups, ...draft.series, ...draft.exclude].reduce((n, one) => n + one.filters.length, 0);
   const matching = (field, owner, about) => pick(field, 'Retenir', [['all', 'toutes ces conditions'], ['any', 'au moins une de ces conditions']], owner.match, (value) => { owner.match = value; }, { about });
 
   /** Ce que vise une série, une étape ou une exclusion : son type, puis la page, les événements ou l'objectif. */
@@ -540,7 +557,11 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
     const about = `, exclusion ${i + 1}`;
     const at = `sauf.${i}`;
     return h('li', { class: 'series' }, h('div', { class: 'series-head' }, h('span', { text: 'Sauf si, entre deux étapes' }), remove(`${at}.retirer`, `l’exclusion ${i + 1}`, () => draft.exclude.splice(i, 1), 'sauf.ajouter')),
-      targetFields(one, at, about, TARGETS.slice(1), 'On a fait'), stepPair(at, one, ['after', 'before'], ['Après', 'Avant'], about));
+      targetFields(one, at, about, TARGETS.slice(1), 'On a fait'),
+      one.filters.length ? h('ul', { class: 'conditions' }, one.filters.map((_, n) => condition(`${at}.si`, one.filters, n, about, `${at}.si.ajouter`))) : null,
+      conditionCount() < LIMITS.conditions
+        ? act(`${at}.si.ajouter`, 'Seulement si…', () => one.filters.push(blankCondition()), `${at}.si.${one.filters.length}.quoi`, { 'aria-label': `Ajouter une condition à l’exclusion ${i + 1}` }) : null,
+      stepPair(at, one, ['after', 'before'], ['Après', 'Avant'], about));
   }
 
   const windowFields = (label) => h('div', { class: 'pair' },
@@ -553,15 +574,14 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
     const last = draft.series.at(-1).id;
     draft.series.push(blankStep(id));
     for (const one of draft.exclude) if (one.before === last) one.before = id;
+    if (draft.timing?.to === last) draft.timing.to = id;
     return id;
   }
 
   /** Réglages avancés d'un entonnoir. */
   const funnelMore = () => [
-    exempt ? null : pick('ordre', 'Ordre des étapes', ORDERS, draft.order, (value) => {
-      draft.order = value;
-      if (value === 'any') { draft.series.splice(LIMITS.anyOrder); mendSteps(); if (draft.attribution === 'step') draft.attribution = 'first'; }
-    }),
+    // Traverser la liste n'efface rien : ce qu'un ordre n'admet pas attend dans le brouillon.
+    exempt ? null : pick('ordre', 'Ordre des étapes', ORDERS, draft.order, (value) => { draft.order = value; }),
     exempt || draft.across === 'visitor' ? null : draft.window
       ? h('div', {}, windowFields('En moins de'), act('delai.retirer', 'Retirer le délai', () => { draft.window = null; }, 'delai.ajouter'))
       : act('delai.ajouter', 'Limiter la durée', () => { draft.window = { n: '30', unit: 'minute' }; }, 'delai.n'),
@@ -606,26 +626,37 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
   /** Change de type. L'affichage de chacun lui est propre : l'unité d'un taux, ou un lissage, n'y survit pas ; il
    *  revient avec lui. */
   const looks = new Map();
+  /** Des étapes ne sont pas des séries : l'entonnoir garde les siennes, et les autres types se partagent les leurs. */
+  const sets = new Map();
   /** Le dernier taux retiré emporte son unité, même rangée avec un autre type d'analyse. */
   function plainUnit() {
     if (draft.formulas.length) return;
     for (const look of [draft.look, looks.get('trends')?.look]) if (look?.format === 'percent') look.format = 'number';
   }
   function changeKind(kind) {
-    looks.set(draft.kind, { look: draft.look, interval: draft.interval, series: draft.series });
+    looks.set(draft.kind, { look: draft.look, interval: draft.interval });
     const back = looks.get(kind);
-    // Des étapes ne sont pas des séries : chaque type garde les siennes, et la première fois en reprend ce qu'il peut.
-    if ((kind === 'funnel') !== (draft.kind === 'funnel')) {
-      const plain = (one) => ({ ...one, math: kind === 'funnel' ? 'total' : 'sessions', property: '', lent: false });
-      draft.series = back?.series ?? (kind === 'funnel' ? draft.series.filter((one) => one.what !== 'site') : draft.series.slice(0, LIMITS.series)).map(plain);
-      while (kind === 'funnel' && draft.series.length < 2) draft.series.push(blankStep(freshLetter()));
-      draft.formulas = [];
-      if (kind === 'funnel') { mendSteps(); if (draft.interval === 'hour') draft.interval = ''; }
+    const funnel = kind === 'funnel';
+    if (funnel !== (draft.kind === 'funnel')) {
+      sets.set(!funnel, { series: draft.series, formulas: draft.formulas });
+      // La première fois, il en reprend ce qu'il peut.
+      const plain = (one) => ({ ...one, filters: one.filters.map((filter) => ({ ...filter })), events: [...one.events], math: funnel ? 'total' : 'sessions', property: '', lent: false });
+      Object.assign(draft, sets.get(funnel) ?? { series: (funnel ? draft.series.filter((one) => one.what !== 'site') : draft.series.slice(0, LIMITS.series)).map(plain), formulas: [] });
+      while (funnel && draft.series.length < 2) draft.series.push(blankStep(freshLetter()));
+      if (funnel) { mendSteps(); if (draft.interval === 'hour') draft.interval = ''; }
     }
     const only = kind !== 'trends' && draft.interval === 'hour' ? 'day' : draft.interval;
     draft.interval = back?.interval === 'hour' ? 'hour' : only;
     draft.look = back?.look ?? { chart: { stickiness: 'bars', funnel: 'steps' }[kind] ?? 'line', format: 'number', targets: [] };
     draft.kind = kind;
+  }
+
+  /** Le délai de chacun : passer d'une visite à une personne ne perd pas celui de l'autre. */
+  const windows = new Map();
+  function follow(across) {
+    windows.set(draft.across, draft.window);
+    draft.across = across;
+    draft.window = windows.has(across) ? windows.get(across) : across === 'visitor' ? usualWindow() : null;
   }
 
   function drawSettings() {
@@ -648,7 +679,7 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
         h('ol', { class: 'series-list' }, draft.series.map(stepBlock)),
         draft.series.length < (draft.order === 'any' ? LIMITS.anyOrder : LIMITS.steps) ? h('div', { class: 'adds' }, h('button', { class: 'btn quiet', type: 'button', name: 'serie.ajouter', text: 'Ajouter une étape', onclick: () => { const id = addStep(); touched('serie.ajouter', { shape: true, focus: `serie.${id}.quoi` }); } })) : null) : null,
       funnel && !exempt ? part('Qui doit aller au bout',
-        pick('qui', 'Suivre', ACROSS_CHOICES, draft.across, (value) => { draft.across = value; draft.window = value === 'visitor' ? usualWindow() : null; }),
+        pick('qui', 'Suivre', ACROSS_CHOICES, draft.across, follow),
         draft.across === 'visitor' ? windowFields('En moins de') : null) : null,
       funnel ? null : part('Ce qui est mesuré',
         h('ul', { class: 'series-list' }, (lifecycle ? draft.series.slice(0, 1) : draft.series).map(seriesBlock), trends ? draft.formulas.map(formulaBlock) : null),
@@ -681,8 +712,8 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
           draft.by.push({ on: 'session', key: free });
         }, `par.${draft.by.length}`) : null,
         draft.by.length ? pick('par.limite', 'Valeurs montrées', [3, 5, 10, 20, 50].concat([3, 5, 10, 20, 50].includes(draft.limit) ? [] : [draft.limit]).map((n) => [n, `Les ${n} premières`]), draft.limit, (value) => { draft.limit = Number(value); }) : null,
-        funnel && (draft.attribution !== 'first' || draft.by.some((one) => ['event', 'page'].includes(one.on) || (one.on === 'session' && draft.across === 'visitor'))) ? pick('par.etape', 'Valeur prise', [['first', 'À la première étape qui la donne'], ['last', 'À la dernière étape qui la donne'], ['every', 'La même à toutes les étapes'],
-          ...(draft.order === 'any' ? [] : draft.series.map((one, i) => [`step:${one.id}`, `À l’étape ${i + 1}`]))], draft.attribution === 'step' ? `step:${draft.at}` : draft.attribution, (value) => {
+        funnel && (attributionOf(draft) !== 'first' || draft.by.some((one) => ['event', 'page'].includes(one.on) || (one.on === 'session' && draft.across === 'visitor'))) ? pick('par.etape', 'Valeur prise', [['first', 'À la première étape qui la donne'], ['last', 'À la dernière étape qui la donne'], ['every', 'La même à toutes les étapes'],
+          ...(draft.order === 'any' ? [] : draft.series.map((one, i) => [`step:${one.id}`, `À l’étape ${i + 1}`]))], attributionOf(draft) === 'step' ? `step:${draft.at}` : attributionOf(draft), (value) => {
           const [attribution, at = ''] = value.split(':');
           Object.assign(draft, { attribution, at });
         }) : null),
@@ -708,13 +739,14 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
 
   const notice = h('p', { class: 'error', role: 'alert' });
   const title = canWrite
-    ? h('input', { class: 'field insight-name', name: 'nom', value: name, maxlength: 100, autocomplete: 'off', 'aria-label': 'Nom de l’analyse', oninput: (event) => { name = event.target.value; drawActions(); } })
+    ? h('input', { class: 'field insight-name', name: 'nom', value: name, maxlength: 100, autocomplete: 'off', 'aria-label': `Nom de ${words.the}`, oninput: (event) => { name = event.target.value; drawActions(); } })
     : h('h2', { class: 'insight-name', text: name });
   const actions = h('div', { class: 'insight-actions' });
   heading.append(title, actions, notice);
 
   /** Une analyse changée l'est partout où elle se montre. */
-  const stored = ({ dashboards }) => (dashboards ? `Enregistrée, aussi dans ${dashboards > 1 ? `les ${dashboards} tableaux qui la montrent` : 'le tableau qui la montre'}` : 'Enregistrée');
+  const it = words.e ? 'la' : 'le';
+  const stored = ({ dashboards }) => `Enregistré${words.e}${dashboards ? `, aussi dans ${dashboards > 1 ? `les ${dashboards} tableaux qui ${it} montrent` : `le tableau qui ${it} montre`}` : ''}`;
 
   async function save(copy) {
     await typedDates();
@@ -745,13 +777,13 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
       if (canonical(done.query) !== JSON.stringify(query)) {
         const elsewhere = update && !change.query;
         return editor(ctx, body, { draft: draftOf(done.query), saved: done, goals, access, exempt, words, only, focus: 'modifier', after: {
-          told: elsewhere ? 'Enregistrée, avec les réglages changés entre-temps' : stored(done), open, advanced: settings.querySelector('.advanced')?.open,
+          told: elsewhere ? `Enregistré${words.e}, avec les réglages changés entre-temps` : stored(done), open, advanced: settings.querySelector('.advanced')?.open,
         } });
       }
       [saved, reference, name, told] = [done, canonical(done.query), done.name, stored(done)];
       title.value = name;
       drawActions();
-      live.textContent = 'Analyse enregistrée.';
+      live.textContent = `${words.one} enregistré${words.e}.`;
     } catch (error) {
       if (error.status === 401) return ctx.fail(body)(error);
       notice.textContent = error.message;
@@ -790,7 +822,7 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
         const file = fileName(name.trim() || titleOf(source, goals)) || 'analyse';
         return [
           entry('Copier le lien', async () => {
-            if (location.href.length > LONG_LINK) { notice.textContent = canWrite ? 'Cette adresse est trop longue pour certaines messageries : enregistrez l’analyse, son lien sera court.' : 'Cette adresse est longue : une messagerie peut la couper.'; }
+            if (location.href.length > LONG_LINK) { notice.textContent = canWrite ? `Cette adresse est trop longue pour certaines messageries : enregistrez ${words.the}, son lien sera court.` : 'Cette adresse est longue : une messagerie peut la couper.'; }
             try { await navigator.clipboard.writeText(location.href); mention('Lien copié'); } catch { mention('Copiez l’adresse de la page'); }
           }, { name: 'lien' }),
           access.canShare && saved && !changed ? entry('Partager…', () => shareDialog({ root, what: { insight_id: saved.id }, name: saved.name, exempt }), { name: 'partager' }) : null,
@@ -803,12 +835,12 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
             notice.replaceChildren();
             told = '';
             drawActions();
-            actions.prepend(h('span', { class: 'told' }, 'Ajoutée à ', h('a', { href: `#p/${board.project_id}/tableaux?id=${board.id}`, text: board.name })));
-            live.textContent = `Ajoutée à ${board.name}.`;
+            actions.prepend(h('span', { class: 'told' }, `Ajouté${words.e} à `, h('a', { href: `#p/${board.project_id}/tableaux?id=${board.id}`, text: board.name })));
+            live.textContent = `Ajouté${words.e} à ${board.name}.`;
           }), { name: 'tableau' }) : null,
           canWrite && saved ? entry('Supprimer…', async () => {
-            const shown = saved.dashboards ? ` ${count(saved.dashboards, 'tableau de bord la montre : sa tuile restera vide', 'tableaux de bord la montrent : leur tuile restera vide')}.` : '';
-            if (!confirm(fr(`Supprimer l’analyse « ${saved.name} » ?${shown}`))) return;
+            const shown = saved.dashboards ? ` ${count(saved.dashboards, `tableau de bord ${it} montre : sa tuile restera vide`, `tableaux de bord ${it} montrent : leur tuile restera vide`)}.` : '';
+            if (!confirm(fr(`Supprimer ${words.the} « ${saved.name} » ?${shown}`))) return;
             try { await api(`${root}/insights/${saved.id}`, { method: 'DELETE' }); location.hash = ctx.href({ id: null, def: null }); } catch (error) { notice.textContent = error.message; }
           }, { name: 'supprimer', class: 'danger' }) : null,
         ];

@@ -5390,7 +5390,7 @@
           "analyses"
         ],
         "summary": "Où vont ceux qui s'arrêtent à une étape",
-        "description": "La page que voient ensuite, dans la même visite, ceux qui franchissent cette étape d'un entonnoir et pas la suivante. La répartition de l'entonnoir n'y compte pas.",
+        "description": "La page que voient ensuite, dans la même visite, ceux qui franchissent cette étape d'un entonnoir et pas la suivante ; sans ordre, ceux qui ont fait autant d'étapes que la lettre a de rang. La répartition de l'entonnoir n'y compte pas. Fermé sur un site mesuré sans bandeau (403).",
         "operationId": "insights_next",
         "parameters": [
           {
@@ -11483,7 +11483,8 @@
         "type": "object",
         "description": "Une tranche d'un histogramme, en secondes ; `to` null : et au-delà.",
         "required": [
-          "from"
+          "from",
+          "count"
         ],
         "properties": {
           "from": {
@@ -11501,12 +11502,8 @@
             "minimum": 0
           },
           "count": {
-            "type": [
-              "integer",
-              "null"
-            ],
+            "type": "integer",
             "format": "int64",
-            "description": "Null si moins de cinq, dans un lien de partage.",
             "minimum": 0
           }
         }
@@ -12460,7 +12457,8 @@
           "steps",
           "lines",
           "durations",
-          "valued_at"
+          "valued_at",
+          "more_values"
         ],
         "properties": {
           "steps": {
@@ -12508,7 +12506,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "Entrées qui ne sont pas au bout, mais en ont encore le temps ; null sans délai.",
+            "description": "Combien ne sont pas au bout, mais en ont encore le temps depuis leur dernière entrée ; null sans délai.",
             "minimum": 0
           },
           "valued_at": {
@@ -12519,6 +12517,10 @@
               "minimum": 0
             },
             "description": "Combien tiennent leur valeur de chaque étape. Vide sans répartition."
+          },
+          "more_values": {
+            "type": "boolean",
+            "description": "D'autres valeurs existent, qui ne sont pas dans `lines`. Toujours faux quand une ligne réunit le reste."
           }
         }
       },
@@ -12724,13 +12726,14 @@
         "required": [
           "stopped",
           "left",
-          "pages"
+          "pages",
+          "others"
         ],
         "properties": {
           "stopped": {
             "type": "integer",
             "format": "int64",
-            "description": "Combien franchissent cette étape sans franchir la suivante.",
+            "description": "Combien franchissent cette étape sans franchir la suivante. Sans ordre : combien en ont fait autant que le rang de\ncelle-ci, et pas une de plus.",
             "minimum": 0
           },
           "left": {
@@ -12747,12 +12750,9 @@
             "description": "La page qu'ils voient ensuite dans la même visite, de la plus à la moins suivie."
           },
           "others": {
-            "type": [
-              "integer",
-              "null"
-            ],
+            "type": "integer",
             "format": "int64",
-            "description": "Ceux qui voient une autre page que celles-là ; null pour un site mesuré sans bandeau.",
+            "description": "Ceux qui voient une autre page que celles-là.",
             "minimum": 0
           }
         }
@@ -13642,7 +13642,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "`trends`, `stickiness` ou `lifecycle`."
+            "description": "`trends`, `stickiness`, `lifecycle` ou `funnel`."
           },
           "created_by": {
             "type": [

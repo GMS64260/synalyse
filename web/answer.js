@@ -95,7 +95,8 @@ const GRADUATIONS = { percent: (value) => `${axisNumber(value)} %`, euro: (value
  */
 export function viewOf(answer, draft, goals) {
   const funnel = answer.kind === 'funnel';
-  const look = funnel ? { ...draft.look, format: 'percent' } : draft.look;
+  // Sans bandeau, un entonnoir n'a pas de durées à montrer, même enregistré avec elles.
+  const look = funnel ? { ...draft.look, format: 'percent', ...(answer.rounded && draft.look.chart === 'durations' ? { chart: 'steps' } : {}) } : draft.look;
   const lifecycle = answer.kind === 'lifecycle';
   const split = draft.by.length > 0;
   // Une formule se nomme F1 à F9 : « F » seul est la sixième série.
@@ -108,14 +109,14 @@ export function viewOf(answer, draft, goals) {
     const base = funnel ? 'Vont au bout' : lifecycle ? STAGES[line.id][0] : formula ? formula.label || formula.expr : seriesName(series, goals, answer.kind);
     const label = line.rest ? 'Autres' : line.labels.map((text, i) => displayLabel(draft.by[i].on === 'session' ? draft.by[i].key : '', text)).join(' · ');
     const name = !split ? base : many ? `${base} : ${label}` : label;
-    const format = formatter(look, !formulas || Boolean(formula));
+    const format = funnel && answer.rounded ? (value) => share(value / 100, true) : formatter(look, !formulas || Boolean(formula));
     // Sans bandeau, un zéro arrondi veut dire « moins de cinq visiteurs » ; seuls ces totaux-là sont exacts.
-    const exact = funnel || !answer.rounded || (series && ((series.what === 'site' && series.math !== 'total')
+    const exact = !answer.rounded || (series && ((series.what === 'site' && series.math !== 'total')
       || (series.what === 'event' && series.math === 'total' && series.events.every((event) => event === '$pageview'))));
     // Le graphique d'un cycle de vie descend les départs sous zéro ; leur nombre se lit sans signe.
     const say = (value) => {
       if (!known(value)) return '—';
-      if (!exact && value === 0) return formula ? '—' : 'moins de 5';
+      if (!exact && value === 0) return formula || funnel ? '—' : 'moins de 5';
       return format(lifecycle ? Math.abs(value) : value);
     };
     // Ce que pèse un taux : le plus petit des nombres dont il vient. Une moyenne, on ne le sait pas.
@@ -127,7 +128,7 @@ export function viewOf(answer, draft, goals) {
     const loose = line.estimated || line.previous?.estimated;
     const gap = !line.previous ? null
       : loose ? (known(line.total) && known(line.previous.total) ? { text: `contre ${line.previous.estimated ? '≈ ' : ''}${say(line.previous.total)}`, tone: '' } : null)
-        : change(line.total, line.previous.total, { format, rounded: !exact || (funnel && answer.rounded), points: look.format === 'percent' && (!formulas || Boolean(formula)), weight: weight ?? (averaged ? [Infinity, Infinity] : undefined) });
+        : change(line.total, line.previous.total, { format, rounded: !exact, points: look.format === 'percent' && (!formulas || Boolean(formula)), weight: weight ?? (averaged ? [Infinity, Infinity] : undefined) });
     // Une moyenne de nombres entiers n'a pas besoin de deux décimales, et celle de nombres arrondis, d'aucune.
     const middle = mean(line.values);
     const plain = !formula && (formulas || (look.format === 'number' && !look.decimals)) && line.values.every((value) => !known(value) || Number.isInteger(value));
@@ -148,7 +149,7 @@ export function viewOf(answer, draft, goals) {
     ? answer.axis.map((n) => ({ short: n, long: `${count(Number(n), ...STEP_NAMES[answer.interval])} de présence`, incomplete: false }))
     : answer.axis.map((start, i) => ({ ...stepLabel(start, answer.interval), incomplete: answer.incomplete.includes(i) }));
   const view = { answer, draft, look, lines, main, drawn: main.filter((line) => line.color !== null), steps, lifecycle, split };
-  return funnel ? { ...view, funnel: funnelOf(answer, draft, goals, lines), gap: split ? null : lines[0]?.gap } : view;
+  return funnel ? { ...view, funnel: funnelOf(answer, draft, goals, lines) } : view;
 }
 
 function mean(values) {
@@ -346,7 +347,7 @@ export function briefText(view) {
   if (answer.kind === 'stickiness') return legendText(view);
   const whole = !lifecycle && ['number', 'totals', 'shares', 'table', 'steps', 'durations'].includes(look.chart);
   const text = `${periodText(answer.from, answer.to)}${whole ? '' : `, ${PER_STEP[answer.interval]}`}`;
-  return `${text[0].toUpperCase()}${text.slice(1)}.${answer.compared ? ` Écart avec ${draft.compare === 'year' ? 'l’année' : 'la période'} d’avant.` : ''}`;
+  return `${text[0].toUpperCase()}${text.slice(1)}.${answer.compared && look.chart !== 'durations' ? ` Écart avec ${draft.compare === 'year' ? 'l’année' : 'la période'} d’avant.` : ''}`;
 }
 
 /** Ce que la période demandée a d'inconnu. */
@@ -394,7 +395,9 @@ function silence(view) {
   if (view.funnel ? !funnelSilence(view) : lines.some((line) => line.total || line.values.some(Boolean))) return null;
   // Rien n'est connu, ce qui ne veut pas dire que rien n'a eu lieu.
   const missing = unknowns(view);
-  if (missing.length && lines.every((line) => !known(line.total) && !line.values.some(known))) return { text: missing.join(' '), actions: ['days', 'year'] };
+  // D'un entonnoir, ce sont les entrées qui le disent : sans aucune, un taux est toujours inconnu.
+  const asked = view.funnel ? [view.funnel.whole.entered] : lines.map((line) => [line.total, ...line.values]);
+  if (missing.length && !asked.flat().some(known)) return { text: missing.join(' '), actions: ['days', 'year'] };
   if (view.funnel) return funnelSilence(view);
   const people = answer.kind !== 'trends' || draft.series.every((one) => one.math.startsWith('active_'));
   if (people) {

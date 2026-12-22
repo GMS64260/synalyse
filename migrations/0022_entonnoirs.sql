@@ -5,12 +5,15 @@
 --
 -- Une étape d'entonnoir enregistré compare un chemin ou un nom d'événement. Une étape d'analyse vise une page exacte ou
 -- des événements nommés, et peut avoir des conditions :
--- - une page exacte acceptait aussi son adresse finie par « / » : une condition sur le chemin garde les deux, sauf pour
---   un site mesuré sans bandeau, où les conditions sont fermées ;
--- - un nom d'événement comparé en partie devient la liste des événements reçus depuis quatre-vingt-dix jours qui y
---   répondent. Elle ne grandira pas seule : le nom de l'analyse finit alors par « (à revoir) ».
+-- - une page exacte acceptait aussi son adresse finie par « / » : une condition sur le chemin garde les deux. Un site
+--   mesuré sans bandeau n'a pas de conditions : l'étape y vise celle des deux écritures qu'il a le plus reçue ;
+-- - un nom d'événement comparé en partie devient la liste des vingt événements les plus reçus depuis quatre-vingt-dix
+--   jours qui y répondent. Elle ne grandira pas seule ;
+-- - un motif que les analyses n'admettent pas (src/analysis/pattern.rs) reste tel quel : l'ouvrir dira pourquoi.
 --
--- Migration légère : quelques lignes par site. Les événements ne se lisent que pour ces noms-là.
+-- Le nom de l'analyse finit par « (à revoir) » quand elle ne compte peut-être plus la même chose.
+--
+-- Migration légère : quelques lignes par site. Les événements ne se lisent que pour ces noms et ces adresses-là.
 
 DO $$
 DECLARE
@@ -23,6 +26,10 @@ DECLARE
     series   JSONB;
     names    TEXT[];
     review   BOOLEAN;
+    bare     TEXT;
+    plain    BIGINT;
+    slashed  BIGINT;
+    refused  BOOLEAN;
 BEGIN
     FOR funnel IN
         SELECT f.*, p.exempt_mode FROM funnels f JOIN projects p ON p.id = f.project_id
@@ -34,9 +41,28 @@ BEGIN
         FOR step IN SELECT value FROM jsonb_array_elements(funnel.steps) LOOP
             pattern := step ->> 'pattern';
             op := COALESCE(step ->> 'match', 'equals');
+            refused := false;
+            IF op = 'regex' THEN
+                -- La comparaison ne regarde déjà plus la casse.
+                pattern := regexp_replace(pattern, '^\(\?i\)', '');
+                refused := length(pattern) > 200 OR strpos(pattern, '&&') > 0
+                    OR regexp_replace(pattern, '\\.', '', 'g') ~ '\(\?[^:]'
+                    OR strpos(regexp_replace(pattern, '\\[dwsDWSbB[:punct:][:space:]]', '', 'g'), '\') > 0;
+                review := review OR refused;
+            END IF;
             IF step ->> 'kind' = 'page' THEN
-                IF op = 'equals' AND left(pattern, 1) = '/' AND (funnel.exempt_mode OR rtrim(pattern, '/') = '') THEN
+                IF op = 'equals' AND rtrim(pattern, '/') = '' AND pattern <> '' THEN
                     one := jsonb_build_object('page', pattern);
+                ELSIF op = 'equals' AND funnel.exempt_mode THEN
+                    bare := '/' || trim(BOTH '/' FROM pattern);
+                    SELECT count(*) FILTER (WHERE e.path = bare), count(*) FILTER (WHERE e.path = bare || '/')
+                      INTO plain, slashed FROM events e
+                     WHERE e.project_id = funnel.project_id AND e.ts >= now() - interval '90 days'
+                       AND e.name = '$pageview' AND e.path IN (bare, bare || '/');
+                    review := review OR (plain > 0 AND slashed > 0) OR left(pattern, 1) <> '/';
+                    one := jsonb_build_object('page', CASE
+                        WHEN plain = 0 AND slashed = 0 AND left(pattern, 1) = '/' THEN pattern
+                        WHEN slashed > plain THEN bare || '/' ELSE bare END);
                 ELSE
                     one := jsonb_build_object('events', jsonb_build_array('$pageview'), 'filters', jsonb_build_array(
                         jsonb_build_object('on', 'page', 'key', 'path',
@@ -49,7 +75,13 @@ BEGIN
                 names := ARRAY[pattern];
                 IF op <> 'equals' THEN
                     review := true;
-                    -- Un motif que PostgreSQL ne sait pas lire garde l'étape telle quelle, à refaire.
+                END IF;
+                IF op = 'equals' AND pattern IN ('outlink', 'download', 'matomo_goal') THEN
+                    -- Sans bandeau, une étape n'a qu'un nom : celui sous lequel l'événement est rangé.
+                    names := CASE WHEN funnel.exempt_mode THEN ARRAY['$' || pattern] ELSE ARRAY['$' || pattern, pattern] END;
+                -- Sans bandeau, un nom peu reçu ne se dit pas. Une répétition comptée pourrait coûter cher à lire.
+                ELSIF op <> 'equals' AND NOT funnel.exempt_mode AND NOT refused
+                    AND NOT (op = 'regex' AND strpos(pattern, '{') > 0) THEN
                     BEGIN
                         SELECT COALESCE(NULLIF(array_agg(found.name), '{}'), names) INTO names FROM (
                             SELECT e.name FROM events e
@@ -63,15 +95,14 @@ BEGIN
                              GROUP BY e.name ORDER BY count(*) DESC, e.name LIMIT 20) found;
                     EXCEPTION WHEN invalid_regular_expression THEN names := ARRAY[pattern];
                     END;
-                ELSIF pattern IN ('outlink', 'download', 'matomo_goal') THEN
-                    names := ARRAY['$' || pattern, pattern];
                 END IF;
                 one := jsonb_build_object('events', to_jsonb(names));
             END IF;
             one := one || jsonb_build_object('id', chr(65 + rank));
-            -- Sans nom à elle, une étape portait déjà ce qu'elle compare.
-            IF COALESCE(step ->> 'name', '') NOT IN ('', left(pattern, 80)) OR one ? 'filters' THEN
-                one := one || jsonb_build_object('label', COALESCE(NULLIF(step ->> 'name', ''), left(pattern, 80)));
+            -- Sans nom à elle, une étape portait ce qu'elle compare : l'écran le dit déjà, et un nom sort par les liens de
+            -- partage.
+            IF COALESCE(step ->> 'name', '') NOT IN ('', left(step ->> 'pattern', 80)) THEN
+                one := one || jsonb_build_object('label', step ->> 'name');
             END IF;
             series := series || jsonb_build_array(one);
             rank := rank + 1;

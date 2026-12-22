@@ -23,7 +23,7 @@ use crate::error::AppError;
 use crate::exempt;
 use crate::report;
 use crate::store::pg::goals::{self, Goal};
-use crate::store::pg::journeys::{self, Reading};
+use crate::store::pg::journeys::{self, Next, Reading};
 use crate::store::pg::trends::{self, Drawn, Frame, Kept, Line};
 use crate::store::{DayRange, Filters, QueryContext, day_start};
 
@@ -588,10 +588,20 @@ impl Plan {
 }
 
 impl Plan {
+    /// Où vont ceux qui s'arrêtent à l'étape de ce rang ; null si la définition n'est pas un entonnoir.
+    pub async fn next(&self, client: &impl GenericClient, rank: usize) -> Result<Option<Next>, AppError> {
+        let Query::Funnel(funnel) = &self.query else { return Ok(None) };
+        let kept = trends::kept(client, &self.scope).await?;
+        // Sans sa répartition : la question porte sur l'ensemble.
+        let frame = Frame { by: &[], ..self.frame(self.range(self.span)?, self.buckets(self.span), kept) };
+        let asked = Reading { funnel, goals: &self.goals, labels: None, now: self.now, stop: Some(rank) };
+        journeys::next(client, &self.scope, &frame, &asked).await.map(Some)
+    }
+
     async fn funnel(&self, client: &impl GenericClient, funnel: &Funnel, kept: Kept) -> Result<Answer, AppError> {
         let range = self.range(self.span)?;
         let frame = self.frame(range, self.buckets(self.span), kept);
-        let mut asked = Reading { funnel, goals: &self.goals, labels: None, now: self.now };
+        let mut asked = Reading { funnel, goals: &self.goals, labels: None, now: self.now, stop: None };
         let (labels, current) = journeys::read(client, &self.scope, &frame, &asked).await?;
         let mut answer = self.answer(&frame);
         // Qui est entré il y a peu a encore le temps d'aboutir : le taux de ces pas va monter.

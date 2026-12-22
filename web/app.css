@@ -355,10 +355,6 @@ pre.snippet { background: var(--surface); border: 1px solid var(--schiste); bord
 .editor h1 { font-size: 22px; letter-spacing: -0.02em; }
 .editor-name { display: grid; gap: 6px; font-weight: 600; font-size: 14px; max-width: 420px; }
 .editor .hint { margin: 0; }
-.step-editor { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
-.step-editor li { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-.step-editor .grow { flex: 1 1 200px; min-width: 0; }
-.step-editor .btn { min-height: 36px; padding: 6px 12px; }
 .editor > .btn { justify-self: start; }
 
 /* ——— Parcours ——— */

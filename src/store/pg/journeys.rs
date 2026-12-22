@@ -4,19 +4,26 @@
 //!
 //! Les conditions communes choisissent la visite où l'on entre ; celles d'une étape portent sur son événement.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Duration, NaiveDateTime, Utc};
 use futures_util::{TryStreamExt, pin_mut};
+use serde::Serialize;
 use tokio_postgres::GenericClient;
+use utoipa::ToSchema;
 
 use super::goals::Goal;
-use super::session_where;
 use super::trends::{At, Frame, Scan, columns, ranked};
+use super::{Sql, session_where};
 use crate::analysis::insight::{Condition, Matching, On, Op, Series, What};
-use crate::analysis::journey::{Calculator, Hit, Outcome};
+use crate::analysis::journey::{Calculator, Hit, Outcome, Stop};
 use crate::analysis::steps::{Across, Attribution, Funnel, Order, Window};
 use crate::error::AppError;
-use crate::exempt;
-use crate::store::{QueryContext, action_sql};
+use crate::exempt::{self, Crowd};
+use crate::store::{PAGEVIEW, QueryContext, action_sql};
+
+/// Pages montrées à la suite d'une étape.
+const NEXT_PAGES: usize = 5;
 
 /// Un entonnoir sur les jours d'un `Frame`.
 pub struct Reading<'a> {
@@ -27,6 +34,18 @@ pub struct Reading<'a> {
     pub labels: Option<&'a [Vec<String>]>,
     /// Instant de la lecture, après lequel rien ne compte pour une personne, et d'où se juge un délai écoulé.
     pub now: DateTime<Utc>,
+    /// Étape dont on veut savoir qui s'y arrête.
+    pub stop: Option<usize>,
+}
+
+impl Reading<'_> {
+    /// Fin de ce qui se lit. Une personne se suit jusqu'au bout du délai, mais jamais après l'instant de la lecture.
+    fn end(&self, frame: &Frame<'_>) -> DateTime<Utc> {
+        match self.funnel.across {
+            Across::Visitor => horizon(frame.range.end, self.funnel).min(self.now),
+            Across::Visit => frame.range.events_end(),
+        }
+    }
 }
 
 /// Dernier instant où une suite commencée dans la période peut aboutir : une visite dure un jour au plus.
@@ -161,7 +180,7 @@ pub async fn read(
     frame: &Frame<'_>,
     asked: &Reading<'_>,
 ) -> Result<(Vec<Vec<String>>, Outcome), AppError> {
-    let Reading { funnel, goals, labels, now } = *asked;
+    let Reading { funnel, goals, labels, now, stop } = *asked;
     let person = funnel.across == Across::Visitor;
     let limit = match labels {
         Some(labels) => labels.len(),
@@ -170,7 +189,8 @@ pub async fn read(
     };
     let rules = funnel.rules(scope.exempt);
     let mut calculator =
-        Calculator::new(rules, !person, limit, frame.buckets.starts.len(), now.timestamp_millis(), scope.exempt);
+        Calculator::new(rules, !person, limit, frame.buckets.starts.len(), now.timestamp_millis(), scope.exempt)
+            .stopping(stop);
     if frame.buckets.void.len() == frame.buckets.starts.len() {
         return Ok((labels.map(<[_]>::to_vec).unwrap_or_default(), calculator.finish()));
     }
@@ -178,9 +198,7 @@ pub async fn read(
     let mut scan = Scan::bare(scope, frame);
     let (project, start) = (scan.sql.bind(scope.id), scan.sql.bind(frame.range.start));
     let end = scan.sql.bind(frame.range.end);
-    // Une personne se suit jusqu'au bout du délai, mais jamais après l'instant de la lecture.
-    let last = if person { horizon(frame.range.end, funnel).min(now) } else { frame.range.events_end() };
-    let last = scan.sql.bind(last);
+    let last = scan.sql.bind(asked.end(frame));
     let bounds = format!("e.project_id = {project} AND e.ts >= {start} AND e.ts < {last}");
     let started = entries(&mut scan, scope, &bounds)?.map(|visits| format!("s.id IN ({visits})"));
 
@@ -206,13 +224,14 @@ pub async fn read(
     };
     let people = scan.people();
     let hits = format!(
-        "SELECT {split}{who} AS who, s.actor_id AS visitor, {known} AS known, e.ts, e.uuid, {mask} AS mask,
+        "SELECT {split}{who} AS who, s.actor_id AS visitor, {visit} AS visit, {known} AS known, e.ts, e.uuid, {mask} AS mask,
                 {barred} AS barred, {entry} AS at
            FROM (SELECT e.session_id, e.ts, e.uuid, {steps} AS mask, {out} AS barred{texts}
                    FROM events e WHERE {bounds} AND ({targets}) OFFSET 0) e
            JOIN sessions s ON s.id = e.session_id{people}
           WHERE {visits}",
         who = if person { "s.actor_id" } else { "s.id" },
+        visit = if stop.is_some() { "s.id" } else { "0::int8" },
         known = if person { "s.identified" } else { "true" },
         mask = steps.after("e.mask"),
         barred = barred.after("e.barred"),
@@ -228,12 +247,13 @@ pub async fn read(
     let first = if funnel.order == Order::Any { every } else { 1 };
     let useful = if funnel.order == Order::Strict { "true" } else { "(h.mask <> 0 OR h.barred <> 0)" };
     let place = "CASE WHEN h.mask = 0 THEN 2147483647 ELSE h.mask & -h.mask END";
-    let columns = "h.who, h.visitor, h.known, (EXTRACT(EPOCH FROM h.ts) * 1000)::int8 AS ms, h.mask, h.barred, h.at";
+    let columns =
+        "h.who, h.visitor, h.known, (EXTRACT(EPOCH FROM h.ts) * 1000)::int8 AS ms, h.mask, h.barred, h.at, h.visit";
     let kept = format!("{useful} AND (h.known OR (h.at IS NOT NULL AND h.mask & {first} <> 0))");
     scan.sql.text = if frame.by.is_empty() {
         format!(
             "WITH hits AS ({hits})
-             SELECT {columns}, 0::int4, false, NULL::text[]
+             SELECT {columns}, 0::int4 AS rank, false AS blank, NULL::text[] AS labels
                FROM hits h WHERE {kept} ORDER BY h.who, h.known, h.ts, {place}, h.uuid"
         )
     } else {
@@ -244,9 +264,9 @@ pub async fn read(
         // Les valeurs montrées d'abord, dans leur ordre.
         format!(
             "WITH hits AS ({hits}), top AS ({top})
-             SELECT who, visitor, known, ms, mask, barred, at, rank, blank, labels FROM (
+             SELECT who, visitor, known, ms, mask, barred, at, visit, rank, blank, labels FROM (
                  SELECT t.rank::int8 AS who, 0::int8 AS visitor, true AS known, 0::int8 AS ms, 0 AS mask, 0 AS barred,
-                        NULL::timestamp AS at, t.rank, false AS blank, ARRAY[{shown}] AS labels,
+                        NULL::timestamp AS at, 0::int8 AS visit, t.rank, false AS blank, ARRAY[{shown}] AS labels,
                         NULL::timestamptz AS ts, 0 AS place, NULL::uuid AS uuid
                    FROM top t
                  UNION ALL
@@ -260,23 +280,98 @@ pub async fn read(
     let rows = client.query_raw(&scan.sql.text, scan.sql.refs()).await?;
     pin_mut!(rows);
     while let Some(row) = rows.try_next().await? {
-        if let Some(labels) = row.get::<_, Option<Vec<String>>>(9) {
+        if let Some(labels) = row.get::<_, Option<Vec<String>>>(10) {
             values.push(labels);
             continue;
         }
         calculator.push(&Hit {
             who: row.get(0),
             visitor: row.get(1),
+            visit: row.get(7),
             known: row.get(2),
             ts: row.get(3),
             mask: row.get::<_, i32>(4) as u16,
             excluded: row.get::<_, i32>(5) as u8,
             entry: row.get::<_, Option<NaiveDateTime>>(6).and_then(|at| frame.buckets.rank(at)),
-            rank: row.get::<_, i32>(7) as usize,
-            blank: row.get(8),
+            rank: row.get::<_, i32>(8) as usize,
+            blank: row.get(9),
         });
     }
     Ok((values, calculator.finish()))
+}
+
+/// Où vont ceux qui s'arrêtent à une étape.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[schema(as = FunnelNext)]
+pub struct Next {
+    /// Combien franchissent cette étape sans franchir la suivante.
+    stopped: u64,
+    /// Ceux dont la visite finit sans autre page.
+    left: u64,
+    /// La page qu'ils voient ensuite dans la même visite, de la plus à la moins suivie.
+    pages: Vec<NextPage>,
+    /// Ceux qui voient une autre page que celles-là ; null pour un site mesuré sans bandeau.
+    others: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[schema(as = FunnelNextPage)]
+pub struct NextPage {
+    path: String,
+    count: u64,
+}
+
+/// Lit où vont ceux qui s'arrêtent à l'étape `asked.stop`.
+pub async fn next(
+    client: &impl GenericClient,
+    scope: &QueryContext,
+    frame: &Frame<'_>,
+    asked: &Reading<'_>,
+) -> Result<Next, AppError> {
+    let (_, Outcome { stops, .. }) = read(client, scope, frame, asked).await?;
+    let mut visitors = HashMap::with_capacity(stops.len());
+    let (mut visits, mut instants) = (Vec::with_capacity(stops.len()), Vec::with_capacity(stops.len()));
+    for Stop { visit, visitor, ts } in stops {
+        visitors.insert(visit, visitor);
+        visits.push(visit);
+        instants.push(ts);
+    }
+    let mut sql = Sql::new();
+    let (project, start) = (sql.bind(scope.id), sql.bind(frame.range.start));
+    let (last, visits, instants) = (sql.bind(asked.end(frame)), sql.bind(visits), sql.bind(instants));
+    sql.text = format!(
+        "SELECT DISTINCT ON (p.visit) p.visit, e.path
+           FROM unnest({visits}::int8[], {instants}::int8[]) AS p(visit, ms)
+           JOIN events e ON e.session_id = p.visit AND (EXTRACT(EPOCH FROM e.ts) * 1000)::int8 > p.ms
+          WHERE e.project_id = {project} AND e.ts >= {start} AND e.ts < {last} AND e.name = '{PAGEVIEW}'
+          ORDER BY p.visit, e.ts, e.uuid"
+    );
+    let mut stopped = Crowd::default();
+    let mut left = visitors.clone();
+    let mut pages: HashMap<String, Crowd> = HashMap::new();
+    let met = |visitor: i64| scope.exempt.then_some(visitor);
+    visitors.values().for_each(|visitor| stopped.add(met(*visitor)));
+    let rows = client.query_raw(&sql.text, sql.refs()).await?;
+    pin_mut!(rows);
+    while let Some(row) = rows.try_next().await? {
+        if let Some(visitor) = left.remove(&row.get(0)) {
+            pages.entry(row.get(1)).or_default().add(met(visitor));
+        }
+    }
+    let mut out = Crowd::default();
+    left.values().for_each(|visitor| out.add(met(*visitor)));
+
+    let shown = |crowd: &Crowd| if scope.exempt { crowd.shown() } else { crowd.visits };
+    let mut pages: Vec<NextPage> = pages
+        .into_iter()
+        .map(|(path, crowd)| NextPage { count: shown(&crowd), path })
+        .filter(|one| one.count > 0)
+        .collect();
+    // L'ordre suit les nombres montrés : il ne dit rien de plus qu'eux.
+    pages.sort_by(|one, other| other.count.cmp(&one.count).then_with(|| one.path.cmp(&other.path)));
+    let others = (!scope.exempt).then(|| pages.iter().skip(NEXT_PAGES).map(|one| one.count).sum());
+    pages.truncate(NEXT_PAGES);
+    Ok(Next { stopped: shown(&stopped), left: shown(&out), pages, others })
 }
 
 /// Ce qui classe les valeurs d'une répartition : combien de visites ou de personnes la portent là où elle compte.

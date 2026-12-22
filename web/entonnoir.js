@@ -15,10 +15,12 @@ export const windowText = ({ n, unit }) => count(Number(n), ...UNITS[unit]);
 /** Nom d'une étape : celui qu'on lui a donné, sinon ce qui la valide. */
 export function stepName(one, goals = []) {
   if (one.label) return one.label;
-  const what = one.what === 'page' ? one.page || 'Page à choisir'
-    : one.what === 'event' ? (one.events ?? []).filter(Boolean).map(eventLabel).join(' ou ') || 'Événement à choisir'
-      : one.what === 'goal' ? goals.find((goal) => String(goal.id) === String(one.goal))?.name ?? (one.goal ? 'Objectif supprimé' : 'Objectif à choisir') : 'N’importe quelle action';
   const filters = (one.filters ?? []).filter((filter) => filter.key);
+  const pages = one.what === 'event' && one.events?.length === 1 && one.events[0] === '$pageview';
+  const what = one.what === 'page' ? one.page || 'Page à choisir'
+    : pages ? (filters.length ? 'Page' : 'N’importe quelle page')
+      : one.what === 'event' ? (one.events ?? []).filter(Boolean).map(eventLabel).join(' ou ') || 'Événement à choisir'
+        : one.what === 'goal' ? goals.find((goal) => String(goal.id) === String(one.goal))?.name ?? (one.goal ? 'Objectif supprimé' : 'Objectif à choisir') : 'N’importe quelle action';
   if (!filters.length) return what;
   return `${what} (${filters.length > 1 ? count(filters.length, 'condition', 'conditions') : conditionText(filters[0])})`;
 }
@@ -81,6 +83,13 @@ export function stepsChart(view, { after = null } = {}) {
         fr(` (${share(part(drop, whole.reached[i]), answer.rounded)}) après cette étape. `), after?.(i) ?? null) : null);
   });
   return h('div', { class: 'funnel etapes' }, headline(view), h('ol', { class: 'funnel-steps' }, steps));
+}
+
+/** Où vont ceux qui s'arrêtent à une étape, en une phrase. */
+export function nextText({ stopped, left, pages, others }) {
+  if (!stopped) return 'Trop peu pour dire où ils vont.';
+  const ways = [left ? `${nf.format(left)} ${left > 1 ? 'quittent' : 'quitte'} le site` : '', ...pages.map(({ path, count: n }) => `${nf.format(n)} ${n > 1 ? 'vont' : 'va'} sur ${path}`), others ? `${nf.format(others)} ailleurs` : ''].filter(Boolean);
+  return ways.length ? `Ensuite, ${ways.join(', ')}.` : 'Trop peu pour dire où ils vont.';
 }
 
 const binText = ({ from, to }) => {

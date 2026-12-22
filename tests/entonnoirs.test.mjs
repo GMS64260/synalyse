@@ -238,6 +238,49 @@ test('une personne reconnue se suit d\'une visite à l\'autre, dans le délai', 
   assert.deepEqual(early.funnel.lines[0].reached, [3, 1]);
 });
 
+test('où vont ceux qui s\'arrêtent à une étape', async () => {
+  const names = ['home', 'product', 'add'];
+  const next = (step, { query = {}, params = '', auth = { cookie } } = {}) => call('POST', url(site, `/next?step=${step}${params}`), { ...auth, body: { kind: 'funnel', period: NOVEMBER, series: series(names), ...query } });
+  for (const [rank, step] of [[0, 'A'], [1, 'B']]) {
+    const stops = visits.map((v) => [v, best(v.actions, names.map((name) => STEPS[name][1]))]).filter(([, path]) => path.length === rank + 1);
+    const pages = new Map();
+    for (const [v, path] of stops) {
+      const after = v.actions.find((a) => a.type === 'page' && a.ts > path.at(-1));
+      const seen = after ? pathOf(after.url) : null;
+      pages.set(seen, (pages.get(seen) ?? 0) + 1);
+    }
+    const left = pages.get(null) ?? 0;
+    pages.delete(null);
+    const ranked = [...pages].map(([path, n]) => ({ path, count: n })).sort((a, b) => b.count - a.count || (a.path < b.path ? -1 : 1));
+    const { status, body } = await next(step);
+    assert.equal(status, 200, JSON.stringify(body));
+    assert.ok(stops.length > 0);
+    assert.deepEqual(body, { stopped: stops.length, left, pages: ranked.slice(0, 5), others: ranked.slice(5).reduce((n, one) => n + one.count, 0) });
+  }
+  // La répartition n'y change rien, un filtre si.
+  const split = { breakdown: { by: [{ on: 'session', key: 'browser' }] }, attribution: 'every' };
+  assert.deepEqual((await next('A', { query: split })).body, (await next('A')).body);
+  assert.ok((await next('A', { params: '&browser=Firefox' })).body.stopped < (await next('A')).body.stopped);
+  assert.equal((await next('A', { query: { across: 'visitor' } })).status, 200);
+  for (const step of ['C', 'Z', '']) assert.equal((await next(step)).status, 400, step);
+  assert.equal((await next('A', { query: { kind: 'trends' } })).status, 400);
+  const { token } = await newToken(cookie, site.id, 'read');
+  assert.equal((await next('A', { auth: { token } })).status, 200);
+  const secret = { exclude: [{ what: { ...cart, filters: [{ on: 'event', key: 'produit', op: 'is', values: ['tapis-laine'] }] } }] };
+  assert.equal((await next('A', { auth: { token }, query: secret })).status, 403);
+});
+
+test('la liste des analyses se lit par type', async () => {
+  const shop = await newProject(cookie);
+  for (const [name, query] of [['Suite', { kind: 'funnel', series: [page('/a'), page('/b')] }], ['Courbe', { kind: 'trends', series: [{}] }]]) {
+    assert.equal((await call('POST', url(shop), { cookie, body: { name, query } })).status, 200);
+  }
+  const names = async (params) => (await call('GET', url(shop, params), { cookie })).body.insights.map((one) => one.name);
+  assert.deepEqual(await names('?kind=funnel'), ['Suite']);
+  assert.deepEqual(await names('?kind=retention'), []);
+  assert.deepEqual(await names(''), ['Courbe', 'Suite']);
+});
+
 test('ce qui n\'a pas de sens est refusé, avec une phrase', async () => {
   const two = [page('/a'), page('/b')];
   const cases = [
@@ -287,6 +330,11 @@ test('sans bandeau : des nombres à la dizaine, et aucun réglage qui isole quel
     const shorter = await answer(site, { series: series(names.slice(0, 2)) });
     assert.deepEqual(shorter.funnel.lines[0].reached, whole.reached.slice(0, 2));
     assert.deepEqual(shorter.funnel.lines[0].median, whole.median.slice(0, 1), 'l\'étape ajoutée ne change rien aux autres');
+    const onward = await call('POST', url(site, '/next?step=B'), { cookie, body: { kind: 'funnel', period: NOVEMBER, series: series(names) } });
+    assert.equal(onward.status, 200, JSON.stringify(onward.body));
+    assert.equal(onward.body.others, null);
+    assert.ok([onward.body.stopped, onward.body.left, ...onward.body.pages.map((one) => one.count)].every((n) => n % 10 === 0));
+    assert.ok(onward.body.pages.every((one) => one.count > 0));
     const two = series(['home', 'cart']);
     for (const more of [
       { across: 'visitor' }, { order: 'any' }, { order: 'strict' }, { window: { n: 1, unit: 'hour' } }, { timing: { from: 'A', to: 'B' } },

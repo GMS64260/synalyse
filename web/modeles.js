@@ -7,6 +7,29 @@ import { count, cut } from './ui.js';
 const SITES = 24;
 const sized = (text, most = 100) => (text.length > most ? `${cut(text, most - 1)}…` : text);
 
+/** Entonnoirs que le site peut montrer, d'après ses pages, ses événements et ses objectifs : [titre, ce qu'il montre,
+ *  définition]. Une vitrine mène à sa page de contact, une boutique du panier à la commande, une application à
+ *  l'inscription. */
+export function funnelsFor({ pages, events, goals, exempt }) {
+  const funnel = (...steps) => ({ kind: 'funnel', series: steps.map((step, i) => ({ id: LETTERS[i], ...step })), period: '90d' });
+  const [home, any] = [{ page: '/' }, { events: ['$pageview'] }];
+  const event = (pattern) => events.find((name) => !name.startsWith('$') && pattern.test(name));
+  const page = (pattern) => pages.find((path) => path !== '/' && pattern.test(path));
+  const [cart, order] = [event(/panier|cart/i), event(/commande|achat|paiement|order|purchase|payment/i)];
+  const joined = event(/inscription|compte cr|sign.?up|register/i);
+  const contact = page(/contact|devis|rendez-vous|reserv/i);
+  const second = pages.find((path) => path !== '/' && path !== contact);
+  const start = pages.includes('/') ? home : any;
+  const goal = goals.find((one) => !exempt || one.kind !== 'page_prefix');
+  return [
+    cart && order && cart !== order ? ['Du panier à la commande', `Où l’on s’arrête entre « ${cart} » et « ${order} ».`, funnel(start, { events: [cart] }, { events: [order] })] : null,
+    joined ? ['De l’arrivée à l’inscription', `La part des visites qui vont jusqu’à « ${joined} ».`, funnel(any, { events: [joined] })] : null,
+    goal ? [`Jusqu’à « ${goal.name} »`, 'La part des visites qui atteignent cet objectif, et en combien de temps.', funnel(any, { goal: goal.id })] : null,
+    contact ? ['De l’accueil à la prise de contact', `Où l’on s’arrête avant ${contact}.`, funnel(start, ...(second ? [{ page: second }] : []), { page: contact })]
+      : second && pages.includes('/') ? [`De l’accueil à ${sized(second, 40)}`, 'Deux pages à changer d’un clic, et d’autres à ajouter.', funnel(home, { page: second })] : null,
+  ].filter(Boolean);
+}
+
 /** Modèles : [titre, ce qu'il montre, tableau prêt à créer]. Ils ne proposent que ce que le site peut montrer. */
 export function modelsOf(project, goals, { sites = [], writes = () => false, org = '' } = {}) {
   const exempt = project.exempt_mode;

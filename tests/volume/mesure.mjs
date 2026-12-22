@@ -197,6 +197,9 @@ async function reads() {
     out.push(await timed('fil de la personne la plus active (100)', 'GET', `${base}/visitors/${busiest[0][0]}/events?limit=100`));
   }
   const quantity = { on: 'event', key: 'quantite' };
+  const quarter = { from: shift(yesterday, -89), to: yesterday };
+  const any = { events: ['$pageview'] };
+  const funnel = { kind: 'funnel', series: [{ page: '/' }, { page: '/tarifs' }, { events: ['Formulaire envoyé'] }] };
   const analyses = {
     'tout le site, visiteurs': { series: [{ math: 'visitors' }] },
     'trois séries et une formule, comparées': { compare: 'previous', formulas: [{ expr: 'B/A*100' }],
@@ -215,11 +218,17 @@ async function reads() {
       breakdown: { by: [{ on: 'page', key: 'path' }], limit: 50 } },
     assiduité: { kind: 'stickiness', series: [{}] },
     'cycle de vie': { kind: 'lifecycle', series: [{}] },
+    entonnoir: funnel,
+    'entonnoir de 90 jours, réparti et comparé': { ...funnel, period: quarter, compare: 'previous', breakdown: { by: [{ on: 'session', key: 'browser' }], limit: 10 } },
+    'entonnoir par personne': { ...funnel, across: 'visitor' },
+    'entonnoir de 90 jours, douze étapes fréquentes': { ...funnel, period: quarter, series: Array(12).fill(any) },
+    'entonnoir de 90 jours, huit étapes sans ordre': { ...funnel, period: quarter, order: 'any', series: Array(8).fill(any) },
   };
   for (const [label, query] of Object.entries(analyses)) {
     out.push(await timed(`analyse 30 j : ${label}`, 'POST', `${base}/insights/preview?refresh=true`,
       { kind: 'trends', interval: 'day', period: { from: shift(yesterday, -29), to: yesterday }, ...query }));
   }
+  out.push(await timed('suite d\'une étape, 90 j', 'POST', `${base}/insights/next?step=A&refresh=true`, { ...funnel, period: quarter }));
   for (const what of ['events', 'properties?on=event', 'values?on=event&key=module']) {
     out.push(await timed(`catalogue ${what}`, 'GET', `${base}/insights/catalog/${what}`));
   }

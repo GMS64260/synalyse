@@ -114,12 +114,10 @@ function render() {
   if (!me.projects.length) return renderNewProject(true);
   if (!project) return go(`p/${me.projects[0].id}`);
   if (route.sub === 'installation') return renderInstall(project);
-  if (route.sub === 'analyses') {
-    return renderAnalyses(shell(project, route.params, 'analyses', { dated: false }), accessTo(project));
-  }
+  if (route.sub === 'analyses') return renderAnalyses(shell(project, route.params, 'analyses', { dated: false }), accessTo(project));
+  if (route.sub === 'entonnoirs') return renderAnalyses(shell(project, route.params, 'entonnoirs', { dated: false }), accessTo(project), 'funnel');
   if (route.sub === 'tableaux') return renderDashboards(shell(project, route.params, 'tableaux', { dated: false }), accessTo(project));
   if (route.sub === 'objectifs') return renderGoals(project, route.params);
-  if (route.sub === 'entonnoirs') return renderFunnels(project, route.params);
   if (route.sub === 'parcours') return renderPaths(project, route.params);
   if (route.sub === 'enregistrements') return renderRecordings(project, route.params);
   if (route.sub === 'retention') return renderRetention(project, route.params);
@@ -852,155 +850,6 @@ function goalEditor(ctx, existing) {
   h('label', { class: 'editor-name' }, 'Déclencheur', kind),
   h('label', { class: 'editor-name' }, valueLabel, value), notice,
   h('div', { class: 'row-actions' }, save, h('a', { class: 'btn quiet', href: ctx.href({ edit: null }), text: 'Annuler' }), remove));
-}
-
-// ——— Entonnoirs ———
-
-const STEP_KINDS = [['page', 'Page vue'], ['event', 'Événement']];
-const STEP_MATCHES = [['equals', 'est'], ['starts_with', 'commence par'], ['contains', 'contient'], ['ends_with', 'finit par'], ['regex', 'correspond à (regex)']];
-/** Brouillon en cours d'édition : survit aux rechargements de l'écran, pas à celui de la page. */
-let funnelDraft = null;
-
-async function renderFunnels(project, params) {
-  const ctx = shell(project, params, 'entonnoirs');
-  const body = h('div', {}, h('p', { class: 'empty', text: 'Chargement…' }));
-  ctx.show(body);
-  let funnels;
-  try {
-    funnels = (await api(`${ctx.root}/funnels`)).funnels;
-  } catch (error) {
-    return ctx.fail(body)(error);
-  }
-  if (ctx.stale()) return;
-
-  const editing = params.get('edit');
-  if (editing) return funnelEditor(ctx, body, funnels, editing === 'new' ? null : funnels.find((f) => String(f.id) === editing));
-  funnelDraft = null;
-
-  if (!funnels.length) {
-    return body.replaceChildren(h('section', { class: 'slab blank' },
-      h('h1', { text: 'Voyez où vos visiteurs abandonnent' }),
-      h('p', { text: "Un entonnoir suit une suite d'étapes, par exemple accueil, fiche produit, panier, commande, et compte les visites qui franchissent chacune." }),
-      h('button', { class: 'btn', type: 'button', text: 'Créer un entonnoir', onclick: () => ctx.update({ edit: 'new' }) })));
-  }
-  const current = funnels.find((f) => String(f.id) === params.get('funnel')) || funnels[0];
-  const report = h('div', {}, h('p', { class: 'empty', text: 'Calcul…' }));
-  body.replaceChildren(
-    h('div', { class: 'toolbar' },
-      h('select', { class: 'field', 'aria-label': 'Entonnoir', onchange: (e) => ctx.update({ funnel: e.target.value }) },
-        funnels.map((f) => h('option', { value: f.id, text: f.name, selected: f.id === current.id }))),
-      h('button', { class: 'btn quiet', type: 'button', text: 'Modifier', onclick: () => ctx.update({ edit: String(current.id) }) }),
-      h('button', { class: 'btn quiet', type: 'button', text: 'Nouvel entonnoir', onclick: () => ctx.update({ edit: 'new' }) })),
-    report);
-  api(`${ctx.root}/funnels/${current.id}/report?${ctx.range()}`)
-    .then((data) => !ctx.stale() && report.replaceChildren(funnelReport(data)))
-    .catch(ctx.fail(report));
-}
-
-function funnelReport(data) {
-  if (!data.entered) {
-    const all = data.sessions_in_period;
-    return h('section', { class: 'slab blank' }, h('p', { text: !all ? 'Aucune visite sur cette période.'
-      : data.rounded ? `Moins de cinq visiteurs ont franchi la première étape, sur ${count(all, 'visite', 'visites')} dans la période. Choisissez une période plus longue, ou vérifiez cette étape.`
-        : `Aucune des ${nf.format(all)} visites de la période n'a franchi la première étape. Vérifiez son motif.` }));
-  }
-  const steps = data.steps.map((step, i) => {
-    const bar = h('div', { class: 'funnel-bar' }, h('i'));
-    bar.firstChild.style.width = `${Math.max(0.5, step.rate_from_start * 100)}%`;
-    if (i > 0) {
-      const lost = h('b');
-      lost.style.left = `${step.rate_from_start * 100}%`;
-      lost.style.width = `${(data.steps[i - 1].rate_from_start - step.rate_from_start) * 100}%`;
-      bar.append(lost);
-    }
-    const next = step.next_after_drop.map((n) => n.exit ? `${nf.format(n.sessions)} quittent le site` : `${nf.format(n.sessions)} vont sur ${n.path}`).join(', ');
-    const drop = step.dropped > 0 ? h('p', { class: 'funnel-drop' },
-      h('strong', { text: `${nf.format(step.dropped)} ${step.dropped > 1 ? 'abandons' : 'abandon'}` }),
-      ` (${share(step.dropped / step.sessions, data.rounded)}) après cette étape`, next ? ` : ${next}` : '', '.') : null;
-    return h('li', { class: 'funnel-step' },
-      h('div', { class: 'funnel-head' },
-        h('span', { class: 'funnel-name' }, h('span', { class: 'funnel-index', text: String(i + 1) }), step.name),
-        h('span', { class: 'funnel-figures' }, h('strong', { text: nf.format(step.sessions) }), step.sessions > 1 ? ' visites' : ' visite',
-          i > 0 ? h('span', { text: ` · ${share(step.rate_from_previous, data.rounded)} de l'étape précédente` }) : null,
-          i > 0 && step.median_seconds_from_previous !== null ? h('span', { text: ` · ${duration(step.median_seconds_from_previous)} en médiane` }) : null)),
-      bar, drop);
-  });
-  return h('section', { class: 'slab funnel' },
-    h('p', { class: 'funnel-summary' }, h('strong', { text: share(data.conversion_rate, data.rounded) }),
-      ` des visites entrées dans l'entonnoir vont au bout : ${nf.format(data.converted)} sur ${nf.format(data.entered)}.`),
-    h('ol', { class: 'funnel-steps' }, steps),
-    data.rounded ? h('p', { class: 'hint', text: `${ROUNDED} Les taux se calculent sur ces nombres.` }) : null);
-}
-
-async function funnelEditor(ctx, body, funnels, existing) {
-  if (!funnelDraft || funnelDraft.id !== (existing?.id ?? null)) {
-    funnelDraft = existing
-      ? { id: existing.id, name: existing.name, steps: existing.steps.map((s) => ({ ...s })) }
-      : { id: null, name: '', steps: [{ name: '', kind: 'page', match: 'equals', pattern: '' }, { name: '', kind: 'page', match: 'equals', pattern: '' }] };
-  }
-  const draft = funnelDraft;
-  const error = h('p', { class: 'error', role: 'alert' });
-  const preview = h('div', {});
-  const list = h('ol', { class: 'step-editor' });
-  const pagesList = h('datalist', { id: 'known-pages' });
-  const eventsList = h('datalist', { id: 'known-events' });
-  // Aide à la saisie : pages et événements réellement vus sur la période.
-  for (const [dim, target] of [['page', pagesList], ['event', eventsList]]) {
-    api(`${ctx.root}/stats/breakdown?dim=${dim}&limit=100&${ctx.range()}`)
-      .then((data) => target.replaceChildren(...data.rows.map((r) => h('option', { value: r.label }))))
-      .catch(() => {});
-  }
-  // Sans bandeau, une étape est une page ou un événement précis ; un motif d'avant ce mode reste lisible.
-  const matches = (step) => STEP_MATCHES.filter(([value]) => !ctx.project.exempt_mode || value === 'equals' || value === step.match);
-  const matchSelect = (step, i) => h('select', { class: 'field', 'aria-label': `Comparaison de l'étape ${i + 1}`, onchange: (e) => { step.match = e.target.value; } },
-    matches(step).map(([value, label]) => h('option', { value, text: label, selected: step.match === value })));
-  const drawSteps = () => list.replaceChildren(...draft.steps.map((step, i) => h('li', {},
-    h('span', { class: 'funnel-index', text: String(i + 1) }),
-    h('select', { class: 'field', 'aria-label': `Type de l'étape ${i + 1}`, onchange: (e) => { step.kind = e.target.value; drawSteps(); } },
-      STEP_KINDS.map(([value, label]) => h('option', { value, text: label, selected: step.kind === value }))),
-    matches(step).length > 1 ? matchSelect(step, i) : null,
-    h('input', { class: 'field grow', 'aria-label': `Motif de l'étape ${i + 1}`, value: step.pattern, placeholder: step.kind === 'page' ? '/panier…' : "Nom de l'événement…", autocomplete: 'off', name: `motif-${i + 1}`,
-      list: step.kind === 'page' ? 'known-pages' : 'known-events', spellcheck: 'false', oninput: (e) => { step.pattern = e.target.value; } }),
-    h('input', { class: 'field', 'aria-label': `Nom de l'étape ${i + 1}`, value: step.name, placeholder: 'Nom affiché, facultatif…', autocomplete: 'off', name: `nom-${i + 1}`, maxlength: 80, oninput: (e) => { step.name = e.target.value; } }),
-    h('button', { class: 'btn quiet', type: 'button', disabled: draft.steps.length <= 2, 'aria-label': `Retirer l'étape ${i + 1}`, text: 'Retirer',
-      onclick: () => { draft.steps.splice(i, 1); drawSteps(); } }))));
-  drawSteps();
-
-  const guard = (action) => async () => {
-    error.textContent = '';
-    try { await action(); } catch (e) { if (e.status === 401) { me = null; return renderLogin(); } error.textContent = e.message; }
-  };
-  const close = (changes) => { funnelDraft = null; ctx.update({ edit: null, ...changes }); };
-  const payload = () => ({ name: draft.name, steps: draft.steps });
-
-  body.replaceChildren(h('section', { class: 'slab editor' },
-    h('h1', { text: existing ? `Modifier « ${existing.name} »` : 'Nouvel entonnoir' }),
-    h('label', { class: 'editor-name' }, 'Nom', h('input', { class: 'field', name: 'nom-entonnoir', autocomplete: 'off', value: draft.name, maxlength: 100, placeholder: 'Achat en ligne…', oninput: (e) => { draft.name = e.target.value; } })),
-    h('p', { class: 'hint', text: "Une visite franchit une étape si elle la rencontre après la précédente ; d'autres pages peuvent s'intercaler." }),
-    list, pagesList, eventsList,
-    h('button', { class: 'btn quiet', type: 'button', text: 'Ajouter une étape', disabled: draft.steps.length >= 12,
-      onclick: () => { draft.steps.push({ name: '', kind: 'page', match: 'equals', pattern: '' }); drawSteps(); } }),
-    error,
-    h('div', { class: 'row-actions' },
-      h('button', { class: 'btn', type: 'button', text: 'Enregistrer', onclick: guard(async () => {
-        const saved = existing
-          ? await api(`${ctx.root}/funnels/${existing.id}`, { method: 'PUT', body: payload() })
-          : await api(`${ctx.root}/funnels`, { method: 'POST', body: payload() });
-        close({ funnel: String(saved.id) });
-      }) }),
-      h('button', { class: 'btn quiet', type: 'button', text: 'Essayer sans enregistrer', onclick: guard(async () => {
-        preview.replaceChildren(h('p', { class: 'empty', text: 'Calcul…' }));
-        try {
-          preview.replaceChildren(funnelReport(await api(`${ctx.root}/funnels/preview?${ctx.range()}`, { method: 'POST', body: { steps: draft.steps } })));
-        } catch (e) { preview.replaceChildren(); throw e; }
-      }) }),
-      h('button', { class: 'btn quiet', type: 'button', text: 'Annuler', onclick: () => close({}) }),
-      existing ? h('button', { class: 'btn quiet danger', type: 'button', text: 'Supprimer', onclick: guard(async () => {
-        if (!confirm(`Supprimer l'entonnoir « ${existing.name} » ?`)) return;
-        await api(`${ctx.root}/funnels/${existing.id}`, { method: 'DELETE' });
-        close({ funnel: null });
-      }) }) : null)),
-  preview);
 }
 
 // ——— Parcours ———
@@ -1929,8 +1778,6 @@ function auditSettings(base, settings) {
 }
 
 window.addEventListener('hashchange', () => me && render());
-// Un entonnoir en cours de saisie n'est pas perdu sur une fermeture d'onglet accidentelle.
-window.addEventListener('beforeunload', (event) => { if (funnelDraft) event.preventDefault(); });
 let resizeTimer = null;
 window.addEventListener('resize', () => {
   clearTimeout(resizeTimer);

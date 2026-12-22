@@ -46,7 +46,7 @@ export function conditionText({ on, key, op, values = [] }) {
 }
 
 const seriesOf = (one, id) => ({
-  id: one.id || id, what: one.events ? 'event' : one.page ? 'page' : one.goal ? 'goal' : 'site', page: one.page ?? '', events: [...(one.events ?? [''])],
+  id: one.id || id, what: one.events ? 'event' : one.page !== undefined ? 'page' : one.goal ? 'goal' : 'site', page: one.page ?? '', events: [...(one.events ?? [''])],
   goal: String(one.goal ?? ''), math: one.math ?? 'total', property: one.property?.key ?? '', filters: conditions(one.filters), label: one.label ?? '',
 });
 
@@ -214,4 +214,4 @@ export function titleOf(draft, goals) {
   const all = draft.series.every((one) => one.what === 'site' && !one.label);
   return cut(`${KIND_NAMES[draft.kind]}${step}${all ? '' : ` : ${what}`}`, 100);
 }
-export const proposed = (query, goals) => (query ? titleOf(draftOf(query), goals) : 'Nouvelle analyse');
+export const proposed = (query, goals) => (query ? titleOf(draftOf(query), goals) : null);

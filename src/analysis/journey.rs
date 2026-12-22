@@ -50,6 +50,8 @@ pub struct Hit {
     /// Qui franchit les étapes : une visite, ou une personne.
     pub who: i64,
     pub visitor: i64,
+    /// Visite de l'événement, lue pour [`Outcome::stops`] seulement.
+    pub visit: i64,
     /// Faux : un anonyme, qu'on ne reconnaît pas d'un jour à l'autre. Il se compte à part.
     pub known: bool,
     pub ts: i64,
@@ -67,6 +69,7 @@ pub struct Hit {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Place {
     ts: i64,
+    visit: i64,
     /// Ordre de lecture : deux événements peuvent avoir le même instant.
     seq: u64,
     rank: usize,
@@ -142,7 +145,7 @@ impl Machine {
 
     /// `start` : une suite peut commencer à cet événement.
     fn push(&mut self, rules: &Rules, hit: &Hit, seq: u64, start: bool) {
-        let place = Place { ts: hit.ts, seq, rank: hit.rank, blank: hit.blank };
+        let place = Place { ts: hit.ts, visit: hit.visit, seq, rank: hit.rank, blank: hit.blank };
         match rules.order {
             Order::Loose => self.loose(rules, hit, place, start),
             Order::Strict => self.strict(rules, hit, place, start),
@@ -287,6 +290,14 @@ pub struct Reading {
     pub converted: Vec<u64>,
 }
 
+/// Quelqu'un qui s'arrête à l'étape choisie, et l'instant où il l'a franchie.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Stop {
+    pub visit: i64,
+    pub visitor: i64,
+    pub ts: i64,
+}
+
 /// Ce que donne une lecture.
 #[derive(Debug, Clone)]
 pub struct Outcome {
@@ -304,6 +315,8 @@ pub struct Outcome {
     pub running: u64,
     /// Combien tiennent leur valeur de chaque étape.
     pub valued_at: Vec<u64>,
+    /// Vide si aucune étape n'est choisie.
+    pub stops: Vec<Stop>,
 }
 
 pub struct Calculator {
@@ -320,6 +333,9 @@ pub struct Calculator {
     excluded: u64,
     running: u64,
     valued_at: Vec<u64>,
+    /// Étape dont on veut savoir qui s'y arrête.
+    stop: Option<usize>,
+    stops: Vec<Stop>,
     current: Option<(i64, bool)>,
     visitor: i64,
     seq: u64,
@@ -342,6 +358,8 @@ impl Calculator {
             excluded: 0,
             running: 0,
             valued_at: vec![0; rules.steps],
+            stop: None,
+            stops: Vec::new(),
             current: None,
             visitor: 0,
             seq: 0,
@@ -353,6 +371,12 @@ impl Calculator {
             now,
             exempt,
         }
+    }
+
+    /// Retient aussi qui s'arrête à l'étape de ce rang.
+    pub fn stopping(mut self, rank: Option<usize>) -> Self {
+        self.stop = rank;
+        self
     }
 
     /// Les événements arrivent groupés par `who`, triés par instant ; au même instant, dans l'ordre des étapes.
@@ -464,6 +488,9 @@ impl Calculator {
                 }
             }
             if line == 0 {
+                if let Some(Place { visit, ts, .. }) = steps.last().filter(|_| self.stop == Some(steps.len() - 1)) {
+                    self.stops.push(Stop { visit: *visit, visitor: self.visitor, ts: *ts });
+                }
                 let open = self.rules.window.is_some_and(|window| steps[0].ts + window > self.now);
                 self.running += u64::from(open && steps.len() < self.rules.steps);
                 let (from, to) = self.rules.timing;
@@ -530,6 +557,7 @@ impl Calculator {
             excluded: self.excluded,
             running: self.running,
             valued_at: self.valued_at,
+            stops: self.stops,
         }
     }
 }

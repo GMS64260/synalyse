@@ -80,6 +80,8 @@ fn steps_value(steps: &[StepDef]) -> Value {
     operation_id = "product_list_funnels",
     tag = "analyse produit",
     summary = "Lister les entonnoirs",
+    description = "Ceux de ces routes seulement. L'interface montre ceux des analyses (`GET insights?kind=funnel`), qui \
+                   ont un délai, un ordre, des exclusions et une répartition.",
     params(("project_id" = i64, Path, description = "Identifiant du projet")),
     responses((status = 200, description = "Entonnoirs enregistrés, par nom.", body = doc::FunnelList)),
     security(("session" = []), ("jeton" = ["read"]), ("jeton" = ["read_personal"]), ("jeton" = ["admin"]))

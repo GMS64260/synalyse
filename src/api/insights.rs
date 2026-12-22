@@ -37,6 +37,7 @@ use crate::insights::{Answer, Plan, Settings};
 use crate::report::{self, Asked};
 use crate::share::{self, Cut};
 use crate::store::pg::catalog;
+use crate::store::pg::journeys::Next;
 use crate::store::{Filters, QueryContext};
 
 const COLUMNS: &str = "i.id, i.name, i.kind, i.query, i.created_at, i.updated_at, NULLIF(u.name, '')";
@@ -337,14 +338,24 @@ async fn answered(
     query: insight::Query,
     params: &HashMap<String, String>,
 ) -> Result<Response, AppError> {
+    let (org, plan, refresh) = planned(client, access, query, params).await?;
+    computed(state, org, plan, refresh).await
+}
+
+/// Calcul prêt à faire d'une définition, sur la période et avec les filtres que donne l'adresse. `client` est rendu.
+async fn planned(
+    client: Client,
+    access: Access,
+    query: insight::Query,
+    params: &HashMap<String, String>,
+) -> Result<(i64, Plan, bool), AppError> {
     let (org, project) = access.org_id.zip(access.project_id).ok_or(AppError::NotFound)?;
     let (period, refresh) = asked(params)?;
     let scope = project_scope(&**client, project).await?;
     let filters = scope.filters(params)?;
     let settings = Settings { period, filters, ..Settings::default() };
     let plan = Plan::new(&**client, scope, query, settings, Utc::now()).await?;
-    drop(client);
-    computed(state, org, plan, refresh).await
+    Ok((org, plan, refresh))
 }
 
 /// Réponse d'une analyse prête à calculer, gardée ou calculée.
@@ -411,6 +422,7 @@ fn described(scope: &QueryContext) -> Result<(), AppError> {
     params(
         ("project_id" = i64, Path, description = "Identifiant du projet"),
         ("q" = Option<String>, Query, description = "Celles dont le nom contient ce texte."),
+        ("kind" = Option<String>, Query, description = "Celles d'un type : `trends`, `stickiness`, `lifecycle` ou `funnel`."),
         ("limit" = Option<i64>, Query, description = "Analyses par page, de 1 à 200 (50 par défaut)."),
         ("cursor" = Option<String>, Query, description = "`next_cursor` de la page précédente."),
     ),
@@ -432,6 +444,7 @@ pub async fn list(
         None => None,
     };
     let search = params.get("q").map(|text| clip(text, MAX_NAME_CHARS)).filter(|text| !text.is_empty());
+    let kind = params.get("kind");
     let client = state.pool.get().await?;
     authz::check(&**client, &principal, On::Project(project), Permission::ReadAnalytics, Resource::None).await?;
     let mut rows = client
@@ -441,9 +454,10 @@ pub async fn list(
                   WHERE i.project_id = $1 AND i.deleted_at IS NULL
                     AND ($2::text IS NULL OR strpos(lower(i.name), lower($2)) > 0)
                     AND ($3::timestamptz IS NULL OR (i.updated_at, i.id) < ($3, $4))
+                    AND ($6::text IS NULL OR i.kind = $6)
                   ORDER BY i.updated_at DESC, i.id DESC LIMIT $5"
             ),
-            &[&project, &search, &after.map(|(at, _)| at), &after.map(|(_, id)| id), &(limit + 1)],
+            &[&project, &search, &after.map(|(at, _)| at), &after.map(|(_, id)| id), &(limit + 1), &kind],
         )
         .await?;
     let more = rows.len() as i64 > limit;
@@ -685,6 +699,54 @@ pub async fn preview(
         people(&**client, &principal, project, Resource::None).await?;
     }
     answered(&state, client, access, query, &params).await
+}
+
+#[utoipa::path(
+    post,
+    path = "/projects/{project_id}/insights/next",
+    operation_id = "insights_next",
+    tag = "analyses",
+    summary = "Où vont ceux qui s'arrêtent à une étape",
+    description = "La page que voient ensuite, dans la même visite, ceux qui franchissent cette étape d'un entonnoir et \
+                   pas la suivante. La répartition de l'entonnoir n'y compte pas.",
+    params(
+        ("project_id" = i64, Path, description = "Identifiant du projet"),
+        ("step" = String, Query, description = "Lettre de l'étape, sauf la dernière."),
+        AnswerParams,
+        doc::FilterParams,
+    ),
+    request_body = insight::Query,
+    responses(
+        (status = 200, description = "Les cinq pages les plus suivies, et ceux qui quittent le site.", body = Next),
+        (status = 400, description = "Définition, étape, période ou filtre invalide (`bad_request`).", body = ErrorBody),
+        (status = 503, description = "Calcul trop lourd (`too_heavy`), ou trop de calculs à la fois (`unavailable`).", body = ErrorBody),
+    ),
+    security(("session" = []), ("jeton" = ["read"]), ("jeton" = ["read_personal"]), ("jeton" = ["admin"]))
+)]
+pub async fn next(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(project): Path<i64>,
+    Query(mut params): Query<HashMap<String, String>>,
+    super::JsonBody(query): super::JsonBody<insight::Query>,
+) -> Result<Response, AppError> {
+    let client = state.pool.get().await?;
+    let access =
+        authz::check(&**client, &principal, On::Project(project), Permission::ReadAnalytics, Resource::None).await?;
+    let query = query.checked().map_err(AppError::BadRequest)?;
+    if query.reads_people() {
+        people(&**client, &principal, project, Resource::None).await?;
+    }
+    let step = params.remove("step").unwrap_or_default();
+    let steps = if query.kind() == "funnel" { query.series() } else { &[] };
+    let rank = (steps.iter().position(|one| one.id == step).filter(|rank| rank + 1 < steps.len()))
+        .ok_or_else(|| AppError::bad("« step » attendu : la lettre d'une étape d'entonnoir, sauf la dernière."))?;
+    let (org, plan, refresh) = planned(client, access, query, &params).await?;
+    let key = report::key(&("next", plan.key(), rank));
+    let asked = Asked { key, refresh, settled: plan.settled() };
+    let work: Work<Option<Next>> = Box::new(move |client| Box::pin(async move { plan.next(client, rank).await }));
+    let body = state.reports.answer(&state.pool, org, asked, work).await?;
+    Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
 }
 
 #[utoipa::path(

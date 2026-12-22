@@ -246,6 +246,20 @@ async function comparer() {
       else { unexplained++; console.log(`✗ ${where} : ${JSON.stringify(diff.before)} → ${JSON.stringify(diff.after)}`); }
     }
   }
+  // La migration 0022 fait de chaque entonnoir une analyse, sous le même numéro : elle compte la même chose.
+  for (const nom of ['boutique', 'archives']) {
+    const root = `${API}/projects/${mine[PROJETS[nom]].id}`;
+    for (const { id, name } of expected[`${nom} funnels`].body.funnels) {
+      for (const [quoi, filtre] of [['novembre', ''], ['filtre', 'device=1&']]) {
+        const old = expected[`${nom} funnel ${name} ${quoi}`].body.steps.map((step) => step.sessions);
+        const { status, body } = await call('GET', `${root}/insights/${id}/report?${filtre}${PERIODES.novembre}`, { cookie });
+        const now = body.funnel?.lines[0].reached;
+        if (JSON.stringify(old) === JSON.stringify(now)) continue;
+        unexplained++;
+        console.log(`✗ ${nom} analyse de l'entonnoir ${name}, ${quoi} : ${old} → ${status} ${now}`);
+      }
+    }
+  }
   console.log(`${Object.keys(expected).length} réponses comparées, ${explained} écarts admis, ${unexplained} écarts inexpliqués`);
   if (unexplained) process.exit(1);
 }

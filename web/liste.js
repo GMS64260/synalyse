@@ -8,7 +8,7 @@ export const signature = (one, changed) => [h('span', { class: 'fig', text: one.
   h('span', { class: 'fig', text: `${changed} le ${savedDate.format(new Date(one.updated_at))}` })];
 
 /**
- * `url` : la route de la liste ; `key` : le champ de sa réponse ; `row(objet)` : les cases d'une ligne ; `name` : le
+ * `url` : la route de la liste, et ses paramètres ; `key` : le champ de sa réponse ; `row(objet)` : les cases d'une ligne ; `name` : le
  * nom de la liste ; `search` : ce que dit le champ de recherche ; `none` : ce qui se lit quand elle est vide ;
  * `missing(texte)` : quand la recherche ne trouve rien ; `first(page)` : reçoit la première page.
  * Rend le champ de recherche, la liste, et `load()`.
@@ -22,7 +22,7 @@ export function savedList(ctx, { url, key, row, name, search: asking, none, miss
     const mine = ++asked;
     more.disabled = true;
     try {
-      const page = await api(`${url}?limit=50${search ? `&q=${encodeURIComponent(search)}` : ''}${next ? `&cursor=${encodeURIComponent(next)}` : ''}`);
+      const page = await api(`${url}${url.includes('?') ? '&' : '?'}limit=50${search ? `&q=${encodeURIComponent(search)}` : ''}${next ? `&cursor=${encodeURIComponent(next)}` : ''}`);
       if (mine !== asked || ctx.stale()) return;
       if (!next) rows.replaceChildren();
       rows.append(...page[key].map((one) => h('li', {}, row(one))));

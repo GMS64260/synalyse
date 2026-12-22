@@ -2,155 +2,26 @@
 // redessine que ce qui change ; l'adresse le suit, donc se partage et répond au bouton Retour.
 
 import {
-  PER_STEP, STEP_NAMES, SUMS, addsUp, chartOf, csvOf, detailTable, emptiness, figures, legendText, notes, propertyName, sentence, seriesName, smooths, summaryTable, viewOf,
+  PER_STEP, SUMS, addsUp, chartOf, csvOf, detailTable, emptiness, figures, legendText, notes, sentence, seriesName, smooths, summaryTable, viewOf,
 } from './answer.js';
-import { CHANNELS, DEVICES, FILTER_NAMES, PERIODS } from './labels.js';
-import { api, count, daysBetween, download, fr, h, packed, unpacked, validDay } from './ui.js';
+import { KIND_NAMES, LETTERS, NUMBERS, blankCondition, blankSeries, canonical, draftOf, marksOf, onProperty, proposed, queryOf, titleOf } from './definition.js';
+import { SESSION_KEYS, catalogue, conditionFields, formFields, suggestions } from './fields.js';
+import { FILTER_NAMES, PERIODS } from './labels.js';
+import { api, daysBetween, download, fr, h, packed, unpacked, validDay } from './ui.js';
 
 const KINDS = [['trends', 'Tendances : un chiffre qui évolue'], ['stickiness', 'Assiduité : qui revient, et combien'], ['lifecycle', 'Cycle de vie : qui arrive, qui part']];
-export const KIND_NAMES = { trends: 'Tendances', stickiness: 'Assiduité', lifecycle: 'Cycle de vie' };
 const TARGETS = [['site', 'Tout le site'], ['page', 'Une page'], ['event', 'Un événement'], ['goal', 'Un objectif']];
 const COUNTS = [['sessions', 'Visites'], ['visitors', 'Visiteurs'], ['total', 'Nombre de fois']];
 const PEOPLE_COUNTS = [['per_visitor', 'Moyenne par visiteur'], ['active_7d', 'Utilisateurs actifs sur 7 jours'], ['active_30d', 'Utilisateurs actifs sur 30 jours']];
-const NUMBERS = [
-  ['sum', 'Somme de…'], ['avg', 'Moyenne de…'], ['median', 'Médiane de… (la moitié est en dessous)'], ['min', 'Plus petite valeur de…'], ['max', 'Plus grande valeur de…'],
-  ['p75', '75 % sont sous…'], ['p90', '90 % sont sous…'], ['p95', '95 % sont sous…'], ['p99', '99 % sont sous…'],
-];
-const onProperty = (math) => NUMBERS.some(([key]) => key === math);
-const TEXT_OPS = [
-  ['is', 'est'], ['is_not', 'n’est pas'], ['contains', 'contient'], ['not_contains', 'ne contient pas'], ['starts_with', 'commence par'], ['ends_with', 'finit par'],
-  ['matches', 'suit le motif (regex)'], ['not_matches', 'ne suit pas le motif (regex)'],
-];
-const NUMBER_OPS = [['gt', 'est plus grand que'], ['gte', 'est au moins'], ['lt', 'est plus petit que'], ['lte', 'est au plus'], ['between', 'est entre']];
-const DATE_OPS = [['before', 'est avant le'], ['after', 'est après le']];
-const PRESENCE_OPS = [['set', 'est renseigné'], ['not_set', 'n’est pas renseigné']];
-/** Comparaisons à une liste de valeurs : l'une ou l'autre. */
-const listing = (op) => op === 'is' || op === 'is_not';
-const kindOf = (op) => ([['number', NUMBER_OPS], ['date', DATE_OPS], ['none', PRESENCE_OPS]].find(([, ops]) => ops.some(([key]) => key === op))?.[0] ?? 'text');
 const INTERVALS = [['', 'Automatique'], ['hour', 'Par heure'], ['day', 'Par jour'], ['week', 'Par semaine'], ['month', 'Par mois']];
 const COMPARES = [['', 'Rien'], ['previous', 'La période d’avant'], ['year', 'Un an plus tôt']];
 const CHARTS = [['line', 'Courbe'], ['bars', 'Barres'], ['number', 'Chiffre'], ['totals', 'Classement'], ['table', 'Tableau']];
-const LETTERS = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'];
 const LIMITS = { series: 10, formulas: 5, conditions: 30, criteria: 3, values: 20, targets: 5 };
-const PAGE_KEYS = ['path', 'host', 'title'];
-const SESSION_KEYS = ['channel', 'referrer', 'utm_source', 'utm_medium', 'utm_campaign', 'device', 'browser', 'os', 'lang', 'entry', 'exit'];
 const GUIDE = 'https://github.com/GMS64260/synalyse/blob/main/docs/sans-bandeau.md';
 /** Jours d'une période, au plus (src/analysis/period.rs : trois ans). */
 const LONGEST = 1096;
 /** Au-delà, une messagerie peut couper l'adresse. */
 const LONG_LINK = 2000;
-
-// ——— Définition : ce que l'API reçoit, et ce que l'éditeur en tient ———
-
-const blankSeries = (id) => ({ id, what: 'site', page: '', events: [''], goal: '', math: 'sessions', property: '', filters: [], label: '' });
-const blankCondition = () => ({ on: 'page', key: 'path', op: 'is', values: [''] });
-
-/** Définition de l'API, mise à plat pour l'éditeur : toutes les listes y sont, même vides. */
-function draftOf(query) {
-  // Une valeur vide veut dire « non renseigné ». Seule, elle se dit par une comparaison ; parmi d'autres, elle est
-  // à part : dans l'éditeur, un champ vide est un champ à remplir.
-  const conditions = (filters = []) => filters.map(({ on, key, op, values = [] }) => {
-    const filled = values.filter((value) => value !== '');
-    if (!listing(op) || filled.length === values.length) return { on, key, op, values: [...values] };
-    return filled.length ? { on, key, op, values: filled, unset: true } : { on, key, op: op === 'is' ? 'not_set' : 'set', values: [] };
-  });
-  return {
-    kind: query.kind,
-    series: query.series.map((one, i) => ({
-      id: one.id || LETTERS[i], what: one.events ? 'event' : one.page ? 'page' : one.goal ? 'goal' : 'site', page: one.page ?? '', events: [...(one.events ?? [''])],
-      goal: String(one.goal ?? ''), math: one.math ?? 'total', property: one.property?.key ?? '', filters: conditions(one.filters), label: one.label ?? '',
-    })),
-    match: query.where?.match ?? 'all',
-    groups: (query.where?.groups ?? []).map((group) => ({ match: group.match ?? 'all', filters: conditions(group.filters) })),
-    by: (query.breakdown?.by ?? []).map(({ on, key }) => ({ on, key })),
-    limit: query.breakdown?.limit ?? 10,
-    formulas: (query.formulas ?? []).map((one, i) => ({ id: one.id || `F${i + 1}`, expr: one.expr.toUpperCase(), label: one.label ?? '' })),
-    interval: query.interval ?? '', compare: query.compare ?? '', period: query.period ?? '30d',
-    look: { chart: 'line', format: 'number', ...query.look, targets: (query.look?.targets ?? []).map((one) => ({ label: one.label ?? '', text: String(one.value).replace('.', ',') })) },
-  };
-}
-
-/** Un nombre tel qu'on l'écrit, « 1 200,50 », ramené à « 1200.50 » ; null s'il est illisible. */
-function plainNumber(text) {
-  const plain = text.replace(/\s/g, '').replace(',', '.');
-  return plain !== '' && Number.isFinite(Number(plain)) ? plain : null;
-}
-
-/** Repères dont la valeur se lit. */
-const marksOf = ({ targets }) => targets.map(({ label, text }) => ({ label, value: Number(plainNumber(text) ?? NaN) })).filter((one) => Number.isFinite(one.value));
-
-/** Condition telle que l'API l'attend, ou null si elle n'est pas finie. */
-function conditionOf({ on, key, op, values, unset }) {
-  if (!key) return null;
-  if (kindOf(op) === 'none') return { on, key, op };
-  const wanted = op === 'between' ? 2 : 1;
-  const given = listing(op) ? values.filter((value) => value !== '') : values.slice(0, wanted);
-  if (listing(op) && unset) given.push('');
-  else if (given.length < wanted || given.some((value) => value === '')) return null;
-  if (kindOf(op) === 'number') {
-    const plain = given.map(plainNumber);
-    return plain.includes(null) ? null : { on, key, op, values: plain };
-  }
-  if (kindOf(op) === 'date' && !given.every(validDay)) return null;
-  return { on, key, op, values: given };
-}
-
-/** La définition prête à partir, et ce qu'il reste à compléter : un réglage commencé ne part pas. */
-function queryOf(draft) {
-  const missing = [];
-  const trends = draft.kind === 'trends';
-  const filters = (list, where) => list.flatMap((one) => {
-    const ready = conditionOf(one);
-    if (!ready) missing.push(`la condition « ${one.key ? propertyName(one) : 'propriété'} »${where}`);
-    return ready ?? [];
-  });
-  const series = (draft.kind === 'lifecycle' ? draft.series.slice(0, 1) : draft.series).flatMap((one) => {
-    const where = draft.series.length > 1 ? ` de la série ${one.id}` : '';
-    const out = { id: one.id };
-    const lacks = (what) => { missing.push(`${what}${where}`); return []; };
-    if (one.what === 'page') { if (!one.page.startsWith('/')) return lacks('la page (son adresse commence par /)'); out.page = one.page; }
-    if (one.what === 'event') { out.events = one.events.filter(Boolean); if (!out.events.length) return lacks('l’événement'); }
-    if (one.what === 'goal') { if (!one.goal) return lacks('l’objectif'); out.goal = Number(one.goal); }
-    if (trends && one.math !== 'total') out.math = one.math;
-    if (trends && onProperty(one.math)) {
-      if (!one.property) return lacks('la propriété à calculer');
-      out.property = { on: 'event', key: one.property };
-    }
-    const own = filters(one.filters, where);
-    if (own.length) out.filters = own;
-    if (one.label.trim()) out.label = one.label.trim();
-    return out;
-  });
-  const query = { kind: draft.kind, series, period: draft.period };
-  if (draft.interval) query.interval = draft.interval;
-  const groups = draft.groups.map((group) => ({ ...(group.match === 'any' ? { match: 'any' } : {}), filters: filters(group.filters, '') })).filter((group) => group.filters.length);
-  if (groups.length) query.where = { ...(draft.match === 'any' ? { match: 'any' } : {}), groups };
-  if (trends) {
-    const ids = series.map((one) => one.id);
-    const formulas = draft.formulas.flatMap((one) => {
-      const cited = one.expr.match(/[A-Z]/g) ?? [];
-      if (!one.expr.trim()) { missing.push('le calcul entre séries'); return []; }
-      if (!cited.every((letter) => draft.series.some((s) => s.id === letter))) { missing.push(`le calcul « ${one.expr} », qui cite une série absente`); return []; }
-      // Une série encore à compléter manque déjà à la liste : le calcul attend avec elle.
-      return cited.every((letter) => ids.includes(letter)) ? [{ id: one.id, expr: one.expr.trim(), ...(one.label.trim() ? { label: one.label.trim() } : {}) }] : [];
-    });
-    if (formulas.length) query.formulas = formulas;
-    const by = draft.by.filter((one) => one.key).map(({ on, key }) => ({ on, key }));
-    if (by.length < draft.by.length) missing.push('la propriété de la répartition');
-    if (by.length) query.breakdown = { by, limit: draft.limit };
-    if (draft.compare) query.compare = draft.compare;
-  }
-  const { chart, format, targets, ...look } = draft.look;
-  const kept = Object.fromEntries(Object.entries(look).filter(([, value]) => value !== null && value !== undefined && value !== '' && value !== false).sort(([a], [b]) => (a < b ? -1 : 1)));
-  const marks = marksOf(draft.look);
-  if (marks.length < targets.length) missing.push('la valeur du repère');
-  query.look = { ...(chart !== 'line' ? { chart } : {}), ...(format !== 'number' ? { format } : {}), ...kept, ...(marks.length ? { targets: marks } : {}) };
-  if (!Object.keys(query.look).length) delete query.look;
-  return { query: series.length ? query : null, missing };
-}
-
-/** Une définition sous sa forme la plus courte : deux qui disent la même chose sont alors le même texte. */
-const canonical = (query) => JSON.stringify(queryOf(draftOf(query)).query);
 
 /** Point de départ : les visites de tout le site. Les filtres posés sur un autre écran suivent, en conditions visibles. */
 function starter({ params, project }) {
@@ -158,18 +29,6 @@ function starter({ params, project }) {
     .map((key) => ({ ...(key === 'page' ? { on: 'page', key: 'path' } : { on: 'session', key }), op: params.get(key) ? 'is' : 'not_set', ...(params.get(key) ? { values: [params.get(key)] } : {}) }));
   return { kind: 'trends', series: [{ id: 'A', math: 'sessions' }], period: '90d', interval: 'week', compare: 'previous', ...(filters.length ? { where: { groups: [{ filters }] } } : {}) };
 }
-
-/** Nom proposé pour une analyse, d'après une définition complète : ce qu'elle compte, et comment elle le découpe. */
-function titleOf(draft, goals) {
-  const names = draft.formulas.length ? draft.formulas.map((one) => one.label || one.expr) : draft.series.map((one) => seriesName(one, goals, draft.kind));
-  const what = names.length > 2 ? `${names[0]} et ${count(names.length - 1, 'autre série', 'autres séries')}` : names.join(' et ');
-  const by = draft.kind === 'trends' && draft.by.length ? `, par ${draft.by.map((one) => propertyName(one).toLowerCase()).join(' et ')}` : '';
-  const step = draft.interval ? ` par ${STEP_NAMES[draft.interval][0]}` : '';
-  if (draft.kind === 'trends') return `${what}${step}${by}`.slice(0, 100);
-  const all = draft.series.every((one) => one.what === 'site' && !one.label);
-  return `${KIND_NAMES[draft.kind]}${step}${all ? '' : ` : ${what}`}`.slice(0, 100);
-}
-const proposed = (query, goals) => (query ? titleOf(draftOf(query), goals) : 'Nouvelle analyse');
 
 /** Adresse de l'évolution d'un objectif, mois par mois. */
 export const goalAnalysis = (goal) => packed({ kind: 'trends', series: [{ id: 'A', goal: goal.id, math: 'sessions' }], period: '12m', interval: 'month', look: { chart: 'bars' } });
@@ -279,35 +138,6 @@ async function listScreen(ctx, body, goals) {
   }
 }
 
-/** Ce que le site a envoyé, demandé une fois et au besoin. Une liste qui échoue est vide : la saisie reste libre. */
-function catalogue({ root, project }) {
-  const kept = new Map();
-  const once = (path, read) => () => {
-    if (!kept.has(path)) kept.set(path, api(`${root}/${path}`).then(read).catch(() => []));
-    return kept.get(path);
-  };
-  const recent = { to: new Date().toISOString().slice(0, 10), from: new Date(Date.now() - 90 * 86_400_000).toISOString().slice(0, 10) };
-  return {
-    pages: once(`stats/breakdown?dim=page&limit=100&from=${recent.from}&to=${recent.to}`, (data) => data.rows.map((row) => row.label)),
-    events: once('insights/catalog/events', (data) => data.events.map((event) => event.name)),
-    properties: (on) => (project.exempt_mode ? Promise.resolve([]) : once(`insights/catalog/properties?on=${on}`, (data) => data.properties)()),
-    values: (on, key) => once(`insights/catalog/values?on=${on}&key=${encodeURIComponent(key)}`, (data) => data.values.map((one) => one.value).filter(Boolean))(),
-  };
-}
-
-/** Les comparaisons qu'une propriété permet, en groupes, et ses valeurs quand elles sont connues d'avance. */
-function opsOf(one) {
-  const listed = one.on === 'session' ? { channel: CHANNELS, device: DEVICES }[one.key] : null;
-  if (listed) return { listed, ops: [['Texte', TEXT_OPS.slice(0, 2)]] };
-  const free = ['event', 'person'].includes(one.on);
-  return { listed: null, ops: [['Texte', TEXT_OPS], ...(free ? [['Nombre', NUMBER_OPS], ['Date', DATE_OPS]] : []), ['Présence', PRESENCE_OPS]] };
-}
-
-/** Fait `run` une fois fini le clic ou le toucher en cours, s'il y en a un. */
-let pointing = false;
-for (const [event, down] of [['pointerdown', true], ['pointerup', false], ['pointercancel', false]]) window.addEventListener(event, () => { pointing = down; }, true);
-const released = (run) => (pointing ? window.addEventListener('pointerup', () => { setTimeout(run); }, { once: true }) : setTimeout(run));
-
 // ——— Éditeur ———
 
 /** Quand l'éditeur en remplace un autre : `focus`, le champ où remettre le clavier ; `after`, ce qui vient de réussir
@@ -334,20 +164,13 @@ function editor(ctx, body, { draft, saved, goals, canWrite, exempt, focus = null
   const slow = h('p', { class: 'slow', hidden: true });
   const settings = h('section', { class: 'slab insight-settings', id: 'reglages', 'aria-label': 'Réglages de l’analyse' });
   const lists = h('div', { hidden: true });
+  const suggest = suggestions(lists);
+  const properties = { event: [], person: [] };
+  const form = formFields(touched);
+  const { pick, type, amount, act, remove, several } = form;
+  const { property, condition } = conditionFields(form, { known, suggest, properties });
   const grid = h('div', { class: 'insight-grid' }, h('section', { class: 'slab insight-result', 'aria-label': 'Résultat' }, controls, todo, slow, outcome), settings);
   body.replaceChildren(h('a', { class: 'back', href: ctx.href({ id: null, def: null }), text: 'Toutes les analyses' }), heading, live, grid, lists);
-
-  // Une liste de suggestions par propriété, partagée par tous les champs qui la lisent.
-  const datalists = new Map();
-  const suggest = (key, load, label = null) => {
-    if (!datalists.has(key)) {
-      const list = h('datalist', { id: `choix-${datalists.size}` });
-      datalists.set(key, list);
-      lists.append(list);
-      load().then((values) => list.replaceChildren(...values.map((value) => h('option', { value, label: label?.(value) }))));
-    }
-    return datalists.get(key).id;
-  };
 
   // ——— Changements : la définition, l'adresse, puis ce qui se voit ———
 
@@ -532,50 +355,6 @@ function editor(ctx, body, { draft, saved, goals, canWrite, exempt, focus = null
     said = '';
   }
 
-  // ——— Champs ———
-
-  const options = (choices, value) => choices.map(([key, label]) => (Array.isArray(label)
-    ? h('optgroup', { label: key }, options(label, value)) : h('option', { value: key, text: label, selected: String(key) === String(value) })));
-  /** Liste de choix. `about` précise, pour un lecteur d'écran, de quelle série ou condition elle parle. */
-  const pick = (field, label, choices, value, set, { about = '', shape = true, bare = false } = {}) => {
-    const control = h('select', { class: 'field', name: field, 'aria-label': about || bare ? `${label}${about}` : null, onchange: (event) => { set(event.target.value); touched(field, { shape }); } }, options(choices, value));
-    return bare ? control : h('label', { class: 'setting' }, h('span', { text: label }), control);
-  };
-  const type = (field, label, value, set, { about = '', bare = false, ...attrs } = {}) => {
-    const control = h('input', { class: 'field', name: field, value, autocomplete: 'off', spellcheck: 'false', 'aria-label': about || bare ? `${label}${about}` : null, ...attrs, oninput: (event) => { set(event.target.value); touched(field, { typed: true }); } });
-    return bare ? control : h('label', { class: 'setting' }, h('span', { text: label }), control);
-  };
-  /** Un nombre à saisir. Illisible, il le dit sous son champ : la condition ou le repère attendent, sans rien effacer. */
-  const amount = (field, label, value, set, attrs = {}) => {
-    const wrong = h('p', { class: 'wrong', id: `erreur-${field}`, text: 'Écrivez un nombre, par exemple 1200,50.' });
-    const judge = () => {
-      const bad = control.value.trim() !== '' && plainNumber(control.value) === null;
-      wrong.hidden = !bad;
-      if (bad) { control.setAttribute('aria-invalid', 'true'); control.setAttribute('aria-describedby', wrong.id); } else { control.removeAttribute('aria-invalid'); control.removeAttribute('aria-describedby'); }
-    };
-    const control = type(field, label, value, set, { bare: true, inputmode: 'decimal', maxlength: 40, ...attrs });
-    // Pendant la saisie, un signe moins seul n'est pas encore une faute ; corrigé, le nombre n'en est plus une. Le
-    // message pousse ce qui suit : il attend la fin du clic qui a fait quitter le champ, ou le clic se perdrait.
-    control.addEventListener('change', () => released(judge));
-    control.addEventListener('input', () => { if (!wrong.hidden) judge(); });
-    judge();
-    return h('div', { class: 'amount' }, control, wrong);
-  };
-  const act = (field, text, run, focus, attrs = {}) => h('button', { class: 'link', type: 'button', name: field, text, onclick: () => { run(); touched(field, { shape: true, focus }); }, ...attrs });
-  const remove = (field, about, run, focus) => act(field, 'Retirer', run, focus, { 'aria-label': `Retirer ${about}` });
-
-  /** Une ou plusieurs valeurs, l'une ou l'autre. `most` : leur nombre, au plus ; `extra` : une ligne de plus. */
-  function several(field, values, input, { about, most = LIMITS.values, extra = null }) {
-    // Le bouton paraît dès que la dernière valeur est saisie : un champ vide de plus n'aiderait à rien.
-    const more = act(`${field}.ajouter`, 'Ou…', () => values.push(''), `${field}.${values.length}`, { 'aria-label': `Ajouter une valeur${about}` });
-    const settle = () => { more.hidden = values.length >= most || !values.every(Boolean); };
-    settle();
-    return h('div', { class: 'several' },
-      values.map((value, i) => h('div', { class: 'one' }, input(`${field}.${i}`, value, (next) => { values[i] = next; settle(); }),
-        values.length > 1 ? remove(`${field}.${i}.retirer`, `la valeur ${i + 1}${about}`, () => values.splice(i, 1), `${field}.0`) : null)),
-      extra, more);
-  }
-
   // ——— Au-dessus du graphique : période, découpage, comparaison, affichage ———
 
   /** Les choix qui dépendent de la réponse. Un cumul, un empilement ou des parts additionnent : ils se ferment quand
@@ -621,72 +400,6 @@ function editor(ctx, body, { draft, saved, goals, canWrite, exempt, focus = null
   // ——— Réglages ———
 
   const drawTodo = (query, missing) => { todo.textContent = missing.length ? fr(`À compléter : ${[...new Set(missing)].join(' ; ')}.${query ? ' Le reste est calculé.' : ''}`) : ''; };
-
-  /** Propriétés d'une condition ou d'une répartition ; celles des événements et des personnes arrivent du catalogue. */
-  const properties = { event: [], person: [] };
-  function propertyChoices(current) {
-    const encode = (on, key) => `${on}:${key}`;
-    const group = (on, keys) => keys.map((key) => [encode(on, key), propertyName({ on, key })]);
-    const own = (on) => {
-      const keys = properties[on].map((one) => one.key);
-      if (current?.on === on && current.key && !keys.includes(current.key)) keys.unshift(current.key);
-      return [...group(on, keys), [encode(on, ''), on === 'event' ? 'Autre propriété d’événement…' : 'Autre propriété de personne…']];
-    };
-    return [['Visite', group('session', SESSION_KEYS)], ['Page', group('page', PAGE_KEYS)], ['Événement', own('event')], ['Personne', own('person')]];
-  }
-  /** Change la propriété ou la comparaison d'une condition. Chaque flèche du clavier choisit : traverser la liste ne
-   *  doit rien effacer, et revenir sur ses pas rend ce qui était saisi. */
-  function turn(one, next) {
-    one.shelf ??= new Map();
-    // Une propriété dont on tape le nom a une seule place, quel que soit ce nom.
-    const what = () => `${one.on}:${one.free ? '' : one.key}`;
-    const at = () => `${what()}:${kindOf(one.op)}`;
-    const subject = what();
-    one.shelf.set(at(), { values: one.values, unset: one.unset }).set(subject, { op: one.op, key: one.key });
-    next();
-    const now = what();
-    if (now !== subject) {
-      const left = one.shelf.get(now);
-      if (left) Object.assign(one, left);
-      const { ops } = opsOf(one);
-      if (!ops.some(([, group]) => group.some(([op]) => op === one.op))) one.op = 'is';
-    }
-    const kept = one.shelf.get(at());
-    // Un nombre écrit pour « est » vaut aussi pour « est plus grand que ».
-    const same = now === subject && kindOf(one.op) === 'number' && plainNumber(one.values[0] ?? '') !== null ? [one.values[0]] : [''];
-    [one.values, one.unset] = [kept?.values ?? same, kept?.unset];
-    while (one.values.length < (one.op === 'between' ? 2 : 1)) one.values.push('');
-  }
-
-  /** Choix d'une propriété, et son nom à taper quand le catalogue ne la connaît pas. */
-  function property(field, label, one, about) {
-    const set = (value) => { const at = value.indexOf(':'); Object.assign(one, { on: value.slice(0, at), key: value.slice(at + 1), free: at === value.length - 1 }); };
-    return [
-      pick(field, label, propertyChoices(one), one.free ? `${one.on}:` : `${one.on}:${one.key}`, (value) => ('op' in one ? turn(one, () => set(value)) : set(value)), { about, bare: true }),
-      one.free ? type(`${field}.nom`, 'Nom de la propriété', one.key, (value) => { one.key = value; }, { about, bare: true, placeholder: 'Nom exact…', maxlength: 200 }) : null,
-    ];
-  }
-
-  function condition(field, list, i, about, back) {
-    const one = list[i];
-    const which = `, condition ${i + 1}${about}`;
-    const { listed, ops } = opsOf(one);
-    const kind = kindOf(one.op);
-    const value = (name_, current, set) => {
-      if (listed) return pick(name_, 'Valeur', [['', 'Choisir…'], ...Object.entries(listed)], current, set, { about: which, bare: true });
-      if (kind === 'date') return h('input', { class: 'field', type: 'date', name: name_, value: current, 'aria-label': `Date${which}`, onchange: (event) => { set(event.target.value); touched(name_); } });
-      if (kind === 'number') return amount(name_, 'Valeur', current, set, { about: which, placeholder: '0' });
-      const hint = one.key && !['matches', 'not_matches'].includes(one.op) ? suggest(`${one.on}:${one.key}`, () => known.values(one.on, one.key)) : null;
-      return type(name_, 'Valeur', current, set, { about: which, bare: true, list: hint, maxlength: 1000, placeholder: 'Valeur…' });
-    };
-    const values = `${field}.${i}.valeur`;
-    const [subject, named] = property(`${field}.${i}.quoi`, 'Propriété', one, which);
-    const unset = one.unset ? h('div', { class: 'one' }, h('span', { text: 'ou (non renseigné)' }), remove(`${values}.vide.retirer`, `« non renseigné »${which}`, () => { one.unset = false; }, `${values}.0`)) : null;
-    return h('li', { class: 'condition' }, subject, remove(`${field}.${i}.retirer`, `la condition ${i + 1}${about}`, () => list.splice(i, 1), back), named,
-      pick(`${field}.${i}.op`, 'Comparaison', listed ? ops[0][1] : ops, one.op, (op) => turn(one, () => { one.op = op; }), { about: which, bare: true }),
-      kind === 'none' ? null : listing(one.op) ? several(values, one.values, value, { about: which, extra: unset })
-        : h('div', { class: 'several' }, one.values.slice(0, one.op === 'between' ? 2 : 1).flatMap((current, n) => [n ? h('span', { text: 'et' }) : null, value(`${values}.${n}`, current, (next) => { one.values[n] = next; })])));
-  }
 
   const conditionCount = () => draft.groups.reduce((n, group) => n + group.filters.length, 0) + draft.series.reduce((n, one) => n + one.filters.length, 0);
   const matching = (field, owner, about) => pick(field, 'Retenir', [['all', 'toutes ces conditions'], ['any', 'au moins une de ces conditions']], owner.match, (value) => { owner.match = value; }, { about });

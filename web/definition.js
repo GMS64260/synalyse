@@ -1,0 +1,145 @@
+// Définition d'une analyse (docs/analyses.md) : ce que l'API reçoit, et le brouillon qu'un éditeur en tient. Rien ici
+// ne touche à la page.
+
+import { STEP_NAMES, propertyName, seriesName } from './answer.js';
+import { count, validDay } from './ui.js';
+
+export const KIND_NAMES = { trends: 'Tendances', stickiness: 'Assiduité', lifecycle: 'Cycle de vie' };
+export const LETTERS = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'];
+export const NUMBERS = [
+  ['sum', 'Somme de…'], ['avg', 'Moyenne de…'], ['median', 'Médiane de… (la moitié est en dessous)'], ['min', 'Plus petite valeur de…'], ['max', 'Plus grande valeur de…'],
+  ['p75', '75 % sont sous…'], ['p90', '90 % sont sous…'], ['p95', '95 % sont sous…'], ['p99', '99 % sont sous…'],
+];
+export const onProperty = (math) => NUMBERS.some(([key]) => key === math);
+export const TEXT_OPS = [
+  ['is', 'est'], ['is_not', 'n’est pas'], ['contains', 'contient'], ['not_contains', 'ne contient pas'], ['starts_with', 'commence par'], ['ends_with', 'finit par'],
+  ['matches', 'suit le motif (regex)'], ['not_matches', 'ne suit pas le motif (regex)'],
+];
+export const NUMBER_OPS = [['gt', 'est plus grand que'], ['gte', 'est au moins'], ['lt', 'est plus petit que'], ['lte', 'est au plus'], ['between', 'est entre']];
+export const DATE_OPS = [['before', 'est avant le'], ['after', 'est après le']];
+export const PRESENCE_OPS = [['set', 'est renseigné'], ['not_set', 'n’est pas renseigné']];
+/** Comparaisons à une liste de valeurs : l'une ou l'autre. */
+export const listing = (op) => op === 'is' || op === 'is_not';
+export const kindOf = (op) => ([['number', NUMBER_OPS], ['date', DATE_OPS], ['none', PRESENCE_OPS]].find(([, ops]) => ops.some(([key]) => key === op))?.[0] ?? 'text');
+
+export const blankSeries = (id) => ({ id, what: 'site', page: '', events: [''], goal: '', math: 'sessions', property: '', filters: [], label: '' });
+export const blankCondition = () => ({ on: 'page', key: 'path', op: 'is', values: [''] });
+
+/** Définition de l'API, mise à plat pour l'éditeur : toutes les listes y sont, même vides. */
+export function draftOf(query) {
+  // Une valeur vide veut dire « non renseigné ». Seule, elle se dit par une comparaison ; parmi d'autres, elle est
+  // à part : dans l'éditeur, un champ vide est un champ à remplir.
+  const conditions = (filters = []) => filters.map(({ on, key, op, values = [] }) => {
+    const filled = values.filter((value) => value !== '');
+    if (!listing(op) || filled.length === values.length) return { on, key, op, values: [...values] };
+    return filled.length ? { on, key, op, values: filled, unset: true } : { on, key, op: op === 'is' ? 'not_set' : 'set', values: [] };
+  });
+  return {
+    kind: query.kind,
+    series: query.series.map((one, i) => ({
+      id: one.id || LETTERS[i], what: one.events ? 'event' : one.page ? 'page' : one.goal ? 'goal' : 'site', page: one.page ?? '', events: [...(one.events ?? [''])],
+      goal: String(one.goal ?? ''), math: one.math ?? 'total', property: one.property?.key ?? '', filters: conditions(one.filters), label: one.label ?? '',
+    })),
+    match: query.where?.match ?? 'all',
+    groups: (query.where?.groups ?? []).map((group) => ({ match: group.match ?? 'all', filters: conditions(group.filters) })),
+    by: (query.breakdown?.by ?? []).map(({ on, key }) => ({ on, key })),
+    limit: query.breakdown?.limit ?? 10,
+    formulas: (query.formulas ?? []).map((one, i) => ({ id: one.id || `F${i + 1}`, expr: one.expr.toUpperCase(), label: one.label ?? '' })),
+    interval: query.interval ?? '', compare: query.compare ?? '', period: query.period ?? '30d',
+    look: { chart: 'line', format: 'number', ...query.look, targets: (query.look?.targets ?? []).map((one) => ({ label: one.label ?? '', text: String(one.value).replace('.', ',') })) },
+  };
+}
+
+/** Un nombre tel qu'on l'écrit, « 1 200,50 », ramené à « 1200.50 » ; null s'il est illisible. */
+export function plainNumber(text) {
+  const plain = text.replace(/\s/g, '').replace(',', '.');
+  return plain !== '' && Number.isFinite(Number(plain)) ? plain : null;
+}
+
+/** Repères dont la valeur se lit. */
+export const marksOf = ({ targets }) => targets.map(({ label, text }) => ({ label, value: Number(plainNumber(text) ?? NaN) })).filter((one) => Number.isFinite(one.value));
+
+/** Condition telle que l'API l'attend, ou null si elle n'est pas finie. */
+export function conditionOf({ on, key, op, values, unset }) {
+  if (!key) return null;
+  if (kindOf(op) === 'none') return { on, key, op };
+  const wanted = op === 'between' ? 2 : 1;
+  const given = listing(op) ? values.filter((value) => value !== '') : values.slice(0, wanted);
+  if (listing(op) && unset) given.push('');
+  else if (given.length < wanted || given.some((value) => value === '')) return null;
+  if (kindOf(op) === 'number') {
+    const plain = given.map(plainNumber);
+    return plain.includes(null) ? null : { on, key, op, values: plain };
+  }
+  if (kindOf(op) === 'date' && !given.every(validDay)) return null;
+  return { on, key, op, values: given };
+}
+
+/** La définition prête à partir, et ce qu'il reste à compléter : un réglage commencé ne part pas. */
+export function queryOf(draft) {
+  const missing = [];
+  const trends = draft.kind === 'trends';
+  const filters = (list, where) => list.flatMap((one) => {
+    const ready = conditionOf(one);
+    if (!ready) missing.push(`la condition « ${one.key ? propertyName(one) : 'propriété'} »${where}`);
+    return ready ?? [];
+  });
+  const series = (draft.kind === 'lifecycle' ? draft.series.slice(0, 1) : draft.series).flatMap((one) => {
+    const where = draft.series.length > 1 ? ` de la série ${one.id}` : '';
+    const out = { id: one.id };
+    const lacks = (what) => { missing.push(`${what}${where}`); return []; };
+    if (one.what === 'page') { if (!one.page.startsWith('/')) return lacks('la page (son adresse commence par /)'); out.page = one.page; }
+    if (one.what === 'event') { out.events = one.events.filter(Boolean); if (!out.events.length) return lacks('l’événement'); }
+    if (one.what === 'goal') { if (!one.goal) return lacks('l’objectif'); out.goal = Number(one.goal); }
+    if (trends && one.math !== 'total') out.math = one.math;
+    if (trends && onProperty(one.math)) {
+      if (!one.property) return lacks('la propriété à calculer');
+      out.property = { on: 'event', key: one.property };
+    }
+    const own = filters(one.filters, where);
+    if (own.length) out.filters = own;
+    if (one.label.trim()) out.label = one.label.trim();
+    return out;
+  });
+  const query = { kind: draft.kind, series, period: draft.period };
+  if (draft.interval) query.interval = draft.interval;
+  const groups = draft.groups.map((group) => ({ ...(group.match === 'any' ? { match: 'any' } : {}), filters: filters(group.filters, '') })).filter((group) => group.filters.length);
+  if (groups.length) query.where = { ...(draft.match === 'any' ? { match: 'any' } : {}), groups };
+  if (trends) {
+    const ids = series.map((one) => one.id);
+    const formulas = draft.formulas.flatMap((one) => {
+      const cited = one.expr.match(/[A-Z]/g) ?? [];
+      if (!one.expr.trim()) { missing.push('le calcul entre séries'); return []; }
+      if (!cited.every((letter) => draft.series.some((s) => s.id === letter))) { missing.push(`le calcul « ${one.expr} », qui cite une série absente`); return []; }
+      // Une série encore à compléter manque déjà à la liste : le calcul attend avec elle.
+      return cited.every((letter) => ids.includes(letter)) ? [{ id: one.id, expr: one.expr.trim(), ...(one.label.trim() ? { label: one.label.trim() } : {}) }] : [];
+    });
+    if (formulas.length) query.formulas = formulas;
+    const by = draft.by.filter((one) => one.key).map(({ on, key }) => ({ on, key }));
+    if (by.length < draft.by.length) missing.push('la propriété de la répartition');
+    if (by.length) query.breakdown = { by, limit: draft.limit };
+    if (draft.compare) query.compare = draft.compare;
+  }
+  const { chart, format, targets, ...look } = draft.look;
+  const kept = Object.fromEntries(Object.entries(look).filter(([, value]) => value !== null && value !== undefined && value !== '' && value !== false).sort(([a], [b]) => (a < b ? -1 : 1)));
+  const marks = marksOf(draft.look);
+  if (marks.length < targets.length) missing.push('la valeur du repère');
+  query.look = { ...(chart !== 'line' ? { chart } : {}), ...(format !== 'number' ? { format } : {}), ...kept, ...(marks.length ? { targets: marks } : {}) };
+  if (!Object.keys(query.look).length) delete query.look;
+  return { query: series.length ? query : null, missing };
+}
+
+/** Une définition sous sa forme la plus courte : deux qui disent la même chose sont alors le même texte. */
+export const canonical = (query) => JSON.stringify(queryOf(draftOf(query)).query);
+
+/** Nom proposé pour une analyse, d'après une définition complète : ce qu'elle compte, et comment elle le découpe. */
+export function titleOf(draft, goals) {
+  const names = draft.formulas.length ? draft.formulas.map((one) => one.label || one.expr) : draft.series.map((one) => seriesName(one, goals, draft.kind));
+  const what = names.length > 2 ? `${names[0]} et ${count(names.length - 1, 'autre série', 'autres séries')}` : names.join(' et ');
+  const by = draft.kind === 'trends' && draft.by.length ? `, par ${draft.by.map((one) => propertyName(one).toLowerCase()).join(' et ')}` : '';
+  const step = draft.interval ? ` par ${STEP_NAMES[draft.interval][0]}` : '';
+  if (draft.kind === 'trends') return `${what}${step}${by}`.slice(0, 100);
+  const all = draft.series.every((one) => one.what === 'site' && !one.label);
+  return `${KIND_NAMES[draft.kind]}${step}${all ? '' : ` : ${what}`}`.slice(0, 100);
+}
+export const proposed = (query, goals) => (query ? titleOf(draftOf(query), goals) : 'Nouvelle analyse');

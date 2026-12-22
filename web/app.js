@@ -1,9 +1,10 @@
 // Synalyse — interface. JavaScript simple, sans dépendance ni étape de build.
 // Tout texte venu des données passe par textContent : jamais de HTML construit à la main.
 
-import { KIND_NAMES, goalAnalysis, renderAnalyses } from './analyses.js';
+import { goalAnalysis, renderAnalyses } from './analyses.js';
 import { periodText, propertyName } from './answer.js';
 import { timeChart } from './chart.js';
+import { KIND_NAMES } from './definition.js';
 import { CHANNELS, DEVICES, FILTER_NAMES, PERIODS, displayLabel, eventLabel } from './labels.js';
 import {
   addDays, api, change, count, dayLabel, daysBetween, duration, h, longDay, nf, pf, share, stepLabel, svg, todayIn, validDay,

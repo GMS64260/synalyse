@@ -267,6 +267,11 @@ async fn run_migrations(client: &mut Client, options: Options) -> Result<Vec<i32
         );
         done.push(migration.version);
     }
+    // Première installation : les tables que la migration 9 garde de côté sont vides, il n'y a rien à
+    // comparer.
+    if fresh {
+        crate::store::pg::verify::drop_v1(&***client).await?;
+    }
     Ok(done)
 }
 

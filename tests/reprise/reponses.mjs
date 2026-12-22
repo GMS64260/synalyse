@@ -152,6 +152,11 @@ async function admis(key, diff, ctx) {
   if (['total', 'users'].includes(last) && path.length === 1 && / page [2-9]\d*$/.test(key) && diff.after === null) {
     return 'totaux sur la première page seulement';
   }
+  // 4. Le rapport compatible Matomo rend désormais les visiteurs uniques d'une journée : ceux du résumé.
+  if (last === 'nb_uniq_visitors' && diff.before === undefined && path.length === 2 && key.includes(' matomo VisitsSummary.get day ')) {
+    const visitors = await ctx.visitors(key.split(' ')[0], path[0]);
+    return visitors > 0 && diff.after === visitors ? 'visiteurs uniques de la journée, comme dans le résumé' : null;
+  }
   return null;
 }
 
@@ -190,6 +195,10 @@ async function comparer() {
       const id = mine[PROJETS[nom]].id;
       const res = await call('GET', `${API}/projects/${id}/stats/breakdown?dim=event&limit=500&from=${from}&to=${to}`, { cookie });
       return res.body.rows.find((r) => r.label === '$matomo_goal')?.count ?? 0;
+    },
+    async visitors(nom, day) {
+      const id = mine[PROJETS[nom]].id;
+      return (await call('GET', `${API}/projects/${id}/stats/summary?from=${day}&to=${day}`, { cookie })).body.visitors;
     },
   };
   let unexplained = 0;

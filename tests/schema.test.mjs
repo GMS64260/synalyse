@@ -100,7 +100,10 @@ test('le rôle application lit et écrit les données, sans DDL ni accès aux an
   await refused('TRUNCATE sessions', 'vidage');
   await refused("INSERT INTO schema_migrations (version, name) VALUES (999, 'essai')", 'état des migrations');
   await refused('UPDATE instance SET created_at = created_at', "identité de l'instance");
-  await refused('SELECT 1 FROM events_v1 LIMIT 1', 'anciennes tables');
+  // Gardées de côté sur une base reprise d'un ancien schéma ; absentes d'une première installation.
+  if (await sqlOk(MAIN, SUPER, "SELECT to_regclass('events_v1') IS NOT NULL") === 't') {
+    await refused('SELECT 1 FROM events_v1 LIMIT 1', 'anciennes tables');
+  }
   await refused('SELECT 1 FROM migration_report LIMIT 1', 'rapport de migration');
   assert.match(await sqlOk(MAIN, APP, 'SELECT count(*) FROM schema_migrations WHERE version = 9 AND completed'), /^1$/);
   assert.match(await sqlOk(MAIN, APP, 'SELECT count(*) >= 0 FROM events'), /^t$/);
@@ -169,6 +172,7 @@ test('serve et les autres commandes refusent un schéma en retard ; migrate le r
     assert.notEqual(started.code, 0);
     assert.match(started.stderr, /écoute sur 192\.0\.2\.1:9/, started.stderr);
     assert.equal(await sqlOk(neuve, SUPER, 'SELECT count(*) FROM schema_migrations WHERE completed'), '16');
+    assert.equal(await sqlOk(neuve, SUPER, "SELECT count(*) FROM pg_class WHERE relname LIKE '%\\_v1'"), '0', 'pas d\'anciennes tables');
     assert.equal(await sqlOk(neuve, APP, 'SELECT count(*) FROM persons'), '0', 'droits donnés par serve --migrate');
     // Limiteur des connexions (0013) : écrit par le rôle application, sur tous les serveurs.
     // Une liste de droits passe si l'un d'eux est accordé : chacun est vérifié à part.

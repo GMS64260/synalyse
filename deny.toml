@@ -14,10 +14,14 @@ no-default-features = false
 yanked = "deny"
 ignore = [
   # chrono et chrono-tz ne sont plus maintenues (avis du 2026-09-14). Aucune vulnérabilité connue ;
-  # elles portent toutes les dates du code et des pilotes (tokio-postgres, utoipa). Le passage à
-  # jiff est un chantier à part, suivi comme point ouvert. Exception revue au plus tard le 2027-06-01.
+  # elles portent toutes les dates du code et des pilotes (tokio-postgres, utoipa). Effet connu :
+  # la base de fuseaux de chrono-tz s'arrête en 2025, donc les bornes des jours sont fausses d'une
+  # heure, une partie de l'année, pour les fuseaux dont la règle a changé en 2026 (Africa/Casablanca,
+  # America/Vancouver, America/Edmonton, America/Winnipeg, America/Havana) ; Europe/Paris est juste.
+  # Le passage à jiff est un chantier à part, suivi comme point ouvert. Exception revue au plus tard
+  # le 2027-06-01.
   { id = "RUSTSEC-2026-0543", reason = "chrono non maintenue, sans vulnérabilité ; remplacement planifié" },
-  { id = "RUSTSEC-2026-0555", reason = "chrono-tz non maintenue, sans vulnérabilité ; remplacement planifié" },
+  { id = "RUSTSEC-2026-0555", reason = "chrono-tz non maintenue, sans vulnérabilité, fuseaux arrêtés en 2025 ; remplacement planifié" },
 ]
 
 [licenses]

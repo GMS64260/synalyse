@@ -135,12 +135,19 @@ export const daysBetween = (from, to) => Math.round((Date.parse(to) - Date.parse
 export const todayIn = (timezone) => new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
 export const validDay = (value) => /^\d{4}-\d{2}-\d{2}$/.test(value || '') && !Number.isNaN(Date.parse(value));
 
+/** Bouton de la souris, ou doigt, appuyé en ce moment. Suivi à partir du premier champ de date. */
 let pressed = false;
-for (const [type, now] of [['pointerdown', true], ['pointerup', false], ['pointercancel', false]]) document.addEventListener(type, () => { pressed = now; }, true);
+let followed = false;
+function followPointer() {
+  if (followed) return;
+  followed = true;
+  for (const [type, now] of [['pointerdown', true], ['pointerup', false], ['pointercancel', false]]) document.addEventListener(type, () => { pressed = now; }, true);
+}
 /** Attend que le clavier soit posé ailleurs, et le clic en cours fini : redessiner entre les deux le ferait manquer. */
 function afterwards(run) {
-  const soon = () => setTimeout(run);
-  if (pressed) document.addEventListener('pointerup', soon, { once: true, capture: true }); else soon();
+  if (!pressed) { setTimeout(run); return; }
+  const over = new AbortController();
+  for (const type of ['pointerup', 'pointercancel']) document.addEventListener(type, () => { over.abort(); setTimeout(run); }, { capture: true, signal: over.signal });
 }
 /**
  * Champ de date. Tapée au clavier, une date passe par d'autres avant d'être entière : elle n'est donnée à `done(jour)`
@@ -149,6 +156,7 @@ function afterwards(run) {
  * false, ou sa promesse, quand la date n'a pas été gardée.
  */
 export function dateField(attrs, done, wrong = null) {
+  followPointer();
   let last = attrs.value ?? '';
   let typed = false;
   const give = async () => {

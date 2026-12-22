@@ -102,6 +102,7 @@ Les totaux qui accompagnent une liste (`total`, `users`, `stored_bytes`) ne sont
 | `GET /api/v1/projects/{project_id}/recordings` | début, du plus récent au plus ancien | 1 à 200, 50 par défaut |
 | `GET /api/v1/projects/{project_id}/insights` | dernière modification, de la plus récente à la plus ancienne | 1 à 200, 50 par défaut |
 | `GET /api/v1/projects/{project_id}/dashboards` | dernière modification, de la plus récente à la plus ancienne | 1 à 200, 50 par défaut |
+| `GET /api/v1/projects/{project_id}/annotations` | date de la note, de la plus récente à la plus ancienne | 1 à 500, 100 par défaut |
 | `GET /api/v1/orgs/{org_id}/audit` | instant, du plus récent au plus ancien | 1 à 200, 50 par défaut |
 | `GET /api/v1/orgs/{org_id}/overview` | création du site, du plus récent au plus ancien | 1 à 100, 50 par défaut ; moins si la période est longue (10 000 journées de site par page) |
 

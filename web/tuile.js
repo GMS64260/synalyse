@@ -2,6 +2,7 @@
 // les objectifs ; elle ne connaît ni l'écran qui la porte, ni la session.
 
 import { briefText, chartOf, csvOf, emptiness, figures, notes, propertyName, sentence, summaryTable, viewOf } from './answer.js';
+import { giveBack } from './chart.js';
 import { composed, conditionText, lookOf } from './definition.js';
 import { richText, safeUrl } from './texte.js';
 import { fr, h } from './ui.js';
@@ -41,10 +42,10 @@ const seen = new IntersectionObserver((entries) => {
 
 /**
  * Tuile. `ask(tuile, { refresh, signal })` : la réponse de l'API ; `queue` : la file des calculs ([`lane`]) ;
- * `goalsOf(site)` : ses objectifs ; `href(analyse)` : son adresse, ou null ; `done(tuile)` : un calcul vient de finir ;
- * `lost(erreur)` : la session est finie.
+ * `goalsOf(site)` : ses objectifs ; `marksOf(analyse, réponse)` : ses notes, et `open(analyse, notes)` les ouvre ;
+ * `href(analyse)` : son adresse, ou null ; `done(tuile)` : un calcul vient de finir ; `lost(erreur)` : la session est finie.
  */
-export function tileCard({ ask, queue, goalsOf, href, done, lost }) {
+export function tileCard({ ask, queue, goalsOf, marksOf, open, href, done, lost }) {
   const title = h('h3');
   const site = h('span', { class: 'tile-site' });
   const tools = h('div', { class: 'tile-tools' });
@@ -81,13 +82,13 @@ export function tileCard({ ask, queue, goalsOf, href, done, lost }) {
     }
     title.hidden = !title.textContent;
     site.hidden = !site.textContent;
-    const open = insight?.state === 'open';
+    const readable = insight?.state === 'open';
     if (tile.closed) say('Votre accès n’ouvre pas ce site.');
     else if (tile.insight && !insight) say('Cette analyse a été supprimée.');
     else if (insight?.state === 'waiting') say('Calcul…');
-    else if (insight && !open) say(insight.state === 'restricted' ? 'Elle lit des valeurs qui peuvent nommer quelqu’un. Votre accès ne permet pas de voir les personnes.' : 'Une version plus récente de Synalyse l’a enregistrée.');
+    else if (insight && !readable) say(insight.state === 'restricted' ? 'Elle lit des valeurs qui peuvent nommer quelqu’un. Votre accès ne permet pas de voir les personnes.' : 'Une version plus récente de Synalyse l’a enregistrée.');
     // Ce qui change la réponse, et rien d'autre : déplacer une tuile ne refait pas son calcul.
-    wanted = open ? JSON.stringify([tile.insight, insight.query, composed(common, tile.own)]) : null;
+    wanted = readable ? JSON.stringify([tile.insight, insight.query, composed(common, tile.own)]) : null;
     if (!wanted) { request?.abort(); request = null; asked = null; card.answer = card.view = null; }
   };
 
@@ -119,7 +120,9 @@ export function tileCard({ ask, queue, goalsOf, href, done, lost }) {
         insight.query.series.some((one) => one.goal) ? goalsOf(insight.project_id) : [],
       ]);
       if (request !== mine) return;
-      Object.assign(card, { answer, goals, filters, view: viewOf(answer, lookOf(insight.query), goals) });
+      const marks = await marksOf(insight, answer);
+      if (request !== mine) return;
+      Object.assign(card, { answer, goals, filters, marks, view: viewOf(answer, lookOf(insight.query), goals) });
       draw();
     } catch (error) {
       if (request !== mine || error.name === 'AbortError') return;
@@ -145,6 +148,13 @@ export function tileCard({ ask, queue, goalsOf, href, done, lost }) {
   }
 
   function draw() {
+    const held = body.contains(document.activeElement) ? document.activeElement : null;
+    paint();
+    // Redessinée sous le clavier, la tuile lui rend sa note, ou son graphique.
+    if (!giveBack(held, body)) tools.querySelector('summary')?.focus({ preventScroll: true });
+  }
+
+  function paint() {
     const { view, tile, insight, filters } = card;
     const empty = emptiness(view);
     const small = h('p', { class: 'tile-note', text: [briefText(view), scope(insight.query, filters)].filter(Boolean).map(fr).join(' ') });
@@ -152,7 +162,7 @@ export function tileCard({ ask, queue, goalsOf, href, done, lost }) {
     const { chart } = view.look;
     const table = chart === 'table' ? summaryTable(view) : null;
     const list = table || chart === 'totals';
-    const drawn = table ?? chartOf(view, insight.name, { height: PLOT[tile.height] });
+    const drawn = table ?? chartOf(view, insight.name, { height: PLOT[tile.height], marks: card.marks, open: (notes) => open(insight, notes) });
     // Un chiffre seul, sous un titre qui dit la même chose : le lire deux fois n'apprend rien.
     if (view.lines.length === 1 && view.lines[0].name === insight.name) (chart === 'number' ? drawn : null)?.querySelector('dt').classList.add('sr-only');
     // Une longue liste défile dans la tuile : elle ne doit pas repousser les autres.
@@ -161,6 +171,13 @@ export function tileCard({ ask, queue, goalsOf, href, done, lost }) {
 
   /** Ce qu'il faut savoir pour lire la tuile sans se tromper. */
   card.notes = () => (card.view && !emptiness(card.view) ? notes(card.view) : []);
+  /** Relit ses notes, sans refaire son calcul. */
+  card.mark = async () => {
+    const { answer, insight } = card;
+    if (!answer) return;
+    const marks = await marksOf(insight, answer);
+    if (card.answer === answer) { card.marks = marks; draw(); }
+  };
   card.csv = () => csvOf(card.view);
   card.sentence = () => sentence(card.view);
   card.busy = () => Boolean(request);

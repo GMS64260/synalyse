@@ -6,6 +6,7 @@
 
 mod account;
 mod admin;
+mod annotations;
 mod cursor;
 mod dashboards;
 pub mod doc;
@@ -100,6 +101,11 @@ pub fn router() -> Router<AppState> {
             get(insights::get).patch(insights::update).delete(insights::delete),
         )
         .route("/projects/{project_id}/insights/{insight_id}/report", get(insights::report))
+        .route("/projects/{project_id}/annotations", get(annotations::list).post(annotations::create))
+        .route(
+            "/projects/{project_id}/annotations/{annotation_id}",
+            put(annotations::update).delete(annotations::delete),
+        )
         .route("/projects/{project_id}/dashboards", get(dashboards::list).post(dashboards::create))
         .route(
             "/projects/{project_id}/dashboards/{dashboard_id}",

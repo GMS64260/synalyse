@@ -7,9 +7,10 @@ import { blankCondition, conditionOf, conditionText, conditions, fitsExempt } fr
 import { dialog, entry, menu } from './dialogue.js';
 import { catalogue, conditionFields, formFields, suggestions } from './fields.js';
 import { INTERVALS, PERIODS } from './labels.js';
+import { allNotes, noteBook, readNotes, writeNote } from './notes.js';
 import { safeUrl } from './texte.js';
 import { HEIGHTS, WIDTHS, lane, tileCard } from './tuile.js';
-import { api, count, download, fileName, fr, h, packed, toDay, unpacked, validDay } from './ui.js';
+import { api, count, download, fileName, fr, h, packed, toDay, todayIn, unpacked, validDay } from './ui.js';
 
 /** Calculs demandés à la fois : ce que le serveur accorde à une organisation. */
 const AT_ONCE = 2;
@@ -43,6 +44,7 @@ export function board(ctx, body, saved, access, { editing = ctx.params.has('modi
   const cards = new Map();
   const folded = new Set();
   const goals = new Map();
+  const books = new Map(); // les notes, un carnet par site
   const queue = lane(AT_ONCE);
 
   const head = h('div', { class: 'insight-head' });
@@ -65,6 +67,13 @@ export function board(ctx, body, saved, access, { editing = ctx.params.has('modi
   const announce = (text) => { live.textContent = ''; setTimeout(() => { live.textContent = fr(text); }, 50); };
   const place = () => ctx.href({ vue: view ? packed(view) : null, groupe: shownGroup, modifier: null });
 
+  function bookOf(id) {
+    if (!books.has(id)) books.set(id, noteBook({ root: `/api/v1/projects/${id}`, canWrite: access.writes(siteOf(id)) }));
+    return books.get(id);
+  }
+  /** Une note du site a changé : ses tuiles la montrent, sans recalcul. */
+  const mark = (id) => { for (const tile of tilesOf(content)) { const card = cards.get(tile.id); if (card?.insight?.project_id === id) card.mark(); } };
+
   // ——— Tuiles ———
 
   function cardOf(tile) {
@@ -72,6 +81,8 @@ export function board(ctx, body, saved, access, { editing = ctx.params.has('modi
       cards.set(tile.id, tileCard({
         ask: (one, { refresh, signal }) => api(`${url}/tiles/${encodeURIComponent(one.id)}/report`, { method: 'POST', signal, body: { ...(view ? { settings: view } : {}), ...(refresh ? { refresh } : {}) } }),
         queue, done: drawFoot, lost: ctx.fail(body),
+        marksOf: (insight, answer) => bookOf(insight.project_id).on(answer, insight.id),
+        open: (insight, notes) => readNotes(bookOf(insight.project_id), notes, { done: () => mark(insight.project_id) }),
         goalsOf: (site) => {
           if (!goals.has(site)) goals.set(site, api(`/api/v1/projects/${site}/goals`).then((data) => data.goals, () => []));
           return goals.get(site);
@@ -184,6 +195,8 @@ export function board(ctx, body, saved, access, { editing = ctx.params.has('modi
         entry('Copier le lien', async () => {
           try { await navigator.clipboard.writeText(location.href); announce('Lien copié.'); tell('Lien copié.'); } catch { tell('Copiez l’adresse de la page.'); }
         }),
+        access.canWrite ? entry('Ajouter une note…', () => writeNote(bookOf(project.id), { day: todayIn(project.timezone), done: () => mark(project.id) })) : null,
+        entry('Toutes les notes', () => allNotes(bookOf(project.id), { day: todayIn(project.timezone), done: () => mark(project.id) })),
         entry('Imprimer, ou enregistrer en PDF', print),
         access.canWrite ? entry('Dupliquer', duplicate) : null,
         access.sites.some((one) => one.id !== project.id && access.writes(one)) ? entry('Dupliquer pour un autre site…', duplicateFor) : null,

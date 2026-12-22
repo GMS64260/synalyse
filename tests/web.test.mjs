@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readdirSync } from 'node:fs';
 import { BASE, login, newProject, probe } from './helpers.mjs';
-import { csvOf, emptiness, notes, viewOf } from '../web/answer.js';
+import { csvOf, emptiness, notes, placed, viewOf } from '../web/answer.js';
 import { composed, conditionText, fitsExempt } from '../web/definition.js';
 import { modelsOf } from '../web/modeles.js';
 import { blocks, inline, safeUrl } from '../web/texte.js';
@@ -143,4 +143,15 @@ test('chaque modèle de tableau s\'enregistre et se calcule, avec ou sans bandea
     }
   }
   assert.deepEqual(modelsOf(other, [], {}).map(([title]) => title), ['Vue d’ensemble']);
+});
+
+test('une note se range au pas qui contient sa date', () => {
+  const at = (answer, ...dates) => placed(answer, dates.map((date) => ({ at: date, text: date }))).map(({ step, notes }) => [step, notes.length]);
+  const days = { kind: 'trends', interval: 'day', axis: ['2026-12-01', '2026-12-02', '2026-12-03'] };
+  // L'API donne la plus récente d'abord ; un même jour réunit les siennes.
+  assert.deepEqual(at(days, '2026-12-03T23:59', '2026-12-01T08:00', '2026-12-01'), [[0, 2], [2, 1]]);
+  assert.deepEqual(at(days, '2026-11-30'), [], 'avant le premier pas');
+  assert.deepEqual(at({ kind: 'lifecycle', interval: 'week', axis: ['2026-11-30', '2026-12-07'] }, '2026-12-06', '2026-12-07'), [[0, 1], [1, 1]]);
+  assert.deepEqual(at({ kind: 'trends', interval: 'hour', axis: ['2026-12-01T00:00', '2026-12-01T01:00', '2026-12-01T02:00'] }, '2026-12-01T01:45', '2026-12-01'), [[0, 1], [1, 1]]);
+  assert.deepEqual(at({ kind: 'stickiness', interval: 'day', axis: [1, 2, 3] }, '2026-12-01'), [], 'un axe sans dates');
 });

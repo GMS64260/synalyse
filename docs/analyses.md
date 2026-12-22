@@ -101,9 +101,21 @@ Sans `interval`, le serveur choisit : l'heure pour un jour, le jour jusqu'à un 
 - **`null` veut dire « on ne sait pas »**, et zéro « rien n'a eu lieu ». Un pas est `null` avant le premier jour mesuré, s'il n'a pas encore commencé, pour une moyenne sans événement, ou quand le détail du jour a été effacé. `gone` l'est aussi au dernier pas, tant que la période ne le couvre pas en entier : qui n'est pas encore venu cette semaine n'est pas parti.
 - **Après la durée de conservation**, seuls restent les totaux du site : visites, visiteurs, événements et pages vues, sans condition ni répartition. Les visiteurs de plusieurs jours sont alors additionnés, donc majorés (`estimated`, donné aussi pour la période comparée : l'écart de deux maximums ne dit rien). Une journée archivée n'a plus d'heures : au pas de l'heure, elle ne compte que dans le total. `detail_from` donne le premier jour encore détaillé.
 
+## Notes datées
+
+Une mise en ligne, une campagne, une panne : une note écrite ce jour-là explique plus tard un pic ou un creux. Elle se lit sous les graphiques qui suivent des dates, dans l'audience, les analyses et les tableaux de bord.
+
+    POST /api/v1/projects/{id}/annotations
+    { "at": "2026-12-10T14:30", "text": "Panne du paiement, 40 minutes", "insight_id": null }
+
+- `at` est **à l'heure du site** : un jour entier (`2026-12-10`) ou une minute. Changer le fuseau du site ne déplace pas ses notes.
+- Sans `insight_id`, elle se montre sur tous les graphiques du site ; avec, sur cette seule analyse, et disparaît avec elle.
+- `GET …/annotations?from=…&to=…&insight=…` donne celles d'une période, de la plus récente à la plus ancienne ; `insight` garde les notes que cette analyse montre, les siennes et celles du site. `PUT` remplace une note en entier.
+- Une note supprimée l'est vraiment, texte compris. Le journal d'activité ne garde que sa date et son analyse. Elle peut faire 400 caractères ; ce n'est pas l'endroit où nommer un client.
+
 ## Droits
 
-Lire et calculer demande le droit de lire les rapports ; enregistrer, modifier et supprimer, celui de gérer les objectifs, les entonnoirs et les analyses (à partir du rôle de membre ; un jeton `read` ne l'a pas).
+Lire et calculer demande le droit de lire les rapports ; enregistrer, modifier et supprimer, celui de gérer les objectifs, les entonnoirs et les analyses, notes comprises (à partir du rôle de membre ; un jeton `read` ne l'a pas).
 
 Une définition qui lit une valeur choisie par le site (propriété d'événement ou de personne, titre de page) peut nommer quelqu'un. L'enregistrer ou la calculer demande donc **le droit de voir les personnes**. Sans lui, l'analyse reste dans la liste, avec `query` à `null` et `restricted` à `true`. Le journal d'activité garde le nom des propriétés utilisées, jamais la valeur d'une condition ni une empreinte qui permettrait de la vérifier. Un jeton ne voit pas qui a créé l'analyse.
 

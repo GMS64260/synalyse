@@ -223,6 +223,8 @@ pub(super) async fn insert(
 /// Écrit au journal une analyse supprimée ; `row` : son nom et son type.
 pub(super) async fn deleted(tx: &Transaction<'_>, access: &Access, id: i64, row: &Row) -> Result<(), AppError> {
     let before = json!({ "name": row.get::<_, String>(0), "kind": row.get::<_, String>(1) });
+    // Une note de cette seule analyse n'a plus d'endroit où se montrer.
+    tx.execute("DELETE FROM annotations WHERE insight_id = $1", &[&id]).await?;
     audit::record(tx, access.audit("insight.delete").target("insight", id).before(before)).await
 }
 

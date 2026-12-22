@@ -159,6 +159,21 @@ a.metric:hover .label { color: var(--encre); }
   box-shadow: var(--ombre); padding: 8px 12px 9px; font-size: 13px; max-width: min(340px, 82%); z-index: 2;
 }
 .tip-when { color: var(--granit); }
+.tip-note { margin: 6px 0 0; padding-top: 6px; border-top: 1px solid var(--schiste); overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; }
+/* Notes datées : un bouton sous sa date, et un trait qui la rejoint. */
+.chart .note-line { stroke: var(--granit); stroke-width: 1; stroke-dasharray: 1 3; }
+.pins { position: relative; height: 24px; }
+.pin { position: absolute; top: 0; width: 24px; height: 24px; margin-left: -12px; padding: 0; border: 0; background: none; display: grid; place-items: center; cursor: pointer; }
+.pin i { font-size: 11px; font-weight: 700; font-style: normal; line-height: 1; display: grid; place-items: center; min-width: 10px; height: 10px; border-radius: 5px; background: var(--encre); color: var(--surface); }
+.pin i:not(:empty) { min-width: 18px; height: 18px; border-radius: 9px; padding: 0 5px; }
+.pin:hover i { background: var(--terre); }
+.note-list { list-style: none; margin: 0; padding: 0; }
+.note-list li { padding: 12px 0; }
+.note-list li + li { border-top: 1px solid var(--schiste); }
+.note-text { overflow-wrap: anywhere; white-space: pre-line; }
+.note-by { color: var(--granit); font-size: 13px; margin-top: 2px; }
+.note-acts { display: flex; gap: 14px; margin-top: 4px; }
+.outcome .hint.pad, .under .hint.pad { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 14px; }
 .tip ul { list-style: none; margin: 3px 0 0; padding: 0; display: grid; gap: 3px; }
 .tip li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 7px; overflow-wrap: anywhere; }
 .tip li i { align-self: center; }
@@ -611,6 +626,8 @@ div.rec:hover { background: none; }
 .advanced summary { cursor: pointer; font-weight: 700; font-size: 15px; padding: 2px 0; }
 .advanced > * + * { margin-top: 10px; }
 .pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.pair > label { grid-template-columns: minmax(0, 1fr); align-content: end; }
+.pair .field { min-width: 0; }
 .insight-settings .check { display: flex; gap: 10px; align-items: center; font-size: 14px; }
 .insight-settings .check input { width: 16px; height: 16px; margin: 0; accent-color: var(--terre); flex: none; }
 .todo { color: var(--prune); font-size: 14px; padding: 12px 20px 0; }
@@ -778,12 +795,17 @@ textarea.field { font: inherit; line-height: 1.5; resize: vertical; padding: 10p
   .board-filters, .board-view, .board-bar > .setting:first-child { grid-column: 1 / -1; }
 }
 @media (pointer: coarse), (max-width: 560px) {
+  .note-acts .link, .under .hint .link { min-height: 44px; }
   .tile-tools summary, .group-head summary { min-width: 44px; min-height: 44px; }
   .menu-items a, .menu-items button { padding-block: 12px; }
   .board-filters .btn, .board-view .link, .models .link, .picks .check, .dialog .link { min-height: 44px; }
   .board-tabs a { min-height: 44px; display: inline-flex; align-items: center; }
   .chip button { width: 32px; height: 32px; }
   .dialog .check input, .board-adds .check input { width: 22px; height: 22px; }
+}
+@media (pointer: coarse) {
+  .pins { height: 44px; }
+  .pin { width: 44px; height: 44px; margin-left: -22px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .tile-body { transition: none; }

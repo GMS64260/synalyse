@@ -4,12 +4,14 @@
 import {
   PER_STEP, SUMS, addsUp, chartOf, csvOf, detailTable, emptiness, figures, legendText, notes, sentence, seriesName, smooths, summaryTable, viewOf,
 } from './answer.js';
+import { giveBack } from './chart.js';
 import { addToBoard } from './ajout.js';
 import { KIND_NAMES, LETTERS, NUMBERS, blankCondition, blankSeries, canonical, draftOf, marksOf, onProperty, proposed, queryOf, titleOf } from './definition.js';
 import { SESSION_KEYS, catalogue, conditionFields, formFields, suggestions } from './fields.js';
 import { FILTER_NAMES, INTERVALS, PERIODS } from './labels.js';
 import { savedList, signature } from './liste.js';
-import { api, count, daysBetween, download, fileName, fr, h, packed, unpacked, validDay } from './ui.js';
+import { noteBook, noteLinks, readNotes } from './notes.js';
+import { api, count, daysBetween, download, fileName, fr, h, packed, todayIn, unpacked, validDay } from './ui.js';
 
 const KINDS = [['trends', 'Tendances : un chiffre qui évolue'], ['stickiness', 'Assiduité : qui revient, et combien'], ['lifecycle', 'Cycle de vie : qui arrive, qui part']];
 const TARGETS = [['site', 'Tout le site'], ['page', 'Une page'], ['event', 'Un événement'], ['goal', 'Un objectif']];
@@ -131,6 +133,8 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, focus = null, 
   let open = after.open ?? !saved; // les réglages, dépliés pour une analyse neuve
   // La dernière réponse, et la définition qui l'a demandée : les réglages ont pu changer depuis.
   let answer = null; let source = null; let asked = null; let shownLook = null;
+  const book = noteBook({ root, canWrite });
+  let marks = []; let lastRead = null; // ses notes, et la dernière date lue sur le graphique
   let request = null; let running = null; let timer = null; let lastField = null;
   // Une lettre retirée ne sert plus à une autre série de cette analyse : un calcul changerait de sens sans le dire.
   let letter = Math.max(...draft.series.map((one) => LETTERS.indexOf(one.id)));
@@ -216,7 +220,7 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, focus = null, 
     const held = outcome.contains(document.activeElement) ? document.activeElement : null;
     outcome.style.minHeight = '';
     outcome.replaceChildren(...nodes.filter(Boolean));
-    if (held) ((held.name && outcome.querySelector(`[name="${held.name}"]`)) || outcome).focus();
+    if (!giveBack(held, outcome)) outcome.focus();
   }
 
   async function compute(refresh = false) {
@@ -252,7 +256,9 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, focus = null, 
     try {
       const data = await patient(() => api(`${root}/insights/preview${refresh ? '?refresh=true' : ''}`, { method: 'POST', body: query, signal: mine.signal }), mine.signal);
       if (request !== mine || ctx.stale()) return;
-      [answer, source, asked] = [data, draftOf(query), key];
+      const noted = await book.on(data, saved?.id);
+      if (request !== mine || ctx.stale()) return;
+      [answer, source, asked, marks, lastRead] = [data, draftOf(query), key, noted, null];
       drawAnswer();
     } catch (error) {
       if (request !== mine || ctx.stale() || error.name === 'AbortError') return;
@@ -320,7 +326,16 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, focus = null, 
       live.textContent = empty.text;
       return;
     }
-    const chart = chartOf(view, titleOf(source, goals));
+    // Une note vient de changer : le graphique la montre, sans recalcul.
+    const remark = async () => {
+      const on = answer;
+      const found = await book.on(on, saved?.id);
+      if (answer !== on || ctx.stale()) return;
+      marks = found;
+      drawAnswer();
+    };
+    const chart = chartOf(view, titleOf(source, goals), { marks, open: (some) => readNotes(book, some, { done: remark }), read: (step) => { lastRead = step; } });
+    const day = () => (lastRead === null ? todayIn(ctx.project.timezone) : answer.axis[lastRead].slice(0, 10));
     const read = notes(view);
     present(
       draft.look.chart === 'number' ? null : figures(view), chart,
@@ -328,7 +343,7 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, focus = null, 
       summaryTable(view), detailTable(view),
       read.length ? h('ul', { class: 'notes' }, read.map((text) => h('li', { text }))) : null,
       h('p', { class: 'hint pad' }, `Calculé à ${new Intl.DateTimeFormat('fr-FR', { hour: '2-digit', minute: '2-digit' }).format(new Date(answer.computed_at))}. `,
-        h('button', { class: 'link', type: 'button', name: 'refaire', text: 'Refaire le calcul', onclick: () => compute(true) })),
+        h('button', { class: 'link', type: 'button', name: 'refaire', text: 'Refaire le calcul', onclick: () => compute(true) }), chart?.querySelector('.plot') ? noteLinks(book, { day, insight: saved?.id, done: remark }) : null),
     );
     live.textContent = [said, sentence(view)].filter(Boolean).join('. ');
     said = '';

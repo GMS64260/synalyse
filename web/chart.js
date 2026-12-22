@@ -47,6 +47,17 @@ export function spread(wanted, gap, max) {
   return out;
 }
 
+/** Après un nouveau dessin de `root`, rend le clavier à ce qui le tenait ; faux si rien ne peut le reprendre. Une note
+ *  n'a sa place qu'une fois la largeur connue : le graphique le lui rendra. */
+export function giveBack(held, root) {
+  if (!held || held.isConnected) return true;
+  const pins = held.classList.contains('pin') ? root.querySelector('.pins') : null;
+  if (pins) { pins.dataset.held = held.name; return true; }
+  const taker = (held.name && root.querySelector(`[name="${held.name}"]`)) || (held.classList.contains('plot') ? root.querySelector('.plot') : null);
+  taker?.focus({ preventScroll: true });
+  return Boolean(taker);
+}
+
 /** Tracé d'une ligne, interrompu là où une valeur manque. */
 export function linePath(values, x, y) {
   let open = false;
@@ -84,25 +95,31 @@ function barPath(left, width, foot, head) {
  * kind : line, area (empilée au-delà d'une série), bars, stacked. goals : [{ label, value }]. written : écrit les
  * valeurs sur le graphique. axis(value) : une graduation ; say(value, série) : une valeur telle qu'elle se lit.
  * height : hauteur du dessin ; sans elle, celle qui va à la largeur.
+ * marks : [{ step, notes: [{ text }] }], des notes sous l'axe ; open(notes) : on en choisit une, ou plusieurs trop
+ * proches pour deux boutons. read(pas) : la dernière date lue sur le graphique.
  */
 export function timeChart({
-  steps, series, kind = 'line', goals = [], format = nf.format, axis = axisNumber, whole = true, written = false, height = null, label, previousLabel = 'Période précédente',
+  steps, series, kind = 'line', goals = [], format = nf.format, axis = axisNumber, whole = true, written = false, height = null,
+  marks = [], open = null, read = null, label, previousLabel = 'Période précédente',
   say = (value) => (value === null || value === undefined ? '—' : format(value)),
 }) {
   const hidden = new Set();
   const compared = series.some((s) => s.previous?.some((value) => value));
   const bars = kind === 'bars' || kind === 'stacked';
+  const noted = new Map(marks.map(({ step, notes }) => [step, notes.map((note) => note.text)]));
   // Un curseur (« slider ») reçoit les flèches même d'un lecteur d'écran, qui en garde l'usage sur un simple groupe.
   const plot = h('div', { class: 'plot', tabindex: '0', role: 'slider', 'aria-label': `${label}, valeur par valeur`,
     'aria-valuemin': 1, 'aria-valuemax': steps.length, 'aria-valuenow': steps.length, 'aria-valuetext': phrase(steps.length - 1, series) });
   const tip = h('div', { class: 'tip', 'aria-hidden': 'true', hidden: true });
+  const pins = marks.length ? h('div', { class: 'pins', role: 'group', 'aria-label': 'Notes' }) : null;
   let width = 0; let scene = null; let at = null;
 
   /** Un pas, en une phrase. */
   function phrase(i, shown) {
     if (!steps[i]) return '';
-    const read = shown.map((s) => `${s.name} ${say(s.values[i], s)}${s.previous && compared ? `, avant ${say(s.previous[i], s)}` : ''}`);
-    return `${steps[i].long}${steps[i].incomplete ? PARTLY : ''} : ${read.join(' ; ')}`;
+    const values = shown.map((s) => `${s.name} ${say(s.values[i], s)}${s.previous && compared ? `, avant ${say(s.previous[i], s)}` : ''}`);
+    const notes = noted.has(i) ? `. Note : ${noted.get(i).join(' ; ')}` : '';
+    return `${steps[i].long}${steps[i].incomplete ? PARTLY : ''} : ${values.join(' ; ')}${notes}`;
   }
 
   function draw() {
@@ -113,10 +130,10 @@ export function timeChart({
     goals.forEach((goal) => seen(goal.value));
     (piled ? piled.flat(2) : shown.flatMap((s) => s.values)).forEach(seen);
     if (!piled) shown.forEach((s) => s.previous?.forEach(seen));
-    const marks = graduations(min, max, whole);
+    const ticks = graduations(min, max, whole);
 
     const W = width; const H = height ?? (W < 560 ? 210 : 270);
-    const texts = marks.map(axis);
+    const texts = ticks.map(axis);
     // Le nom au bout de chaque courbe, quand il y a la place : l'œil n'a pas à chercher la couleur dans la légende.
     const named = !bars && kind === 'line' && W >= 640 && shown.length > 1 && shown.length <= NAMED;
     const short = (name) => (name.length > 18 ? `${name.slice(0, 17)}…` : name);
@@ -124,10 +141,10 @@ export function timeChart({
     const left = Math.max(...texts.map((t) => t.length)) * 7 + 14; const right = W - margin; const top = written ? 24 : 12; const bottom = H - 26;
     const band = (right - left) / steps.length;
     const x = bars || steps.length === 1 ? (i) => left + (i + 0.5) * band : (i) => left + (i * (right - left)) / (steps.length - 1);
-    const y = (value) => bottom - ((value - marks[0]) / (marks.at(-1) - marks[0])) * (bottom - top);
+    const y = (value) => bottom - ((value - ticks[0]) / (ticks.at(-1) - ticks[0])) * (bottom - top);
     const root = svg('svg', { viewBox: `0 0 ${W} ${H}`, width: W, height: H, 'aria-hidden': 'true' });
 
-    marks.forEach((value, i) => {
+    ticks.forEach((value, i) => {
       root.append(svg('line', { class: value === 0 ? 'grid zero' : 'grid', x1: left, x2: right, y1: y(value), y2: y(value) }));
       const text = svg('text', { class: 'axis', x: left - 8, y: y(value) + 4, 'text-anchor': 'end' });
       text.textContent = texts[i];
@@ -144,6 +161,7 @@ export function timeChart({
 
     const cursor = bars ? svg('rect', { class: 'cursor-band', y: top, width: band, height: bottom - top, visibility: 'hidden' })
       : svg('line', { class: 'cursor', y1: top, y2: bottom, visibility: 'hidden' });
+    for (const { step } of marks) root.append(svg('line', { class: 'note-line', x1: x(step), x2: x(step), y1: top, y2: bottom }));
     root.append(cursor);
 
     if (bars) {
@@ -220,14 +238,38 @@ export function timeChart({
       root.append(dot);
       return { dot, tops: topsOf(s, rank) };
     });
+    pin(x, left, right);
     plot.replaceChildren(root);
     scene = { shown, x, y, band, left, right, W, cursor, dots };
     if (at !== null) show(at);
   }
 
+  /** Un bouton par note, sous sa date ; deux trop proches n'en font qu'un, qui dit combien. */
+  function pin(x, left, right) {
+    if (!pins) return;
+    const apart = matchMedia('(pointer: coarse)').matches ? 44 : 24;
+    const groups = [];
+    for (const { step, notes } of marks) {
+      const last = groups.at(-1);
+      if (last && x(step) - last.x < apart) last.steps.push({ step, notes }); else groups.push({ x: x(step), steps: [{ step, notes }] });
+    }
+    const held = pins.contains(document.activeElement) ? document.activeElement.name : pins.dataset.held;
+    delete pins.dataset.held;
+    pins.replaceChildren(...groups.map((group) => {
+      const notes = group.steps.flatMap((one) => one.notes);
+      const said = group.steps.map(({ step }) => `${steps[step].long} : ${noted.get(step).join(' ; ')}`).join('. ');
+      const button = h('button', { class: 'pin', type: 'button', name: `note.${group.steps[0].step}`, title: said, 'aria-label': `${notes.length > 1 ? `${notes.length} notes` : 'Note'}, ${said}`,
+        onclick: () => open?.(notes) }, h('i', { text: notes.length > 1 ? String(notes.length) : '' }));
+      button.style.left = `${Math.max(left, Math.min(right, group.x))}px`;
+      return button;
+    }));
+    if (held) ([...pins.children].find((button) => button.name === held) ?? plot).focus({ preventScroll: true });
+  }
+
   function show(i) {
     if (!scene) return;
     at = Math.max(0, Math.min(steps.length - 1, i));
+    read?.(at);
     const { shown, x, y, band, W, cursor, dots } = scene;
     cursor.setAttribute('visibility', 'visible');
     if (bars) cursor.setAttribute('x', x(at) - band / 2);
@@ -242,7 +284,8 @@ export function timeChart({
     tip.replaceChildren(
       h('span', { class: 'tip-when', text: `${steps[at].long}${steps[at].incomplete ? PARTLY : ''}` }),
       h('ul', {}, shown.map((s) => h('li', { class: `c${s.color}` }, h('i'), h('strong', { text: say(s.values[at], s) }),
-        h('span', { text: s.name }), s.previous && compared ? h('em', { text: `avant : ${say(s.previous[at], s)}` }) : null))));
+        h('span', { text: s.name }), s.previous && compared ? h('em', { text: `avant : ${say(s.previous[at], s)}` }) : null))),
+      ...(noted.get(at) ?? []).map((text) => h('p', { class: 'tip-note', text })));
     tip.hidden = false;
     // À droite du curseur, ou à gauche s'il n'y a plus la place.
     const size = tip.offsetWidth; const gapped = x(at) + 14;
@@ -286,7 +329,7 @@ export function timeChart({
         draw();
       } }, h('i'), h('span', { text: s.name })))),
     compared && !bars ? h('li', {}, h('span', { class: 'key before' }, h('i'), previousLabel)) : null) : null;
-  return h('div', { class: 'chart multi' }, legend, plot, tip);
+  return h('div', { class: 'chart multi' }, legend, plot, pins, tip);
 }
 
 /** Parts d'un tout, en anneau. items : [{ name, color, value, text, vague }], déjà réunis au-delà de huit ; `text` :

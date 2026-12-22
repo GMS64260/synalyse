@@ -34,6 +34,8 @@ pub enum List {
     Insights,
     /// Tableaux de bord d'un projet, par dernière modification.
     Dashboards,
+    /// Notes d'un projet, par date de la note, lue comme si elle était en UTC.
+    Annotations,
 }
 
 impl List {
@@ -46,6 +48,7 @@ impl List {
             Self::Sites => "s",
             Self::Insights => "i",
             Self::Dashboards => "d",
+            Self::Annotations => "n",
         }
     }
 }

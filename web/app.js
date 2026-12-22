@@ -3,9 +3,10 @@
 
 import { goalAnalysis, renderAnalyses } from './analyses.js';
 import { periodText, propertyName } from './answer.js';
-import { timeChart } from './chart.js';
+import { giveBack, timeChart } from './chart.js';
 import { KIND_NAMES } from './definition.js';
 import { CHANNELS, DEVICES, FILTER_NAMES, PERIODS, displayLabel, eventLabel } from './labels.js';
+import { noteBook, noteLinks, readNotes } from './notes.js';
 import { renderDashboards } from './tableaux.js';
 import {
   addDays, api, change, count, dayLabel, daysBetween, duration, h, longDay, nf, pf, share, stepLabel, svg, todayIn, validDay,
@@ -613,6 +614,7 @@ function renderDashboard(project, params) {
   const metric = METRICS.some((m) => m.chart && m.key === params.get('metric')) ? params.get('metric') : 'visitors';
   const exempt = project.exempt_mode;
   const hourly = period.hourly && !exempt;
+  const book = noteBook({ root: ctx.root, canWrite: canDefine(project) });
 
   // Dalle : chiffres clés et courbe
   const metricEls = METRICS.map((m) => {
@@ -669,10 +671,8 @@ function renderDashboard(project, params) {
       }
       if (period.hourly && !hourly && current.sessions) {
         chart.replaceChildren(h('p', { class: 'empty', text: 'Sans bandeau de consentement, une journée ne se détaille pas par heure. Choisissez une période plus longue pour voir la courbe.' }));
-      } else {
-        chart.replaceChildren(current.sessions ? audienceChart(current, previous, period, metric)
-          : h('p', { class: 'empty', text: "Aucune visite sur cette période. Si le site vient d'être ajouté, vérifiez que le code est bien posé sur vos pages." }));
-      }
+      } else if (current.sessions) drawCurve(current, previous).catch(fail(chart));
+      else chart.replaceChildren(h('p', { class: 'empty', text: "Aucune visite sur cette période. Si le site vient d'être ajouté, vérifiez que le code est bien posé sur vos pages." }));
       for (const panel of panels) loadPanel(panel, current.visitors);
     })
     .catch(async (error) => {
@@ -683,6 +683,19 @@ function renderDashboard(project, params) {
       }
       fail(chart)(error);
     });
+
+  /** La courbe et les notes du site. */
+  async function drawCurve(current, previous) {
+    const axis = audienceAxis(period);
+    const marks = await book.on({ kind: 'trends', interval: hourly ? 'hour' : 'day', axis, from: period.from, to: period.to });
+    if (stale()) return;
+    const held = chart.contains(document.activeElement) ? document.activeElement : null;
+    const done = () => drawCurve(current, previous);
+    let lastRead = null;
+    chart.replaceChildren(audienceChart(current, previous, period, metric, { marks, open: (notes) => readNotes(book, notes, { done }), read: (step) => { lastRead = step; } }),
+      h('p', { class: 'hint pad' }, noteLinks(book, { day: () => (lastRead === null ? period.today : axis[lastRead].slice(0, 10)), done })));
+    if (!giveBack(held, chart)) chart.querySelector('.plot').focus({ preventScroll: true });
+  }
 
   function loadPanel(panel, totalVisitors) {
     api(`${base}/breakdown?dim=${panel.dim}&limit=9&${range()}`)
@@ -718,8 +731,13 @@ function renderDashboard(project, params) {
   }
 }
 
-/** Courbe d'un chiffre, jour par jour ou heure par heure, sur celle de la période d'avant. */
-function audienceChart(current, previous, period, metric) {
+/** Jours, ou heures, de la courbe d'audience. */
+const audienceAxis = ({ hourly, from, to }) => Array.from({ length: hourly ? 24 : daysBetween(from, to) + 1 },
+  (_, i) => (hourly ? `${from}T${String(i).padStart(2, '0')}` : addDays(from, i)));
+
+/** Courbe d'un chiffre, jour par jour ou heure par heure, sur celle de la période d'avant. `more` : les notes, voir
+ *  `timeChart`. */
+function audienceChart(current, previous, period, metric, more) {
   const { label } = METRICS.find((m) => m.key === metric);
   const { hourly, from, to, today } = period;
   // Un jour ou une heure sans visite vaut zéro.
@@ -731,12 +749,10 @@ function audienceChart(current, previous, period, metric) {
   const running = to === today;
   const hour = Number(new Intl.DateTimeFormat('en-GB', { hour: '2-digit', hourCycle: 'h23', timeZone: period.timezone }).format(new Date()));
   const last = hourly ? (running ? hour : 23) : daysBetween(from, to);
-  const steps = Array.from({ length: hourly ? 24 : last + 1 }, (_, i) => ({
-    ...stepLabel(hourly ? `${from}T${String(i).padStart(2, '0')}` : addDays(from, i), hourly ? 'hour' : 'day'), incomplete: running && i === last,
-  }));
+  const steps = audienceAxis(period).map((at, i) => ({ ...stepLabel(at, hourly ? 'hour' : 'day'), incomplete: running && i === last }));
   const compared = daysBetween(period.prevFrom, period.prevTo);
   return timeChart({
-    steps, kind: 'area', label, previousLabel: 'Période d’avant',
+    ...more, steps, kind: 'area', label, previousLabel: 'Période d’avant',
     series: [{ name: label, color: 'x', values: steps.map((_, i) => (i > last ? null : now(i))), previous: steps.map((_, i) => (!hourly && i > compared ? null : before(i))) }],
   });
 }
@@ -1629,7 +1645,7 @@ function storagePanel(s) {
 
 const AUDIT_FILTERS = [
   ['', 'Toutes les actions'], ['auth.', 'Connexions'], ['support.', 'Support'], ['token.', 'Jetons d’API'], ['project.', 'Sites'],
-  ['member.', 'Rôles'], ['goal.', 'Objectifs'], ['funnel.', 'Entonnoirs'], ['insight.', 'Analyses'], ['dashboard.', 'Tableaux de bord'], ['recording.', 'Enregistrements'], ['org.', 'Organisation'],
+  ['member.', 'Rôles'], ['goal.', 'Objectifs'], ['funnel.', 'Entonnoirs'], ['insight.', 'Analyses'], ['dashboard.', 'Tableaux de bord'], ['annotation.', 'Notes'], ['recording.', 'Enregistrements'], ['org.', 'Organisation'],
   ['account.', 'Comptes'], ['jobs.', 'Tâches de fond'], ['audit.', 'Purges du journal'],
 ];
 const AUDIT_ACTIONS = {
@@ -1640,6 +1656,7 @@ const AUDIT_ACTIONS = {
   'goal.create': 'Objectif créé', 'goal.update': 'Objectif modifié', 'goal.delete': 'Objectif supprimé',
   'funnel.create': 'Entonnoir créé', 'funnel.update': 'Entonnoir modifié', 'funnel.delete': 'Entonnoir supprimé',
   'dashboard.create': 'Tableau de bord créé', 'dashboard.update': 'Tableau de bord modifié', 'dashboard.delete': 'Tableau de bord supprimé',
+  'annotation.create': 'Note ajoutée', 'annotation.update': 'Note modifiée', 'annotation.delete': 'Note supprimée',
   'insight.create': 'Analyse créée', 'insight.update': 'Analyse modifiée', 'insight.delete': 'Analyse supprimée',
   'recording.delete': 'Enregistrement supprimé',
   'support.open': 'Accès du support ouvert', 'support.close': 'Accès du support fermé',
@@ -1658,7 +1675,7 @@ const AUDIT_FIELDS = {
   'recording.mask_text': 'Texte masqué', 'recording.max_mb': 'Plafond de stockage (Mo)',
   'excluded_ips.count': 'Adresses exclues', 'excluded_ips.changed': 'Liste des adresses exclues modifiée',
   scope: 'Portée', matomo_compatible: 'Compatible Matomo', kind: 'Règle', value: 'Valeur', steps: 'Étapes',
-  series: 'Séries', conditions: 'Propriétés filtrées', breakdown: 'Répartition', 'definition.changed': 'Définition modifiée', insights: 'Analyses montrées', 'content.changed': 'Contenu modifié',
+  series: 'Séries', conditions: 'Propriétés filtrées', breakdown: 'Répartition', 'definition.changed': 'Définition modifiée', insights: 'Analyses montrées', insight: 'Analyse', date: 'Date de la note', 'content.changed': 'Contenu modifié',
   project_id: 'Site', hours: 'Durée (heures)', write: 'Modifications permises', personal_data: 'Personnes et enregistrements', reason: 'Motif',
   project_role: 'Rôle sur le site', role: 'Rôle', support_staff: 'Compte du support', permission: 'Permission demandée',
   'audit.ip': 'Adresse IP au journal', 'audit.ip_days': 'Garde des adresses (jours)', 'audit.retention_days': 'Garde du journal (jours)',

@@ -181,8 +181,22 @@ const replaced = (view) => !view.lifecycle && SUMS.some(([key]) => key === view.
 /** Vrai si lisser a un sens ici : une tendance au jour, dont le graphique suit les dates. */
 export const smooths = (view) => view.answer.kind === 'trends' && view.answer.interval === 'day' && ['line', 'bars', 'stacked', 'area'].includes(view.look.chart);
 
-/** Graphique de la réponse ; null quand l'affichage choisi n'en a pas. `height` : voir `timeChart`. */
-export function chartOf(view, label, { height = null } = {}) {
+/** Notes rangées par pas de l'axe : [{ step, notes }]. */
+export function placed({ kind, axis, interval }, notes) {
+  if (kind === 'stickiness') return [];
+  const steps = new Map();
+  for (const note of notes.toReversed()) {
+    const size = interval === 'hour' ? 13 : 10;
+    const at = (note.at.length > 10 ? note.at : `${note.at}T00:00`).slice(0, size);
+    const step = axis.findLastIndex((start) => start.slice(0, size) <= at);
+    if (step >= 0) steps.set(step, [...(steps.get(step) ?? []), note]);
+  }
+  return [...steps].sort(([a], [b]) => a - b).map(([step, list]) => ({ step, notes: list }));
+}
+
+/** Graphique de la réponse ; null quand l'affichage choisi n'en a pas. `more` : la hauteur et les notes,
+ *  voir `timeChart`. */
+export function chartOf(view, label, more = {}) {
   const { answer, look, steps, lifecycle, drawn } = view;
   const chart = lifecycle ? 'stacked' : replaced(view) ? 'line' : look.chart;
   if (chart === 'number') return figures(view, { large: true });
@@ -198,7 +212,7 @@ export function chartOf(view, label, { height = null } = {}) {
   const kind = chart === 'cumulative' ? 'line' : chart;
   const compare = drawn.length <= COMPARED && kind !== 'stacked';
   return timeChart({
-    steps, kind, format, label, height, written: Boolean(look.values), axis: GRADUATIONS[look.format] ?? axisNumber,
+    ...more, steps, kind, format, label, written: Boolean(look.values), axis: GRADUATIONS[look.format] ?? axisNumber,
     goals: look.targets.filter((target) => Number.isFinite(target.value)),
     whole: drawn.every((line) => line.values.every((value) => !known(value) || Number.isInteger(value))) && !look.smooth,
     say: (value, { line }) => line.say(value),

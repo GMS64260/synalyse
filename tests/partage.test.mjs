@@ -218,7 +218,9 @@ test('un jeton n\'ouvre rien au public, ni ne change ce qu\'un lien montre', asy
   await ok('PATCH', at(site, `dashboards/${board.id}`), { version: 1, name: 'Autre' }, auth);
   await refused(400, 'POST', at(site, 'shares'), { locked: true });
   await refused(400, 'POST', at(site, 'shares'), { locked: true, dashboard_id: board.id, insight_id: id });
-  await refused(404, 'POST', at(site, 'shares'), { locked: true, dashboard_id: 1 });
+  const elsewhere = await newProject(cookie);
+  const theirs = await create(elsewhere, [{ id: 'a', insight: await save(elsewhere, trends()) }]);
+  await refused(404, 'POST', at(site, 'shares'), { locked: true, dashboard_id: theirs.id });
 });
 
 test('un lien qui montre deux sites se règle par qui les gère tous deux, et se coupe par l\'un des deux', { skip: !PSQL }, async () => {

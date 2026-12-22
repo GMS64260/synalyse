@@ -3197,7 +3197,7 @@
           {
             "name": "limit",
             "in": "query",
-            "description": "Sites par page, de 1 à 100 (50 par défaut).",
+            "description": "Sites par page, de 1 à 100 (50 par défaut) ; moins si la période est longue : une page compte 10 000 journées de site au plus.",
             "required": false,
             "schema": {
               "type": "integer",
@@ -8613,7 +8613,7 @@
           },
           "partial": {
             "type": "boolean",
-            "description": "La période n'est pas finie dans le fuseau du site : `previous` s'arrête alors au même jour et\nà la même heure de la période précédente."
+            "description": "La période n'est pas finie dans le fuseau du site : `previous` ne compte alors que les visites\ncommencées avant le même jour et la même heure de la période précédente. Une telle visite compte\nentière, avec ses pages et sa durée d'après cette heure : seuls `sessions` et `visitors` se\ncomparent strictement. Une journée archivée ne se coupe pas, elle compte entière ; cela n'arrive\nque si la période a plus de jours que la conservation des visites détaillées du site."
           },
           "current": {
             "$ref": "#/components/schemas/PeriodFigures"

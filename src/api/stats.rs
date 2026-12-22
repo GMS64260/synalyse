@@ -12,8 +12,10 @@ use axum::extract::{Path, Query, State};
 use chrono::{DateTime, Days, NaiveDate, TimeZone, Utc};
 use chrono_tz::Tz;
 use deadpool_postgres::{Client, Transaction};
+use serde::Serialize;
 use serde_json::{Value, json};
 use tokio_postgres::{GenericClient, IsolationLevel};
+use utoipa::ToSchema;
 
 use super::cursor::{self, Cursor, List};
 use super::doc;
@@ -26,6 +28,10 @@ use crate::store::pg::audience::{self, Audience, Dimension, Rank, Totals};
 use crate::store::{DayRange, Filters, ProjectScope, QueryContext, day_start};
 
 const MAX_RANGE_DAYS: i64 = 800;
+/// Journées de site au plus par page de l'aperçu, soit 1 Mio de réponse environ : une longue période
+/// rend moins de sites par page, la suite par le curseur. La mémoire d'une réponse ne dépend ainsi ni
+/// du nombre de sites ni de la période.
+const OVERVIEW_DAYS: i64 = 10_000;
 
 /// Période demandée, en jours locaux du projet, bornes comprises.
 #[derive(Debug, Clone, Copy)]
@@ -101,23 +107,42 @@ fn point(totals: &Totals) -> Value {
         "events": totals.events})
 }
 
-/// Série par jour, une journée sans visite omise.
-fn day_points<'a>(days: impl Iterator<Item = (NaiveDate, &'a Totals)>) -> Vec<Value> {
-    days.map(|(day, totals)| {
-        let mut p = point(totals);
-        p["day"] = json!(day);
-        p
-    })
-    .collect()
+/// Série par jour, une journée sans visite omise. Quand le fuseau du site a changé, une journée peut
+/// n'être archivée qu'en partie jusqu'au passage suivant de la conservation : ses deux lignes, qui se
+/// suivent, n'en font qu'une.
+fn day_points<'a>(days: impl Iterator<Item = (NaiveDate, &'a Totals)>) -> Vec<DayPoint> {
+    let mut points: Vec<DayPoint> = Vec::with_capacity(days.size_hint().0);
+    for (day, totals) in days {
+        match points.last_mut() {
+            Some(point) if point.day == day => {
+                point.sessions += totals.sessions;
+                point.visitors += totals.visitors;
+                point.pageviews += totals.pageviews;
+                point.events += totals.events;
+            }
+            _ => points.push(DayPoint {
+                day,
+                sessions: totals.sessions,
+                visitors: totals.visitors,
+                pageviews: totals.pageviews,
+                events: totals.events,
+            }),
+        }
+    }
+    points
 }
 
 /// Chiffres d'une période : comptes, taux de rebond et durée moyenne d'une visite.
 fn figures(totals: &Totals) -> Value {
-    let sessions = totals.sessions;
     let mut out = point(totals);
-    out["bounce_rate"] = json!(if sessions > 0 { totals.bounces as f64 / sessions as f64 } else { 0.0 });
-    out["avg_session_seconds"] = json!(if sessions > 0 { totals.seconds / sessions as f64 } else { 0.0 });
+    out["bounce_rate"] = json!(per_session(totals.bounces as f64, totals));
+    out["avg_session_seconds"] = json!(per_session(totals.seconds, totals));
     out
+}
+
+/// Moyenne par visite ; zéro sans visite.
+fn per_session(sum: f64, totals: &Totals) -> f64 {
+    if totals.sessions > 0 { sum / totals.sessions as f64 } else { 0.0 }
 }
 
 /// `GET stats/summary` : totaux de la période et série par jour (ou par heure avec `interval=hour`
@@ -164,7 +189,7 @@ pub async fn summary(
     let include_archives = !hourly && filters.is_empty();
     let (totals, points, archives, estimated) = if include_archives {
         let read = audience::whole(&*tx, &scope, &range).await?;
-        let points = day_points(read.days.iter().map(|d| (d.day, &d.totals)));
+        let points = json!(day_points(read.days.iter().map(|d| (d.day, &d.totals))));
         (read.totals, points, read.archived_days, read.estimated)
     } else {
         let totals = audience::totals(&*tx, &scope, &range, &filters).await?;
@@ -176,10 +201,10 @@ pub async fn summary(
                 p["hour"] = json!(hour);
                 p
             };
-            hours.iter().map(with_hour).collect()
+            Value::Array(hours.iter().map(with_hour).collect())
         } else {
             let days = audience::daily(&*tx, &scope, &range, &filters).await?;
-            day_points(days.iter().map(|(day, totals)| (*day, totals)))
+            json!(day_points(days.iter().map(|(day, totals)| (*day, totals))))
         };
         (totals, points, archives, false)
     };
@@ -191,14 +216,84 @@ pub async fn summary(
     body["archived_days"] = json!(archives);
     body["archive_excluded"] = json!(archives > 0 && !include_archives);
     body["visitors_estimated"] = json!(estimated);
-    body[if hourly { "by_hour" } else { "by_day" }] = Value::Array(points);
+    body[if hourly { "by_hour" } else { "by_day" }] = points;
     Ok(Json(body))
 }
 
-fn period_figures(read: &Audience) -> Value {
-    let mut out = figures(&read.totals);
-    out["visitors_estimated"] = json!(read.estimated);
-    out
+// L'aperçu s'écrit depuis ces types, et non par `json!` : un arbre de valeurs prendrait vingt fois la
+// place des chiffres.
+
+/// Audience de tous les sites d'une organisation sur une même période.
+#[derive(Serialize, ToSchema)]
+pub struct Overview {
+    from: NaiveDate,
+    to: NaiveDate,
+    /// Période précédente de même durée.
+    previous_from: NaiveDate,
+    previous_to: NaiveDate,
+    sites: Vec<SiteOverview>,
+    /// Curseur de la page suivante ; null à la dernière.
+    next_cursor: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct SiteOverview {
+    project_id: i64,
+    name: String,
+    domains: Vec<String>,
+    timezone: String,
+    /// La période n'est pas finie dans le fuseau du site : `previous` ne compte alors que les visites
+    /// commencées avant le même jour et la même heure de la période précédente. Une telle visite compte
+    /// entière, avec ses pages et sa durée d'après cette heure : seuls `sessions` et `visitors` se
+    /// comparent strictement. Une journée archivée ne se coupe pas, elle compte entière ; cela n'arrive
+    /// que si la période a plus de jours que la conservation des visites détaillées du site.
+    partial: bool,
+    current: PeriodFigures,
+    previous: PeriodFigures,
+    /// Journées de la période qui ont au moins une visite.
+    by_day: Vec<DayPoint>,
+    /// Visiteurs actifs dans les cinq dernières minutes.
+    last_5_minutes: i64,
+    /// Fin de la dernière visite gardée en détail ; null si le site n'en a aucune.
+    last_visit_at: Option<DateTime<Utc>>,
+}
+
+/// Chiffres d'une période.
+#[derive(Serialize, ToSchema)]
+pub struct PeriodFigures {
+    visitors: i64,
+    sessions: i64,
+    pageviews: i64,
+    /// Tous les événements, pages vues comprises.
+    events: i64,
+    bounce_rate: f64,
+    avg_session_seconds: f64,
+    /// Visiteurs additionnés sur plusieurs journées archivées : un majorant.
+    visitors_estimated: bool,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct DayPoint {
+    day: NaiveDate,
+    sessions: i64,
+    visitors: i64,
+    pageviews: i64,
+    events: i64,
+}
+
+impl From<&Audience> for PeriodFigures {
+    fn from(read: &Audience) -> Self {
+        let totals = &read.totals;
+        Self {
+            visitors: totals.visitors,
+            sessions: totals.sessions,
+            pageviews: totals.pageviews,
+            events: totals.events,
+            bounce_rate: per_session(totals.bounces as f64, totals),
+            avg_session_seconds: per_session(totals.seconds, totals),
+            visitors_estimated: read.estimated,
+        }
+    }
 }
 
 /// Période de même durée, juste avant.
@@ -211,8 +306,9 @@ fn previous_period(period: &Period) -> Result<Period, AppError> {
 }
 
 /// Période précédente, arrêtée au même jour et à la même heure du site si la période demandée est en
-/// cours : une matinée se compare à une matinée, pas à une journée entière. Une journée archivée ne
-/// se coupe pas : si la coupure y tombe, elle compte entière.
+/// cours : une matinée se compare à une matinée, pas à une journée entière. La coupure porte sur le
+/// début des visites : celles commencées avant comptent entières. Une journée archivée ne se coupe
+/// pas : si la coupure y tombe, elle compte entière.
 fn comparable(range: &DayRange, previous: DayRange, tz: Tz, now: DateTime<Utc>) -> Option<DayRange> {
     if now >= range.end {
         return Some(previous);
@@ -242,11 +338,12 @@ fn comparable(range: &DayRange, previous: DayRange, tz: Tz, now: DateTime<Utc>) 
     params(
         ("org_id" = i64, Path, description = "Identifiant de l'organisation"),
         doc::PeriodParams,
-        ("limit" = Option<i64>, Query, description = "Sites par page, de 1 à 100 (50 par défaut)."),
+        ("limit" = Option<i64>, Query, description = "Sites par page, de 1 à 100 (50 par défaut) ; moins \
+                   si la période est longue : une page compte 10 000 journées de site au plus."),
         ("cursor" = Option<String>, Query, description = "`next_cursor` de la page précédente."),
     ),
     responses(
-        (status = 200, description = "Un élément par site.", body = doc::Overview),
+        (status = 200, description = "Un élément par site.", body = Overview),
         (status = 400, description = "Période ou curseur invalide (`bad_request`).", body = ErrorBody),
     ),
     security(
@@ -261,10 +358,10 @@ pub async fn overview(
     principal: Principal,
     Path(org_id): Path<i64>,
     Query(query): Query<HashMap<String, String>>,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Json<Overview>, AppError> {
     let period = parse_period(&query)?;
     let before = previous_period(&period)?;
-    let limit = cursor::limit(query.get("limit").and_then(|l| l.parse().ok()), 50, 100);
+    let limit = cursor::limit(query.get("limit").and_then(|l| l.parse().ok()), 50, 100).min(sites_per_page(&period));
     let after = match Cursor::decode(List::Sites, query.get("cursor").map(String::as_str))? {
         Some(cursor) => Some((cursor.at, cursor.int_id()?)),
         None => None,
@@ -293,9 +390,9 @@ pub async fn overview(
         .await?;
     let more = rows.len() as i64 > limit;
     rows.truncate(limit as usize);
-    let next = rows.last().filter(|_| more).map(|r| Cursor::encode(List::Sites, r.get(5), r.get::<_, i64>(0)));
+    let next_cursor = rows.last().filter(|_| more).map(|r| Cursor::encode(List::Sites, r.get(5), r.get::<_, i64>(0)));
     let now = Utc::now();
-    let mut sites = Vec::new();
+    let mut sites = Vec::with_capacity(rows.len());
     for row in rows {
         let (id, timezone): (i64, String) = (row.get(0), row.get(3));
         let scope = query_context(id, &timezone, row.get(4));
@@ -304,30 +401,34 @@ pub async fn overview(
             comparable(&range, before.range(&scope)?, scope.tz, now).ok_or_else(|| AppError::bad("Date invalide."))?;
         let current = audience::whole(&*tx, &scope, &range).await?;
         let previous = audience::whole(&*tx, &scope, &previous).await?;
-        let (active, _) = audience::realtime(&*tx, id).await?;
-        let last_visit = audience::last_visit(&*tx, id).await?;
-        sites.push(json!({
-            "project_id": id,
-            "name": row.get::<_, String>(1),
-            "domains": row.get::<_, Vec<String>>(2),
-            "timezone": timezone,
-            "partial": now < range.end,
-            "current": period_figures(&current),
-            "previous": period_figures(&previous),
-            "by_day": day_points(current.days.iter().map(|d| (d.day, &d.totals))),
-            "last_5_minutes": active,
-            "last_visit_at": last_visit,
-        }));
+        let (last_5_minutes, _) = audience::realtime(&*tx, id).await?;
+        sites.push(SiteOverview {
+            project_id: id,
+            name: row.get(1),
+            domains: row.get(2),
+            timezone,
+            partial: now < range.end,
+            current: (&current).into(),
+            previous: (&previous).into(),
+            by_day: day_points(current.days.iter().map(|d| (d.day, &d.totals))),
+            last_5_minutes,
+            last_visit_at: audience::last_visit(&*tx, id).await?,
+        });
     }
     tx.commit().await?;
-    Ok(Json(json!({
-        "from": period.from,
-        "to": period.to,
-        "previous_from": before.from,
-        "previous_to": before.to,
-        "sites": sites,
-        "next_cursor": next,
-    })))
+    Ok(Json(Overview {
+        from: period.from,
+        to: period.to,
+        previous_from: before.from,
+        previous_to: before.to,
+        sites,
+        next_cursor,
+    }))
+}
+
+/// Sites au plus par page de l'aperçu, pour une période donnée ([`OVERVIEW_DAYS`]).
+fn sites_per_page(period: &Period) -> i64 {
+    (OVERVIEW_DAYS / ((period.to - period.from).num_days() + 1)).max(1)
 }
 
 /// `GET stats/breakdown?dim=…` : répartition des visites selon une dimension.
@@ -479,6 +580,38 @@ mod tests {
         assert_eq!(compared("2026-10-25", "2026-10-25", "2026-10-25T22:59:00Z").3, at("2026-10-24T21:59:00Z"));
         // 2 h 30 n'existe pas le 29 mars 2026 : deux heures et demie après minuit.
         assert_eq!(compared("2026-03-30", "2026-03-30", "2026-03-30T00:30:00Z").3, at("2026-03-29T01:30:00Z"));
+    }
+
+    /// Une journée en partie archivée (deux lignes) ne fait qu'un point.
+    #[test]
+    fn a_day_is_one_point() {
+        let totals = |sessions, pageviews| Totals {
+            sessions,
+            visitors: sessions,
+            pageviews,
+            events: pageviews,
+            ..Totals::default()
+        };
+        let days = [
+            (day("2026-12-01"), totals(1, 2)),
+            (day("2026-12-02"), totals(3, 4)),
+            (day("2026-12-02"), totals(5, 6)),
+            (day("2026-12-04"), totals(7, 8)),
+        ];
+        let points = day_points(days.iter().map(|(day, totals)| (*day, totals)));
+        let read: Vec<_> = points.iter().map(|p| (p.day, p.sessions, p.visitors, p.pageviews, p.events)).collect();
+        assert_eq!(
+            read,
+            [(day("2026-12-01"), 1, 1, 2, 2), (day("2026-12-02"), 8, 8, 10, 10), (day("2026-12-04"), 7, 7, 8, 8)]
+        );
+    }
+
+    /// Une page de l'aperçu compte 10 000 journées de site au plus, et un site au moins.
+    #[test]
+    fn a_long_period_lists_fewer_sites() {
+        let sites = |from: &str, to: &str| sites_per_page(&period_from_days(day(from), day(to)).unwrap());
+        assert_eq!(sites("2026-09-13", "2026-12-21"), 100, "cent jours : rien ne change");
+        assert_eq!(sites("2024-10-12", "2026-12-21"), 12, "la plus longue période");
     }
 
     #[test]

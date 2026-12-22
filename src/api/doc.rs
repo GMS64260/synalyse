@@ -9,8 +9,9 @@
 //! permission que le gestionnaire demande à `authz::check`.
 //!
 //! Les réponses construites par `json!` sont décrites par les types de ce module, qui ne servent
-//! qu'à la description : la suite d'intégration valide chaque réponse JSON qu'elle reçoit contre
-//! le schéma annoncé, propriété par propriété (`tests/openapi.mjs`).
+//! qu'à la description ; les autres le sont par le type qui les écrit, à côté de leur gestionnaire.
+//! La suite d'intégration valide chaque réponse JSON qu'elle reçoit contre le schéma annoncé,
+//! propriété par propriété (`tests/openapi.mjs`).
 
 // Types de description seulement : jamais construits, leurs champs jamais lus.
 #![allow(dead_code)]
@@ -27,6 +28,7 @@ use utoipa::openapi::security::{ApiKey, ApiKeyValue, HttpAuthScheme, HttpBuilder
 use utoipa::openapi::{ContentBuilder, Ref, RefOr, ResponseBuilder};
 use utoipa::{IntoParams, Modify, OpenApi, ToSchema};
 
+use super::stats::DayPoint;
 use crate::analysis::funnel::{FunnelResult, StepDef};
 use crate::analysis::paths::PathsResult;
 use crate::authz::{self, Role};
@@ -610,15 +612,6 @@ pub struct Summary {
 }
 
 #[derive(ToSchema)]
-pub struct DayPoint {
-    day: NaiveDate,
-    sessions: i64,
-    visitors: i64,
-    pageviews: i64,
-    events: i64,
-}
-
-#[derive(ToSchema)]
 pub struct HourPoint {
     /// Heure locale, de 0 à 23.
     hour: i32,
@@ -644,52 +637,6 @@ pub struct BreakdownRow {
     pageviews: Option<i64>,
     bounce_rate: Option<f64>,
     count: Option<i64>,
-}
-
-/// Audience de tous les sites d'une organisation sur une même période.
-#[derive(ToSchema)]
-pub struct Overview {
-    from: NaiveDate,
-    to: NaiveDate,
-    /// Période précédente de même durée.
-    previous_from: NaiveDate,
-    previous_to: NaiveDate,
-    sites: Vec<SiteOverview>,
-    /// Curseur de la page suivante ; null à la dernière.
-    next_cursor: Option<String>,
-}
-
-#[derive(ToSchema)]
-pub struct SiteOverview {
-    project_id: i64,
-    name: String,
-    domains: Vec<String>,
-    timezone: String,
-    /// La période n'est pas finie dans le fuseau du site : `previous` s'arrête alors au même jour et
-    /// à la même heure de la période précédente.
-    partial: bool,
-    current: PeriodFigures,
-    previous: PeriodFigures,
-    /// Journées de la période qui ont au moins une visite.
-    by_day: Vec<DayPoint>,
-    /// Visiteurs actifs dans les cinq dernières minutes.
-    last_5_minutes: i64,
-    /// Fin de la dernière visite gardée en détail ; null si le site n'en a aucune.
-    last_visit_at: Option<DateTime<Utc>>,
-}
-
-/// Chiffres d'une période.
-#[derive(ToSchema)]
-pub struct PeriodFigures {
-    visitors: i64,
-    sessions: i64,
-    pageviews: i64,
-    /// Tous les événements, pages vues comprises.
-    events: i64,
-    bounce_rate: f64,
-    avg_session_seconds: f64,
-    /// Visiteurs additionnés sur plusieurs journées archivées : un majorant.
-    visitors_estimated: bool,
 }
 
 #[derive(ToSchema)]

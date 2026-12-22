@@ -11,6 +11,7 @@ use chrono_tz::Tz;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
+use tokio_postgres::error::SqlState;
 use tokio_postgres::{GenericClient, Row};
 use utoipa::ToSchema;
 
@@ -79,6 +80,19 @@ fn clean_name(name: &str) -> Result<String, AppError> {
 
 fn clean_timezone(timezone: &str) -> Result<String, AppError> {
     timezone.parse::<Tz>().map(|tz| tz.name().to_string()).map_err(|_| AppError::bad("Fuseau horaire inconnu."))
+}
+
+/// Refuse un fuseau que PostgreSQL ne connaît pas, hors de toute transaction. Les rapports rangent les
+/// visites par jour avec ses règles, et certaines installations n'ont pas les anciens noms
+/// (`Asia/Calcutta`) : ce site n'aurait aucun rapport, et ferait échouer l'aperçu de tous les autres.
+async fn check_timezone(client: &impl GenericClient, timezone: &str) -> Result<(), AppError> {
+    match client.query_one("SELECT now() AT TIME ZONE $1::text", &[&timezone]).await {
+        Ok(_) => Ok(()),
+        Err(error) if error.code() == Some(&SqlState::INVALID_PARAMETER_VALUE) => {
+            Err(AppError::bad("Fuseau horaire inconnu de la base de données."))
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Normalise une liste de domaines : « https://www.Exemple.fr/ » devient « exemple.fr ».
@@ -210,6 +224,7 @@ pub async fn create(
     let name = clean_name(&body.name)?;
     let timezone = clean_timezone(body.timezone.as_deref().unwrap_or("UTC"))?;
     let domains = clean_domains(&body.domains)?;
+    check_timezone(&**client, &timezone).await?;
     let tx = client.transaction().await?;
     let row = tx
         .query_one(
@@ -324,6 +339,9 @@ pub async fn update(
     }
     if body.audience_retention_days.is_some_and(|days| !(1..=800).contains(&days)) {
         return Err(AppError::bad("La conservation des visites détaillées doit aller de 1 à 800 jours."));
+    }
+    if let Some(timezone) = &timezone {
+        check_timezone(&**client, timezone).await?;
     }
     let tx = client.transaction().await?;
     // Un réglage absent de la requête garde sa valeur : on part de ce qui est en base.

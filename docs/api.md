@@ -37,7 +37,7 @@ Deux façons, décrites dans la description comme les schémas de sécurité `se
 synalyse admin token --org 1 --name tableau-de-bord > jeton   # portée read par défaut (--scope)
 ```
 
-Il liste les projets (`GET /api/v1/orgs/{org_id}/projects`), sauf avec la portée `ingest`, et avec la portée `admin` en crée (`POST`, même adresse). `GET /api/v1/orgs/{org_id}/overview?from=…&to=…` rend d'un coup l'audience de chacun : la période, la précédente de même durée, la série par jour, les visiteurs actifs et la fin de la dernière visite, qui trahit une mesure muette. Tant que la période n'est pas finie (`partial`), la précédente s'arrête au même jour et à la même heure : une matinée se compare à une matinée. Le jeton n'est pas accepté par les rapports compatibles Matomo, qui demandent le jeton d'un projet.
+Il liste les projets (`GET /api/v1/orgs/{org_id}/projects`), sauf avec la portée `ingest`, et avec la portée `admin` en crée (`POST`, même adresse). `GET /api/v1/orgs/{org_id}/overview?from=…&to=…` rend d'un coup l'audience de chacun : la période, la précédente de même durée, la série par jour, les visiteurs actifs et la fin de la dernière visite, qui trahit une mesure muette. Tant que la période n'est pas finie (`partial`), la précédente ne compte que les visites commencées avant le même jour et la même heure : une matinée se compare à une matinée. Une visite commencée avant cette heure compte entière, avec ses pages et sa durée d'après : seuls `sessions` et `visitors` se comparent strictement. Une journée archivée ne se coupe pas non plus ; cela n'arrive que si la période a plus de jours que la conservation des visites détaillées du site. Le jeton n'est pas accepté par les rapports compatibles Matomo, qui demandent le jeton d'un projet.
 
 Un jeton n'ouvre jamais le compte, les réglages de l'organisation (journal d'audit, accès du support, état du service, jetons d'organisation) ni les rôles des membres : ces opérations demandent une session. Chaque opération de la description liste les exigences de sécurité qui l'ouvrent : ce sont des alternatives.
 
@@ -87,7 +87,7 @@ Les totaux qui accompagnent une liste (`total`, `users`, `stored_bytes`) ne sont
 | `GET /api/v1/projects/{project_id}/visitors/{visitor_id}/events` | instant, du plus récent au plus ancien | 1 à 500, 100 par défaut |
 | `GET /api/v1/projects/{project_id}/recordings` | début, du plus récent au plus ancien | 1 à 200, 50 par défaut |
 | `GET /api/v1/orgs/{org_id}/audit` | instant, du plus récent au plus ancien | 1 à 200, 50 par défaut |
-| `GET /api/v1/orgs/{org_id}/overview` | création du site, du plus récent au plus ancien | 1 à 100, 50 par défaut |
+| `GET /api/v1/orgs/{org_id}/overview` | création du site, du plus récent au plus ancien | 1 à 100, 50 par défaut ; moins si la période est longue (10 000 journées de site par page) |
 
 Les autres listes (projets, jetons, membres, objectifs, entonnoirs, accès du support) restent bornées par nature et ne sont pas paginées. Les rapports (répartitions, parcours) se bornent par leurs propres paramètres (`limit`, `depth`, `max_nodes`).
 

@@ -86,12 +86,13 @@ test('la purge conserve les rapports, retire les détails et refuse de rouvrir u
   const events = [
     { user: 'expiré', visitor: 'a', ts: day(older), u: 'https://demo.test/archive', ua: BROWSER },
     { user: 'expiré', visitor: 'a', ts: day(older) + 1000, u: 'https://demo.test/archive', t: 'event', n: 'Achat' },
+    { user: 'expiré', visitor: 'a', ts: Date.parse(`${older}T23:50:00Z`), u: 'https://demo.test/archive', ua: BROWSER },
     { user: 'actif', visitor: 'b', ts: day(newer), u: 'https://demo.test/recente', ua: BROWSER },
   ];
   const patch = (body) => call('PATCH', root, { cookie, body });
   const data = (events) => call('POST', `${root}/import`, { cookie, body: { events } });
   assert.equal((await patch({ matomo_site_id: idSite, audience_retention_days: 0 })).status, 400);
-  assert.equal((await data(events)).body.accepted, 3);
+  assert.equal((await data(events)).body.accepted, 4);
   assert.equal((await patch({ matomo_site_id: idSite, audience_retention_days: 2 })).body.audience_retention_days, 2);
   const args = [process.env.SYNALYSE_TEST_CLI_PREFIX, 'audience', 'archive'].filter(Boolean);
   await exec(cli, args);
@@ -100,13 +101,23 @@ test('la purge conserve les rapports, retire les détails et refuse de rouvrir u
   const stats = (route, parameters) => call('GET', `${root}/stats/${route}?${parameters}`, { cookie }).then(r => r.body);
   const range = `from=${older}&to=${newer}`;
   const summary = await stats('summary', range);
-  assert.deepEqual([summary.sessions, summary.pageviews, summary.events, summary.archived_days, summary.visitors_estimated], [2, 2, 3, 1, true]);
-  assert.deepEqual(summary.by_day.map(r => [r.day, r.sessions]), [[older, 1], [newer, 1]]);
+  assert.deepEqual([summary.sessions, summary.pageviews, summary.events, summary.archived_days, summary.visitors_estimated], [3, 3, 4, 1, true]);
+  assert.deepEqual(summary.by_day.map(r => [r.day, r.sessions]), [[older, 2], [newer, 1]]);
+  // L'aperçu de l'organisation compte les journées archivées comme le résumé.
+  const overview = async (from) => (await call('GET', `/api/v1/orgs/${project.org_id}/overview?from=${from}&to=${newer}&limit=100`, { cookie }))
+    .body.sites.find(s => s.project_id === project.id);
+  const whole = await overview(older);
+  assert.deepEqual(whole.current, Object.fromEntries(Object.keys(whole.current).map(key => [key, summary[key]])));
+  assert.deepEqual(whole.by_day, summary.by_day);
+  // Quatre jours jusqu'à maintenant : la même heure, quatre jours plus tôt, tombe sur la journée
+  // archivée, qui ne se coupe pas. Sa visite de 23 h 50 compte.
+  const running = await overview(dateAgo(3));
+  assert.deepEqual([running.partial, running.previous.sessions, running.previous.pageviews], [true, 2, 2]);
   assert.equal((await stats('summary', `${range}&entry=%2Farchive`)).archive_excluded, true);
   const hourly = await stats('summary', `from=${older}&to=${older}&interval=hour`);
   assert.deepEqual([hourly.sessions, hourly.archive_excluded], [0, true]);
   const pages = await stats('breakdown', `dim=page&${range}`);
-  assert.deepEqual(pages.rows.map(r => [r.label, r.pageviews]), [['/archive', 1], ['/recente', 1]]);
+  assert.deepEqual(pages.rows.map(r => [r.label, r.pageviews]), [['/archive', 2], ['/recente', 1]]);
   const visitors = (await call('GET', `${root}/visitors`, { cookie })).body.visitors;
   assert.equal(visitors.length, 1);
   assert.equal(visitors[0].user, 'actif');

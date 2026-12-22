@@ -264,16 +264,15 @@ pub async fn report(
     let goals: Vec<Value> = reports
         .into_iter()
         .map(|g| {
-            let rate = |converted: i64| if g.sessions > 0 { converted as f64 / g.sessions as f64 } else { 0.0 };
             let mut value = json!(Goal { id: g.id, rule: Rule { name: g.name, kind: g.kind, value: g.value } });
-            value["hits"] = json!(g.conversions.map(|c| c.hits));
-            value["converted_sessions"] = json!(g.conversions.map(|c| c.converted));
+            value["hits"] = json!(g.hits);
+            value["converted_sessions"] = json!(g.converted);
             value["sessions"] = json!(g.sessions);
-            value["rate"] = json!(g.conversions.map(|c| rate(c.converted)));
+            value["rate"] = json!(g.rate);
             value
         })
         .collect();
-    Ok(Json(json!({"from": period.from, "to": period.to, "goals": goals})))
+    Ok(Json(json!({"from": period.from, "to": period.to, "rounded": scope.exempt, "goals": goals})))
 }
 
 #[cfg(test)]

@@ -92,7 +92,7 @@ test('les listes sont arrondies à la dizaine, les totaux exacts', async () => {
     lists: Object.fromEntries(await Promise.all(DIMS.map(async (dim) => [dim, await stats(`breakdown?dim=${dim}&limit=500&${RANGE}`)]))),
   });
   const shown = await read();
-  const short = await stats(`breakdown?dim=page&limit=3&${RANGE}`);
+  const short = Object.fromEntries(await Promise.all(DIMS.map(async (dim) => [dim, await stats(`breakdown?dim=${dim}&limit=3&${RANGE}`)])));
   await setMode(cookie, site, false);
   const exact = await read();
   await setMode(cookie, site, true);
@@ -109,18 +109,18 @@ test('les listes sont arrondies à la dizaine, les totaux exacts', async () => {
       ...r, visitors: rounded(r.visitors), sessions: rounded(r.sessions),
       ...(r.pageviews === undefined ? {} : { pageviews: rounded(r.pageviews) }), ...(r.count === undefined ? {} : { count: rounded(r.count) }),
       ...(r.bounce_rate === undefined ? {} : { bounce_rate: rounded(Math.round(r.bounce_rate * r.sessions)) / rounded(r.sessions) }),
-    })).sort((a, b) => b.visitors - a.visitors || b.sessions - a.sessions || (b.count ?? b.pageviews) - (a.count ?? a.pageviews) || (a.label < b.label ? -1 : 1));
-    const byLabel = (rows) => Object.fromEntries(rows.map((r) => [r.label, r]));
-    assert.deepEqual(byLabel(list.rows), byLabel(expected), dim);
-    assert.deepEqual(list.rows.map((r) => r.visitors), expected.map((r) => r.visitors), `${dim} : ordre`);
-    assert.deepEqual(list.others, { labels: hidden.length, [volume]: rounded(hidden.reduce((n, r) => n + r[volume], 0)) }, dim);
+    // L'ordre des nombres montrés, puis celui des libellés : l'ordre exact dirait laquelle de deux lignes égales
+    // est la plus grande.
+    })).sort((a, b) => b.visitors - a.visitors || b.sessions - a.sessions || (volume === 'sessions' ? 0 : b[volume] - a[volume]) || (a.label < b.label ? -1 : 1));
+    assert.deepEqual(list.rows, expected, dim);
+    const others = (kept) => {
+      const left = reference.rows.filter((r) => !kept.some((k) => k.label === r.label));
+      return { labels: left.length, [volume]: rounded(left.reduce((n, r) => n + r[volume], 0)) };
+    };
+    assert.deepEqual([list.others, list.others.labels], [others(list.rows), hidden.length], dim);
+    // Une limite garde les premières de ces lignes, et compte les suivantes avec les autres.
+    assert.deepEqual(short[dim], { ...list, rows: expected.slice(0, 3), others: others(expected.slice(0, 3)) }, `${dim} : limite`);
   }
-  // Au-delà de la limite, les lignes rejoignent les autres.
-  const pages = exact.lists.page.rows;
-  const kept = short.rows.map((r) => r.label);
-  assert.equal(kept.length, 3);
-  const left = pages.filter((r) => !kept.includes(r.label));
-  assert.deepEqual(short.others, { labels: left.length, pageviews: rounded(left.reduce((n, r) => n + r.pageviews, 0)) });
 });
 
 test('ce que le mode ferme répond 403 avec la raison, à tout appelant', async () => {
@@ -148,23 +148,57 @@ test('ce que le mode ferme répond 403 avec la raison, à tout appelant', async 
   assert.equal((await call('GET', url(site, '/visitors'), { cookie: await login('autre@synalyse.test') })).status, 404);
 });
 
-test('un objectif garde ses nombres exacts, sauf sous cinq visites', async () => {
+test('un objectif suit la règle des listes : à la dizaine, et rien sous cinq visites', async () => {
   const project = await newProject(cookie, { timezone: 'UTC', exempt: true });
-  const at = (day, hour) => Date.parse(`2026-11-${day}T${hour}:00:00Z`);
-  const visit = (day, hour, path) => ({ ts: at(day, hour), visitor: `v${hour}`, ua: BROWSER, u: `https://demo.test${path}` });
+  // Le 3 novembre, 16 visites, dont 6 vont deux fois sur /merci et 4 sur /rare ; le 5, une seule, sur /merci.
+  const visit = (day, i, path, minute = 0) => ({ ts: Date.UTC(2026, 10, day, 8, minute, i), visitor: `v${i}`, ua: BROWSER, u: `https://demo.test${path}` });
   await load({ cookie }, project, [
-    ...['08', '09', '10', '11'].map((h) => visit('03', h, '/')), visit('03', '12', '/merci'), visit('05', '09', '/merci'),
+    ...Array.from({ length: 16 }, (_, i) => visit(3, i, '/')),
+    ...Array.from({ length: 6 }, (_, i) => [visit(3, i, '/merci', 1), visit(3, i, '/merci', 2)]).flat(),
+    ...Array.from({ length: 4 }, (_, i) => [1, 2, 3].map((minute) => visit(3, 10 + i, '/rare', minute))).flat(),
+    visit(5, 0, '/merci'),
   ]);
-  assert.equal((await call('POST', url(project, '/goals'), { cookie, body: { name: 'Demande', kind: 'page', value: '/merci' } })).status, 200);
-  const goal = async (range) => {
-    const { goals: [g] } = (await call('GET', url(project, `/goals/report?${range}`), { cookie })).body;
-    return [g.hits, g.converted_sessions, g.sessions, g.rate];
-  };
-  assert.deepEqual(await goal('from=2026-11-03&to=2026-11-05'), [2, 2, 6, 2 / 6]);
-  assert.deepEqual(await goal('from=2026-11-03&to=2026-11-03'), [1, 1, 5, 0.2]);
-  assert.deepEqual(await goal('from=2026-11-05&to=2026-11-05'), [null, null, 1, null], 'une seule visite ce jour-là');
+  for (const [name, value] of [['Demande', '/merci'], ['Rare', '/rare'], ['Toutes', '/']]) {
+    assert.equal((await call('POST', url(project, '/goals'), { cookie, body: { name, kind: 'page_prefix', value } })).status, 200);
+  }
+  const report = async (range) => (await call('GET', url(project, `/goals/report?${range}`), { cookie })).body;
+  const numbers = ({ goals }) => goals.map((g) => [g.name, g.hits, g.converted_sessions, g.sessions, g.rate]);
+  const day = await report('from=2026-11-03&to=2026-11-03');
+  assert.equal(day.rounded, true);
+  assert.deepEqual(numbers(day), [
+    ['Demande', 10, 10, 16, 10 / 16], // 12 déclenchements, 6 visites
+    ['Rare', 0, 0, 16, 0], // 12 déclenchements, mais quatre visites
+    ['Toutes', 40, 20, 16, 1], // 20 visites montrées sur 16 : jamais plus que tout
+  ]);
+  // La visite du 5 se compte, mais ajouter ce jour ne dit pas ce qu'elle a fait.
+  assert.deepEqual(numbers(await report('from=2026-11-03&to=2026-11-05')).map(([name, , converted, sessions]) => [name, converted, sessions]),
+    [['Demande', 10, 17], ['Rare', 0, 17], ['Toutes', 20, 17]]);
+  assert.deepEqual(numbers(await report('from=2026-11-05&to=2026-11-05')), ['Demande', 'Rare', 'Toutes'].map((name) => [name, 0, 0, 1, 0]));
   const alone = (await call('GET', url(project, '/stats/summary?from=2026-11-05&to=2026-11-05'), { cookie })).body;
   assert.deepEqual([alone.sessions, alone.pageviews, alone.bounce_rate, alone.avg_session_seconds], [1, 1, null, null]);
+});
+
+test('après la conservation, un jour de moins de cinq visites ne laisse que ses totaux', { skip: PSQL && CLI ? false : 'SYNALYSE_TEST_PSQL et SYNALYSE_TEST_CLI requis' }, async () => {
+  const project = await newProject(cookie, { timezone: 'UTC' });
+  const ago = (days) => dayIn('UTC', new Date(Date.now() - days * 86_400_000));
+  const [quiet, busy] = [ago(5), ago(4)];
+  const visit = (day, i) => ({ ts: Date.parse(`${day}T10:00:00Z`) + i * 1000, visitor: `v${i}`, ua: BROWSER, u: 'https://demo.test/a?utm_campaign=noel', r: 'https://exemple.test/' });
+  // Reçues avant l'activation du mode, avec leur campagne.
+  await load({ cookie }, project, [visit(quiet, 0), ...Array.from({ length: 6 }, (_, i) => visit(busy, i))]);
+  await setMode(cookie, project, true);
+  assert.equal((await call('PATCH', url(project), { cookie, body: { audience_retention_days: 2 } })).status, 200);
+  const prefix = process.env.SYNALYSE_TEST_CLI_PREFIX ? [process.env.SYNALYSE_TEST_CLI_PREFIX] : [];
+  const days = () => rows(`SELECT day, sessions, pageviews FROM audience_archive_days WHERE project_id = ${project.id} ORDER BY day`);
+  for (let pass = 0; pass < 3 && (await days()).length < 2; pass++) {
+    const done = await run(CLI, [...prefix, 'audience', 'archive']);
+    assert.equal(done.code, 0, done.stderr);
+  }
+  assert.deepEqual(await days(), [{ day: quiet, sessions: 1, pageviews: 1 }, { day: busy, sessions: 6, pageviews: 6 }]);
+  const kept = await rows(`SELECT day, dimension, label, visitors FROM audience_archive_breakdowns WHERE project_id = ${project.id} ORDER BY dimension`);
+  assert.ok(kept.every((r) => r.day === busy), 'rien du jour creux');
+  assert.deepEqual(kept.map((r) => r.dimension), ['browser', 'device', 'entry', 'exit', 'lang', 'os', 'page', 'referrer'], 'ni canal, ni campagne');
+  const pages = (await call('GET', url(project, `/stats/breakdown?dim=page&from=${quiet}&to=${busy}`), { cookie })).body;
+  assert.deepEqual([pages.rows.map((r) => [r.label, r.pageviews]), pages.others], [[['/a', 10]], { labels: 0, pageviews: 0 }]);
 });
 
 test('entonnoirs et parcours : à la dizaine, sans visite nommée ni page rare', async () => {
@@ -181,7 +215,8 @@ test('entonnoirs et parcours : à la dizaine, sans visite nommée ni page rare',
   const { funnel } = shown;
   assert.deepEqual([funnel.rounded, exact.funnel.rounded], [true, false]);
   assert.equal(funnel.sessions_in_period, exact.funnel.sessions_in_period);
-  assert.deepEqual(funnel.steps.map((s) => [s.sessions, s.dropped]), exact.funnel.steps.map((s) => [rounded(s.sessions), rounded(s.dropped)]));
+  const passed = exact.funnel.steps.map((s) => rounded(s.sessions));
+  assert.deepEqual(funnel.steps.map((s) => [s.sessions, s.dropped]), passed.map((n, i) => [n, i + 1 < passed.length ? n - passed[i + 1] : 0]), 'abandons : l\'écart entre les nombres montrés');
   assert.ok(exact.funnel.steps[0].dropped_sessions.length > 0);
   assert.ok(funnel.steps.every((s) => s.dropped_sessions.length === 0 && s.next_after_drop.every((n) => n.sessions >= 10 && n.sessions % 10 === 0)));
   assert.equal(funnel.steps[1].median_seconds_from_previous, exact.funnel.steps[1].median_seconds_from_previous);
@@ -208,11 +243,12 @@ test('une visite reçue ne garde ni identité, ni campagne, ni propriété libre
   const sent = await track(project.public_key, [
     { t: 'pageview', u: page, r: 'https://www.google.com/search?q=devis', ti: 'Devis' },
     { t: 'event', n: 'Envoi', u: page, ti: 'Devis', p: { label: 'Formulaire', value: 2, email: 'a@b.test', $set: { nom: 'x' }, detail: { a: 1 } } },
+    { t: 'event', n: 'outlink', u: page, p: { target_host: 'autre.test' } },
   ], { distinct: 'u:client-42', extra: { l: 'fr-CA', sw: 1440, tr: { offre: 'pro' } } });
   assert.equal(sent.status, 204);
   const today = dayIn('UTC');
   const summary = () => call('GET', url(project, `/stats/summary?from=${today}&to=${today}`), { cookie }).then((r) => r.body);
-  assert.equal((await eventually(summary, (s) => s.events === 2)).events, 2);
+  assert.equal((await eventually(summary, (s) => s.events === 3)).events, 3);
 
   const [session] = await rows(`SELECT * FROM sessions WHERE project_id = ${project.id}`);
   assert.deepEqual(
@@ -221,8 +257,9 @@ test('une visite reçue ne garde ni identité, ni campagne, ni propriété libre
   );
   const events = await rows(`SELECT name, path, props, distinct_id FROM events WHERE project_id = ${project.id} ORDER BY name`);
   assert.deepEqual(events, [
-    { name: '$pageview', path: '/devis', props: { $title: 'Devis' }, distinct_id: null },
-    { name: 'Envoi', path: '/devis', props: { label: 'Formulaire', value: 2, $title: 'Devis' }, distinct_id: null },
+    { name: '$outlink', path: '/devis', props: null, distinct_id: null },
+    { name: '$pageview', path: '/devis', props: null, distinct_id: null },
+    { name: 'Envoi', path: '/devis', props: null, distinct_id: null },
   ]);
   assert.deepEqual(await rows(`SELECT id FROM persons WHERE project_id = ${project.id}`), []);
 
@@ -234,6 +271,71 @@ test('une visite reçue ne garde ni identité, ni campagne, ni propriété libre
   assert.match(seen.last_visit_at, /T\d\d:00:00Z$/);
 });
 
+test('l\'aperçu ne dit pas à quelle heure sont venues les visites de la veille', async () => {
+  // Un fuseau où il est à peu près midi : hier à la même heure, une heure avant et une heure après sont le même jour.
+  const offset = 12 - new Date().getUTCHours();
+  const timezone = offset === 0 ? 'Etc/GMT' : `Etc/GMT${offset > 0 ? '-' : '+'}${Math.abs(offset)}`;
+  const yesterday = Date.now() - 86_400_000;
+  const today = dayIn(timezone);
+  for (const [exempt, seen] of [[true, 2], [false, 1]]) {
+    const project = await newProject(cookie, { timezone, exempt });
+    await load({ cookie }, project, [-1, 1].map((hours) => ({ ts: yesterday + hours * 3_600_000, visitor: `v${hours}`, ua: BROWSER, u: 'https://demo.test/' })));
+    const { sites } = (await call('GET', `${API}/orgs/${project.org_id}/overview?from=${today}&to=${today}&limit=100`, { cookie })).body;
+    const found = sites.find((s) => s.project_id === project.id);
+    assert.deepEqual([found.partial, found.previous.sessions], [true, seen], exempt ? 'la veille entière' : 'jusqu\'à la même heure');
+  }
+});
+
+test('quitter le mode ne rattache pas à une personne la visite commencée avant', async () => {
+  const project = await newProject(cookie, { timezone: 'UTC', exempt: true });
+  const send = (path) => track(project.public_key, [{ u: `https://demo.test${path}` }], { distinct: 'u:client-42' });
+  const today = dayIn('UTC');
+  const pages = async () => (await call('GET', url(project, `/stats/summary?from=${today}&to=${today}`), { cookie })).body.pageviews;
+  assert.equal((await send('/avant')).status, 204);
+  await eventually(pages, (n) => n === 1);
+  await setMode(cookie, project, false);
+  assert.equal((await send('/apres')).status, 204);
+  await eventually(pages, (n) => n === 2);
+  const { visitors: [person, ...rest] } = (await call('GET', url(project, '/visitors'), { cookie })).body;
+  assert.deepEqual([person.user, rest], ['client-42', []]);
+  const { events } = (await call('GET', url(project, `/visitors/${person.id}/events`), { cookie })).body;
+  assert.deepEqual(events.map((e) => e.path), ['/apres']);
+});
+
+test('un visiteur n\'est pas reconnu d\'un domaine à l\'autre d\'un même site', { skip: PSQL ? false : 'SYNALYSE_TEST_PSQL requis' }, async () => {
+  const actors = async (exempt) => {
+    const project = await newProject(cookie, { timezone: 'UTC', exempt, domains: ['demo.test', 'autre.test'] });
+    for (const host of ['demo.test', 'app.demo.test', 'autre.test']) {
+      assert.equal((await track(project.public_key, [{ u: `https://${host}/` }])).status, 204);
+    }
+    const read = () => rows(`SELECT host, actor_id::text AS actor FROM events WHERE project_id = ${project.id}`);
+    const seen = Object.fromEntries((await eventually(read, (list) => list.length === 3)).map((r) => [r.host, r.actor]));
+    return ['demo.test', 'app.demo.test', 'autre.test'].map((host) => seen[host] === seen['demo.test']);
+  };
+  assert.deepEqual(await actors(true), [true, true, false], 'un sous-domaine reste le même site');
+  assert.deepEqual(await actors(false), [true, true, true]);
+});
+
+test('un import suit le mode en vigueur quand son tour vient, pas celui de son départ', { skip: PSQL ? false : 'SYNALYSE_TEST_PSQL requis' }, async () => {
+  const project = await newProject(cookie, { timezone: 'UTC' });
+  const text = JSON.stringify({ events: [{ ts: Date.now() - 60_000, visitor: 'v', user: '42', ua: BROWSER, u: 'https://demo.test/?utm_campaign=noel' }] });
+  const half = Math.floor(text.length / 2);
+  // Le corps arrive en deux morceaux ; le mode change entre les deux.
+  const body = new ReadableStream({
+    async start(controller) {
+      controller.enqueue(new TextEncoder().encode(text.slice(0, half)));
+      await new Promise((wait) => setTimeout(wait, 300));
+      await setMode(cookie, project, true);
+      controller.enqueue(new TextEncoder().encode(text.slice(half)));
+      controller.close();
+    },
+  });
+  const sent = await fetch(`${BASE}${url(project, '/import')}`, { method: 'POST', headers: { cookie, 'content-type': 'application/json' }, body, duplex: 'half' });
+  assert.deepEqual([sent.status, await sent.json()], [200, { accepted: 1, rejected: 0, duplicates: 0 }]);
+  const [session] = await rows(`SELECT identified, utm_campaign FROM sessions WHERE project_id = ${project.id}`);
+  assert.deepEqual(session, { identified: false, utm_campaign: null });
+});
+
 test('un import ne relie pas un visiteur d\'un jour à l\'autre, mais garde sa visite de minuit', async () => {
   const project = await newProject(cookie, { timezone: 'UTC', exempt: true });
   const hit = (ts) => ({ ts: Date.parse(ts), visitor: 'client-42', user: '42', traits: { offre: 'pro' }, ua: BROWSER, u: 'https://demo.test/?utm_campaign=noel' });
@@ -243,6 +345,9 @@ test('un import ne relie pas un visiteur d\'un jour à l\'autre, mais garde sa v
   const summary = async (from, to) => (await call('GET', url(project, `/stats/summary?from=${from}&to=${to}`), { cookie })).body;
   const week = await summary('2026-11-03', '2026-11-05');
   assert.deepEqual([week.visitors, week.sessions, week.pageviews], [3, 4, 5], 'un visiteur par jour, la visite de minuit entière');
+  // L'uuid d'un événement ne dépend pas de l'utilisateur : le retrouver par essais n'apprend rien de plus.
+  const again = await importEvents({ cookie }, project.id, [{ ...hit('2026-11-03T09:00:00Z'), user: '43' }]);
+  assert.deepEqual([again.body.accepted, again.body.duplicates], [0, 1]);
   await setMode(cookie, project, false);
   assert.equal((await call('GET', url(project, '/visitors'), { cookie })).body.visitors.length, 0, 'aucune fiche, même une fois le mode quitté');
   const campaigns = await call('GET', url(project, `/stats/breakdown?dim=utm_campaign&from=2026-11-03&to=2026-11-05`), { cookie });
@@ -263,14 +368,15 @@ test('l\'historique Matomo suit les mêmes règles', { skip: PSQL && CLI ? false
   const prefix = process.env.SYNALYSE_TEST_CLI_PREFIX ? [process.env.SYNALYSE_TEST_CLI_PREFIX] : [];
   const done = await run(CLI, [...prefix, 'matomo', 'import', String(project.id)], `${JSON.stringify(visit)}\n`);
   assert.equal(done.code, 0, done.stderr);
+  assert.match(done.stdout, /^Site mesuré sans bandeau : campagnes, pays, titres/, 'ce qui ne sera pas repris est dit d\'abord');
   const [session] = await rows(`SELECT * FROM sessions WHERE project_id = ${project.id}`);
   assert.deepEqual(
     [session.channel, session.utm_source, session.utm_campaign, session.referrer_host, session.lang, session.country],
     [1, null, null, 'bing.com', 'fr', null],
   );
-  const [goal] = await rows(`SELECT props FROM events WHERE project_id = ${project.id} AND name = '$matomo_goal'`);
-  assert.equal(goal.props.goal_id, 3);
-  assert.ok(!('revenue' in goal.props), 'pas de montant');
+  assert.deepEqual(await rows(`SELECT name, props FROM events WHERE project_id = ${project.id} ORDER BY name`), [
+    { name: '$matomo_goal', props: { goal_id: 3 } }, { name: '$pageview', props: null },
+  ]);
 });
 
 test('le navigateur qui refuse le suivi n\'est compté sur aucun site', async () => {

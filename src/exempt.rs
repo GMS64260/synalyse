@@ -6,31 +6,29 @@
 //! site doit faire de son côté. Les règles tiennent ici ; les autres modules les appliquent.
 //!
 //! - **À la réception**, quelle que soit l'entrée (traceur, compatibilité Matomo, imports) :
-//!   l'empreinte du jour est la seule identité (`ingest::normalize`), les paramètres de l'adresse
-//!   ne sont pas lus (ni campagne, ni identifiant de clic), une action ne garde que ce qui la
-//!   décrit ([`essential`]), la langue perd son pays, la largeur de l'écran et le pays ne sont pas
-//!   gardés, et aucune visite n'est enregistrée.
-//! - **À la lecture** : aucun filtre, donc aucun croisement ; pas de canal ni de campagne ; ni
-//!   personne, ni enregistrement, ni rétention ([`closed`]). Les lignes d'une liste sont arrondies à
-//!   la dizaine et celles de moins de [`MIN_COUNT`] visiteurs réunies ([`rounded`]) ; un taux se
-//!   calcule sur les nombres arrondis et ne dit rien de plus qu'eux. Les totaux d'une période et ses
-//!   objectifs restent exacts : ils ne portent aucun trait d'un visiteur.
+//!   l'empreinte du jour, propre au domaine, est la seule identité (`ingest::normalize`), les
+//!   paramètres de l'adresse ne sont pas lus (ni campagne, ni identifiant de clic), le titre d'une
+//!   page et les propriétés d'une action ne sont pas gardés ([`essential`]), la langue perd son pays,
+//!   la largeur de l'écran et le pays ne sont pas gardés, et aucune visite n'est enregistrée.
+//! - **À la lecture** : aucun filtre ; pas de canal ni de campagne ; ni personne, ni enregistrement, ni
+//!   rétention ([`closed`]). Tout nombre qui porte un trait d'une visite (page, action, objectif,
+//!   provenance, appareil, étape) est arrondi à la dizaine, et rien ne se montre sous [`MIN_COUNT`]
+//!   ([`rounded`]) ; un ordre, un écart ou un taux se calcule sur les nombres arrondis et ne dit rien de
+//!   plus qu'eux. Seuls les totaux d'une période restent exacts.
+//! - **À l'archivage** : un jour de moins de cinq visites ne laisse que ses totaux (`store::pg::archive`).
 //!
 //! Le mode s'applique à toute lecture, même de ce qui a été reçu avant lui ; il n'efface rien.
 
-use serde_json::{Map, Value};
+use serde_json::{Value, json};
 
 use crate::error::AppError;
+use crate::store::MATOMO_GOAL;
 
 /// Effectif en dessous duquel une ligne n'est pas montrée : son arrondi à la dizaine est nul.
 pub const MIN_COUNT: i64 = 5;
 
 /// Conservation la plus longue des visites détaillées, en jours : vingt-cinq mois.
 pub const MAX_RETENTION_DAYS: i32 = 760;
-
-/// Ce qui décrit une action (clic, téléchargement, formulaire envoyé) : sa catégorie, son libellé,
-/// sa valeur, la destination d'un lien, le numéro d'un objectif Matomo. Le reste n'est pas gardé.
-const DESCRIBING: [&str; 5] = ["category", "label", "value", "target_host", "goal_id"];
 
 /// À la dizaine la plus proche, 5 compris dans la dizaine au-dessus.
 pub fn rounded(count: i64) -> i64 {
@@ -42,14 +40,11 @@ pub fn rounded_u64(count: u64) -> u64 {
     count.saturating_add(MIN_COUNT.unsigned_abs()) / 10 * 10
 }
 
-/// Propriétés d'une action réduites à ce qui la décrit, en valeurs simples.
-pub fn essential(props: Option<Value>) -> Option<Value> {
-    let Value::Object(props) = props? else { return None };
-    let kept: Map<String, Value> = props
-        .into_iter()
-        .filter(|(key, value)| DESCRIBING.contains(&key.as_str()) && !value.is_object() && !value.is_array())
-        .collect();
-    (!kept.is_empty()).then_some(Value::Object(kept))
+/// La seule propriété gardée d'un événement : le numéro d'un objectif Matomo, qu'un objectif du site
+/// peut viser. Aucune autre ne se lit dans ce mode ; un libellé ou une valeur peut nommer quelqu'un.
+pub fn essential(name: &str, props: Option<&Value>) -> Option<Value> {
+    let goal = props?.get("goal_id")?.as_i64().filter(|id| name == MATOMO_GOAL && *id > 0)?;
+    Some(json!({ "goal_id": goal }))
 }
 
 /// Refus d'une lecture que le mode ferme ; `why` finit la phrase.
@@ -59,8 +54,6 @@ pub fn closed(why: &str) -> AppError {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     #[test]
@@ -73,20 +66,13 @@ mod tests {
     }
 
     #[test]
-    fn an_action_keeps_only_what_describes_it() {
-        let sent = json!({
-            "category": "Contact", "label": "Demander un devis", "value": 2, "target_host": "autre.test", "goal_id": 3,
-            "email": "a@b.test", "revenue": 90, "$set": {"nom": "x"}, "$referrer": "https://autre.test/",
-        });
-        assert_eq!(
-            essential(Some(sent)),
-            Some(json!({
-                "category": "Contact", "label": "Demander un devis", "value": 2, "target_host": "autre.test", "goal_id": 3,
-            }))
-        );
-        assert_eq!(essential(Some(json!({"label": {"nom": "x"}, "value": [1]}))), None, "valeurs simples seulement");
-        assert_eq!(essential(Some(json!({"email": "a@b.test"}))), None);
-        assert_eq!(essential(Some(json!(["label"]))), None);
-        assert_eq!(essential(None), None);
+    fn only_the_number_of_a_matomo_goal_is_kept() {
+        let sent = json!({"goal_id": 3, "revenue": 90, "label": "Demander un devis", "email": "a@b.test"});
+        assert_eq!(essential(MATOMO_GOAL, Some(&sent)), Some(json!({ "goal_id": 3 })));
+        assert_eq!(essential("Envoi", Some(&sent)), None, "un numéro posé sur une autre action");
+        for other in [json!({"goal_id": "client-42"}), json!({"goal_id": -1}), json!({"goal_id": [3]}), json!([3])] {
+            assert_eq!(essential(MATOMO_GOAL, Some(&other)), None, "{other}");
+        }
+        assert_eq!(essential(MATOMO_GOAL, None), None);
     }
 }

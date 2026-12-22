@@ -18,8 +18,8 @@ use super::matomo::{self, Fields};
 use super::{Project, clip, normalize};
 use crate::jobs::retention::sealed_days;
 use crate::store::pg::{partitions, write};
-use crate::store::{EventRow, EventStore, NewSession, PAGEVIEW, PreparedBatch, SessionDelta, bridge_name, with_title};
-use crate::{db, error::AppError, exempt, ids, referrer};
+use crate::store::{EventRow, EventStore, NewSession, PreparedBatch, SessionDelta};
+use crate::{db, error::AppError, ids, referrer};
 
 const MAX_LINE: u64 = 4 << 20;
 /// Attente des partitions demandées : la tâche regarde les demandes toutes les dix secondes.
@@ -78,7 +78,7 @@ pub async fn run(pool: &Pool, project_id: i64) -> Result<(), String> {
         .ok_or("projet inconnu")?;
     let site_id = row.get::<_, Option<i32>>(0).ok_or("associer d’abord le site Matomo au projet")?;
     let timezone: String = row.get(1);
-    let project = Project {
+    let mut project = Project {
         id: project_id,
         tz: timezone.parse().map_err(|_| "fuseau horaire du projet invalide")?,
         domains: row.get(2),
@@ -88,6 +88,12 @@ pub async fn run(pool: &Pool, project_id: i64) -> Result<(), String> {
     };
     if project.domains.is_empty() {
         return Err("renseigner les domaines autorisés du projet avant l’import".into());
+    }
+    if project.exempt {
+        println!(
+            "Site mesuré sans bandeau : campagnes, pays, titres et propriétés des actions ne sont pas repris. Pour \
+             les garder, quittez d’abord ce mode dans les réglages du site : une visite déjà importée ne se relit pas."
+        );
     }
 
     let mut input = io::stdin().lock();
@@ -116,7 +122,9 @@ pub async fn run(pool: &Pool, project_id: i64) -> Result<(), String> {
         {
             return Err(format!("ligne {number} : site, dates ou nombre d’actions incohérents"));
         }
-        save(&mut db, &project, visit, &mut months, &mut totals).await.map_err(|e| format!("ligne {number} : {e}"))?;
+        save(&mut db, &mut project, visit, &mut months, &mut totals)
+            .await
+            .map_err(|e| format!("ligne {number} : {e}"))?;
     }
     println!(
         "Visites importées : {}, déjà présentes : {}, ignorées : {}",
@@ -165,22 +173,25 @@ async fn wait_for_months(db: &Client, months: &[NaiveDate], known: &mut HashSet<
 
 async fn save(
     db: &mut Client,
-    project: &Project,
+    project: &mut Project,
     visit: Visit,
     months: &mut HashSet<NaiveDate>,
     totals: &mut Totals,
 ) -> Result<(), AppError> {
     // Visite déjà importée ou journée archivée : rien à écrire, aucune partition à attendre.
-    // Les mêmes vérifications sont refaites sous verrou dans la transaction d'écriture.
+    // Les mêmes vérifications sont refaites sous verrou dans la transaction d'écriture. Le mode du
+    // site est relu : un historique est long à reprendre, et un réglage changé en route s'applique.
     let day = visit.first.with_timezone(&project.tz).date_naive();
     let known = db
         .query_one(
             "SELECT EXISTS (SELECT 1 FROM matomo_imported_visits
                              WHERE project_id = $1 AND matomo_site_id = $2 AND visit_id = $3),
-                    EXISTS (SELECT 1 FROM audience_archive_days WHERE project_id = $1 AND day = $4)",
+                    EXISTS (SELECT 1 FROM audience_archive_days WHERE project_id = $1 AND day = $4),
+                    (SELECT exempt_mode FROM projects WHERE id = $1 AND archived_at IS NULL)",
             &[&project.id, &visit.site, &visit.id, &day],
         )
         .await?;
+    project.exempt = known.get::<_, Option<bool>>(2).ok_or_else(|| AppError::bad("le site a été supprimé."))?;
     if known.get::<_, bool>(0) {
         totals.existing += 1;
         return Ok(());
@@ -266,23 +277,11 @@ async fn save(
     let mut counts = SessionDelta::default();
     let mut events = Vec::with_capacity(hits.len());
     for (rank, (time, hit, url)) in hits.into_iter().enumerate() {
-        // Mêmes règles et même ordre qu'en direct (`normalize::build_event`) : les propriétés
-        // d'abord, titre compris dans le plafond, puis le pont Matomo sur les propriétés gardées.
-        // Un titre vide n'est pas écrit, comme en direct (`clip_opt`).
-        let title = normalize::clip_opt(hit.ti.as_deref(), 300);
-        let sent = if project.exempt { exempt::essential(hit.p) } else { hit.p };
-        let normalize::Properties { props, dropped, .. } =
-            normalize::properties(sent, None, normalize::title_bytes(title.as_deref()));
-        if dropped {
+        let name = hit.n.map(|name| clip(&name, 100));
+        let (name, kept) = normalize::written(project, name, hit.ti.as_deref(), hit.p, None);
+        if kept.dropped {
             crate::metrics::reject(crate::metrics::Rejection::Properties, 1);
         }
-        let name = match hit.n {
-            None => PAGEVIEW.to_string(),
-            Some(name) => {
-                let name = clip(&name, 100);
-                bridge_name(&name, props.as_ref()).map_or(name, str::to_string)
-            }
-        };
         let path = clip(&url.path, 1024);
         counts.add(time, &name, &path);
         events.push(EventRow {
@@ -302,7 +301,7 @@ async fn save(
             session_id: Some(session_id),
             host: clip(&url.host, 255).into(),
             path: path.into(),
-            props: with_title(props, title).map(Cow::Owned),
+            props: kept.props.map(Cow::Owned),
         });
     }
     let count = counts.events;

@@ -689,6 +689,9 @@ pub struct GoalList {
 pub struct GoalReport {
     from: NaiveDate,
     to: NaiveDate,
+    /// Site mesuré sans bandeau : conversions à la dizaine la plus proche, taux calculés sur elles ; zéro
+    /// veut dire moins de cinq visites converties.
+    rounded: bool,
     goals: Vec<GoalReportRow>,
 }
 
@@ -698,14 +701,14 @@ pub struct GoalReportRow {
     name: String,
     kind: String,
     value: String,
-    /// Événements qui remplissent l'objectif. Null, comme les deux nombres qui en dépendent, si la
-    /// période compte moins de cinq visites pour un site mesuré sans bandeau.
-    hits: Option<i64>,
+    /// Événements qui remplissent l'objectif.
+    hits: i64,
     /// Visites qui l'ont rempli au moins une fois.
-    converted_sessions: Option<i64>,
-    /// Visites de la période (filtres compris).
+    converted_sessions: i64,
+    /// Visites de la période (filtres compris), toujours exact.
     sessions: i64,
-    rate: Option<f64>,
+    /// `converted_sessions` sur `sessions`, entre 0 et 1.
+    rate: f64,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -731,7 +734,7 @@ pub struct FunnelReport {
     #[serde(flatten)]
     result: FunnelResult,
     /// Site mesuré sans bandeau : nombres à la dizaine la plus proche, taux calculés sur eux, rien sous
-    /// cinq visites.
+    /// cinq visites. `sessions_in_period` et les délais médians restent exacts.
     rounded: bool,
     from: NaiveDate,
     to: NaiveDate,
@@ -747,7 +750,7 @@ pub struct PathsReport {
     #[serde(flatten)]
     result: PathsResult,
     /// Site mesuré sans bandeau : nombres à la dizaine la plus proche, pages de moins de cinq visites
-    /// réunies avec les autres.
+    /// réunies avec les autres. `sessions_in_period` reste exact.
     rounded: bool,
     from: NaiveDate,
     to: NaiveDate,

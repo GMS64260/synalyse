@@ -6,7 +6,7 @@ use tokio_postgres::GenericClient;
 
 use super::{Sql, session_day, session_where};
 use crate::error::AppError;
-use crate::exempt;
+use crate::exempt::{self, MIN_COUNT};
 use crate::store::{DayRange, Filters, PAGEVIEW, QueryContext, custom_sql};
 
 /// Mêmes définitions pour les visites détaillées et les journées archivées.
@@ -230,9 +230,10 @@ impl Dimension {
         matches!(self, Self::Session("channel" | "utm_source" | "utm_medium" | "utm_campaign", _))
     }
 
-    /// Toutes les dimensions de visite, avec leur expression SQL (agrégats d'archivage).
-    pub(crate) fn session_dims() -> &'static [(&'static str, &'static str)] {
-        SESSION_DIMS
+    /// Dimensions de visite d'un site, avec leur expression SQL (agrégats d'archivage) : celles que son
+    /// mode montre.
+    pub(crate) fn session_dims(exempt: bool) -> impl Iterator<Item = (&'static str, &'static str)> {
+        SESSION_DIMS.iter().copied().filter(move |(name, expr)| !exempt || !Self::Session(name, expr).is_acquisition())
     }
 
     /// Libellé et prédicat d'une dimension d'événement, sur `e`.
@@ -303,7 +304,7 @@ pub async fn breakdown(
     rank: Rank,
 ) -> Result<Breakdown, AppError> {
     if scope.exempt && dim.is_acquisition() {
-        return Err(exempt::closed("les canaux et les campagnes ne sont pas mesurés."));
+        return Err(exempt::closed("les canaux et les campagnes ne sont pas montrés."));
     }
     let mut sql = Sql::new();
     let filter = session_where(&mut sql, scope, range, filters);
@@ -362,25 +363,30 @@ pub async fn breakdown(
         let rows = client.query(&sql.text, &sql.refs()).await?.iter().map(row).collect();
         return Ok(Breakdown { rows, others: None });
     }
-    // Les lignes à taire passent en dernier : la première rendue porte toujours les totaux.
+    // Les lignes à taire passent en dernier : la première rendue porte toujours les totaux. Les autres se
+    // suivent d'après les nombres arrondis, avant la limite : l'ordre exact, ou celle que la limite garde,
+    // dirait laquelle de deux lignes égales est la plus grande.
+    let keys = match rank {
+        Rank::Visitors => ["visitors", "sessions", "hits"],
+        Rank::Volume => ["hits", "sessions", "visitors"],
+    };
+    let sort = keys.map(|key| format!("({key} + {MIN_COUNT}) / 10 DESC")).join(", ");
     sql.text = format!(
         "SELECT label, visitors, sessions, pageviews, bounces, hits, COUNT(*) OVER () AS labels,
                 (SUM(sessions) OVER ())::bigint AS all_sessions, (SUM(hits) OVER ())::bigint AS all_hits
-           FROM ({grouped}) listed ORDER BY visitors < {}, {sort} LIMIT {limit}",
-        exempt::MIN_COUNT
+           FROM ({grouped}) listed ORDER BY visitors < {MIN_COUNT}, {sort}, label COLLATE \"C\" LIMIT {limit}"
     );
     let read = client.query(&sql.text, &sql.refs()).await?;
     let all = read.first().map_or((0, 0, 0), |r| (r.get(6), r.get(7), r.get(8)));
-    Ok(coarse(read.iter().map(row).collect(), all, rank))
+    Ok(coarse(read.iter().map(row).collect(), all))
 }
 
 /// Ventilation du mode sans bandeau, d'après ses lignes exactes et leurs totaux (libellés, visites,
-/// déclenchements). L'ordre des lignes est refait sur les nombres arrondis : l'ordre exact dirait
-/// laquelle de deux lignes égales est la plus grande.
-fn coarse(exact: Vec<BreakdownRow>, all: (i64, i64, i64), rank: Rank) -> Breakdown {
+/// déclenchements).
+fn coarse(exact: Vec<BreakdownRow>, all: (i64, i64, i64)) -> Breakdown {
     let mut left = Others { labels: all.0, sessions: all.1, hits: all.2 };
     let mut rows = Vec::with_capacity(exact.len());
-    for row in exact.into_iter().filter(|row| row.visitors >= exempt::MIN_COUNT) {
+    for row in exact.into_iter().filter(|row| row.visitors >= MIN_COUNT) {
         left.labels -= 1;
         left.sessions -= row.sessions;
         left.hits -= row.hits;
@@ -393,11 +399,6 @@ fn coarse(exact: Vec<BreakdownRow>, all: (i64, i64, i64), rank: Rank) -> Breakdo
             label: row.label,
         });
     }
-    let key = |row: &BreakdownRow| match rank {
-        Rank::Visitors => (row.visitors, row.sessions, row.hits),
-        Rank::Volume => (row.hits, row.sessions, row.visitors),
-    };
-    rows.sort_by(|a, b| key(b).cmp(&key(a)).then_with(|| a.label.cmp(&b.label)));
     let others =
         Others { labels: left.labels, sessions: exempt::rounded(left.sessions), hits: exempt::rounded(left.hits) };
     Breakdown { rows, others: Some(others) }
@@ -451,22 +452,20 @@ mod tests {
         assert!(!Dimension::Page.is_acquisition() && !Dimension::Event.is_acquisition());
     }
 
-    /// Mode sans bandeau : tout est à la dizaine, les petites lignes sont réunies avec ce qui dépasse la
-    /// limite, et deux lignes devenues égales se suivent par ordre alphabétique.
+    /// Mode sans bandeau : tout est à la dizaine, et les petites lignes sont réunies avec ce qui dépasse
+    /// la limite.
     #[test]
     fn coarse_lines_never_show_a_small_count() {
         // Sept libellés en tout : les cinq lignes lues, plus deux au-delà de la limite.
         let exact = vec![row("/z", 41, 52, 90), row("/b", 14, 16, 33), row("/a", 12, 14, 31), row("/peu", 4, 9, 80)];
-        let read = coarse(exact, (7, 100, 250), Rank::Visitors);
+        let read = coarse(exact, (7, 100, 250));
         let shown: Vec<_> = read.rows.iter().map(|r| (r.label.as_str(), r.visitors, r.sessions, r.hits)).collect();
         assert_eq!(shown, [("/z", 40, 50, 90), ("/b", 10, 20, 30), ("/a", 10, 10, 30)]);
         assert_eq!(read.rows.iter().map(BreakdownRow::bounce_rate).collect::<Vec<_>>(), [0.2, 0.0, 0.0], "10 sur 50");
         // 100 − 52 − 16 − 14 = 18 visites et 250 − 90 − 33 − 31 = 96 déclenchements.
         assert_eq!(read.others, Some(Others { labels: 4, sessions: 20, hits: 100 }));
-
-        let equal = coarse(vec![row("/b", 13, 13, 0), row("/a", 12, 12, 0)], (2, 25, 0), Rank::Visitors);
-        assert_eq!(equal.rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), ["/a", "/b"]);
-        assert_eq!(equal.others, Some(Others { labels: 0, sessions: 0, hits: 0 }));
-        assert_eq!(coarse(Vec::new(), (0, 0, 0), Rank::Volume).rows, []);
+        let whole = coarse(vec![row("/a", 12, 12, 0), row("/b", 13, 13, 0)], (2, 25, 0));
+        assert_eq!(whole.others, Some(Others { labels: 0, sessions: 0, hits: 0 }));
+        assert_eq!(coarse(Vec::new(), (0, 0, 0)).rows, []);
     }
 }

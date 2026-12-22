@@ -50,9 +50,10 @@ test('le pont reçoit pages, clics et objectifs sans importer les identifiants d
   assert.deepEqual([summary.sessions, summary.pageviews, summary.events], [1, 1, 4]);
   const visitors = await call('GET', `/api/v1/projects/${project.id}/visitors`, { cookie });
   assert.equal(visitors.body.visitors.length, 0);
-  const optOut = await probe('/index.php?module=CoreAdminHome&action=optOutJS');
-  assert.equal(optOut.status, 200);
-  assert.match(optOut.headers.get('content-type'), /javascript/);
+  const [optOut, form] = await Promise.all(['/index.php?module=CoreAdminHome&action=optOutJS', '/refus.js'].map((path) => fetch(BASE + path)));
+  assert.deepEqual([optOut.status, form.status], [200, 200]);
+  assert.match(form.headers.get('content-type'), /javascript/);
+  assert.equal(await optOut.text(), await form.text(), 'le formulaire de Synalyse, à l\'adresse de celui de Matomo');
   assert.equal((await probe('/index.php?module=API')).status, 404);
 });
 

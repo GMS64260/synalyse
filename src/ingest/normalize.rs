@@ -2,8 +2,7 @@
 //! l'import de l'API produisent ici leur `CanonicalEvent`, prêt à écrire : `build_event`, avec
 //! l'identité du navigateur (`identify`) ou celle d'un envoi serveur (`import_context`). L'import
 //! Matomo historique écrit ses journées archivées et ses visites par son propre chemin
-//! (`matomo_import`), mais ses actions passent par les mêmes règles, dans le même ordre :
-//! `properties` (titre compris dans le plafond), puis le pont Matomo (`bridge_name`).
+//! (`matomo_import`), mais ses actions passent par les mêmes règles (`written`).
 //!
 //! - **L'adresse IP du visiteur n'est vue qu'ici** (principe P6) : `Browser` la lit dans la
 //!   requête, `identify` en calcule l'empreinte du jour, puis elle est oubliée. Seule autre
@@ -17,9 +16,10 @@
 //!   Aucun texte ne peut ainsi faire échouer le lot qui le porte (§ 5.4).
 //! - Le contexte d'une visite (navigateur, système, écran, langue) vient de l'agent et des champs du
 //!   hit, jamais des propriétés de l'événement.
-//! - **Mode sans bandeau** d'un site (`crate::exempt`) : l'empreinte du jour est la seule identité,
-//!   la chaîne de requête de l'adresse n'est pas lue, une action ne garde que ce qui la décrit, la
-//!   langue perd son pays et la largeur de l'écran n'est pas gardée.
+//! - **Mode sans bandeau** d'un site (`crate::exempt`) : l'empreinte du jour, propre au domaine, est
+//!   la seule identité, la chaîne de requête de l'adresse n'est pas lue, ni le titre d'une page ni les
+//!   propriétés d'une action ne sont gardés, la langue perd son pays et la largeur de l'écran n'est
+//!   pas gardée.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -143,29 +143,41 @@ pub struct Identity {
 }
 
 /// Empreinte d'un visiteur sans consentement : dépend du jour, du projet, de l'adresse
-/// et du navigateur. L'adresse IP n'est ni stockée ni journalisée.
-pub fn fingerprint(salt: &[u8; 32], project_id: i64, ip: IpAddr, user_agent: &str) -> i64 {
-    ids::hash_to_id(&[salt, &project_id.to_be_bytes(), ip.to_string().as_bytes(), user_agent.as_bytes()])
+/// et du navigateur, et du site web en mode sans bandeau (`site`, vide sinon). L'adresse IP n'est ni
+/// stockée ni journalisée.
+pub fn fingerprint(salt: &[u8; 32], project_id: i64, site: &str, ip: IpAddr, user_agent: &str) -> i64 {
+    ids::hash_to_id(&[
+        salt,
+        &project_id.to_be_bytes(),
+        site.as_bytes(),
+        ip.to_string().as_bytes(),
+        user_agent.as_bytes(),
+    ])
 }
 
 /// Identité d'un visiteur du navigateur. L'empreinte anonyme est calculée dans tous les cas :
 /// pour un visiteur identifié, elle sert à retrouver la visite qu'il avait commencée avant de
 /// l'être. Le sel de la veille ne sert que jusqu'à 2 h UTC : une visite commencée avant minuit continue.
-/// En mode sans bandeau, l'identifiant envoyé par la page n'est pas lu.
+/// En mode sans bandeau, l'identifiant envoyé par la page n'est pas lu, et l'empreinte change d'un
+/// domaine à l'autre : `page` est l'adresse de la page qui envoie.
 pub async fn identify(
     salts: &SaltStore,
     pool: &deadpool_postgres::Pool,
     project: &Project,
     browser: &Browser<'_>,
     distinct: Option<&str>,
+    page: &str,
     now: DateTime<Utc>,
 ) -> Result<Identity, AppError> {
     let project_id = project.id;
     let distinct = distinct.filter(|_| !project.exempt);
+    let page = if project.exempt { referrer::parse_url(page) } else { None };
+    let site = page.as_ref().map_or("", |url| project.site(&url.host));
     let salt = salts.today(pool, now).await?;
     let previous = salts.previous(pool, now).await?;
-    let anonymous = fingerprint(&salt, project_id, browser.ip, browser.user_agent);
-    let anonymous_prev = previous.map(|previous| fingerprint(&previous, project_id, browser.ip, browser.user_agent));
+    let anonymous = fingerprint(&salt, project_id, site, browser.ip, browser.user_agent);
+    let anonymous_prev =
+        previous.map(|previous| fingerprint(&previous, project_id, site, browser.ip, browser.user_agent));
     let distinct = ingest::stable_id(distinct).map(|d| ingest::canonical(&d));
     Ok(match distinct {
         Some(distinct) => Identity {
@@ -224,10 +236,15 @@ pub(super) fn day_visitor(source: &[u8], project_id: i64, day: NaiveDate, visito
     ids::hash_to_id(&[source, &project_id.to_be_bytes(), day.to_string().as_bytes(), visitor.as_bytes()])
 }
 
-/// Langue du navigateur : « fr-CA », ou « fr » en mode sans bandeau.
+/// Langue du navigateur, la première si l'envoi porte tout un en-tête `Accept-Language` : « fr-CA », ou
+/// « fr » en mode sans bandeau, qui ne garde qu'un code de deux ou trois lettres.
 pub(super) fn language(project: &Project, lang: Option<&str>) -> Option<String> {
-    let lang = if project.exempt { lang.and_then(|l| l.split(['-', '_']).next()) } else { lang };
-    clip_opt(lang, 16)
+    let first = lang?.split([',', ';']).next()?;
+    if !project.exempt {
+        return clip_opt(Some(first), 16);
+    }
+    let code = first.trim().split(['-', '_']).next()?.to_ascii_lowercase();
+    ((2..=3).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_lowercase())).then_some(code)
 }
 
 /// Largeur de l'écran, en points ; pas en mode sans bandeau.
@@ -388,6 +405,35 @@ pub fn properties(raw: Option<Value>, distinct: Option<&str>, reserved: usize) -
     Properties { props: Some(props), set, dropped: false }
 }
 
+/// Ce qui s'écrit d'un événement, dans le même ordre pour toutes les entrées : ses propriétés, titre de
+/// la page compris (`$title`), puis son nom, celui du pont Matomo si elles le désignent (même prédicat
+/// que la migration 0009). `name` vaut None pour une page vue.
+///
+/// En mode sans bandeau, ni titre ni propriété, sauf `exempt::essential` ; l'hôte visé par un lien sert
+/// encore à nommer l'événement.
+pub(super) fn written(
+    project: &Project,
+    name: Option<String>,
+    title: Option<&str>,
+    sent: Option<Value>,
+    distinct: Option<&str>,
+) -> (String, Properties) {
+    let named = |props: Option<&Value>| match name {
+        None => PAGEVIEW.to_string(),
+        Some(name) => bridge_name(&name, props).map_or(name, str::to_string),
+    };
+    if project.exempt {
+        let name = named(sent.as_ref());
+        let props = exempt::essential(&name, sent.as_ref());
+        return (name, Properties { props, ..Properties::default() });
+    }
+    let title = clip_opt(title, 300);
+    let mut kept = properties(sent, distinct, title_bytes(title.as_deref()));
+    let name = named(kept.props.as_ref());
+    kept.props = with_title(kept.props, title);
+    (name, kept)
+}
+
 /// Propriétés d'un visiteur : un objet de valeurs simples, de taille bornée.
 pub(crate) fn clean_traits(traits: Option<Value>) -> Option<Value> {
     let Value::Object(object) = traits? else { return None };
@@ -431,27 +477,17 @@ pub fn build_event_uncounted(ctx: &VisitorContext, ts: DateTime<Utc>, raw: RawEv
     if !ctx.project.accepts_host(&url.host) {
         return None;
     }
-    let mut sent = raw.p;
     if ctx.project.exempt {
         url.query.clear();
-        sent = exempt::essential(sent);
     }
-    let title = clip_opt(raw.ti.as_deref(), 300);
-    let Properties { props, set, dropped } = properties(sent, ctx.distinct.as_deref(), title_bytes(title.as_deref()));
     let name = match raw.t.as_deref().unwrap_or("pageview") {
-        "pageview" => PAGEVIEW.to_string(),
-        "event" => {
-            let name = clip_opt(raw.n.as_deref(), 100)?;
-            // Le préfixe « $ » est réservé aux événements système.
-            if name.starts_with('$') {
-                return None;
-            }
-            // Liens sortants, téléchargements et objectifs du pont Matomo : nom système, avec le
-            // même prédicat que la migration 0009, quelle que soit la source.
-            bridge_name(&name, props.as_ref()).map_or(name, str::to_string)
-        }
+        "pageview" => None,
+        // Le préfixe « $ » est réservé aux événements système.
+        "event" => Some(clip_opt(raw.n.as_deref(), 100).filter(|name| !name.starts_with('$'))?),
         _ => return None,
     };
+    let (name, Properties { props, set, dropped }) =
+        written(&ctx.project, name, raw.ti.as_deref(), raw.p, ctx.distinct.as_deref());
     // `$set` d'un événement complète les traits de l'envoi.
     let traits = match (ctx.traits.clone(), set) {
         (Some(Value::Object(mut traits)), Some(Value::Object(set))) => {
@@ -474,7 +510,7 @@ pub fn build_event_uncounted(ctx: &VisitorContext, ts: DateTime<Utc>, raw: RawEv
         acquisition: referrer::classify(&url, raw.r.as_deref()),
         host: clip(&url.host, 255),
         path: clip(&url.path, 1024),
-        props: with_title(props, title),
+        props,
         agent: ctx.agent,
         lang: ctx.lang.clone(),
         screen_w: ctx.screen_w,
@@ -505,12 +541,13 @@ mod tests {
     fn fingerprints_depend_on_every_input() {
         let (s1, s2) = ([1u8; 32], [2u8; 32]);
         let ip: IpAddr = "203.0.113.7".parse().unwrap();
-        let base = fingerprint(&s1, 1, ip, "UA");
-        assert_eq!(base, fingerprint(&s1, 1, ip, "UA"));
-        assert_ne!(base, fingerprint(&s2, 1, ip, "UA"), "autre jour");
-        assert_ne!(base, fingerprint(&s1, 2, ip, "UA"), "autre projet : pas de suivi entre sites");
-        assert_ne!(base, fingerprint(&s1, 1, "203.0.113.8".parse().unwrap(), "UA"));
-        assert_ne!(base, fingerprint(&s1, 1, ip, "UB"));
+        let base = fingerprint(&s1, 1, "", ip, "UA");
+        assert_eq!(base, fingerprint(&s1, 1, "", ip, "UA"));
+        assert_ne!(base, fingerprint(&s2, 1, "", ip, "UA"), "autre jour");
+        assert_ne!(base, fingerprint(&s1, 2, "", ip, "UA"), "autre projet : pas de suivi entre sites");
+        assert_ne!(base, fingerprint(&s1, 1, "demo.test", ip, "UA"), "autre domaine d'un site sans bandeau");
+        assert_ne!(base, fingerprint(&s1, 1, "", "203.0.113.8".parse().unwrap(), "UA"));
+        assert_ne!(base, fingerprint(&s1, 1, "", ip, "UB"));
     }
 
     #[test]
@@ -707,7 +744,7 @@ mod tests {
         ctx
     }
 
-    /// Mode sans bandeau : ni campagne, ni identifiant de clic, ni propriété libre, ni fiche.
+    /// Mode sans bandeau : ni titre, ni campagne, ni identifiant de clic, ni propriété, ni fiche.
     #[test]
     fn an_exempt_site_keeps_the_page_the_action_and_the_referring_host() {
         let sent = r#"{"t":"event","n":"Contact","u":"https://demo.test/a?utm_source=lettre&utm_campaign=c&gclid=x","ti":"Titre",
@@ -717,13 +754,45 @@ mod tests {
 
         let event = build_event(&exempt(ctx(&[])), Utc::now(), raw(sent)).unwrap();
         assert_eq!((event.name.as_str(), event.path.as_str()), ("Contact", "/a"));
-        assert_eq!(event.props, Some(json!({"label": "Devis", "$title": "Titre"})));
-        assert_eq!(event.traits, None);
+        assert_eq!((event.props, event.traits), (None, None));
         assert_eq!(
             event.acquisition,
             Acquisition { channel: 1, referrer_host: Some("google.com".into()), ..Acquisition::default() },
             "le canal vient du seul hôte de provenance"
         );
+    }
+
+    /// Mode sans bandeau : le pont Matomo nomme toujours ses événements, sans garder l'hôte visé ; des
+    /// propriétés trop lourdes, qui ne sont pas gardées, ne se comptent pas comme perdues.
+    #[test]
+    fn an_exempt_site_names_matomo_events_without_their_properties() {
+        let named = |json: &str| {
+            let (event, dropped) = build_event_uncounted(&exempt(ctx(&[])), Utc::now(), raw(json)).unwrap();
+            assert!(!dropped);
+            (event.name, event.props)
+        };
+        let link = r#"{"t":"event","n":"outlink","u":"https://demo.test/","p":{"target_host":"autre.test"}}"#;
+        assert_eq!(named(link), ("$outlink".into(), None));
+        let goal = r#"{"t":"event","n":"matomo_goal","u":"https://demo.test/","p":{"goal_id":3,"revenue":90}}"#;
+        assert_eq!(named(goal), ("$matomo_goal".into(), Some(json!({"goal_id": 3}))));
+        let heavy = format!(r#"{{"u":"https://demo.test/","p":{{"a":["{}"]}}}}"#, "a".repeat(4000));
+        assert_eq!(named(&heavy), ("$pageview".into(), None));
+    }
+
+    #[test]
+    fn languages() {
+        let (open, closed) = (ctx(&[]).project, exempt(ctx(&[])).project);
+        let both = |lang: &str| (language(&open, Some(lang)), language(&closed, Some(lang)));
+        let some = |open: &str, closed: &str| (Some(open.to_string()), Some(closed.to_string()));
+        assert_eq!(both("fr-CA"), some("fr-CA", "fr"));
+        assert_eq!(both("fr_FR"), some("fr_FR", "fr"));
+        assert_eq!(both("FR"), some("FR", "fr"));
+        assert_eq!(both("zh-Hant-TW"), some("zh-Hant-TW", "zh"));
+        assert_eq!(both("fr,fr-FR;q=0.8,en-US;q=0.5"), some("fr", "fr"), "en-tête Accept-Language");
+        assert_eq!(both("fr;q=0.9,en;q=0.8"), some("fr", "fr"));
+        assert_eq!(both("jeanne.martin.pau"), (Some("jeanne.martin.pa".into()), None), "pas un code de langue");
+        assert_eq!((both(""), both(";")), ((None, None), (None, None)));
+        assert_eq!(language(&closed, None), None);
     }
 
     /// Un import ne relie pas les jours d'un visiteur d'un site en mode sans bandeau ; une visite
@@ -764,5 +833,22 @@ mod tests {
         assert!(build_event(&allowed, now, raw(r#"{"u":"https://app.demo.test/"}"#)).is_some());
         assert!(build_event(&allowed, now, raw(r#"{"u":"https://evildemo.test/"}"#)).is_none());
         assert!(build_event(&allowed, now, raw(r#"{"u":"https://autre.test/"}"#)).is_none());
+    }
+
+    /// Le site web d'une page, dont dépend l'empreinte en mode sans bandeau : les sous-domaines d'un
+    /// domaine déclaré n'en font qu'un, deux domaines en font deux.
+    #[test]
+    fn a_page_belongs_to_one_site() {
+        let several = ctx(&["app.demo.test", "www.demo.test", "autre.test"]).project;
+        for (host, site) in [
+            ("demo.test", "demo.test"),
+            ("www.demo.test", "demo.test"),
+            ("app.demo.test", "demo.test"),
+            ("autre.test", "autre.test"),
+        ] {
+            assert_eq!(several.site(host), site);
+        }
+        let open = ctx(&[]).project;
+        assert_eq!((open.site("www.demo.test"), open.site("app.demo.test")), ("demo.test", "app.demo.test"));
     }
 }

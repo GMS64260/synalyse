@@ -15,7 +15,7 @@ use super::{Next, Step};
 use crate::error::AppError;
 use crate::meta::persons;
 use crate::store::pg::archive;
-use crate::store::{ProjectScope, day_start};
+use crate::store::{ProjectScope, QueryContext, day_start};
 
 /// Une visite est close quand sa dernière activité date de plus de 26 heures : 24 heures de
 /// durée maximale, plus le retard d'un événement.
@@ -41,7 +41,8 @@ pub async fn step(tx: &Transaction<'_>, project: i64, now: DateTime<Utc>) -> Res
     // Le verrou du projet exclut les imports datés pendant l'archivage (`sealed_days`).
     let row = tx
         .query_opt(
-            "SELECT timezone, audience_retention_days FROM projects WHERE id = $1 FOR NO KEY UPDATE SKIP LOCKED",
+            "SELECT timezone, audience_retention_days, exempt_mode FROM projects WHERE id = $1
+                FOR NO KEY UPDATE SKIP LOCKED",
             &[&project],
         )
         .await?;
@@ -53,7 +54,7 @@ pub async fn step(tx: &Transaction<'_>, project: i64, now: DateTime<Utc>) -> Res
     let tz = timezone.parse::<Tz>().unwrap_or(chrono_tz::UTC);
     let cutoff = cutoff(now, tz, row.get(1));
     let closed = now - chrono::Duration::hours(CLOSED_AFTER_HOURS);
-    let scope = ProjectScope { id: project, tz };
+    let scope = QueryContext::new(ProjectScope { id: project, tz }, row.get(2));
     if let Some(day) = archive::next_day(&**tx, &scope, cutoff, closed).await? {
         let archived = archive::archive_day(&**tx, &scope, day).await?;
         if !archived.sessions && archived.events == 0 {

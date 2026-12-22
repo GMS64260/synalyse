@@ -6926,7 +6926,7 @@
             "properties": {
               "rounded": {
                 "type": "boolean",
-                "description": "Site mesuré sans bandeau : nombres à la dizaine la plus proche, taux calculés sur eux, rien sous\ncinq visites."
+                "description": "Site mesuré sans bandeau : nombres à la dizaine la plus proche, taux calculés sur eux, rien sous\ncinq visites. `sessions_in_period` et les délais médians restent exacts."
               },
               "from": {
                 "type": "string",
@@ -6975,6 +6975,7 @@
           "sessions_in_period": {
             "type": "integer",
             "format": "int64",
+            "description": "Visites de la période, toujours exactes.",
             "minimum": 0
           },
           "entered": {
@@ -7043,6 +7044,7 @@
         "required": [
           "from",
           "to",
+          "rounded",
           "goals"
         ],
         "properties": {
@@ -7053,6 +7055,10 @@
           "to": {
             "type": "string",
             "format": "date"
+          },
+          "rounded": {
+            "type": "boolean",
+            "description": "Site mesuré sans bandeau : conversions à la dizaine la plus proche, taux calculés sur elles ; zéro\nveut dire moins de cinq visites converties."
           },
           "goals": {
             "type": "array",
@@ -7069,7 +7075,10 @@
           "name",
           "kind",
           "value",
-          "sessions"
+          "hits",
+          "converted_sessions",
+          "sessions",
+          "rate"
         ],
         "properties": {
           "id": {
@@ -7086,32 +7095,24 @@
             "type": "string"
           },
           "hits": {
-            "type": [
-              "integer",
-              "null"
-            ],
+            "type": "integer",
             "format": "int64",
-            "description": "Événements qui remplissent l'objectif. Null, comme les deux nombres qui en dépendent, si la\npériode compte moins de cinq visites pour un site mesuré sans bandeau."
+            "description": "Événements qui remplissent l'objectif."
           },
           "converted_sessions": {
-            "type": [
-              "integer",
-              "null"
-            ],
+            "type": "integer",
             "format": "int64",
             "description": "Visites qui l'ont rempli au moins une fois."
           },
           "sessions": {
             "type": "integer",
             "format": "int64",
-            "description": "Visites de la période (filtres compris)."
+            "description": "Visites de la période (filtres compris), toujours exact."
           },
           "rate": {
-            "type": [
-              "number",
-              "null"
-            ],
-            "format": "double"
+            "type": "number",
+            "format": "double",
+            "description": "`converted_sessions` sur `sessions`, entre 0 et 1."
           }
         }
       },
@@ -7203,7 +7204,7 @@
           },
           "visitor": {
             "type": "string",
-            "description": "Identifiant du visiteur dans le système d'origine ; il est haché, jamais stocké."
+            "description": "Identifiant du visiteur dans le système d'origine, tiré au hasard ; il est haché, jamais stocké.\nUn numéro de client ou une adresse e-mail se retrouverait en essayant toutes les valeurs."
           },
           "user": {
             "type": [
@@ -7631,7 +7632,7 @@
           },
           "exempt_mode": {
             "type": "boolean",
-            "description": "Mesure sans bandeau de consentement ; vrai par défaut. Faux : les visiteurs sont consultés avant\ntoute mesure qui ne tient pas les critères de l'exemption (`docs/sans-bandeau.md` du dépôt).",
+            "description": "Mesure sans bandeau de consentement ; vrai par défaut. Faux : c'est à vous d'obtenir l'accord du\nvisiteur avant de charger le traceur, Synalyse ne le demande pas (`docs/sans-bandeau.md` du dépôt).",
             "default": true
           }
         }
@@ -7872,7 +7873,7 @@
             "properties": {
               "rounded": {
                 "type": "boolean",
-                "description": "Site mesuré sans bandeau : nombres à la dizaine la plus proche, pages de moins de cinq visites\nréunies avec les autres."
+                "description": "Site mesuré sans bandeau : nombres à la dizaine la plus proche, pages de moins de cinq visites\nréunies avec les autres. `sessions_in_period` reste exact."
               },
               "from": {
                 "type": "string",
@@ -7898,6 +7899,7 @@
           "sessions_in_period": {
             "type": "integer",
             "format": "int64",
+            "description": "Visites de la période, toujours exactes.",
             "minimum": 0
           },
           "matched": {
@@ -8138,7 +8140,7 @@
               "boolean",
               "null"
             ],
-            "description": "Mesure sans bandeau de consentement (`docs/sans-bandeau.md` du dépôt). Vrai : aucun identifiant,\naucune campagne ni aucune propriété libre n'est plus gardé, et ce qui a été reçu avant ne se lit\nplus que selon ces règles. Faux : tout ce qui est gardé redevient lisible."
+            "description": "Mesure sans bandeau de consentement (`docs/sans-bandeau.md` du dépôt). Vrai : aucun identifiant,\naucune campagne ni aucune propriété d'action n'est plus gardé, et ce qui a été reçu avant ne se lit\nplus que selon ces règles. Faux : tout ce qui est gardé devient lisible, par filtre, canal et heure,\net c'est à vous d'obtenir l'accord du visiteur avant de charger le traceur."
           },
           "excluded_ips": {
             "type": [
@@ -8710,7 +8712,7 @@
           },
           "partial": {
             "type": "boolean",
-            "description": "La période n'est pas finie dans le fuseau du site : `previous` ne compte alors que les visites\ncommencées avant le même jour et la même heure de la période précédente. Une telle visite compte\nentière, avec ses pages et sa durée d'après cette heure : seuls `sessions` et `visitors` se\ncomparent strictement. Une journée archivée ne se coupe pas, elle compte entière ; cela n'arrive\nque si la période a plus de jours que la conservation des visites détaillées du site."
+            "description": "La période n'est pas finie dans le fuseau du site : `previous` ne compte alors que les visites\ncommencées avant le même jour et la même heure de la période précédente. Une telle visite compte\nentière, avec ses pages et sa durée d'après cette heure : seuls `sessions` et `visitors` se\ncomparent strictement. Une journée archivée ne se coupe pas, elle compte entière ; cela n'arrive\nque si la période a plus de jours que la conservation des visites détaillées du site. Pour un\nsite mesuré sans bandeau, `previous` compte toujours la période précédente entière : la couper\nà l'heure présente dirait à quelle heure ses visites ont eu lieu."
           },
           "exempt_mode": {
             "type": "boolean",

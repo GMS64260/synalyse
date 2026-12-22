@@ -5,7 +5,7 @@ use tokio_postgres::GenericClient;
 
 use super::audience::{Dimension, METRICS};
 use crate::error::AppError;
-use crate::store::{DayRange, ProjectScope, day_start};
+use crate::store::{DayRange, ProjectScope, QueryContext, day_start};
 
 /// Première journée locale antérieure à `cutoff` à archiver : celle de la plus ancienne visite
 /// expirée, ou d'un événement sans visite plus ancien encore. La journée d'une visite attend que
@@ -89,16 +89,19 @@ pub struct Archived {
 /// Une journée déjà archivée peut revenir quand le fuseau du projet a changé (des visites
 /// rangées hier dans le lendemain tombent aujourd'hui dans ce jour) : ses comptes s'ajoutent à
 /// ceux de l'archive. Les visiteurs uniques de ce jour deviennent alors une estimation majorée.
+///
+/// L'archive n'a pas de fin : en mode sans bandeau, elle ne garde que ce que le mode montre, et un jour
+/// de moins de cinq visites n'y laisse que ses totaux. Ses répartitions décriraient ses rares visiteurs.
 pub async fn archive_day(
     client: &impl GenericClient,
-    scope: &ProjectScope,
+    scope: &QueryContext,
     day: NaiveDate,
 ) -> Result<Archived, AppError> {
     let range = DayRange::new(day, day, scope.tz).ok_or_else(|| AppError::Internal(format!("jour {day} invalide")))?;
     let project = scope.id;
     let anchor = "s.project_id = $1 AND s.anchor_at >= $3 AND s.anchor_at < $4";
-    client
-        .execute(
+    let archived = client
+        .query_opt(
             &format!(
                 "INSERT INTO audience_archive_days AS a (project_id, day, sessions, visitors, pageviews, events,
                                                         bounces, seconds, actions)
@@ -107,24 +110,8 @@ pub async fn archive_day(
                      sessions = a.sessions + EXCLUDED.sessions, visitors = a.visitors + EXCLUDED.visitors,
                      pageviews = a.pageviews + EXCLUDED.pageviews, events = a.events + EXCLUDED.events,
                      bounces = a.bounces + EXCLUDED.bounces, seconds = a.seconds + EXCLUDED.seconds,
-                     actions = a.actions + EXCLUDED.actions"
-            ),
-            &[&project, &day, &range.start, &range.end],
-        )
-        .await?;
-    let dims: Vec<String> =
-        Dimension::session_dims().iter().map(|(name, expr)| format!("('{name}', {expr})")).collect();
-    client
-        .execute(
-            &format!(
-                "INSERT INTO audience_archive_breakdowns (project_id, day, dimension, label, visitors, sessions,
-                                                         pageviews, bounces, hits)
-                 SELECT $1, $2, d.dimension, d.label, COUNT(DISTINCT s.actor_id), COUNT(*),
-                        COALESCE(SUM(s.pageviews), 0), COUNT(*) FILTER (WHERE s.pageviews <= 1), 0
-                   FROM sessions s CROSS JOIN LATERAL (VALUES {}) d(dimension, label)
-                  WHERE {anchor}
-                  GROUP BY d.dimension, d.label",
-                dims.join(", ")
+                     actions = a.actions + EXCLUDED.actions
+                 RETURNING sessions"
             ),
             &[&project, &day, &range.start, &range.end],
         )
@@ -141,29 +128,48 @@ pub async fn archive_day(
         let events = delete_sessionless(client, project, &range).await?;
         return Ok(Archived { sessions: false, events, rows: events });
     };
-    let labels: Vec<String> = [Dimension::Page, Dimension::Event, Dimension::CustomEvent]
-        .iter()
-        .map(|dim| {
-            let (label, predicate) = dim.event_sql().expect("dimension d'événement");
-            format!("('{}', CASE WHEN {predicate} THEN {label} END)", dim.name())
-        })
-        .collect();
-    client
-        .execute(
-            &format!(
-                "INSERT INTO audience_archive_breakdowns (project_id, day, dimension, label, visitors, sessions,
-                                                         pageviews, bounces, hits)
-                 SELECT $1, $2, d.dimension, d.label, COUNT(DISTINCT s.actor_id), COUNT(DISTINCT e.session_id), 0, 0,
-                        COUNT(*)
-                   FROM events e JOIN sessions s ON s.project_id = e.project_id AND s.id = e.session_id
-                   CROSS JOIN LATERAL (VALUES {}) d(dimension, label)
-                  WHERE {anchor} AND e.project_id = $1 AND e.ts BETWEEN $5 AND $6 AND d.label IS NOT NULL
-                  GROUP BY d.dimension, d.label",
-                labels.join(", ")
-            ),
-            &[&project, &day, &range.start, &range.end, &first, &last],
-        )
-        .await?;
+    if archived.is_some_and(|row| !scope.hides(row.get(0))) {
+        let dims: Vec<String> =
+            Dimension::session_dims(scope.exempt).map(|(name, expr)| format!("('{name}', {expr})")).collect();
+        client
+            .execute(
+                &format!(
+                    "INSERT INTO audience_archive_breakdowns (project_id, day, dimension, label, visitors, sessions,
+                                                             pageviews, bounces, hits)
+                     SELECT $1, $2, d.dimension, d.label, COUNT(DISTINCT s.actor_id), COUNT(*),
+                            COALESCE(SUM(s.pageviews), 0), COUNT(*) FILTER (WHERE s.pageviews <= 1), 0
+                       FROM sessions s CROSS JOIN LATERAL (VALUES {}) d(dimension, label)
+                      WHERE {anchor}
+                      GROUP BY d.dimension, d.label",
+                    dims.join(", ")
+                ),
+                &[&project, &day, &range.start, &range.end],
+            )
+            .await?;
+        let labels: Vec<String> = [Dimension::Page, Dimension::Event, Dimension::CustomEvent]
+            .iter()
+            .map(|dim| {
+                let (label, predicate) = dim.event_sql().expect("dimension d'événement");
+                format!("('{}', CASE WHEN {predicate} THEN {label} END)", dim.name())
+            })
+            .collect();
+        client
+            .execute(
+                &format!(
+                    "INSERT INTO audience_archive_breakdowns (project_id, day, dimension, label, visitors, sessions,
+                                                             pageviews, bounces, hits)
+                     SELECT $1, $2, d.dimension, d.label, COUNT(DISTINCT s.actor_id), COUNT(DISTINCT e.session_id),
+                            0, 0, COUNT(*)
+                       FROM events e JOIN sessions s ON s.project_id = e.project_id AND s.id = e.session_id
+                       CROSS JOIN LATERAL (VALUES {}) d(dimension, label)
+                      WHERE {anchor} AND e.project_id = $1 AND e.ts BETWEEN $5 AND $6 AND d.label IS NOT NULL
+                      GROUP BY d.dimension, d.label",
+                    labels.join(", ")
+                ),
+                &[&project, &day, &range.start, &range.end, &first, &last],
+            )
+            .await?;
+    }
     let session_events = client
         .execute(
             "DELETE FROM events e USING sessions s

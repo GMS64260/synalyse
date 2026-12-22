@@ -714,6 +714,13 @@ async fn tracker() -> Response {
     script(include_str!("../tracker/c.js").to_string())
 }
 
+/// Case par laquelle un visiteur refuse la mesure, à poser dans une politique de confidentialité.
+async fn refusal() -> Response {
+    let mut response = script(include_str!("../tracker/refus.js").to_string());
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    response
+}
+
 /// Enregistreur de session : `rrweb` (MIT) suivi du code de Synalyse qui le pilote.
 /// Chargé par le traceur seulement quand le projet enregistre et que le visiteur y a consenti.
 async fn recorder() -> Response {
@@ -765,6 +772,7 @@ fn app(state: AppState) -> Router {
         .route("/healthz", get(health))
         .route("/readyz", get(status::readyz))
         .route("/c.js", get(tracker))
+        .route("/refus.js", get(refusal))
         .route("/matomo.js", get(ingest::matomo::tracker))
         .route("/.well-known/security.txt", get(security_txt::serve))
         .route("/r.js", get(recorder))

@@ -500,17 +500,14 @@ pub async fn collect(
     // inconnu ou qui n'enregistre pas ne prend aucune place. Son corps est lu à vide, pour que la
     // réponse arrive.
     let checked = match check(&state, peer, &headers, &options).await {
-        Ok(Some(project)) => Ok(project),
+        Ok(Some(_)) => Ok(()),
         Ok(None) => Err(StatusCode::GONE.into_response()),
         Err(e) => Err(refusal(e)),
     };
-    let project = match checked {
-        Ok(project) => project,
-        Err(response) => {
-            crate::body::discard(announced, body, limits).await;
-            return public(response, "no-store");
-        }
-    };
+    if let Err(response) = checked {
+        crate::body::discard(announced, body, limits).await;
+        return public(response, "no-store");
+    }
     let mut admitted = match crate::body::admit(announced, limits, 0, crate::admission::Class::Bulk) {
         Ok(admitted) => admitted,
         Err(e) => {
@@ -523,6 +520,12 @@ pub async fn collect(
         Err(e) => return public(e.into_response(), "no-store"),
     };
     let held = admitted.into_reserved(body.len());
+    // Relu après le corps, qui peut arriver lentement : des enregistrements coupés entre-temps le sont.
+    let project = match check(&state, peer, &headers, &options).await {
+        Ok(Some(project)) => project,
+        Ok(None) => return public(StatusCode::GONE.into_response(), "no-store"),
+        Err(e) => return public(refusal(e), "no-store"),
+    };
     let response = match collect_inner(&state, &headers, &options, project, body, held).await {
         Ok(Outcome::Stored | Outcome::Ignored) => StatusCode::NO_CONTENT.into_response(),
         Ok(Outcome::Stop) => StatusCode::GONE.into_response(),

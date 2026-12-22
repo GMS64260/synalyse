@@ -173,6 +173,7 @@ pub struct StepResult {
 
 #[derive(Debug, Clone, PartialEq, Serialize, utoipa::ToSchema)]
 pub struct FunnelResult {
+    /// Visites de la période, toujours exactes.
     pub sessions_in_period: u64,
     pub entered: u64,
     pub converted: u64,
@@ -267,8 +268,8 @@ impl FunnelCalculator {
         self.result()
     }
 
-    /// Résultat du mode sans bandeau : aucune visite nommée, les nombres à la dizaine, les taux
-    /// calculés sur eux, et rien de ce qui repose sur moins de cinq visites. Le total de la période
+    /// Résultat du mode sans bandeau : aucune visite nommée, les nombres à la dizaine, les abandons et les
+    /// taux calculés sur eux, et rien de ce qui repose sur moins de cinq visites. Le total de la période
     /// reste exact.
     pub fn finish_coarse(mut self) -> FunnelResult {
         self.close_session();
@@ -287,13 +288,12 @@ impl FunnelCalculator {
         result.entered = exempt::rounded_u64(result.entered);
         result.converted = exempt::rounded_u64(result.converted);
         result.conversion_rate = ratio(result.converted, result.entered);
-        let mut previous = None;
-        for step in &mut result.steps {
-            step.sessions = exempt::rounded_u64(step.sessions);
-            step.dropped = exempt::rounded_u64(step.dropped);
-            step.rate_from_start = ratio(step.sessions, result.entered);
-            step.rate_from_previous = previous.map_or(1.0, |before| ratio(step.sessions, before));
-            previous = Some(step.sessions);
+        let shown: Vec<u64> = result.steps.iter().map(|step| exempt::rounded_u64(step.sessions)).collect();
+        for (i, step) in result.steps.iter_mut().enumerate() {
+            step.sessions = shown[i];
+            step.dropped = shown.get(i + 1).map_or(0, |next| shown[i] - next);
+            step.rate_from_start = ratio(shown[i], result.entered);
+            step.rate_from_previous = if i == 0 { 1.0 } else { ratio(shown[i], shown[i - 1]) };
             for next in &mut step.next_after_drop {
                 next.sessions = exempt::rounded_u64(next.sessions);
             }

@@ -5,6 +5,9 @@ const app = document.getElementById('app');
 const nf = new Intl.NumberFormat('fr-FR');
 const pf = new Intl.NumberFormat('fr-FR', { style: 'percent', maximumFractionDigits: 1 });
 const whole = new Intl.NumberFormat('fr-FR', { style: 'percent', maximumFractionDigits: 0 });
+/** Une part. Calculée sur des nombres arrondis, elle n'a pas de décimale à montrer, sauf quand elle seule dit
+ *  que ce n'est ni rien ni tout. */
+const share = (part, rounded) => (rounded && (part === 0 || part === 1 || (part >= 0.005 && part < 0.995)) ? whole : pf).format(part);
 
 const CHANNELS = { 0: 'Accès direct', 1: 'Moteurs de recherche', 2: 'Réseaux sociaux', 3: 'Sites référents', 4: 'Campagnes', 5: 'Assistants IA' };
 const DEVICES = { 0: 'Inconnu', 1: 'Ordinateur', 2: 'Mobile', 3: 'Tablette' };
@@ -265,26 +268,31 @@ async function renderInstall(summary) {
   }
   if (token !== renderToken) return;
   // L'interface peut être ouverte à une autre adresse que celle, publique, où les pages envoient.
-  const code = `<script async src="${project.tracker_url ?? `${location.origin}/c.js`}" data-key="${project.public_key}"></script>`;
+  const tracker = project.tracker_url ?? `${location.origin}/c.js`;
+  const code = `<script async src="${tracker}" data-key="${project.public_key}"></script>`;
   const copy = h('button', { class: 'btn quiet', type: 'button', text: 'Copier le code', onclick: async () => {
     try { await navigator.clipboard.writeText(code); copy.textContent = 'Code copié'; } catch { copy.textContent = 'Sélectionnez le code pour le copier'; }
   } });
   // Rôle effectif sur ce site (un rôle propre au projet l'emporte sur celui de l'organisation).
   // Le support ne règle jamais un site, même avec un accès « modifications permises ».
   const canAdmin = ['owner', 'admin'].includes(summary.role);
+  const consent = h('li');
+  const explain = (exempt) => consent.replaceChildren(...(exempt
+    ? [h('strong', { text: 'Aucun bandeau à ajouter pour cette mesure. ' }), "Synalyse ne dépose rien dans le navigateur et ne reconnaît pas un visiteur d'un jour à l'autre. Présentez la mesure dans votre politique de confidentialité : ",
+      h('a', { href: GUIDE, target: '_blank', rel: 'noreferrer', text: 'un texte est prêt à copier' }), '.']
+    : [h('strong', { text: 'Demander le consentement. ' }), "Ce site n'est pas réglé pour une mesure sans bandeau : ne chargez ce code qu'une fois le visiteur d'accord."]));
+  explain(project.exempt_mode);
   mount(h('div', { class: 'screen wide' }, brand(),
     h('h1', { text: `Installer Synalyse sur ${project.name}` }),
     h('p', { class: 'lead', text: 'Collez cette ligne dans le <head> de toutes les pages à mesurer.' }),
     h('pre', { class: 'snippet', tabindex: '0', translate: 'no' }, h('code', { text: code })),
     h('div', { class: 'row-actions' }, copy, h('a', { class: 'btn', href: `#p/${project.id}`, text: 'Voir les statistiques' })),
     h('ol', { class: 'steps' },
-      project.exempt_mode
-        ? h('li', {}, h('strong', { text: 'Aucun bandeau à ajouter pour cette mesure. ' }), "Synalyse ne dépose rien dans le navigateur et ne reconnaît pas un visiteur d'un jour à l'autre. Présentez la mesure dans votre politique de confidentialité : ",
-          h('a', { href: GUIDE, target: '_blank', rel: 'noreferrer', text: 'un texte et une case de refus sont prêts à copier' }), '.')
-        : h('li', {}, h('strong', { text: 'Demander le consentement. ' }), "Ce site n'est pas réglé pour une mesure sans bandeau : ne chargez ce code qu'une fois le visiteur d'accord."),
-      h('li', {}, h('strong', { text: 'Mesurer une action. ' }), "Appelez synalyse('event', 'Inscription') au moment où elle se produit."),
-      h('li', {}, h('strong', { text: "Permettre l'opposition. " }), "Reliez un bouton de votre politique de confidentialité à synalyse('optout').")),
-    canAdmin ? exemptSettings(project) : null,
+      consent,
+      h('li', {}, h('strong', { text: 'Permettre le refus. ' }), 'Collez cette ligne dans votre politique de confidentialité : elle y affiche une case à cocher.',
+        h('pre', { class: 'snippet', tabindex: '0', translate: 'no' }, h('code', { text: `<script src="${new URL('refus.js', tracker).href}"></script>` }))),
+      h('li', {}, h('strong', { text: 'Mesurer une action. ' }), "Appelez synalyse('event', 'Inscription') au moment où elle se produit.")),
+    canAdmin ? exemptSettings(project, explain) : null,
     canAdmin ? exclusionSettings(project) : null,
     canAdmin ? matomoSettings(project) : null,
     canAdmin ? audienceSettings(project) : null,
@@ -395,7 +403,8 @@ function tokenSettings(owner, everySite = false) {
     form);
 }
 
-function exemptSettings(project) {
+/** `changed` reçoit le mode enregistré : les consignes d'installation en dépendent. */
+function exemptSettings(project, changed) {
   let current = project.exempt_mode;
   const title = () => `Mesure sans bandeau : ${current ? 'oui' : 'non'}`;
   const summary = h('summary', { text: title() });
@@ -405,13 +414,14 @@ function exemptSettings(project) {
   return h('details', { class: 'slab settings' }, summary,
     h('form', { class: 'form', onsubmit: async (event) => {
       event.preventDefault();
-      if (current && !box.checked && !confirm('Quitter la mesure sans bandeau ? Il faudra le consentement de vos visiteurs avant de les mesurer.')) return;
+      if (current && !box.checked && !confirm('Quitter la mesure sans bandeau ? Il faudra le consentement de vos visiteurs avant de les mesurer. Les visites déjà reçues s’ouvriront aussi aux filtres et au détail par heure : pour les garder fermées, créez plutôt un second site.')) return;
       save.disabled = true;
       result.textContent = '';
       try {
         current = (await api(`/api/v1/projects/${project.id}`, { method: 'PATCH', body: { exempt_mode: box.checked } })).exempt_mode;
         me = await api('/api/v1/me');
         summary.textContent = title();
+        changed(current);
         result.textContent = current ? 'Mesure sans bandeau activée.' : 'Mesure sans bandeau arrêtée : demandez le consentement de vos visiteurs.';
       } catch (error) { result.textContent = error.message; }
       finally { save.disabled = false; }
@@ -631,7 +641,7 @@ function renderDashboard(project, params) {
   });
 
   ctx.show(archiveNotice, slab, h('div', { class: 'panels' }, panels.map((p) => p.el)), exempt ? h('p', { class: 'hint',
-    text: 'Site mesuré sans bandeau de consentement : les listes sont arrondies à la dizaine, et les lignes de moins de cinq visiteurs réunies dans « Autres ». Les chiffres clés sont exacts.' }) : null);
+    text: 'Site mesuré sans bandeau de consentement : les listes sont arrondies à la dizaine, et les lignes de moins de cinq visiteurs réunies dans « Autres ». Les chiffres clés sont exacts ; le taux de rebond et la durée moyenne ne sont pas donnés sous cinq visites.' }) : null);
 
   // Chiffres clés : période demandée et période précédente de même longueur.
   const interval = hourly ? '&interval=hour' : '';
@@ -649,7 +659,6 @@ function renderDashboard(project, params) {
         // Sans bandeau, une moyenne n'est pas donnée sous cinq visites.
         const known = current[m.key] !== null;
         m.value.textContent = known ? (m.key === 'visitors' && current.visitors_estimated ? '≈ ' : '') + format(current[m.key]) : '–';
-        m.value.title = known ? '' : 'Moins de cinq visites : la moyenne n’est pas donnée';
         const before = previous[m.key];
         if (known && before > 0 && current.sessions > 0) {
           const change = (current[m.key] - before) / before;
@@ -668,7 +677,14 @@ function renderDashboard(project, params) {
       }
       for (const panel of panels) loadPanel(panel, current.visitors);
     })
-    .catch(fail(chart));
+    .catch(async (error) => {
+      // Le mode du site a pu changer depuis l'ouverture de l'interface : l'écran se refait selon ses règles.
+      if (error.status === 403 && !stale()) {
+        me = await api('/api/v1/me').catch(() => me);
+        if (me.projects.find((p) => p.id === project.id)?.exempt_mode !== exempt) return render();
+      }
+      fail(chart)(error);
+    });
 
   function loadPanel(panel, totalVisitors) {
     api(`${base}/breakdown?dim=${panel.dim}&limit=9&${range()}`)
@@ -810,24 +826,23 @@ async function renderGoals(project, params) {
       return body.replaceChildren(h('p', { class: 'empty', text: 'Cet objectif est introuvable.' }),
         h('a', { class: 'btn quiet', href: ctx.href({ edit: null }), text: 'Retour aux objectifs' }));
     }
-    const { goals } = await api(`${ctx.root}/goals/report?${ctx.range()}`);
+    const { goals, rounded } = await api(`${ctx.root}/goals/report?${ctx.range()}`);
     if (ctx.stale()) return;
     const add = canWrite ? h('a', { class: 'btn', href: ctx.href({ edit: 'new' }), text: 'Nouvel objectif' }) : null;
     if (!goals.length) return body.replaceChildren(h('section', { class: 'slab blank' },
       h('h2', { class: 'blank-title', text: 'Aucun objectif' }),
       h('p', { text: 'Comptez les visites qui atteignent une page, déclenchent un événement ou réalisent un objectif Matomo.' }), add));
     const metric = (label, value) => h('div', {}, h('dt', { text: label }), h('dd', { text: value }));
-    // Sans bandeau, un objectif n'est pas donné quand la période compte moins de cinq visites.
-    const known = (goal) => goal.hits !== null;
+    const shown = (n) => (rounded && !n ? '< 5' : nf.format(n)); // à la dizaine, zéro veut dire moins de cinq
     body.replaceChildren(...(add ? [h('div', { class: 'toolbar' }, add)] : []),
       h('ul', { class: 'slab goal-list' }, goals.map((goal) => h('li', {},
         h('div', { class: 'goal-rule' },
           canWrite ? h('a', { href: ctx.href({ edit: String(goal.id) }), text: goal.name }) : h('strong', { text: goal.name }),
           h('p', { text: `${GOAL_RULES[goal.kind][0]} · ${goal.value}` })),
-        h('dl', { class: 'goal-numbers' }, metric('Déclenchements', known(goal) ? nf.format(goal.hits) : '—'),
-          metric('Visites converties', `${known(goal) ? nf.format(goal.converted_sessions) : '—'} / ${nf.format(goal.sessions)}`),
-          metric('Taux', goal.sessions && known(goal) ? pf.format(goal.rate) : '—'))))),
-      ...(goals.every(known) ? [] : [h('p', { class: 'hint', text: 'Moins de cinq visites sur cette période : sans bandeau de consentement, les conversions ne sont pas données.' })]));
+        h('dl', { class: 'goal-numbers' }, metric('Déclenchements', shown(goal.hits)),
+          metric('Visites converties', `${shown(goal.converted_sessions)}${rounded ? '' : ` / ${nf.format(goal.sessions)}`}`),
+          metric('Taux', goal.sessions && !(rounded && !goal.converted_sessions) ? share(goal.rate, rounded) : '—'))))),
+      ...(rounded ? [h('p', { class: 'hint', text: `Site mesuré sans bandeau de consentement : les conversions sont arrondies à la dizaine, sur ${count(goals[0].sessions, 'visite', 'visites')} dans la période. Le taux se calcule sur ces nombres.` })] : []));
   } catch (error) { ctx.fail(body)(error); }
 }
 
@@ -926,8 +941,6 @@ function funnelReport(data) {
         : all < 5 ? 'Moins de cinq visites sur cette période : choisissez-en une plus longue.'
           : `Moins de cinq visites sur ${nf.format(all)} ont franchi la première étape. Vérifiez son motif, ou choisissez une période plus longue.` }));
   }
-  // Une part de nombres arrondis n'a pas de décimale à montrer.
-  const share = data.rounded ? whole : pf;
   const steps = data.steps.map((step, i) => {
     const bar = h('div', { class: 'funnel-bar' }, h('i'));
     bar.firstChild.style.width = `${Math.max(0.5, step.rate_from_start * 100)}%`;
@@ -940,17 +953,17 @@ function funnelReport(data) {
     const next = step.next_after_drop.map((n) => n.exit ? `${nf.format(n.sessions)} quittent le site` : `${nf.format(n.sessions)} vont sur ${n.path}`).join(', ');
     const drop = step.dropped > 0 ? h('p', { class: 'funnel-drop' },
       h('strong', { text: `${nf.format(step.dropped)} ${step.dropped > 1 ? 'abandons' : 'abandon'}` }),
-      ` (${share.format(step.dropped / step.sessions)}) après cette étape`, next ? ` : ${next}` : '', '.') : null;
+      ` (${share(step.dropped / step.sessions, data.rounded)}) après cette étape`, next ? ` : ${next}` : '', '.') : null;
     return h('li', { class: 'funnel-step' },
       h('div', { class: 'funnel-head' },
         h('span', { class: 'funnel-name' }, h('span', { class: 'funnel-index', text: String(i + 1) }), step.name),
         h('span', { class: 'funnel-figures' }, h('strong', { text: nf.format(step.sessions) }), step.sessions > 1 ? ' visites' : ' visite',
-          i > 0 ? h('span', { text: ` · ${share.format(step.rate_from_previous)} de l'étape précédente` }) : null,
+          i > 0 ? h('span', { text: ` · ${share(step.rate_from_previous, data.rounded)} de l'étape précédente` }) : null,
           i > 0 && step.median_seconds_from_previous !== null ? h('span', { text: ` · ${duration(step.median_seconds_from_previous)} en médiane` }) : null)),
       bar, drop);
   });
   return h('section', { class: 'slab funnel' },
-    h('p', { class: 'funnel-summary' }, h('strong', { text: share.format(data.conversion_rate) }),
+    h('p', { class: 'funnel-summary' }, h('strong', { text: share(data.conversion_rate, data.rounded) }),
       ` des visites entrées dans l'entonnoir vont au bout : ${nf.format(data.converted)} sur ${nf.format(data.entered)}.`),
     h('ol', { class: 'funnel-steps' }, steps),
     data.rounded ? h('p', { class: 'hint', text: `${ROUNDED} Les taux se calculent sur ces nombres.` }) : null);
@@ -1055,7 +1068,7 @@ async function renderPaths(project, params) {
         : start ? `Aucune visite n'est passée par ${start} sur cette période.` : 'Aucune visite sur cette période.' }));
     }
     note.textContent = (start
-      ? `${nf.format(data.matched)} visites sur ${nf.format(data.sessions_in_period)} sont passées par ${start}. Cliquez sur une page pour repartir de là.`
+      ? `${data.rounded ? `Environ ${nf.format(data.matched)} visites` : `${nf.format(data.matched)} visites sur ${nf.format(data.sessions_in_period)}`} sont passées par ${start}. Cliquez sur une page pour repartir de là.`
       : `${nf.format(data.matched)} visites. L'épaisseur d'un lien est proportionnelle au nombre de visites ; cliquez sur une page pour repartir de là.`)
       + (data.rounded ? ` ${ROUNDED}` : '');
     drawPaths(diagram, data, (label) => ctx.update({ start: label }));
@@ -1073,17 +1086,23 @@ function drawPaths(container, data, onPick) {
     node.sessions += link.sessions;
   }
   while (columns.length && !columns.at(-1).length) columns.pop();
+  // Arrondis chacun de son côté, les liens d'une page peuvent dépasser son nombre : elle est dessinée assez
+  // haute pour les porter tous.
+  const linked = (keep) => data.links.reduce((sum, link) => sum + (keep(link) ? link.sessions : 0), 0);
+  columns.forEach((column, i) => column.forEach((node) => {
+    node.size = Math.max(node.sessions, linked((l) => l.level === i && l.from === node.label), linked((l) => l.level === i - 1 && l.to === node.label));
+  }));
 
   const nodeW = 10; const gap = 14; const labelW = 170;
   const W = Math.max(columns.length * (nodeW + labelW), container.clientWidth - 32);
   const H = 420; const top = 8;
-  const tallest = Math.max(...columns.map((c) => c.reduce((s, n) => s + n.sessions, 0)));
+  const tallest = Math.max(...columns.map((c) => c.reduce((s, n) => s + n.size, 0)));
   const scale = (H - top - gap * (Math.max(...columns.map((c) => c.length)) - 1)) / tallest;
   const colX = (i) => (columns.length === 1 ? 0 : (i * (W - nodeW - labelW)) / (columns.length - 1));
   columns.forEach((column, i) => {
     let y = top;
     for (const node of column) {
-      Object.assign(node, { x: colX(i), y, h: Math.max(2, node.sessions * scale), out: 0, in: 0 });
+      Object.assign(node, { x: colX(i), y, h: Math.max(2, node.size * scale), out: 0, in: 0 });
       y += node.h + gap;
     }
   });

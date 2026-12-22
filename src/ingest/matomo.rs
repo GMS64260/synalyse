@@ -130,14 +130,13 @@ pub async fn preflight() -> Response {
     cors(StatusCode::NO_CONTENT.into_response())
 }
 
+/// Formulaire d'opposition, à l'adresse que Matomo lui donne.
 pub async fn opt_out(RawQuery(query): RawQuery) -> Response {
     let fields: Fields<'_> = form_urlencoded::parse(query.as_deref().unwrap_or("").as_bytes()).collect();
     if field(&fields, "module") != Some("CoreAdminHome") || field(&fields, "action") != Some("optOutJS") {
         return AppError::NotFound.into_response();
     }
-    let mut response = crate::script(include_str!("../../tracker/matomo-opt-out.js").into());
-    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    response
+    crate::refusal().await
 }
 
 pub async fn tracker() -> Response {

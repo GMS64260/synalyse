@@ -254,7 +254,9 @@ pub struct SiteOverview {
     /// commencées avant le même jour et la même heure de la période précédente. Une telle visite compte
     /// entière, avec ses pages et sa durée d'après cette heure : seuls `sessions` et `visitors` se
     /// comparent strictement. Une journée archivée ne se coupe pas, elle compte entière ; cela n'arrive
-    /// que si la période a plus de jours que la conservation des visites détaillées du site.
+    /// que si la période a plus de jours que la conservation des visites détaillées du site. Pour un
+    /// site mesuré sans bandeau, `previous` compte toujours la période précédente entière : la couper
+    /// à l'heure présente dirait à quelle heure ses visites ont eu lieu.
     partial: bool,
     /// Le site est mesuré sans bandeau de consentement.
     exempt_mode: bool,
@@ -322,7 +324,8 @@ fn previous_period(period: &Period) -> Result<Period, AppError> {
 /// Période précédente, arrêtée au même jour et à la même heure du site si la période demandée est en
 /// cours : une matinée se compare à une matinée, pas à une journée entière. La coupure porte sur le
 /// début des visites : celles commencées avant comptent entières. Une journée archivée ne se coupe
-/// pas : si la coupure y tombe, elle compte entière.
+/// pas : si la coupure y tombe, elle compte entière. Le mode sans bandeau n'admet pas cette coupure :
+/// relue au fil du jour, elle donnerait l'heure de chaque visite de la veille.
 fn comparable(range: &DayRange, previous: DayRange, tz: Tz, now: DateTime<Utc>) -> Option<DayRange> {
     if now >= range.end {
         return Some(previous);
@@ -411,8 +414,10 @@ pub async fn overview(
         let (id, timezone): (i64, String) = (row.get(0), row.get(3));
         let scope = query_context(id, &timezone, row.get(4));
         let range = period.range(&scope)?;
-        let previous =
-            comparable(&range, before.range(&scope)?, scope.tz, now).ok_or_else(|| AppError::bad("Date invalide."))?;
+        let mut previous = before.range(&scope)?;
+        if !scope.exempt {
+            previous = comparable(&range, previous, scope.tz, now).ok_or_else(|| AppError::bad("Date invalide."))?;
+        }
         let current = audience::whole(&*tx, &scope, &range).await?;
         let previous = audience::whole(&*tx, &scope, &previous).await?;
         let (last_5_minutes, _) = audience::realtime(&*tx, &scope).await?;

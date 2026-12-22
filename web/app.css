@@ -180,8 +180,9 @@ a.btn { display: inline-flex; align-items: center; text-decoration: none; }
 .btn.quiet { background: none; color: var(--encre); border: 1px solid var(--schiste); font-weight: 600; }
 .error { color: var(--prune); font-size: 14px; min-height: 21px; }
 pre.snippet { background: var(--surface); border: 1px solid var(--schiste); border-radius: var(--rayon); padding: 16px; overflow-x: auto; font-size: 13px; line-height: 1.6; margin: 18px 0 12px; }
-.steps { margin: 22px 0 0; padding-left: 22px; display: grid; gap: 10px; color: var(--granit); }
+.steps { margin: 22px 0 0; padding-left: 22px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; color: var(--granit); }
 .steps strong { color: var(--encre); }
+.steps pre.snippet { margin: 8px 0 2px; color: var(--encre); }
 .row-actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 18px; }
 
 @media (max-width: 860px) {

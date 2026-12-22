@@ -13,23 +13,19 @@ pub struct GoalReport {
     pub name: String,
     pub kind: String,
     pub value: String,
-    /// Ses conversions ; None en mode sans bandeau quand la période compte moins de cinq visites : on
-    /// saurait ce qu'a fait le visiteur d'un jour creux.
-    pub conversions: Option<Conversions>,
-    /// Visites de la période (filtres compris).
-    pub sessions: i64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Conversions {
     /// Événements qui remplissent l'objectif.
     pub hits: i64,
     /// Visites qui l'ont rempli au moins une fois.
     pub converted: i64,
+    /// `converted` sur `sessions`, plafonné à 1 : arrondi, le premier peut dépasser le second.
+    pub rate: f64,
+    /// Visites de la période (filtres compris).
+    pub sessions: i64,
 }
 
-/// Conversions de chaque objectif actif du projet, triés par nom. Des nombres exacts, même en mode
-/// sans bandeau : un objectif est une page ou une action choisie d'avance, sans trait du visiteur.
+/// Conversions de chaque objectif actif du projet, triés par nom. En mode sans bandeau, à la dizaine
+/// comme une ligne de liste, et rien sous cinq visites converties : un objectif peut viser n'importe
+/// quelle page, et se calcule aussi sur le passé.
 pub async fn report(
     client: &impl GenericClient,
     scope: &QueryContext,
@@ -68,13 +64,19 @@ pub async fn report(
         .query(&sql.text, &sql.refs())
         .await?
         .iter()
-        .map(|r| GoalReport {
-            id: r.get(0),
-            name: r.get(1),
-            kind: r.get(2),
-            value: r.get(3),
-            conversions: (!scope.hides(r.get(6))).then(|| Conversions { hits: r.get(4), converted: r.get(5) }),
-            sessions: r.get(6),
+        .map(|r| {
+            let (hits, converted, sessions): (i64, i64, i64) = (r.get(4), r.get(5), r.get(6));
+            let shown = scope.rounded(converted);
+            GoalReport {
+                id: r.get(0),
+                name: r.get(1),
+                kind: r.get(2),
+                value: r.get(3),
+                hits: if scope.hides(converted) { 0 } else { scope.rounded(hits) },
+                converted: shown,
+                rate: if sessions > 0 { (shown as f64 / sessions as f64).min(1.0) } else { 0.0 },
+                sessions,
+            }
         })
         .collect())
 }

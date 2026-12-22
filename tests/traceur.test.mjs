@@ -1,10 +1,12 @@
-// Le traceur, exécuté dans un navigateur factice : où il envoie, et ce qu'il écrit (rien sans accord).
+// Le traceur et le formulaire de refus, exécutés dans un navigateur factice : où le traceur envoie, ce
+// qu'il écrit (rien sans accord), et jusqu'où porte un refus.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 
-const source = await readFile(new URL('../tracker/c.js', import.meta.url), 'utf8');
+const read = (name) => readFile(new URL(`../tracker/${name}`, import.meta.url), 'utf8');
+const source = await read('c.js');
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
 /** Charge c.js comme le ferait une page, et garde ses envois, ses lectures et ses écritures. */
@@ -85,4 +87,121 @@ test('une application à page unique envoie une page vue par adresse, avec la pr
   assert.equal(manual.sent.length, 0, 'data-manual : le site décide quand envoyer');
   manual.window.synalyse('event', 'Inscription', { offre: 'pro' });
   assert.deepEqual(manual.sent[0].body.e, [{ t: 'event', n: 'Inscription', u: 'https://demo.test/tarifs?jeton=1', ti: 'Tarifs', p: { offre: 'pro' } }]);
+});
+
+/** Navigateur d'un visiteur : ses cookies, que les domaines partagent selon les règles du web, et un
+ *  stockage local par adresse. `blocked` : ni l'un ni l'autre, comme un navigateur réglé pour les refuser. */
+function browser({ blocked = false } = {}) {
+  const jar = new Map();
+  const storages = new Map();
+  const covers = (domain, host) => host === domain || host.endsWith(`.${domain}`);
+  const refuse = () => { throw new Error('SecurityError'); };
+
+  /** Ouvre une page et y exécute les scripts nommés ; rend ses envois et sa case de refus. */
+  function open(url, scripts, { navigator = {}, lang = 'fr' } = {}) {
+    const location = new URL(url);
+    const { hostname: host, origin } = location;
+    if (!storages.has(origin)) storages.set(origin, new Map());
+    const stored = storages.get(origin);
+    const element = (tag) => ({
+      tag, dataset: {}, children: [], listeners: {}, textContent: '',
+      append(...items) { this.children.push(...items); }, appendChild(item) { this.children.push(item); },
+      after(item) { document.shown = item; }, setAttribute() {},
+      addEventListener(name, fn) { this.listeners[name] = fn; },
+    });
+    const sent = [];
+    const script = Object.assign(element('script'), { getAttribute: (name) => (name === 'data-key' ? 'cle' : null), hasAttribute: () => false });
+    const document = {
+      currentScript: script, referrer: '', title: '', visibilityState: 'visible', readyState: 'complete', shown: null,
+      documentElement: { lang }, body: { contains: (item) => item === script }, getElementById: () => null, createElement: element, addEventListener() {},
+      get cookie() {
+        if (blocked) refuse();
+        return [...jar.values()].filter((c) => (c.wide ? covers(c.domain, host) : c.domain === host)).map((c) => `${c.name}=${c.value}`).join('; ');
+      },
+      set cookie(text) {
+        if (blocked) refuse();
+        const [pair, ...rest] = text.split('; ');
+        const [name, value] = pair.split('=');
+        const attributes = Object.fromEntries(rest.map((a) => a.split('=')));
+        const wide = 'Domain' in attributes;
+        const domain = attributes.Domain ?? host;
+        // Un domaine d'un seul mot est celui d'un registre : le navigateur ne le confie à personne.
+        if (!covers(domain, host) || (wide && !domain.includes('.'))) return;
+        const key = `${name} ${domain} ${wide}`;
+        if (attributes['Max-Age'] === '0') jar.delete(key); else jar.set(key, { name, value, domain, wide });
+      },
+    };
+    const storage = { getItem: (k) => stored.get(k) ?? null, setItem: (k, v) => stored.set(k, String(v)), removeItem: (k) => stored.delete(k) };
+    const window = { location, addEventListener() {}, get localStorage() { return blocked ? refuse() : storage; } };
+    const context = {
+      window, document, location, URL, history: {},
+      navigator: { language: 'fr', sendBeacon: (_, body) => sent.push(JSON.parse(body).e[0].u), ...navigator },
+    };
+    for (const [name, code] of scripts) {
+      script.src = `https://stats.test/${name}`;
+      vm.runInNewContext(code, context);
+    }
+    const [, label, status] = document.shown?.children ?? [];
+    const box = label?.children[0];
+    return { sent, window, box, status, tick(checked) { box.checked = checked; box.listeners.change(); } };
+  }
+  return { open, jar };
+}
+
+const tracker = [['c.js', source]];
+const form = [['refus.js', await read('refus.js')]];
+
+test('un refus vaut pour tout le domaine, et se retire de même', () => {
+  const visitor = browser();
+  const counted = (host) => visitor.open(`https://${host}/`, tracker).sent.length === 1;
+  const hosts = ['www.demo.test', 'demo.test', 'boutique.demo.test'];
+  assert.deepEqual(hosts.map(counted), [true, true, true]);
+
+  const page = visitor.open('https://www.demo.test/confidentialite', form);
+  assert.equal(page.box.checked, false);
+  page.tick(true);
+  assert.deepEqual([page.box.checked, page.status.textContent], [true, '']);
+  assert.deepEqual(hosts.map(counted), [false, false, false]);
+  assert.equal(counted('autre.test'), true, 'un autre site n\'en sait rien');
+  assert.equal(visitor.open('https://boutique.demo.test/confidentialite', form).box.checked, true);
+
+  page.tick(false);
+  assert.deepEqual(hosts.map(counted), [true, true, true]);
+  assert.equal(visitor.jar.size, 0);
+});
+
+test('le bouton d\'un site fait la même chose que le formulaire', () => {
+  const visitor = browser();
+  const { window } = visitor.open('https://www.demo.test/', tracker);
+  window.synalyse('optout');
+  assert.equal(visitor.open('https://demo.test/', tracker).sent.length, 0);
+  assert.equal(visitor.open('https://demo.test/confidentialite', form).box.checked, true);
+  window.synalyse('optout', false);
+  assert.equal(visitor.open('https://demo.test/', tracker).sent.length, 1);
+  assert.equal(visitor.jar.size, 0);
+});
+
+test('un refus donné du temps de Matomo reste valable, et peut se retirer', () => {
+  for (const [name, wide] of [['mtm_consent_removed', false], ['matomo_ignore', true]]) {
+    const visitor = browser();
+    visitor.jar.set(`${name} demo.test ${wide}`, { name, value: '1700000000000', domain: 'demo.test', wide });
+    assert.equal(visitor.open('https://demo.test/', tracker).sent.length, 0, name);
+    const page = visitor.open('https://demo.test/confidentialite', form);
+    assert.equal(page.box.checked, true, name);
+    page.tick(false);
+    assert.equal(visitor.open('https://demo.test/', tracker).sent.length, 1, name);
+  }
+});
+
+test('la case dit la vérité quand le navigateur ne garde rien, ou refuse déjà le suivi', () => {
+  const page = browser({ blocked: true }).open('https://demo.test/confidentialite', form);
+  page.tick(true);
+  assert.equal(page.box.checked, false);
+  assert.match(page.status.textContent, /n’a pas pu enregistrer/);
+  const english = browser({ blocked: true }).open('https://demo.test/privacy', form, { lang: 'en-GB' });
+  english.tick(true);
+  assert.match(english.status.textContent, /could not save/);
+  for (const navigator of [{ doNotTrack: '1' }, { globalPrivacyControl: true }]) {
+    assert.match(browser().open('https://demo.test/confidentialite', form, { navigator }).status.textContent, /ne sont pas comptées/);
+  }
 });

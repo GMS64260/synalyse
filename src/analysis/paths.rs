@@ -32,6 +32,7 @@ pub struct Link {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 pub struct PathsResult {
+    /// Visites de la période, toujours exactes.
     pub sessions_in_period: u64,
     /// Visites qui contiennent la page de départ (toutes, s'il n'y en a pas).
     pub matched: u64,

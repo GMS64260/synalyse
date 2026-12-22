@@ -198,8 +198,8 @@ pub struct NewProject {
     /// Domaines autorisés à envoyer des événements (50 au plus).
     #[serde(default)]
     domains: Vec<String>,
-    /// Mesure sans bandeau de consentement ; vrai par défaut. Faux : les visiteurs sont consultés avant
-    /// toute mesure qui ne tient pas les critères de l'exemption (`docs/sans-bandeau.md` du dépôt).
+    /// Mesure sans bandeau de consentement ; vrai par défaut. Faux : c'est à vous d'obtenir l'accord du
+    /// visiteur avant de charger le traceur, Synalyse ne le demande pas (`docs/sans-bandeau.md` du dépôt).
     #[serde(default = "enabled")]
     #[schema(default = true)]
     exempt_mode: bool,
@@ -307,8 +307,9 @@ pub struct ProjectPatch {
     #[serde(default)]
     audience_retention_days: Option<i32>,
     /// Mesure sans bandeau de consentement (`docs/sans-bandeau.md` du dépôt). Vrai : aucun identifiant,
-    /// aucune campagne ni aucune propriété libre n'est plus gardé, et ce qui a été reçu avant ne se lit
-    /// plus que selon ces règles. Faux : tout ce qui est gardé redevient lisible.
+    /// aucune campagne ni aucune propriété d'action n'est plus gardé, et ce qui a été reçu avant ne se lit
+    /// plus que selon ces règles. Faux : tout ce qui est gardé devient lisible, par filtre, canal et heure,
+    /// et c'est à vous d'obtenir l'accord du visiteur avant de charger le traceur.
     #[serde(default)]
     exempt_mode: Option<bool>,
     /// Adresses IP et réseaux dont les envois publics ne sont pas comptés : postes de l'équipe,
@@ -617,7 +618,8 @@ pub(super) async fn drop_token(
 pub struct ImportEvent<'a> {
     /// Horodatage Unix en millisecondes.
     ts: i64,
-    /// Identifiant du visiteur dans le système d'origine ; il est haché, jamais stocké.
+    /// Identifiant du visiteur dans le système d'origine, tiré au hasard ; il est haché, jamais stocké.
+    /// Un numéro de client ou une adresse e-mail se retrouverait en essayant toutes les valeurs.
     visitor: String,
     /// Identifiant d'utilisateur connu du site : le visiteur est alors un utilisateur identifié.
     #[serde(default)]
@@ -838,19 +840,14 @@ async fn import_inner(
     body: Body,
 ) -> Result<Response, Refusal> {
     let unread = |body: Body| move |error: AppError| Box::new((error.into_response(), Some(body)));
-    let row = async {
+    let allowed = async {
         let client = state.pool.get().await?;
         authz::check(&**client, principal, On::Project(project_id), Permission::Ingest, Resource::None).await?;
-        let row = client
-            .query_one("SELECT timezone, domains, exempt_mode FROM projects WHERE id = $1", &[&project_id])
-            .await?;
-        Ok::<_, AppError>(row)
-    }
-    .await;
-    let row = match row {
-        Ok(row) => row,
-        Err(error) => return Err(unread(body)(error)),
+        Ok::<_, AppError>(())
     };
+    if let Err(error) = allowed.await {
+        return Err(unread(body)(error));
+    }
     if !json_content(headers) {
         let refusal = (StatusCode::UNSUPPORTED_MEDIA_TYPE, "Expected request with `Content-Type: application/json`");
         return Err(Box::new((refusal.into_response(), Some(body))));
@@ -892,6 +889,13 @@ async fn import_inner(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|(i, e)| fail(json_refusal(&e, Some(i + 1))))?;
     drop(list);
+    // Lus à ce moment seulement : un réglage changé pendant l'envoi du corps s'applique.
+    let row = async {
+        let client = state.pool.get().await?;
+        let sql = "SELECT timezone, domains, exempt_mode FROM projects WHERE id = $1 AND archived_at IS NULL";
+        client.query_opt(sql, &[&project_id]).await?.ok_or(AppError::NotFound)
+    };
+    let row = row.await.map_err(fail)?;
     let timezone: String = row.get(0);
     let project = std::sync::Arc::new(ingest::Project {
         id: project_id,
@@ -957,9 +961,14 @@ async fn import_inner(
             continue;
         };
         dropped += u64::from(props_dropped || cleaned_away);
-        event.uuid = Some(
-            given.unwrap_or_else(|| import_uuid(project_id, &item.visitor, item.user.as_deref(), item.ts, &event)),
-        );
+        event.uuid = Some(given.unwrap_or_else(|| {
+            // Sans bandeau, tiré de l'empreinte du jour : il ne doit rien dire de plus qu'elle.
+            if project.exempt {
+                import_uuid(project_id, &event.visitor.to_string(), None, item.ts, &event)
+            } else {
+                import_uuid(project_id, &item.visitor, item.user.as_deref(), item.ts, &event)
+            }
+        }));
         need += metrics::event_bytes(&event) - std::mem::size_of::<ingest::CanonicalEvent>();
         if base + need > ceiling {
             return Err(fail(AppError::TooLarge(

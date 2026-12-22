@@ -26,8 +26,35 @@
   var lastUrl = null;
   var traits; // propriétés de l'utilisateur identifié, jointes aux envois de cette page
 
+  // Refus du visiteur, comme dans refus.js. Le stockage local ne vaut que pour une adresse exacte : un
+  // cookie le porte aux sous-domaines. Il a le nom de celui de Matomo, dont les refus restent valables.
+  function refusedByCookie() {
+    try {
+      return /(?:^|;\s*)(?:mtm_consent_removed|matomo_ignore)=[^;]/.test(d.cookie);
+    } catch (e) {
+      return false;
+    }
+  }
+  function opposed() {
+    return store('synalyse_optout') === '1' || refusedByCookie();
+  }
+  function oppose(on) {
+    store('synalyse_optout', on ? '1' : null);
+    var end = '; Path=/; SameSite=Lax' + (location.protocol === 'https:' ? '; Secure' : '');
+    // Du domaine le plus large au plus précis. Le navigateur écarte de lui-même un domaine trop large (« fr »).
+    var labels = location.hostname.split('.');
+    var domains = labels.map(function (_, i) { return '; Domain=' + labels.slice(i).join('.'); }).reverse().concat('');
+    try {
+      domains.some(function (domain) {
+        d.cookie = 'mtm_consent_removed=' + (on ? Date.now() + '; Max-Age=31536000' : '; Max-Age=0') + end + domain;
+        if (!on) d.cookie = 'matomo_ignore=; Max-Age=0' + end + domain;
+        return on && refusedByCookie();
+      });
+    } catch (e) {}
+  }
+
   function send(event) {
-    if (store('synalyse_optout') === '1') return;
+    if (opposed()) return;
     var body = JSON.stringify({
       k: key,
       d: distinct || undefined,
@@ -56,7 +83,7 @@
   // est un fichier à part, chargé à ce moment-là : les autres visiteurs ne le téléchargent jamais.
   var attempt = 0;
   function identity() {
-    return store('synalyse_optout') === '1' ? null : distinct;
+    return opposed() ? null : distinct;
   }
   function record() {
     if (w.synalyse.rec || !identity() || !w.fetch) return;
@@ -120,7 +147,7 @@
     },
     // Opposition du visiteur à toute mesure.
     optout: function (on) {
-      store('synalyse_optout', on === false ? null : '1');
+      oppose(on !== false);
       if (on === false) record(); else stopRecording();
     }
   };

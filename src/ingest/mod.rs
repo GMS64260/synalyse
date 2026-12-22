@@ -56,12 +56,22 @@ impl Project {
 
     /// Vrai si l'hôte est autorisé à envoyer des événements pour ce projet.
     pub fn accepts_host(&self, host: &str) -> bool {
-        self.domains.is_empty()
-            || self.domains.iter().any(|d| {
-                let d = d.trim_start_matches("www.");
-                let h = host.trim_start_matches("www.");
-                h == d || h.ends_with(&format!(".{d}"))
-            })
+        self.domains.is_empty() || self.covering(host).next().is_some()
+    }
+
+    /// Site web d'une page : le plus large des domaines déclarés qui la couvrent, ou son hôte si aucun
+    /// n'est déclaré.
+    pub fn site<'a>(&'a self, host: &'a str) -> &'a str {
+        self.covering(host).min_by_key(|domain| domain.len()).unwrap_or(host.trim_start_matches("www."))
+    }
+
+    /// Domaines déclarés dont l'hôte fait partie, lui-même ou par un sous-domaine.
+    fn covering<'a>(&'a self, host: &'a str) -> impl Iterator<Item = &'a str> {
+        let host = host.trim_start_matches("www.");
+        self.domains
+            .iter()
+            .map(|domain| domain.trim_start_matches("www."))
+            .filter(move |domain| host.strip_suffix(domain).is_some_and(|head| head.is_empty() || head.ends_with('.')))
     }
 }
 
@@ -415,7 +425,8 @@ async fn write_live(
     let now = Utc::now();
     // Sel du jour introuvable (base arrêtée avant que ce serveur ne l'ait lu) : l'envoi est perdu, et
     // compté.
-    let identity = normalize::identify(&state.salts, &state.pool, &project, &browser, hit.d.as_deref(), now)
+    let page = hit.e.first().map_or("", |event| event.u.as_str());
+    let identity = normalize::identify(&state.salts, &state.pool, &project, &browser, hit.d.as_deref(), page, now)
         .await
         .inspect_err(|_| metrics::lose(metrics::Loss::WriteError, hit.e.len() as u64))?;
     let ctx = VisitorContext {

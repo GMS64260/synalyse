@@ -397,10 +397,10 @@ jobs:
           echo "$RUNNER_TEMP/outils" >> "$GITHUB_PATH"
       - name: cargo deny
         run: cargo deny --locked check
-      - name: Nomenclature CycloneDX
+      - name: Nomenclature CycloneDX, telle que la publication l'atteste
         run: |
-          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) \
-            cargo cyclonedx --format json --spec-version 1.6 --override-filename synalyse.cdx
+          cargo cyclonedx --format json --spec-version 1.6 --override-filename synalyse.cdx
+          jq -e '.bomFormat and .serialNumber and .specVersion' synalyse.cdx.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nomenclature-cyclonedx

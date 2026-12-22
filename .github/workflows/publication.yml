@@ -91,9 +91,10 @@ jobs:
             "https://github.com/CycloneDX/cyclonedx-rust-cargo/releases/download/cargo-cyclonedx-$CYCLONEDX_VERSION/cargo-cyclonedx-x86_64-unknown-linux-musl.tar.xz"
           echo "$CYCLONEDX_SHA256  $RUNNER_TEMP/cyclonedx.tar.xz" | sha256sum -c --quiet
           tar -xJf "$RUNNER_TEMP/cyclonedx.tar.xz" -C "$RUNNER_TEMP"
-          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) \
-            "$RUNNER_TEMP/cargo-cyclonedx-x86_64-unknown-linux-musl/cargo-cyclonedx" cyclonedx \
+          # Avec SOURCE_DATE_EPOCH, l'outil retire le numéro de série, que l'attestation exige.
+          "$RUNNER_TEMP/cargo-cyclonedx-x86_64-unknown-linux-musl/cargo-cyclonedx" cyclonedx \
             --format json --spec-version 1.6 --override-filename synalyse.cdx
+          jq -e '.bomFormat and .serialNumber and .specVersion' synalyse.cdx.json
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:

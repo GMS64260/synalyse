@@ -36,6 +36,11 @@ const ASSETS: &[Asset] = &[
     Asset { path: "tableau.js", mime: "text/javascript; charset=utf-8", bytes: include_bytes!("../web/tableau.js") },
     Asset { path: "tableaux.js", mime: "text/javascript; charset=utf-8", bytes: include_bytes!("../web/tableaux.js") },
     Asset { path: "texte.js", mime: "text/javascript; charset=utf-8", bytes: include_bytes!("../web/texte.js") },
+    Asset {
+        path: "entonnoir.js",
+        mime: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../web/entonnoir.js"),
+    },
     Asset { path: "tuile.js", mime: "text/javascript; charset=utf-8", bytes: include_bytes!("../web/tuile.js") },
     Asset { path: "chart.js", mime: "text/javascript; charset=utf-8", bytes: include_bytes!("../web/chart.js") },
     Asset { path: "labels.js", mime: "text/javascript; charset=utf-8", bytes: include_bytes!("../web/labels.js") },

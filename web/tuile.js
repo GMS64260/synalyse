@@ -33,13 +33,13 @@ const CLOSED = {
 };
 
 /** Séries d'une analyse partagée qui ne comptent qu'une partie des visites : le lien le dit, sans dire laquelle. */
-const partial = (insight, view) => [...new Set(view.lines.filter((line) => insight.partial?.includes(line.id)).map((line) => line.name))];
+const partial = (insight, view) => (view.funnel ? view.funnel.names.filter((_, i) => insight.partial?.includes(view.funnel.steps[i])) : [...new Set(view.lines.filter((line) => insight.partial?.includes(line.id)).map((line) => line.name))]);
 
 /** Ce que des conditions laissent de côté, dit en une phrase ; vide sans condition. */
 function scope({ query, filtered, ...insight }, filters, view) {
   if (filtered) return 'Une partie des visites seulement.';
   const some = partial(insight, view);
-  if (some.length) return view.lines.length === 1 ? 'Une partie des visites seulement.' : `Une partie des visites seulement pour ${some.map((name) => `« ${name} »`).join(', ')}.`;
+  if (some.length) return view.lines.length === 1 && !view.funnel ? 'Une partie des visites seulement.' : `Une partie des visites seulement pour ${some.map((name) => `« ${name} »`).join(', ')}.`;
   const groups = query.where?.groups ?? [];
   const all = [...groups.flatMap((group) => group.filters), ...filters];
   if (!all.length) return '';
@@ -177,7 +177,7 @@ export function tileCard({ ask, queue, goalsOf, marksOf, open, href, done, lost 
     if (empty) return body.replaceChildren(message(empty.brief ?? empty.text), small);
     const { chart } = view.look;
     const table = chart === 'table' ? summaryTable(view) : null;
-    const list = table || chart === 'totals';
+    const list = table || ['totals', 'steps', 'durations'].includes(chart);
     const drawn = table ?? chartOf(view, insight.name, { height: PLOT[tile.height], marks: card.marks, open: (notes) => open(insight, notes) });
     // Un chiffre seul, sous un titre qui dit la même chose : le lire deux fois n'apprend rien.
     if (view.lines.length === 1 && view.lines[0].name === insight.name) (chart === 'number' ? drawn : null)?.querySelector('dt').classList.add('sr-only');

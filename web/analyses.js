@@ -6,7 +6,8 @@ import {
 } from './answer.js';
 import { giveBack } from './chart.js';
 import { addToBoard } from './ajout.js';
-import { KIND_NAMES, LETTERS, NUMBERS, blankCondition, blankSeries, canonical, draftOf, marksOf, onProperty, proposed, queryOf, titleOf } from './definition.js';
+import { stepName } from './entonnoir.js';
+import { KIND_NAMES, LETTERS, NUMBERS, blankCondition, blankSeries, blankStep, canonical, draftOf, marksOf, onProperty, proposed, queryOf, titleOf, usualWindow } from './definition.js';
 import { entry, menu } from './dialogue.js';
 import { SESSION_KEYS, catalogue, conditionFields, formFields, suggestions } from './fields.js';
 import { saveImage } from './image.js';
@@ -16,13 +17,17 @@ import { savedList, signature } from './liste.js';
 import { noteBook, noteLinks, readNotes } from './notes.js';
 import { api, count, cut, dateRange, daysBetween, download, fileName, fr, h, packed, todayIn, typedDates, unpacked } from './ui.js';
 
-const KINDS = [['trends', 'Tendances : un chiffre qui évolue'], ['stickiness', 'Assiduité : qui revient, et combien'], ['lifecycle', 'Cycle de vie : qui arrive, qui part']];
+const KINDS = [['trends', 'Tendances : un chiffre qui évolue'], ['stickiness', 'Assiduité : qui revient, et combien'], ['lifecycle', 'Cycle de vie : qui arrive, qui part'], ['funnel', 'Entonnoir : où l’on s’arrête en chemin']];
 const TARGETS = [['site', 'Tout le site'], ['page', 'Une page'], ['event', 'Un événement'], ['goal', 'Un objectif']];
 const COUNTS = [['sessions', 'Visites'], ['visitors', 'Visiteurs'], ['total', 'Nombre de fois']];
 const PEOPLE_COUNTS = [['per_visitor', 'Moyenne par visiteur'], ['active_7d', 'Utilisateurs actifs sur 7 jours'], ['active_30d', 'Utilisateurs actifs sur 30 jours']];
 const COMPARES = [['', 'Rien'], ['previous', 'La période d’avant'], ['year', 'Un an plus tôt']];
 const CHARTS = [['line', 'Courbe'], ['bars', 'Barres'], ['number', 'Chiffre'], ['totals', 'Classement'], ['table', 'Tableau']];
-const LIMITS = { series: 10, formulas: 5, conditions: 30, criteria: 3, values: 20, targets: 5 };
+const FUNNEL_CHARTS = [['steps', 'Étapes'], ['line', 'Évolution du taux'], ['durations', 'Durées'], ['number', 'Chiffre'], ['table', 'Tableau']];
+const ACROSS_CHOICES = [['visit', 'Une même visite'], ['visitor', 'Une personne reconnue']];
+const ORDERS = [['loose', 'Dans l’ordre'], ['strict', 'À la suite, sans rien entre deux'], ['any', 'Dans n’importe quel ordre']];
+const WINDOW_UNITS = [['minute', 'minutes'], ['hour', 'heures'], ['day', 'jours']];
+const LIMITS = { steps: 12, anyOrder: 8, exclude: 5, series: 10, formulas: 5, conditions: 30, criteria: 3, values: 20, targets: 5 };
 const GUIDE = 'https://github.com/GMS64260/synalyse/blob/main/docs/sans-bandeau.md';
 /** Jours d'une période, au plus (src/analysis/period.rs : trois ans). */
 const LONGEST = 1096;
@@ -295,6 +300,7 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, focus = null, 
     days: () => (draft.period === '30d' ? null : quick('Voir les 30 derniers jours', () => { draft.period = '30d'; draft.interval = ''; })),
     unfilter: () => quick('Retirer les conditions', () => { draft.groups = []; draft.series.forEach((one) => { one.filters = []; }); }),
     unsplit: () => (draft.by.length ? quick('Retirer la répartition', () => { draft.by = []; }) : null),
+    visits: () => quick('Suivre une même visite', () => { draft.across = 'visit'; draft.window = null; }),
     total: () => quick('Compter le nombre de fois', () => { draft.series.forEach((one) => { if (onProperty(one.math)) one.math = 'total'; }); }),
     retry: () => h('button', { class: 'btn quiet', type: 'button', text: 'Réessayer', onclick: () => compute() }),
     list: () => h('a', { class: 'btn quiet', href: ctx.href({ id: null, def: null }), text: 'Toutes les analyses' }),
@@ -371,9 +377,10 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, focus = null, 
 
   function drawControls() {
     const custom = typeof draft.period === 'object';
+    const funnel = draft.kind === 'funnel';
     const people = draft.kind !== 'trends' || draft.series.some((one) => one.math.startsWith('active_'));
     const steps = INTERVALS.filter(([key]) => key !== 'hour' || (!exempt && !people));
-    const charts = draft.kind === 'trends' ? [...CHARTS, ['Qui additionnent', SUMS]] : CHARTS.filter(([key]) => ['line', 'bars', 'table'].includes(key));
+    const charts = funnel ? FUNNEL_CHARTS.filter(([key]) => key !== 'durations' || !exempt) : draft.kind === 'trends' ? [...CHARTS, ['Qui additionnent', SUMS]] : CHARTS.filter(([key]) => ['line', 'bars', 'table'].includes(key));
     const days = custom ? dateRange(draft.period, (next) => {
       if (ctx.stale()) return;
       draft.period = next;
@@ -382,8 +389,9 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, focus = null, 
     controls.replaceChildren(...[
       pick('period', 'Période', PERIODS, custom ? 'custom' : draft.period, (value) => { draft.period = value === 'custom' ? { from: answer?.from ?? recentDay(30), to: answer?.to ?? recentDay(0) } : value; }),
       ...(days ? [h('label', { class: 'setting' }, h('span', { text: 'Du' }), days.from), h('label', { class: 'setting' }, h('span', { text: 'Au' }), days.to)] : []),
-      pick('interval', 'Découpage', steps, draft.interval, (value) => { draft.interval = value; }),
-      draft.kind === 'trends' ? pick('compare', 'Comparer à', COMPARES, draft.compare, (value) => { draft.compare = value; }) : null,
+      // Le découpage d'un entonnoir ne se voit que sur son évolution.
+      funnel && draft.look.chart !== 'line' ? null : pick('interval', 'Découpage', steps, draft.interval, (value) => { draft.interval = value; }),
+      funnel || draft.kind === 'trends' ? pick('compare', 'Comparer à', COMPARES, draft.compare, (value) => { draft.compare = value; }) : null,
       draft.kind === 'lifecycle' ? null : pick('chart', 'Affichage', charts, draft.look.chart, (value) => { draft.look.chart = value; }),
     ].filter(Boolean));
   }
@@ -396,12 +404,29 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, focus = null, 
   const conditionCount = () => draft.groups.reduce((n, group) => n + group.filters.length, 0) + draft.series.reduce((n, one) => n + one.filters.length, 0);
   const matching = (field, owner, about) => pick(field, 'Retenir', [['all', 'toutes ces conditions'], ['any', 'au moins une de ces conditions']], owner.match, (value) => { owner.match = value; }, { about });
 
+  /** Ce que vise une série, une étape ou une exclusion : son type, puis la page, les événements ou l'objectif. */
+  function targetFields(one, at, about, targets, label = 'Que mesurer') {
+    const goalChoices = [['', goals.length ? 'Choisir…' : 'Aucun objectif sur ce site'], ...goals.map((goal) => [goal.id, goal.name])];
+    if (one.goal && !goals.some((goal) => String(goal.id) === one.goal)) goalChoices.push([one.goal, 'Objectif supprimé']);
+    return [
+      pick(`${at}.quoi`, label, targets, one.what, (value) => {
+        // Un événement se compte d'abord par fois ; passer dessus sans s'y arrêter ne change pas ce qu'on comptait.
+        if (value === 'event' && one.math === 'sessions') Object.assign(one, { math: 'total', lent: true });
+        else if (one.lent) Object.assign(one, { math: 'sessions', lent: false });
+        one.what = value;
+      }, { about }),
+      one.what === 'page' ? type(`${at}.page`, 'Page', one.page, (value) => { one.page = value.trim(); }, { about, placeholder: '/contact…', list: suggest('pages', known.pages), inputmode: 'url', maxlength: 1024 }) : null,
+      one.what === 'event' ? h('div', { class: 'setting' }, h('span', { text: 'Événement' }), several(`${at}.evenement`, one.events, (name_, value, set) => type(name_, 'Événement', value, set, {
+        about, bare: true, placeholder: 'Nom de l’événement…', maxlength: 200, list: suggest('events', known.events, (event) => (event === '$pageview' ? 'Page vue' : null)),
+      }), { about, most: exempt ? 1 : LIMITS.values })) : null,
+      one.what === 'goal' ? pick(`${at}.objectif`, 'Objectif', goalChoices, one.goal, (value) => { one.goal = value; }, { about }) : null,
+    ];
+  }
+
   function seriesBlock(one, i) {
     const about = draft.series.length > 1 ? `, série ${one.id}` : '';
     const at = `serie.${one.id}`;
     const trends = draft.kind === 'trends';
-    const goalChoices = [['', goals.length ? 'Choisir…' : 'Aucun objectif sur ce site'], ...goals.map((goal) => [goal.id, goal.name])];
-    if (one.goal && !goals.some((goal) => String(goal.id) === one.goal)) goalChoices.push([one.goal, 'Objectif supprimé']);
     const maths = exempt ? COUNTS : [...COUNTS, ['Par personne', PEOPLE_COUNTS], ['Calcul sur une propriété', NUMBERS]];
     const numbers = () => properties.event.filter((item) => item.numeric).map((item) => item.key);
     return h('li', { class: 'series' },
@@ -413,17 +438,7 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, focus = null, 
           draft.formulas = left;
           if (fewer) plainUnit();
         }, 'serie.ajouter')) : null,
-      pick(`${at}.quoi`, 'Que mesurer', TARGETS, one.what, (value) => {
-        // Un événement se compte d'abord par fois ; passer dessus sans s'y arrêter ne change pas ce qu'on comptait.
-        if (value === 'event' && one.math === 'sessions') Object.assign(one, { math: 'total', lent: true });
-        else if (one.lent) Object.assign(one, { math: 'sessions', lent: false });
-        one.what = value;
-      }, { about }),
-      one.what === 'page' ? type(`${at}.page`, 'Page', one.page, (value) => { one.page = value.trim(); }, { about, placeholder: '/contact…', list: suggest('pages', known.pages), inputmode: 'url', maxlength: 1024 }) : null,
-      one.what === 'event' ? h('div', { class: 'setting' }, h('span', { text: 'Événement' }), several(`${at}.evenement`, one.events, (name_, value, set) => type(name_, 'Événement', value, set, {
-        about, bare: true, placeholder: 'Nom de l’événement…', maxlength: 200, list: suggest('events', known.events, (event) => (event === '$pageview' ? 'Page vue' : null)),
-      }), { about, most: exempt ? 1 : LIMITS.values })) : null,
-      one.what === 'goal' ? pick(`${at}.objectif`, 'Objectif', goalChoices, one.goal, (value) => { one.goal = value; }, { about }) : null,
+      targetFields(one, at, about, TARGETS),
       trends ? pick(`${at}.compter`, 'Compter', maths, one.math, (value) => Object.assign(one, { math: value, lent: false }), { about }) : null,
       trends && onProperty(one.math) ? type(`${at}.propriete`, 'Propriété numérique', one.property, (value) => { one.property = value; }, {
         about, placeholder: 'montant…', maxlength: 200, list: suggest('numbers', async () => { await loaded; return numbers(); }),
@@ -433,10 +448,86 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, focus = null, 
         ? act(`${at}.si.ajouter`, 'Seulement si…', () => one.filters.push(blankCondition()), `${at}.si.${one.filters.length}.quoi`, { 'aria-label': `Ajouter une condition à la série ${one.id}` }) : null);
   }
 
-  function addSeries() {
-    // Après Z, la première lettre libre : aucune formule ne la cite plus.
+  /** Après Z, la première lettre libre : aucune formule ne la cite plus. */
+  function freshLetter() {
     letter += 1;
-    const id = LETTERS[letter] ?? LETTERS.find((one) => !draft.series.some((s) => s.id === one));
+    return LETTERS[letter] ?? LETTERS.find((one) => !draft.series.some((s) => s.id === one));
+  }
+
+  // ——— Entonnoir : ses étapes, et ce qui fait en sortir ———
+
+  const STEP_TARGETS = [...TARGETS.slice(1), ...(exempt ? [] : [['site', 'N’importe quelle action']])];
+  /** Une étape retirée ou déplacée : ce qui la citait revient à la première et à la dernière. */
+  function mendSteps() {
+    const rank = (id) => draft.series.findIndex((one) => one.id === id);
+    const [first, last] = [draft.series[0].id, draft.series.at(-1).id];
+    const right = (from, to) => rank(from) >= 0 && rank(from) < rank(to);
+    for (const one of draft.exclude) if (!right(one.after, one.before)) Object.assign(one, { after: first, before: last });
+    if (draft.timing && !right(draft.timing.from, draft.timing.to)) draft.timing = null;
+    if (draft.attribution === 'step' && rank(draft.at) < 0) Object.assign(draft, { attribution: 'first', at: '' });
+  }
+
+  function stepBlock(one, i) {
+    const about = `, étape ${i + 1}`;
+    const at = `serie.${one.id}`;
+    return h('li', { class: 'series' }, h('div', { class: 'series-head' }, h('b', { text: String(i + 1) }), h('span', { text: stepName(one, goals) }),
+      i ? act(`${at}.monter`, 'Monter', () => { draft.series.splice(i - 1, 2, one, draft.series[i - 1]); mendSteps(); }, i > 1 ? `${at}.monter` : `${at}.quoi`, { 'aria-label': `Monter l’étape ${i + 1}` }) : null,
+      draft.series.length > 2 ? remove(`${at}.retirer`, `l’étape ${i + 1}`, () => { draft.series.splice(i, 1); mendSteps(); }, 'serie.ajouter') : null),
+    targetFields(one, at, about, STEP_TARGETS, 'Ce qu’on y fait'),
+    one.filters.length ? h('ul', { class: 'conditions' }, one.filters.map((_, n) => condition(`${at}.si`, one.filters, n, about, `${at}.si.ajouter`))) : null,
+    !exempt && conditionCount() < LIMITS.conditions
+      ? act(`${at}.si.ajouter`, 'Seulement si…', () => one.filters.push(blankCondition()), `${at}.si.${one.filters.length}.quoi`, { 'aria-label': `Ajouter une condition à l’étape ${i + 1}` }) : null);
+  }
+
+  /** Deux étapes, la première avant la seconde. */
+  function stepPair(field, one, [from, to], labels, about = '') {
+    const rank = (id) => draft.series.findIndex((step) => step.id === id);
+    const names = draft.series.map((step, i) => [step.id, `${i + 1}. ${stepName(step, goals)}`]);
+    return h('div', { class: 'pair' },
+      pick(`${field}.de`, labels[0], names.slice(0, -1), one[from], (value) => { one[from] = value; if (rank(value) >= rank(one[to])) one[to] = draft.series[rank(value) + 1].id; }, { about }),
+      pick(`${field}.a`, labels[1], names.slice(rank(one[from]) + 1), one[to], (value) => { one[to] = value; }, { about }));
+  }
+
+  function exclusionBlock(one, i) {
+    const about = `, exclusion ${i + 1}`;
+    const at = `sauf.${i}`;
+    return h('li', { class: 'series' }, h('div', { class: 'series-head' }, h('span', { text: 'Sauf si, entre deux étapes' }), remove(`${at}.retirer`, `l’exclusion ${i + 1}`, () => draft.exclude.splice(i, 1), 'sauf.ajouter')),
+      targetFields(one, at, about, TARGETS.slice(1), 'On a fait'), stepPair(at, one, ['after', 'before'], ['Après', 'Avant'], about));
+  }
+
+  const windowFields = (label) => h('div', { class: 'pair' },
+    type('delai.n', label, draft.window.n, (value) => { draft.window.n = value; }, { inputmode: 'numeric', maxlength: 4 }),
+    pick('delai.unite', 'Unité', WINDOW_UNITS, draft.window.unit, (value) => { draft.window.unit = value; }));
+
+  function addStep() {
+    const id = freshLetter();
+    // Une exclusion ou une durée qui allait jusqu'au bout y va toujours.
+    const last = draft.series.at(-1).id;
+    draft.series.push(blankStep(id));
+    for (const one of draft.exclude) if (one.before === last) one.before = id;
+    return id;
+  }
+
+  /** Réglages avancés d'un entonnoir. */
+  const funnelMore = () => [
+    exempt ? null : pick('ordre', 'Ordre des étapes', ORDERS, draft.order, (value) => {
+      draft.order = value;
+      if (value === 'any') { draft.series.splice(LIMITS.anyOrder); mendSteps(); if (draft.attribution === 'step') draft.attribution = 'first'; }
+    }),
+    exempt || draft.across === 'visitor' ? null : draft.window
+      ? h('div', {}, windowFields('En moins de'), act('delai.retirer', 'Retirer le délai', () => { draft.window = null; }, 'delai.ajouter'))
+      : act('delai.ajouter', 'Limiter la durée', () => { draft.window = { n: '30', unit: 'minute' }; }, 'delai.n'),
+    exempt || draft.order !== 'loose' ? null : [
+      draft.exclude.length ? h('ul', { class: 'series-list' }, draft.exclude.map(exclusionBlock)) : null,
+      draft.exclude.length < LIMITS.exclude ? act('sauf.ajouter', 'Exclure ceux qui…', () => draft.exclude.push({ ...blankStep('', 'event'), after: draft.series[0].id, before: draft.series.at(-1).id }), `sauf.${draft.exclude.length}.quoi`) : null,
+    ],
+    exempt || draft.order === 'any' || draft.look.chart !== 'durations' ? null
+      : stepPair('duree', { get from() { return draft.timing?.from ?? draft.series[0].id; }, get to() { return draft.timing?.to ?? draft.series.at(-1).id; },
+        set from(value) { draft.timing = { from: value, to: this.to }; }, set to(value) { draft.timing = { from: this.from, to: value }; } }, ['from', 'to'], ['Durée depuis', 'Jusqu’à']),
+  ].flat();
+
+  function addSeries() {
+    const id = freshLetter();
     draft.series.push({ ...blankSeries(id), math: draft.kind === 'trends' ? draft.series.at(-1)?.math ?? 'sessions' : 'total', property: '', what: 'page' });
     return id;
   }
@@ -473,11 +564,19 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, focus = null, 
     for (const look of [draft.look, looks.get('trends')?.look]) if (look?.format === 'percent') look.format = 'number';
   }
   function changeKind(kind) {
-    looks.set(draft.kind, { look: draft.look, interval: draft.interval });
+    looks.set(draft.kind, { look: draft.look, interval: draft.interval, series: draft.series });
     const back = looks.get(kind);
+    // Des étapes ne sont pas des séries : chaque type garde les siennes, et la première fois en reprend ce qu'il peut.
+    if ((kind === 'funnel') !== (draft.kind === 'funnel')) {
+      const plain = (one) => ({ ...one, math: kind === 'funnel' ? 'total' : 'sessions', property: '', lent: false });
+      draft.series = back?.series ?? (kind === 'funnel' ? draft.series.filter((one) => one.what !== 'site') : draft.series.slice(0, LIMITS.series)).map(plain);
+      while (kind === 'funnel' && draft.series.length < 2) draft.series.push(blankStep(freshLetter()));
+      draft.formulas = [];
+      if (kind === 'funnel') { mendSteps(); if (draft.interval === 'hour') draft.interval = ''; }
+    }
     const only = kind !== 'trends' && draft.interval === 'hour' ? 'day' : draft.interval;
     draft.interval = back?.interval === 'hour' ? 'hour' : only;
-    draft.look = back?.look ?? { chart: kind === 'stickiness' ? 'bars' : 'line', format: 'number', targets: [] };
+    draft.look = back?.look ?? { chart: { stickiness: 'bars', funnel: 'steps' }[kind] ?? 'line', format: 'number', targets: [] };
     draft.kind = kind;
   }
 
@@ -488,14 +587,21 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, focus = null, 
     const advanced = settings.querySelector('.advanced')?.open ?? after.advanced;
     const trends = draft.kind === 'trends';
     const lifecycle = draft.kind === 'lifecycle';
+    const funnel = draft.kind === 'funnel';
     const { look } = draft;
     const filters = draft.groups.flatMap((group) => group.filters);
     const part = (title, ...children) => h('div', { class: 'part' }, h('h3', { text: title }), ...children);
     const nextGroup = () => { if (!draft.groups.length) draft.groups.push({ match: 'all', filters: [] }); };
 
     settings.replaceChildren(...[
-      exempt ? null : pick('kind', 'Type d’analyse', KINDS.map(([key, label]) => [key, fr(label)]), draft.kind, changeKind),
-      part('Ce qui est mesuré',
+      pick('kind', 'Type d’analyse', KINDS.filter(([key]) => !exempt || ['trends', 'funnel'].includes(key)).map(([key, label]) => [key, fr(label)]), draft.kind, changeKind),
+      funnel ? part('Étapes',
+        h('ol', { class: 'series-list' }, draft.series.map(stepBlock)),
+        draft.series.length < (draft.order === 'any' ? LIMITS.anyOrder : LIMITS.steps) ? h('div', { class: 'adds' }, h('button', { class: 'btn quiet', type: 'button', name: 'serie.ajouter', text: 'Ajouter une étape', onclick: () => { const id = addStep(); touched('serie.ajouter', { shape: true, focus: `serie.${id}.quoi` }); } })) : null) : null,
+      funnel && !exempt ? part('Qui doit aller au bout',
+        pick('qui', 'Suivre', ACROSS_CHOICES, draft.across, (value) => { draft.across = value; draft.window = value === 'visitor' ? usualWindow() : null; }),
+        draft.across === 'visitor' ? windowFields('En moins de') : null) : null,
+      funnel ? null : part('Ce qui est mesuré',
         h('ul', { class: 'series-list' }, (lifecycle ? draft.series.slice(0, 1) : draft.series).map(seriesBlock), trends ? draft.formulas.map(formulaBlock) : null),
         lifecycle ? null : h('div', { class: 'adds' },
           draft.series.length < LIMITS.series ? h('button', { class: 'btn quiet', type: 'button', name: 'serie.ajouter', text: 'Ajouter une série', onclick: () => { const id = addSeries(); touched('serie.ajouter', { shape: true, focus: `serie.${id}.quoi` }); } }) : null,
@@ -504,7 +610,7 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, focus = null, 
             look.format = 'percent';
             touched('taux.ajouter', { shape: true, focus: `calcul.${draft.formulas.at(-1).id}.part` });
           } }) : null)),
-      exempt ? h('p', { class: 'hint flush' }, 'Conditions et répartitions sont fermées sur un site mesuré sans bandeau. ', h('a', { href: GUIDE, target: '_blank', rel: 'noreferrer', text: 'Pourquoi ?' })) : part('Seulement si…',
+      exempt ? h('p', { class: 'hint flush' }, 'Conditions et répartitions sont fermées sur un site mesuré sans bandeau. ', h('a', { href: GUIDE, target: '_blank', rel: 'noreferrer', text: 'Pourquoi ?' })) : part(funnel ? 'Seulement les visites où…' : 'Seulement si…',
         draft.groups.length > 1 ? pick('groupes', 'Retenir', [['all', 'tous ces groupes'], ['any', 'au moins un de ces groupes']], draft.match, (value) => { draft.match = value; }) : null,
         draft.groups.map((group, n) => {
           const about = draft.groups.length > 1 ? `, groupe ${n + 1}` : '';
@@ -515,7 +621,7 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, focus = null, 
         }),
         draft.groups.length ? null : act('si.0.ajouter', 'Ajouter une condition', () => { nextGroup(); draft.groups[0].filters.push(blankCondition()); }, 'si.0.0.quoi'),
         filters.length && draft.groups.length < 5 ? act('groupe.ajouter', 'Ajouter un groupe', () => draft.groups.push({ match: 'all', filters: [blankCondition()] }), `si.${draft.groups.length}.0.quoi`) : null),
-      exempt || !trends ? null : part('Répartir par',
+      exempt || !(trends || funnel) ? null : part('Répartir par',
         h('ul', { class: 'conditions' }, draft.by.map((one, i) => {
           const [subject, named] = property(`par.${i}`, 'Répartir par', one, `, critère ${i + 1}`);
           return h('li', { class: 'condition' }, subject, remove(`par.${i}.retirer`, `le critère ${i + 1}`, () => draft.by.splice(i, 1), 'par.ajouter'), named);
@@ -525,21 +631,27 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, focus = null, 
           const free = SESSION_KEYS.find((key) => !draft.by.some((one) => one.on === 'session' && one.key === key));
           draft.by.push({ on: 'session', key: free });
         }, `par.${draft.by.length}`) : null,
-        draft.by.length ? pick('par.limite', 'Valeurs montrées', [3, 5, 10, 20, 50].concat([3, 5, 10, 20, 50].includes(draft.limit) ? [] : [draft.limit]).map((n) => [n, `Les ${n} premières`]), draft.limit, (value) => { draft.limit = Number(value); }) : null),
+        draft.by.length ? pick('par.limite', 'Valeurs montrées', [3, 5, 10, 20, 50].concat([3, 5, 10, 20, 50].includes(draft.limit) ? [] : [draft.limit]).map((n) => [n, `Les ${n} premières`]), draft.limit, (value) => { draft.limit = Number(value); }) : null,
+        funnel && (draft.attribution !== 'first' || draft.by.some((one) => ['event', 'page'].includes(one.on) || (one.on === 'session' && draft.across === 'visitor'))) ? pick('par.etape', 'Valeur prise', [['first', 'À la première étape qui la donne'], ['last', 'À la dernière étape qui la donne'], ['every', 'La même à toutes les étapes'],
+          ...(draft.order === 'any' ? [] : draft.series.map((one, i) => [`step:${one.id}`, `À l’étape ${i + 1}`]))], draft.attribution === 'step' ? `step:${draft.at}` : draft.attribution, (value) => {
+          const [attribution, at = ''] = value.split(':');
+          Object.assign(draft, { attribution, at });
+        }) : null),
       h('details', { class: 'advanced', open: advanced }, h('summary', { text: 'Plus de réglages' }),
+        funnel ? funnelMore() : null,
         trends && draft.series.length && draft.formulas.length < LIMITS.formulas ? act('calcul.ajouter', 'Ajouter un calcul entre séries', () => addFormula(''), null) : null,
-        draft.series.map((one) => (lifecycle ? null : type(`serie.${one.id}.nom`, draft.series.length > 1 ? `Nom affiché de ${one.id}` : 'Nom affiché de la série', one.label, (value) => { one.label = value; }, { maxlength: 100, placeholder: seriesName({ ...one, label: '' }, goals, draft.kind) }))),
-        pick('look.format', draft.formulas.length ? 'Unité du calcul' : 'Unité', [['number', 'Nombre'], ['percent', 'Pourcentage'], ['euro', 'Euros'], ['seconds', 'Durée, en secondes']], look.format, (value) => { look.format = value; }),
-        pick('look.decimals', 'Décimales', [['', 'Automatique'], ...[0, 1, 2, 3, 4].map((n) => [n, String(n)])], look.decimals ?? '', (value) => { look.decimals = value === '' ? null : Number(value); }),
-        h('div', { class: 'pair' }, type('look.prefix', 'Texte avant', look.prefix ?? '', (value) => { look.prefix = value; }, { maxlength: 12 }), type('look.suffix', 'Texte après', look.suffix ?? '', (value) => { look.suffix = value; }, { maxlength: 12 })),
-        look.chart === 'number' ? pick('look.figure', 'Chiffre montré', [['total', 'Total de la période'], ['average', `Moyenne ${PER_STEP[answer?.interval ?? (draft.interval || 'day')]}`], ['last', 'Dernière valeur']], look.figure ?? 'total', (value) => { look.figure = value; }) : null,
+        draft.series.map((one) => (lifecycle ? null : type(`serie.${one.id}.nom`, funnel ? `Nom de l’étape ${draft.series.indexOf(one) + 1}` : draft.series.length > 1 ? `Nom affiché de ${one.id}` : 'Nom affiché de la série', one.label, (value) => { one.label = value; }, { maxlength: 100, placeholder: seriesName({ ...one, label: '' }, goals, draft.kind) }))),
+        funnel ? null : pick('look.format', draft.formulas.length ? 'Unité du calcul' : 'Unité', [['number', 'Nombre'], ['percent', 'Pourcentage'], ['euro', 'Euros'], ['seconds', 'Durée, en secondes']], look.format, (value) => { look.format = value; }),
+        funnel ? null : pick('look.decimals', 'Décimales', [['', 'Automatique'], ...[0, 1, 2, 3, 4].map((n) => [n, String(n)])], look.decimals ?? '', (value) => { look.decimals = value === '' ? null : Number(value); }),
+        funnel ? null : h('div', { class: 'pair' }, type('look.prefix', 'Texte avant', look.prefix ?? '', (value) => { look.prefix = value; }, { maxlength: 12 }), type('look.suffix', 'Texte après', look.suffix ?? '', (value) => { look.suffix = value; }, { maxlength: 12 })),
+        look.chart === 'number' && !funnel ? pick('look.figure', 'Chiffre montré', [['total', 'Total de la période'], ['average', `Moyenne ${PER_STEP[answer?.interval ?? (draft.interval || 'day')]}`], ['last', 'Dernière valeur']], look.figure ?? 'total', (value) => { look.figure = value; }) : null,
         trends ? pick('look.smooth', 'Lisser la courbe', [['', 'Non'], [7, 'Sur 7 jours'], [28, 'Sur 28 jours']], look.smooth ?? '', (value) => { look.smooth = value ? Number(value) : null; }) : null,
-        ['number', 'totals', 'shares', 'table'].includes(look.chart) ? null : h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'look.values', checked: Boolean(look.values), onchange: (event) => { look.values = event.target.checked; touched('look.values'); } }), h('span', { text: 'Écrire les valeurs sur le graphique' })),
-        h('ul', { class: 'conditions' }, look.targets.map((target, i) => h('li', { class: 'condition' },
+        ['number', 'totals', 'shares', 'table', 'steps', 'durations'].includes(look.chart) ? null : h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'look.values', checked: Boolean(look.values), onchange: (event) => { look.values = event.target.checked; touched('look.values'); } }), h('span', { text: 'Écrire les valeurs sur le graphique' })),
+        funnel && look.chart !== 'line' ? null : h('ul', { class: 'conditions' }, look.targets.map((target, i) => h('li', { class: 'condition' },
           type(`repere.${i}.nom`, 'Nom du repère', target.label, (value) => { target.label = value; }, { about: ` ${i + 1}`, bare: true, maxlength: 100, placeholder: 'Objectif…' }),
           remove(`repere.${i}.retirer`, `le repère ${i + 1}`, () => look.targets.splice(i, 1), 'repere.ajouter'),
           amount(`repere.${i}.valeur`, 'Valeur du repère', target.text, (value) => { target.text = value; }, { about: ` ${i + 1}`, placeholder: '100' })))),
-        look.targets.length < LIMITS.targets ? act('repere.ajouter', 'Tracer un repère', () => look.targets.push({ label: '', text: '' }), `repere.${look.targets.length}.nom`) : null),
+        look.targets.length < LIMITS.targets && (!funnel || look.chart === 'line') ? act('repere.ajouter', 'Tracer un repère', () => look.targets.push({ label: '', text: '' }), `repere.${look.targets.length}.nom`) : null),
     ].filter(Boolean));
   }
 

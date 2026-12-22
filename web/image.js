@@ -2,7 +2,8 @@
 // en clair : ni l'écran, ni son thème, ni ce qu'on y a masqué n'y changent rien.
 
 import { briefText, chartOf, figures, legendText } from './answer.js';
-import { cut, h, save, svg } from './ui.js';
+import { rulesText, timed } from './entonnoir.js';
+import { cut, h, nf, save, share, svg } from './ui.js';
 
 const WIDTH = 960;
 const PLOT = 380;
@@ -78,10 +79,11 @@ export async function saveImage(view, { name, site, file }) {
     // La comparaison ne se dit que si l'image la montre.
     const compares = big || !drawn || drawn.querySelector('.key.before');
     const about = compares ? legendText(view) : briefText({ ...view, answer: { ...view.answer, compared: null } });
-    for (const line of wrap([site, about].filter(Boolean).join('. '), inner, 14, 400)) { y += 15; write(line, PAD, 14, { color: '--granit' }); y += 5; }
+    const rules = view.funnel ? [compares ? '' : rulesText(view).slice(0, -1), view.look.chart === 'durations' ? `Durées ${timed(view).replace(/^De/, 'de')}` : ''] : [];
+    for (const line of wrap([site, about.replace(/\.$/, ''), ...rules].filter(Boolean).join('. ').concat('.'), inner, 14, 400)) { y += 15; write(line, PAD, 14, { color: '--granit' }); y += 5; }
     y += 16;
 
-    const ranking = drawn?.classList.contains('ranking');
+    const ranking = drawn?.matches('.ranking') || drawn?.querySelector(':scope > .ranking');
     if (big || !drawn) {
       // Un chiffre par série, côte à côte : ceux de l'écran, ou ceux qui accompagnent un tableau.
       const cells = [...(big ? drawn : figures(view, { large: true })).querySelectorAll('dt')];
@@ -95,11 +97,36 @@ export async function saveImage(view, { name, site, file }) {
         if (delta) { y += 20; write(delta.textContent, x, 14, { weight: 600, color: delta.classList.contains('up') ? '--lichen' : delta.classList.contains('down') ? '--prune' : '--granit' }); }
         y = i % across === across - 1 || i === cells.length - 1 ? above + 104 : above;
       });
+    } else if (drawn.classList.contains('etapes')) {
+      const { funnel: { names, whole, values, unit }, answer } = view;
+      const rows = values.filter((row) => row.color !== null);
+      const say = (row, i) => `${nf.format(row.reached[i])}${i ? ` · ${share(row.reached[0] ? row.reached[i] / row.reached[0] : 0, answer.rounded)}` : rows.length ? '' : ` ${unit[1]}`}`;
+      names.forEach((name, i) => {
+        y += 18;
+        write(wrap(`${i + 1}. ${name}`, inner - 200, 15, 700, 1)[0], PAD, 15, { weight: 700 });
+        write(say(whole, i), WIDTH - PAD, 15, { weight: 700, anchor: 'end' });
+        y += 10;
+        for (const row of rows.length ? rows : [whole]) {
+          const [x, wide, high] = rows.length ? [PAD + 190, inner - 330, 14] : [PAD, inner, 24];
+          const reached = (rank) => (row.reached[0] ? row.reached[rank] / row.reached[0] : 0) * wide;
+          root.append(svg('rect', { x, y, width: wide, height: high, rx: 4, fill: ink('--neve') }));
+          if (i) root.append(svg('rect', { x, y, width: reached(i - 1), height: high, rx: 4, fill: ink('--terre'), 'fill-opacity': 0.22 }));
+          root.append(svg('rect', { x, y, width: Math.max(row.reached[i] ? 2 : 0, reached(i)), height: high, rx: 4, fill: ink(rows.length ? `--c${row.color}` : '--serie') }));
+          if (rows.length) {
+            y += 12;
+            write(wrap(row.name, 180, 13, 400, 1)[0], PAD, 13);
+            write(say(row, i), WIDTH - PAD, 13, { anchor: 'end' });
+            y -= 12;
+          }
+          y += high + (rows.length ? 6 : 0);
+        }
+        y += 12;
+      });
     } else if (ranking) {
       for (const row of drawn.querySelectorAll('.row')) {
         const color = ink(`--${[...row.classList].find((one) => /^c\d$/.test(one))}`);
         const part = Number.parseFloat(row.style.getPropertyValue('--part')) / 100;
-        root.append(svg('rect', { x: PAD, y, width: inner, height: 30, rx: 5, fill: ink('--neve') }), svg('rect', { x: PAD, y, width: Math.max(2, inner * part), height: 30, rx: 5, fill: color, 'fill-opacity': 0.28 }));
+        root.append(svg('rect', { x: PAD, y, width: inner, height: 30, rx: 5, fill: ink('--neve') }), svg('rect', { x: PAD, y, width: part ? Math.max(2, inner * part) : 0, height: 30, rx: 5, fill: color, 'fill-opacity': 0.28 }));
         y += 20;
         write(wrap(row.querySelector('.name').textContent, inner - 180, 14, 600, 1)[0], PAD + 10, 14, { weight: 600 });
         write(row.querySelector('.num').textContent, WIDTH - PAD - 10, 14, { weight: 700, anchor: 'end' });

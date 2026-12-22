@@ -330,6 +330,24 @@ pre.snippet { background: var(--surface); border: 1px solid var(--schiste); bord
 .funnel-bar { position: relative; height: 26px; background: var(--neve); border-radius: 5px; margin-top: 10px; overflow: hidden; }
 .funnel-bar i { position: absolute; inset: 0 auto 0 0; background: var(--serie); border-radius: 5px 0 0 5px; }
 .funnel-bar b { position: absolute; top: 0; bottom: 0; background: repeating-linear-gradient(-45deg, var(--terre) 0 2px, transparent 2px 7px); opacity: 0.75; }
+.funnel-bar[class*=" c"] { height: 12px; margin: 0; }
+.funnel-bar[class*=" c"] i { background: var(--c); }
+.funnel.etapes { container-type: inline-size; }
+.funnel-values { list-style: none; margin: 10px 0 0; padding: 0; display: grid; gap: 6px; font-size: 14px; }
+.funnel-values li { display: grid; grid-template-columns: minmax(80px, 170px) minmax(0, 1fr) minmax(96px, auto); gap: 14px; align-items: center; }
+.funnel-values .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.funnel-values .num { text-align: right; color: var(--granit); }
+@container (max-width: 520px) {
+  .funnel-values { gap: 9px; }
+  .funnel-values li { grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; }
+  .funnel-values .funnel-bar { grid-area: 2 / 1 / auto / -1; }
+}
+.tile .funnel { padding: 2px 16px 6px; }
+.tile .funnel-summary { font-size: 14px; }
+.tile .funnel-summary strong { font-size: 22px; }
+.tile .funnel-steps { margin-top: 10px; }
+.tile .funnel-step { padding: 9px 0 10px; }
+.tile .funnel-step > .funnel-bar { height: 16px; margin-top: 7px; }
 .funnel-drop { color: var(--granit); font-size: 14px; margin-top: 8px; max-width: 86ch; overflow-wrap: anywhere; }
 .funnel-drop strong { color: var(--terre); }
 
@@ -674,7 +692,7 @@ div.rec:hover { background: none; }
   /* Le total, la période d'avant et l'écart d'abord : la moyenne reste au fichier et sur grand écran. */
   .figures-table .mean { display: none; }
   .figures-table th, .figures-table td { padding-inline: 8px; }
-  .figures-table tbody th { min-width: 96px; }
+  .figures-table tbody th { min-width: 124px; }
   .shares { grid-template-columns: minmax(0, 1fr); padding: 20px; }
   .shares svg { max-width: 220px; margin: 0 auto; }
   .figures { gap: 14px 24px; }

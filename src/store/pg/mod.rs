@@ -2,11 +2,13 @@
 
 pub mod archive;
 pub mod audience;
+pub mod catalog;
 pub mod erase;
 pub mod goals;
 pub mod partitions;
 pub mod people;
 pub mod product;
+pub mod trends;
 pub mod v1;
 pub mod verify;
 pub mod write;

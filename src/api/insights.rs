@@ -1,0 +1,775 @@
+//! Analyses : les enregistrer, les calculer, et proposer les noms que le site connaît.
+//!
+//! Une analyse se décrit par une définition (`crate::analysis::insight`, `docs/analyses.md`) et se calcule par
+//! `crate::insights::Plan`, une place à la fois (`crate::report`). Aucune route ne garde de connexion pendant
+//! qu'elle attend sa place.
+//!
+//! Une définition qui lit une propriété choisie par le site peut nommer quelqu'un : la calculer, la lire ou
+//! l'enregistrer demande aussi le droit de voir les personnes ([`people`]).
+
+use std::collections::{BTreeSet, HashMap};
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::header;
+use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, NaiveDate, Utc};
+use deadpool_postgres::Client;
+use futures_util::future::BoxFuture;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio_postgres::{GenericClient, Row};
+use utoipa::{IntoParams, ToSchema};
+
+use super::cursor::{self, Cursor, List};
+use super::doc;
+use super::stats::project_scope;
+use crate::AppState;
+use crate::analysis::insight::{self, Property, What};
+use crate::analysis::period::{Period, Preset, Span};
+use crate::audit;
+use crate::auth::Principal;
+use crate::authz::{self, Access, On, Permission, Resource};
+use crate::error::{AppError, ErrorBody};
+use crate::exempt;
+use crate::ingest::clip;
+use crate::insights::{Answer, Plan};
+use crate::report::{self, Asked};
+use crate::store::pg::catalog;
+use crate::store::{Filters, QueryContext};
+
+const COLUMNS: &str = "i.id, i.name, i.kind, i.query, i.created_at, i.updated_at, NULLIF(u.name, '')";
+const TABLE: &str = "insights i LEFT JOIN users u ON u.id = i.created_by";
+const MAX_NAME_CHARS: usize = 100;
+
+/// Analyse enregistrée, sans sa définition.
+#[derive(Serialize, ToSchema)]
+pub struct InsightSummary {
+    id: i64,
+    name: String,
+    /// `trends`, `stickiness` ou `lifecycle`.
+    kind: String,
+    /// Nom de qui l'a créée ; null si un jeton l'a fait, ou si son compte n'existe plus.
+    created_by: Option<String>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+/// Page d'analyses, de la dernière modifiée à la plus ancienne.
+#[derive(Serialize, ToSchema)]
+pub struct InsightList {
+    insights: Vec<InsightSummary>,
+    /// Curseur de la page suivante ; null à la dernière.
+    next_cursor: Option<String>,
+}
+
+/// Analyse enregistrée.
+#[derive(Serialize, ToSchema)]
+pub struct Insight {
+    #[serde(flatten)]
+    summary: InsightSummary,
+    /// Sa définition ; null si `restricted`.
+    query: Option<insight::Query>,
+    /// Vrai si elle lit des propriétés qui peuvent nommer quelqu'un, et que l'appelant n'a pas le droit de voir
+    /// les personnes : ni sa définition ni son résultat ne lui sont ouverts.
+    restricted: bool,
+}
+
+/// Analyse à enregistrer.
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NewInsight {
+    /// Nom (100 caractères au plus).
+    name: String,
+    query: insight::Query,
+}
+
+/// Ce qui change dans une analyse ; un champ absent reste tel quel.
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InsightChanges {
+    /// Nom (100 caractères au plus).
+    name: Option<String>,
+    query: Option<insight::Query>,
+}
+
+/// Paramètres d'un calcul. Un paramètre inconnu est refusé : un filtre mal écrit ne passe pas inaperçu.
+#[derive(IntoParams)]
+#[into_params(parameter_in = Query)]
+#[allow(dead_code)]
+pub struct AnswerParams {
+    /// Période, à la place de celle de la définition.
+    period: Option<Preset>,
+    /// Ou premier jour (AAAA-MM-JJ), dans le fuseau du projet, avec `to`.
+    from: Option<NaiveDate>,
+    /// Dernier jour, compris ; trois ans au plus après `from`.
+    to: Option<NaiveDate>,
+    /// `true` : refait le calcul au lieu de rendre une réponse gardée (une minute, ou dix si la période est finie).
+    refresh: Option<bool>,
+}
+
+/// Événements connus du site.
+#[derive(Serialize, ToSchema)]
+pub struct EventCatalog {
+    events: Vec<catalog::Event>,
+    /// Site mesuré sans bandeau : nombres à la dizaine, événements de moins de cinq visiteurs tus.
+    rounded: bool,
+}
+
+/// Propriétés connues du site.
+#[derive(Serialize, ToSchema)]
+pub struct PropertyCatalog {
+    properties: Vec<catalog::Key>,
+}
+
+/// Valeurs connues d'une propriété.
+#[derive(Serialize, ToSchema)]
+pub struct ValueCatalog {
+    values: Vec<catalog::Value>,
+}
+
+fn named(name: &str) -> Result<String, AppError> {
+    let name = clip(name, MAX_NAME_CHARS);
+    if name.is_empty() { Err(AppError::bad("Donnez un nom à l'analyse.")) } else { Ok(name) }
+}
+
+fn summary(row: &Row) -> InsightSummary {
+    InsightSummary {
+        id: row.get(0),
+        name: row.get(1),
+        kind: row.get(2),
+        created_at: row.get(4),
+        updated_at: row.get(5),
+        created_by: row.get(6),
+    }
+}
+
+/// Définition gardée en base. Une version plus récente de Synalyse a pu y écrire une option que celle-ci ne connaît
+/// pas : la calculer sans elle donnerait un autre chiffre.
+fn definition(row: &Row) -> Result<insight::Query, AppError> {
+    serde_json::from_value(row.get(3)).map_err(|_| {
+        AppError::Conflict("Cette analyse a été enregistrée par une version plus récente de Synalyse.".into())
+    })
+}
+
+/// Ce que le journal d'audit garde d'une analyse : ce qu'elle lit, sans les valeurs de ses conditions, qui peuvent
+/// nommer quelqu'un. L'empreinte trahit tout autre changement.
+fn traced(name: &str, query: &insight::Query) -> Value {
+    let read = |on: insight::On, key: &str| format!("{}.{key}", json!(on).as_str().unwrap_or_default());
+    let series: Vec<Value> = query
+        .series()
+        .iter()
+        .map(|one| match one.what() {
+            What::Everything => json!("*"),
+            What::Events(names) => json!(names),
+            What::Page(path) => json!(path),
+            What::Goal(id) => json!({ "goal": id }),
+        })
+        .collect();
+    let conditions: BTreeSet<String> = query.conditions().map(|one| read(one.on, &one.key)).collect();
+    let by: Vec<String> = query.split().0.iter().map(|one| read(one.on, &one.key)).collect();
+    let digest = Sha256::digest(serde_json::to_vec(query).expect("définition sérialisable"));
+    json!({
+        "name": name,
+        "kind": query.kind(),
+        "series": series,
+        "conditions": conditions,
+        "breakdown": by,
+        "digest": digest[..6].iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+    })
+}
+
+/// Vérifie le droit de voir les personnes.
+async fn people(
+    client: &impl GenericClient,
+    principal: &Principal,
+    project: i64,
+    resource: Resource<'_>,
+) -> Result<(), AppError> {
+    authz::check(client, principal, On::Project(project), Permission::ViewPeople, resource).await?;
+    Ok(())
+}
+
+/// L'analyse telle que l'appelant peut la lire.
+async fn shown(
+    client: &impl GenericClient,
+    principal: &Principal,
+    project: i64,
+    row: &Row,
+) -> Result<Insight, AppError> {
+    let (summary, query) = (summary(row), definition(row)?);
+    let restricted = query.reads_people()
+        && match people(client, principal, project, Resource::Insight(summary.id)).await {
+            // Le droit y est, mais le mode sans bandeau ferme les personnes : la définition reste corrigeable.
+            Ok(()) | Err(AppError::Closed(_)) => false,
+            Err(AppError::Forbidden) => true,
+            Err(other) => return Err(other),
+        };
+    Ok(Insight { summary, query: (!restricted).then_some(query), restricted })
+}
+
+/// Définition reçue, prête à être enregistrée : elle se calcule, et l'appelant a le droit de la lire.
+async fn accepted(
+    client: &impl GenericClient,
+    principal: &Principal,
+    project: i64,
+    query: insight::Query,
+) -> Result<insight::Query, AppError> {
+    let query = query.checked().map_err(AppError::BadRequest)?;
+    let scope = project_scope(client, project).await?;
+    Plan::new(client, scope, query.clone(), None, Filters::default(), Utc::now()).await?;
+    if query.reads_people() {
+        people(client, principal, project, Resource::None).await?;
+    }
+    Ok(query)
+}
+
+/// Période et rafraîchissement que demande l'adresse d'un calcul.
+fn asked(params: &HashMap<String, String>) -> Result<(Option<Period>, bool), AppError> {
+    let known = |param: &str| matches!(param, "period" | "from" | "to" | "refresh") || Filters::knows(param);
+    if let Some(param) = params.keys().find(|param| !known(param)) {
+        return Err(AppError::bad(format!("Paramètre « {} » inconnu.", clip(param, 40))));
+    }
+    let day = |key: &str| {
+        let text = params.get(key)?;
+        Some(text.parse::<NaiveDate>().map_err(|_| AppError::bad(format!("« {key} » attendu au format AAAA-MM-JJ."))))
+    };
+    let period = match (params.get("period"), day("from").transpose()?, day("to").transpose()?) {
+        (None, None, None) => None,
+        (Some(name), None, None) => {
+            Some(Period::Named(serde_json::from_value(json!(name)).map_err(|_| AppError::bad("Période inconnue."))?))
+        }
+        (None, Some(from), Some(to)) => Some(Period::Days(Span { from, to })),
+        _ => return Err(AppError::bad("Donnez « period », ou « from » et « to ».")),
+    };
+    let period = period.map(Period::checked).transpose().map_err(AppError::BadRequest)?;
+    let refresh = match params.get("refresh").map(String::as_str) {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(_) => return Err(AppError::bad("« refresh » vaut true ou false.")),
+    };
+    Ok((period, refresh))
+}
+
+/// Rend la réponse d'une définition, gardée ou calculée. `client` a servi à vérifier l'accès : il est rendu avant
+/// d'attendre une place.
+async fn answered(
+    state: &AppState,
+    client: Client,
+    access: Access,
+    query: insight::Query,
+    params: &HashMap<String, String>,
+) -> Result<Response, AppError> {
+    let (org, project) = access.org_id.zip(access.project_id).ok_or(AppError::NotFound)?;
+    let (period, refresh) = asked(params)?;
+    let scope = project_scope(&**client, project).await?;
+    let filters = scope.filters(params)?;
+    let plan = Plan::new(&**client, scope, query, period, filters, Utc::now()).await?;
+    drop(client);
+    let asked = Asked { key: plan.key(), refresh, settled: plan.settled() };
+    let body = state
+        .reports
+        .answer(&state.pool, org, asked, move |client| Box::pin(async move { plan.compute(client).await }))
+        .await?;
+    Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
+}
+
+/// Demande du catalogue : quelles propriétés, pour quel événement.
+struct Wanted {
+    on: insight::On,
+    key: Option<String>,
+    event: Option<String>,
+    search: Option<String>,
+}
+
+impl Wanted {
+    /// Lit `on`, `event` et, pour des valeurs, `key` et `q`.
+    fn parse(params: &HashMap<String, String>, values: bool) -> Result<Self, AppError> {
+        let known = |param: &str| matches!(param, "on" | "event") || (values && matches!(param, "key" | "q"));
+        if let Some(param) = params.keys().find(|param| !known(param)) {
+            return Err(AppError::bad(format!("Paramètre « {} » inconnu.", clip(param, 40))));
+        }
+        let text = |key: &str| params.get(key).map(|text| clip(text, 200)).filter(|text| !text.is_empty());
+        let on = serde_json::from_value(json!(params.get("on")))
+            .map_err(|_| AppError::bad("« on » vaut event, page, session ou person."))?;
+        Ok(Self { on, key: params.get("key").cloned(), event: text("event"), search: text("q") })
+    }
+}
+
+/// Lecture du catalogue, à faire quand sa place est libre.
+type Work<T> = Box<dyn for<'a> FnOnce(&'a tokio_postgres::Client) -> BoxFuture<'a, Result<T, AppError>> + Send>;
+
+/// Rend une page du catalogue, gardée une minute.
+async fn suggested<T: Serialize>(
+    state: &AppState,
+    access: Access,
+    key: report::Key,
+    work: Work<T>,
+) -> Result<Response, AppError> {
+    let org = access.org_id.ok_or(AppError::NotFound)?;
+    let body = state.reports.answer(&state.pool, org, Asked { key, refresh: false, settled: false }, work).await?;
+    Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
+}
+
+/// Le mode sans bandeau n'ouvre ni condition ni répartition : leur catalogue n'y sert à rien.
+fn described(scope: &QueryContext) -> Result<(), AppError> {
+    if scope.exempt {
+        return Err(exempt::closed("les propriétés et leurs valeurs n'y sont pas lues."));
+    }
+    Ok(())
+}
+
+#[utoipa::path(
+    get,
+    path = "/projects/{project_id}/insights",
+    operation_id = "insights_list",
+    tag = "analyses",
+    summary = "Lister les analyses enregistrées",
+    params(
+        ("project_id" = i64, Path, description = "Identifiant du projet"),
+        ("q" = Option<String>, Query, description = "Celles dont le nom contient ce texte."),
+        ("limit" = Option<i64>, Query, description = "Analyses par page, de 1 à 200 (50 par défaut)."),
+        ("cursor" = Option<String>, Query, description = "`next_cursor` de la page précédente."),
+    ),
+    responses(
+        (status = 200, description = "Analyses, de la dernière modifiée à la plus ancienne.", body = InsightList),
+        (status = 400, description = "Curseur invalide (`bad_request`).", body = ErrorBody),
+    ),
+    security(("session" = []), ("jeton" = ["read"]), ("jeton" = ["read_personal"]), ("jeton" = ["admin"]))
+)]
+pub async fn list(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(project): Path<i64>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Json<InsightList>, AppError> {
+    let limit = cursor::limit(params.get("limit").and_then(|limit| limit.parse().ok()), 50, 200);
+    let after = match Cursor::decode(List::Insights, params.get("cursor").map(String::as_str))? {
+        Some(cursor) => Some((cursor.at, cursor.int_id()?)),
+        None => None,
+    };
+    let search = params.get("q").map(|text| clip(text, MAX_NAME_CHARS)).filter(|text| !text.is_empty());
+    let client = state.pool.get().await?;
+    authz::check(&**client, &principal, On::Project(project), Permission::ReadAnalytics, Resource::None).await?;
+    let mut rows = client
+        .query(
+            &format!(
+                "SELECT {COLUMNS} FROM {TABLE}
+                  WHERE i.project_id = $1 AND i.deleted_at IS NULL
+                    AND ($2::text IS NULL OR strpos(lower(i.name), lower($2)) > 0)
+                    AND ($3::timestamptz IS NULL OR (i.updated_at, i.id) < ($3, $4))
+                  ORDER BY i.updated_at DESC, i.id DESC LIMIT $5"
+            ),
+            &[&project, &search, &after.map(|(at, _)| at), &after.map(|(_, id)| id), &(limit + 1)],
+        )
+        .await?;
+    let more = rows.len() as i64 > limit;
+    rows.truncate(limit as usize);
+    let insights: Vec<InsightSummary> = rows.iter().map(summary).collect();
+    let next_cursor =
+        insights.last().filter(|_| more).map(|last| Cursor::encode(List::Insights, last.updated_at, last.id));
+    Ok(Json(InsightList { insights, next_cursor }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/projects/{project_id}/insights",
+    operation_id = "insights_create",
+    tag = "analyses",
+    summary = "Enregistrer une analyse",
+    description = "Enregistre une définition (`docs/analyses.md`), avec les droits de lire ce qu'elle lit.",
+    params(("project_id" = i64, Path, description = "Identifiant du projet")),
+    request_body = NewInsight,
+    responses(
+        (status = 200, description = "L'analyse enregistrée.", body = Insight),
+        (status = 400, description = "Nom vide ou définition invalide (`bad_request`).", body = ErrorBody),
+    ),
+    security(("session" = []), ("jeton" = ["admin"]))
+)]
+pub async fn create(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(project): Path<i64>,
+    super::JsonBody(body): super::JsonBody<NewInsight>,
+) -> Result<Json<Insight>, AppError> {
+    let mut client = state.pool.get().await?;
+    let access =
+        authz::check(&**client, &principal, On::Project(project), Permission::ManageDefinitions, Resource::None)
+            .await?;
+    let name = named(&body.name)?;
+    let query = accepted(&**client, &principal, project, body.query).await?;
+    let tx = client.transaction().await?;
+    let id: i64 = tx
+        .query_one(
+            "INSERT INTO insights (project_id, name, kind, query, created_by) VALUES ($1, $2, $3, $4, $5) RETURNING id",
+            &[&project, &name, &query.kind(), &json!(query), &access.user_id()],
+        )
+        .await?
+        .get(0);
+    audit::record(&*tx, access.audit("insight.create").target("insight", id).after(traced(&name, &query))).await?;
+    let row = tx.query_one(&format!("SELECT {COLUMNS} FROM {TABLE} WHERE i.id = $1"), &[&id]).await?;
+    tx.commit().await?;
+    Ok(Json(Insight { summary: summary(&row), query: Some(query), restricted: false }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/projects/{project_id}/insights/{insight_id}",
+    operation_id = "insights_get",
+    tag = "analyses",
+    summary = "Lire une analyse enregistrée",
+    params(("project_id" = i64, Path, description = "Identifiant du projet"), ("insight_id" = i64, Path, description = "Identifiant de l'analyse")),
+    responses(
+        (status = 200, description = "L'analyse et sa définition.", body = Insight),
+        (status = 409, description = "Enregistrée par une version plus récente de Synalyse (`conflict`).", body = ErrorBody),
+    ),
+    security(("session" = []), ("jeton" = ["read"]), ("jeton" = ["read_personal"]), ("jeton" = ["admin"]))
+)]
+pub async fn get(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path((project, id)): Path<(i64, i64)>,
+) -> Result<Json<Insight>, AppError> {
+    let client = state.pool.get().await?;
+    authz::check(&**client, &principal, On::Project(project), Permission::ReadAnalytics, Resource::Insight(id)).await?;
+    let row = saved(&**client, project, id, "").await?;
+    Ok(Json(shown(&**client, &principal, project, &row).await?))
+}
+
+/// Analyse du projet, telle qu'en base. `lock` : `FOR UPDATE OF i`, avant de la modifier.
+async fn saved(client: &impl GenericClient, project: i64, id: i64, lock: &str) -> Result<Row, AppError> {
+    let text =
+        format!("SELECT {COLUMNS} FROM {TABLE} WHERE i.id = $1 AND i.project_id = $2 AND i.deleted_at IS NULL {lock}");
+    client.query_opt(&text, &[&id, &project]).await?.ok_or(AppError::NotFound)
+}
+
+#[utoipa::path(
+    patch,
+    path = "/projects/{project_id}/insights/{insight_id}",
+    operation_id = "insights_update",
+    tag = "analyses",
+    summary = "Modifier une analyse enregistrée",
+    description = "Change son nom, sa définition, ou les deux.",
+    params(("project_id" = i64, Path, description = "Identifiant du projet"), ("insight_id" = i64, Path, description = "Identifiant de l'analyse")),
+    request_body = InsightChanges,
+    responses(
+        (status = 200, description = "L'analyse modifiée.", body = Insight),
+        (status = 400, description = "Nom vide ou définition invalide (`bad_request`).", body = ErrorBody),
+        (status = 409, description = "Enregistrée par une version plus récente de Synalyse (`conflict`).", body = ErrorBody),
+    ),
+    security(("session" = []), ("jeton" = ["admin"]))
+)]
+pub async fn update(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path((project, id)): Path<(i64, i64)>,
+    super::JsonBody(body): super::JsonBody<InsightChanges>,
+) -> Result<Json<Insight>, AppError> {
+    let mut client = state.pool.get().await?;
+    let access =
+        authz::check(&**client, &principal, On::Project(project), Permission::ManageDefinitions, Resource::Insight(id))
+            .await?;
+    let name = body.name.as_deref().map(named).transpose()?;
+    let query = match body.query {
+        Some(query) => Some(accepted(&**client, &principal, project, query).await?),
+        None => None,
+    };
+    let tx = client.transaction().await?;
+    let row = saved(&*tx, project, id, "FOR UPDATE OF i").await?;
+    let before = definition(&row)?;
+    let (old, name) = (row.get::<_, String>(1), name.unwrap_or_else(|| row.get(1)));
+    let query = query.unwrap_or_else(|| before.clone());
+    let (before, after) = (traced(&old, &before), traced(&name, &query));
+    // Un enregistrement sans changement n'écrit rien, ni ici ni au journal.
+    if before != after {
+        tx.execute(
+            "UPDATE insights SET name = $2, kind = $3, query = $4, updated_at = now() WHERE id = $1",
+            &[&id, &name, &query.kind(), &json!(query)],
+        )
+        .await?;
+        audit::record(&*tx, access.audit("insight.update").target("insight", id).changes(&before, &after)).await?;
+    }
+    let row = saved(&*tx, project, id, "").await?;
+    tx.commit().await?;
+    Ok(Json(shown(&**client, &principal, project, &row).await?))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/projects/{project_id}/insights/{insight_id}",
+    operation_id = "insights_delete",
+    tag = "analyses",
+    summary = "Supprimer une analyse enregistrée",
+    params(("project_id" = i64, Path, description = "Identifiant du projet"), ("insight_id" = i64, Path, description = "Identifiant de l'analyse")),
+    responses((status = 200, description = "Analyse supprimée.", body = doc::Deleted)),
+    security(("session" = []), ("jeton" = ["admin"]))
+)]
+pub async fn delete(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path((project, id)): Path<(i64, i64)>,
+) -> Result<Json<Value>, AppError> {
+    let mut client = state.pool.get().await?;
+    let access =
+        authz::check(&**client, &principal, On::Project(project), Permission::ManageDefinitions, Resource::Insight(id))
+            .await?;
+    let tx = client.transaction().await?;
+    let row = tx
+        .query_opt(
+            "UPDATE insights SET deleted_at = now() WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL
+             RETURNING name, kind",
+            &[&id, &project],
+        )
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let before = json!({ "name": row.get::<_, String>(0), "kind": row.get::<_, String>(1) });
+    audit::record(&*tx, access.audit("insight.delete").target("insight", id).before(before)).await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "deleted": id })))
+}
+
+#[utoipa::path(
+    get,
+    path = "/projects/{project_id}/insights/{insight_id}/report",
+    operation_id = "insights_report",
+    tag = "analyses",
+    summary = "Calculer une analyse enregistrée",
+    description = "Calcule la définition sur sa période, ou sur celle que donne l'adresse. Les filtres s'ajoutent \
+                   aux conditions de la définition.",
+    params(
+        ("project_id" = i64, Path, description = "Identifiant du projet"),
+        ("insight_id" = i64, Path, description = "Identifiant de l'analyse"),
+        AnswerParams,
+        doc::FilterParams,
+    ),
+    responses(
+        (status = 200, description = "Une courbe par série, par formule et par valeur de la répartition.", body = Answer),
+        (status = 400, description = "Période ou filtre invalide, objectif disparu (`bad_request`).", body = ErrorBody),
+        (status = 409, description = "Enregistrée par une version plus récente de Synalyse (`conflict`).", body = ErrorBody),
+        (status = 503, description = "Calcul trop lourd (`too_heavy`), ou trop de calculs à la fois (`unavailable`).", body = ErrorBody),
+    ),
+    security(("session" = []), ("jeton" = ["read"]), ("jeton" = ["read_personal"]), ("jeton" = ["admin"]))
+)]
+pub async fn report(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path((project, id)): Path<(i64, i64)>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Response, AppError> {
+    let client = state.pool.get().await?;
+    let access =
+        authz::check(&**client, &principal, On::Project(project), Permission::ReadAnalytics, Resource::Insight(id))
+            .await?;
+    let query = definition(&saved(&**client, project, id, "").await?)?;
+    if query.reads_people() {
+        people(&**client, &principal, project, Resource::Insight(id)).await?;
+    }
+    answered(&state, client, access, query, &params).await
+}
+
+#[utoipa::path(
+    post,
+    path = "/projects/{project_id}/insights/preview",
+    operation_id = "insights_preview",
+    tag = "analyses",
+    summary = "Calculer une définition sans l'enregistrer",
+    description = "Lecture seule : la portée `read` suffit, sauf si la définition lit une propriété d'événement ou \
+                   de personne, ou le titre d'une page (`read_personal`).",
+    params(("project_id" = i64, Path, description = "Identifiant du projet"), AnswerParams, doc::FilterParams),
+    request_body = insight::Query,
+    responses(
+        (status = 200, description = "Une courbe par série, par formule et par valeur de la répartition.", body = Answer),
+        (status = 400, description = "Définition, période ou filtre invalide (`bad_request`).", body = ErrorBody),
+        (status = 503, description = "Calcul trop lourd (`too_heavy`), ou trop de calculs à la fois (`unavailable`).", body = ErrorBody),
+    ),
+    security(("session" = []), ("jeton" = ["read"]), ("jeton" = ["read_personal"]), ("jeton" = ["admin"]))
+)]
+pub async fn preview(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(project): Path<i64>,
+    Query(params): Query<HashMap<String, String>>,
+    super::JsonBody(query): super::JsonBody<insight::Query>,
+) -> Result<Response, AppError> {
+    let client = state.pool.get().await?;
+    let access =
+        authz::check(&**client, &principal, On::Project(project), Permission::ReadAnalytics, Resource::None).await?;
+    let query = query.checked().map_err(AppError::BadRequest)?;
+    if query.reads_people() {
+        people(&**client, &principal, project, Resource::None).await?;
+    }
+    answered(&state, client, access, query, &params).await
+}
+
+#[utoipa::path(
+    get,
+    path = "/projects/{project_id}/insights/catalog/events",
+    operation_id = "insights_events",
+    tag = "analyses",
+    summary = "Événements connus du site",
+    params(("project_id" = i64, Path, description = "Identifiant du projet")),
+    responses((status = 200, description = "Noms des événements des trente derniers jours, du plus fréquent au plus rare.", body = EventCatalog)),
+    security(("session" = []), ("jeton" = ["read"]), ("jeton" = ["read_personal"]), ("jeton" = ["admin"]))
+)]
+pub async fn events(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(project): Path<i64>,
+) -> Result<Response, AppError> {
+    let client = state.pool.get().await?;
+    let access =
+        authz::check(&**client, &principal, On::Project(project), Permission::ReadAnalytics, Resource::None).await?;
+    let scope = project_scope(&**client, project).await?;
+    drop(client);
+    let work: Work<EventCatalog> = Box::new(move |client| {
+        Box::pin(async move {
+            Ok(EventCatalog { events: catalog::events(client, &scope, Utc::now()).await?, rounded: scope.exempt })
+        })
+    });
+    suggested(&state, access, report::key(&("events", project, scope.exempt)), work).await
+}
+
+#[utoipa::path(
+    get,
+    path = "/projects/{project_id}/insights/catalog/properties",
+    operation_id = "insights_properties",
+    tag = "analyses",
+    summary = "Propriétés connues du site",
+    description = "Lues sur les 5 000 derniers événements ou les 5 000 dernières personnes : des suggestions, pas une \
+                   mesure. Les propriétés des personnes demandent la portée `read_personal`. Fermé (403) pour un site \
+                   mesuré sans bandeau.",
+    params(
+        ("project_id" = i64, Path, description = "Identifiant du projet"),
+        ("on" = String, Query, description = "`event` ou `person`."),
+        ("event" = Option<String>, Query, description = "Seulement celles de cet événement."),
+    ),
+    responses(
+        (status = 200, description = "Propriétés, de la plus fréquente à la plus rare.", body = PropertyCatalog),
+        (status = 400, description = "Paramètre invalide (`bad_request`).", body = ErrorBody),
+    ),
+    security(("session" = []), ("jeton" = ["read"]), ("jeton" = ["read_personal"]), ("jeton" = ["admin"]))
+)]
+pub async fn properties(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(project): Path<i64>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Response, AppError> {
+    let client = state.pool.get().await?;
+    let access =
+        authz::check(&**client, &principal, On::Project(project), Permission::ReadAnalytics, Resource::None).await?;
+    let Wanted { on, event, .. } = Wanted::parse(&params, false)?;
+    let scope = project_scope(&**client, project).await?;
+    described(&scope)?;
+    if on == insight::On::Person {
+        people(&**client, &principal, project, Resource::None).await?;
+    }
+    drop(client);
+    let key = report::key(&("properties", project, on, &event));
+    let work: Work<PropertyCatalog> = Box::new(move |client| {
+        Box::pin(async move {
+            let properties = catalog::properties(client, &scope, on, event.as_deref(), Utc::now()).await?;
+            Ok(PropertyCatalog { properties })
+        })
+    });
+    suggested(&state, access, key, work).await
+}
+
+#[utoipa::path(
+    get,
+    path = "/projects/{project_id}/insights/catalog/values",
+    operation_id = "insights_values",
+    tag = "analyses",
+    summary = "Valeurs connues d'une propriété",
+    description = "Lues sur les 5 000 derniers événements, visites ou personnes. Les valeurs d'une propriété d'événement \
+                   ou de personne, et les titres de page, demandent la portée `read_personal`. Fermé (403) pour un \
+                   site mesuré sans bandeau.",
+    params(
+        ("project_id" = i64, Path, description = "Identifiant du projet"),
+        ("on" = String, Query, description = "`event`, `page`, `session` ou `person`."),
+        ("key" = String, Query, description = "Propriété, ou trait de la page ou de la visite."),
+        ("event" = Option<String>, Query, description = "Seulement celles de cet événement."),
+        ("q" = Option<String>, Query, description = "Seulement celles qui contiennent ce texte."),
+    ),
+    responses(
+        (status = 200, description = "Cinquante valeurs au plus, de la plus fréquente à la plus rare.", body = ValueCatalog),
+        (status = 400, description = "Paramètre invalide (`bad_request`).", body = ErrorBody),
+    ),
+    security(("session" = []), ("jeton" = ["read"]), ("jeton" = ["read_personal"]), ("jeton" = ["admin"]))
+)]
+pub async fn values(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(project): Path<i64>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Response, AppError> {
+    let client = state.pool.get().await?;
+    let access =
+        authz::check(&**client, &principal, On::Project(project), Permission::ReadAnalytics, Resource::None).await?;
+    let Wanted { on, key, event, search } = Wanted::parse(&params, true)?;
+    let property = Property { on, key: key.unwrap_or_default() }.checked().map_err(AppError::BadRequest)?;
+    let scope = project_scope(&**client, project).await?;
+    described(&scope)?;
+    if insight::names_people(property.on, &property.key) {
+        people(&**client, &principal, project, Resource::None).await?;
+    }
+    drop(client);
+    let key = report::key(&("values", project, &property, &event, &search));
+    let work: Work<ValueCatalog> = Box::new(move |client| {
+        Box::pin(async move {
+            let (event, search) = (event.as_deref(), search.as_deref());
+            Ok(ValueCatalog { values: catalog::values(client, &scope, &property, event, search, Utc::now()).await? })
+        })
+    });
+    suggested(&state, access, key, work).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect()
+    }
+
+    #[test]
+    fn the_address_gives_a_period_or_nothing() {
+        let read = |pairs: &[(&str, &str)]| asked(&params(pairs));
+        assert_eq!(read(&[("browser", "Firefox")]).unwrap(), (None, false));
+        assert_eq!(read(&[("period", "7d"), ("refresh", "true")]).unwrap(), (Some(Period::Named(Preset::Days7)), true));
+        let days = Span { from: "2026-12-01".parse().unwrap(), to: "2026-12-07".parse().unwrap() };
+        assert_eq!(read(&[("from", "2026-12-01"), ("to", "2026-12-07")]).unwrap().0, Some(Period::Days(days)));
+        for wrong in [
+            &[("from", "2026-12-01")][..],
+            &[("from", "2026-12-07"), ("to", "2026-12-01")],
+            &[("from", "2026-12-01"), ("to", "2026-12-07"), ("period", "7d")],
+            &[("period", "6w")],
+            &[("refresh", "1")],
+            &[("navigateur", "Firefox")],
+        ] {
+            assert!(matches!(read(wrong), Err(AppError::BadRequest(_))), "{wrong:?}");
+        }
+    }
+
+    /// Le journal dit ce que lit une analyse, jamais la valeur d'une condition, et tout changement s'y voit.
+    #[test]
+    fn the_audit_trail_names_no_one() {
+        let query = |email: &str, chart: &str| -> insight::Query {
+            serde_json::from_value(json!({
+                "kind": "trends", "look": { "chart": chart },
+                "series": [{ "events": ["Commande"], "filters": [
+                    { "on": "person", "key": "email", "op": "is", "values": [email] }] }, { "goal": 3 }, {}],
+                "breakdown": { "by": [{ "on": "session", "key": "device" }] },
+            }))
+            .unwrap()
+        };
+        let one = traced("Ventes", &query("a@exemple.fr", "line"));
+        assert!(!one.to_string().contains("exemple"), "{one}");
+        assert_eq!(one["series"], json!([["Commande"], { "goal": 3 }, "*"]));
+        assert_eq!((&one["conditions"], &one["breakdown"]), (&json!(["person.email"]), &json!(["session.device"])));
+        assert_ne!(one["digest"], traced("Ventes", &query("b@exemple.fr", "line"))["digest"]);
+        assert_ne!(one["digest"], traced("Ventes", &query("a@exemple.fr", "bars"))["digest"]);
+        assert_eq!(one, traced("Ventes", &query("a@exemple.fr", "line")));
+    }
+}

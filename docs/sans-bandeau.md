@@ -56,13 +56,14 @@ Le mode **« Mesurer sans bandeau de consentement »** de Synalyse suit ces crit
 
 | Chiffre | Présentation |
 |---|---|
-| Totaux d'une période : visites, visiteurs, pages vues, événements, par jour | Exacts. Dès qu'un jour est archivé, les visiteurs d'une période de plusieurs jours sont estimés |
+| Totaux d'une période : visites, visiteurs, pages vues, par jour | Exacts. Dès qu'un jour est archivé, les visiteurs d'une période de plusieurs jours sont estimés |
+| Nombre total d'événements, par jour | À la dizaine, zéro sous cinq visiteurs : son écart avec les pages vues dirait sinon l'action d'un visiteur seul |
 | Durée moyenne, taux de rebond | Exacts à partir de cinq visiteurs, vides en dessous |
 | Pages, événements, sites de provenance, appareils, navigateurs, systèmes, langues | À la dizaine la plus proche ; les lignes de moins de cinq visiteurs ne sont pas nommées, mais comptées ensemble, à la dizaine aussi |
-| Objectifs, entonnoirs et parcours | À la dizaine, rien sous cinq visiteurs ; les taux et les abandons se calculent sur ces nombres. Le temps médian entre deux étapes est exact à partir de cinq visiteurs |
+| Objectifs, entonnoirs, parcours et [analyses](analyses.md) | À la dizaine, rien sous cinq visiteurs ; les taux et les abandons se calculent sur ces nombres. Le temps médian entre deux étapes est exact à partir de cinq visiteurs |
 | Visiteurs en ce moment | À la dizaine ; la dernière visite, à l'heure près |
 
-Sont fermés, pour tout le monde et quel que soit le rôle : les filtres (donc tout croisement entre une page, un appareil, une provenance), les canaux et les campagnes, le détail par heure, les étapes d'entonnoir définies par un motif (« commence par », « contient »…), les objectifs posés sur un début de chemin, la rétention, les fiches de visiteurs et les enregistrements. L'API répond `403` et dit pourquoi ([API](api.md)).
+Sont fermés, pour tout le monde et quel que soit le rôle : les filtres (donc tout croisement entre une page, un appareil, une provenance), les canaux et les campagnes, le détail par heure, les étapes d'entonnoir définies par un motif (« commence par », « contient »…), les objectifs posés sur un début de chemin, la rétention, les fiches de visiteurs et les enregistrements. Dans les analyses : les conditions, les répartitions, les calculs sur une propriété, l'assiduité et le cycle de vie. L'API répond `403` et dit pourquoi ([API](api.md)).
 
 ## Fiche d'auto-évaluation
 
@@ -87,7 +88,7 @@ Les critères sont cités d'après l'outil de la CNIL. Les écarts avec une mesu
 | | | Empreinte : une composante propre au site, par exemple le domaine visité, et une composante temporelle | Oui : le domaine visité et le sel du jour | – |
 | | | Aucun marquage qui récupère des informations personnelles, par un formulaire par exemple | Oui : le traceur ne lit aucun champ | – |
 | | Toute fonctionnalité visant à croiser, dédoubler ou mesurer un taux de couverture (« reach ») unifié d'un contenu est exclue | Désactivation de ces outils | Oui : aucune de ces fonctions n'existe | – |
-| Statistiques anonymes seulement | L'ensemble des rapports, à l'écran comme à l'export, comportent uniquement des statistiques anonymes | Agrégation et présentation à la dizaine la plus proche ; à défaut, une analyse qui justifie le caractère anonyme | Oui **≠** : tout nombre de visites qui porte un trait est à la dizaine, et rien ne se montre sous cinq visiteurs : listes, objectifs, entonnoirs, parcours. Les totaux d'une période restent exacts, ainsi que les durées à partir de cinq visiteurs, avec l'analyse ci-dessous | – |
+| Statistiques anonymes seulement | L'ensemble des rapports, à l'écran comme à l'export, comportent uniquement des statistiques anonymes | Agrégation et présentation à la dizaine la plus proche ; à défaut, une analyse qui justifie le caractère anonyme | Oui **≠** : tout nombre de visites qui porte un trait est à la dizaine, et rien ne se montre sous cinq visiteurs : listes, objectifs, entonnoirs, parcours. Les visites, les visiteurs et les pages vues d'une période restent exacts, ainsi que les durées à partir de cinq visiteurs, avec l'analyse ci-dessous | – |
 | | L'anonymisation est effective quels que soient les critères de sélection choisis (une combinaison de critères ne doit pas permettre d'isoler un utilisateur) | – | Oui **≠** : aucun filtre, donc aucune combinaison de page, d'appareil ou de provenance ; une étape d'entonnoir ou un objectif est une page ou une action précise. Seule la période se choisit : sur un site très peu visité, en comparer beaucoup peut isoler une visite, sans dire de qui ([voir ci-dessous](#ce-que-les-chiffres-disent-dune-personne)) | Ouvrir les chiffres aux seules personnes qui en ont besoin |
 | | Aucun suivi de la navigation d'un utilisateur unique n'est possible | Pas de rejeu de session | Oui **≠** : ni enregistrement, ni fiche, ni liste de visites. Un parcours ou un entonnoir ne se montre qu'à partir de cinq visiteurs ; une personne venue cinq jours différents en compte cinq ([voir ci-dessous](#ce-que-les-chiffres-disent-dune-personne)) | Ouvrir les chiffres aux seules personnes qui en ont besoin |
 | Droit d'opposition | Une modalité d'opposition | Bouton ou lien dans la politique de confidentialité | Oui : la case de `refus.js`, ou votre bouton | Poser la case sur votre page |

@@ -13,12 +13,14 @@ mod error;
 mod exempt;
 mod ids;
 mod ingest;
+mod insights;
 mod jobs;
 mod maint;
 mod meta;
 mod metrics;
 mod recording;
 mod referrer;
+mod report;
 mod request;
 mod security_txt;
 mod serve;
@@ -54,6 +56,8 @@ pub struct AppState {
     pub usage: Arc<recording::Usage>,
     /// Dernier résultat de `/readyz`, calculé une fois à la fois.
     pub readiness: Arc<status::ReadyCache>,
+    /// Places des analyses et réponses gardées.
+    pub reports: Arc<report::Reports>,
 }
 
 /// Connexions servies à la fois sur l'écoute interne de /metrics.
@@ -875,6 +879,7 @@ async fn serve(migrate: bool) -> Result<(), String> {
     if let Some(runner) = runner {
         tokio::spawn(jobs::run_periodically(runner));
     }
+    let reports = report::Reports::new(config.database_pool_size);
     let state = AppState {
         pool,
         config: Arc::new(config),
@@ -884,6 +889,7 @@ async fn serve(migrate: bool) -> Result<(), String> {
         salts: Arc::default(),
         usage: Arc::default(),
         readiness: Arc::default(),
+        reports: Arc::new(reports),
     };
     // Les écoutes d'abord : un serveur qui ne peut pas écouter s'arrête sans laisser de battement.
     let listener = tokio::net::TcpListener::bind(listen).await.map_err(|e| format!("écoute sur {listen} : {e}"))?;

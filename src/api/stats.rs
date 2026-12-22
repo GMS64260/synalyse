@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use chrono::{DateTime, Days, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Days, NaiveDate, Utc};
 use chrono_tz::Tz;
 use deadpool_postgres::{Client, Transaction};
 use serde::Serialize;
@@ -22,12 +22,13 @@ use super::cursor::{self, Cursor, List};
 use super::doc;
 use super::projects::{OPEN_PROJECTS, opens_all};
 use crate::AppState;
+use crate::analysis::period::same_time;
 use crate::auth::Principal;
 use crate::authz::{self, On, Permission, Resource};
 use crate::error::{AppError, ErrorBody};
 use crate::exempt;
 use crate::store::pg::audience::{self, Audience, Dimension, Rank, Totals};
-use crate::store::{DayRange, Filters, ProjectScope, QueryContext, day_start};
+use crate::store::{DayRange, Filters, ProjectScope, QueryContext};
 
 const MAX_RANGE_DAYS: i64 = 800;
 /// Journées de site au plus par page de l'aperçu, soit 1 Mio de réponse environ : une longue période
@@ -330,14 +331,8 @@ fn comparable(range: &DayRange, previous: DayRange, tz: Tz, now: DateTime<Utc>) 
     if now >= range.end {
         return Some(previous);
     }
-    let local = now.with_timezone(&tz).naive_local();
-    let day = local.date().checked_sub_signed(range.from - previous.from)?;
-    let end = match tz.from_local_datetime(&day.and_time(local.time())).latest() {
-        Some(same_time) => same_time.with_timezone(&Utc),
-        // Heure sautée ce jour-là par le passage à l'heure d'été : même durée depuis minuit.
-        None => day_start(day, tz)? + (now - day_start(local.date(), tz)?),
-    };
-    Some(DayRange { to: day, end, ..previous })
+    let day = now.with_timezone(&tz).date_naive().checked_sub_signed(range.from - previous.from)?;
+    Some(DayRange { to: day, end: same_time(day, tz, now)?, ..previous })
 }
 
 /// `GET orgs/{org_id}/overview` : tous les sites de l'organisation sur une même période.

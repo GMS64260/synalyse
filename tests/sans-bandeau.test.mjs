@@ -97,7 +97,11 @@ test('les listes sont arrondies à la dizaine, les totaux exacts', async () => {
   const exact = await read();
   await setMode(cookie, site, true);
 
-  assert.deepEqual(shown.summary, exact.summary);
+  // Visites, visiteurs et pages vues sont exacts. Les événements, dont l'écart avec les pages vues dirait celui
+  // d'un visiteur seul, sont à la dizaine.
+  const whole = (one) => ({ ...one, events: one.visitors < 5 ? 0 : rounded(one.events) });
+  assert.deepEqual(shown.summary, { ...whole(exact.summary), by_day: exact.summary.by_day.map(whole) });
+  assert.ok(shown.summary.by_day.some((d) => d.events === 0 && d.pageviews > 0));
   for (const dim of DIMS) {
     const [list, reference] = [shown.lists[dim], exact.lists[dim]];
     const volume = dim === 'page' ? 'pageviews' : dim === 'event' ? 'count' : 'sessions';
@@ -323,7 +327,8 @@ test('une visite reçue ne garde ni identité, ni campagne, ni propriété libre
   assert.equal(sent.status, 204);
   const today = dayIn('UTC');
   const summary = () => call('GET', url(project, `/stats/summary?from=${today}&to=${today}`), { cookie }).then((r) => r.body);
-  assert.equal((await eventually(summary, (s) => s.events === 3)).events, 3);
+  const received = await eventually(summary, (s) => s.pageviews === 1);
+  assert.deepEqual([received.sessions, received.pageviews, received.events], [1, 1, 0]);
 
   const [session] = await rows(`SELECT * FROM sessions WHERE project_id = ${project.id}`);
   assert.deepEqual(
@@ -468,12 +473,12 @@ test('l\'historique Matomo suit les mêmes règles', { skip: PSQL && CLI ? false
   assert.deepEqual(await rows(`SELECT name, props FROM events WHERE project_id = ${project.id} ORDER BY name`), [
     { name: '$matomo_goal', props: { goal_id: 3 } }, { name: '$pageview', props: null },
   ]);
-  // Une conversion n'est pas une action ; sans bandeau, l'écart entre les deux la dirait.
+  // Une conversion n'est pas une action ; sans bandeau, rien ne la dit.
   const { token } = await newToken(cookie, project.id, 'read');
   const actions = async () => (await (await fetch(`${BASE}/index.php`, { method: 'POST', body: new URLSearchParams({
     module: 'API', format: 'JSON', method: 'VisitsSummary.get', token_auth: token, idSite: matomo, period: 'day', date: day,
   }) })).json()).nb_actions;
-  assert.equal(await actions(), 2);
+  assert.equal(await actions(), 1);
   await setMode(cookie, project, false);
   assert.equal(await actions(), 1);
 });

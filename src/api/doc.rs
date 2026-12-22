@@ -44,7 +44,7 @@ pub const PREFIX: &str = "/api/v1";
     info(
         title = "API de Synalyse",
         description = "API JSON de l'interface et des intégrations de Synalyse : comptes, organisations, \
-                       projets, jetons, mesure d'audience, objectifs, entonnoirs, personnes et \
+                       projets, jetons, mesure d'audience, objectifs, analyses, entonnoirs, personnes et \
                        enregistrements. Authentification par la session de l'interface (cookie \
                        `synalyse_session`) ou par un jeton d'API (`Authorization: Bearer syn_…`) limité à \
                        un projet, ou à ceux d'une organisation, et à une portée. Erreurs : `{\"error\": {\"code\", \"message\"}}`, codes \
@@ -88,6 +88,16 @@ pub const PREFIX: &str = "/api/v1";
         super::goals::report,
         super::goals::update,
         super::goals::delete,
+        super::insights::list,
+        super::insights::create,
+        super::insights::get,
+        super::insights::update,
+        super::insights::delete,
+        super::insights::report,
+        super::insights::preview,
+        super::insights::events,
+        super::insights::properties,
+        super::insights::values,
         super::product::list_funnels,
         super::product::create_funnel,
         super::product::preview_funnel,
@@ -114,6 +124,7 @@ pub const PREFIX: &str = "/api/v1";
         (name = "jetons", description = "Jetons d'API d'un projet, ou de tous ceux d'une organisation."),
         (name = "audience", description = "Mesure d'audience : résumés, répartitions, temps réel."),
         (name = "objectifs", description = "Objectifs et leurs conversions."),
+        (name = "analyses", description = "Tendances, assiduité et cycle de vie : enregistrées ou calculées à la volée."),
         (name = "analyse produit", description = "Entonnoirs, parcours et rétention."),
         (name = "personnes", description = "Visiteurs reconnus (consentement ou utilisateur identifié)."),
         (name = "enregistrements", description = "Enregistrements de session."),
@@ -451,7 +462,7 @@ pub struct SupportGrant {
     /// Projet ouvert, ou null pour tous.
     project_id: Option<i64>,
     project_name: Option<String>,
-    /// Le support peut créer et modifier les objectifs et les entonnoirs.
+    /// Le support peut créer et modifier les objectifs, les entonnoirs et les analyses.
     write: bool,
     /// Le support voit les personnes et les enregistrements.
     personal_data: bool,
@@ -1058,6 +1069,36 @@ mod tests {
         for scheme in ["session", "jeton", "jeton_organisation"] {
             assert!(spec["components"]["securitySchemes"][scheme].is_object(), "{scheme}");
         }
+    }
+
+    /// Deux types décrits sous un même nom n'en feraient qu'un : le second effacerait le premier, sans rien dire.
+    #[test]
+    fn described_types_have_distinct_names() {
+        fn sources(dir: &std::path::Path, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    sources(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(std::fs::read_to_string(&path).unwrap());
+                }
+            }
+        }
+        let mut files = Vec::new();
+        sources(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        let described = regex::Regex::new(
+            r"#\[derive\([^)]*ToSchema[^)]*\)\]((?:\s*(?:#\[[^\n]*\]|///[^\n]*))*)\s*(?:pub(?:\([a-z]+\))? )?(?:struct|enum) (\w+)",
+        )
+        .unwrap();
+        let renamed = regex::Regex::new(r"#\[schema\([^\n]*\bas = (\w+)").unwrap();
+        let mut names = BTreeSet::new();
+        for text in &files {
+            for one in described.captures_iter(text) {
+                let name = renamed.captures(&one[1]).map_or_else(|| one[2].to_string(), |c| c[1].to_string());
+                assert!(names.insert(name.clone()), "{name} décrit deux types : renommez-en un par #[schema(as = …)]");
+            }
+        }
+        assert!(names.len() > 60, "types lus : {}", names.len());
     }
 
     /// `docs/openapi.json` est la description générée par ce code : la CI échoue sinon.

@@ -66,21 +66,23 @@ Le `code` est stable : un client décide d'après lui (ou d'après le statut HTT
 | 422 | `invalid_body` | Corps JSON lisible mais de forme inattendue (champ manquant, mauvais type). |
 | 429 | `too_many_requests` | Trop de tentatives (connexion, par adresse électronique ou par adresse IP) : réessayez plus tard. |
 | 500 | `internal` | Erreur interne, journalisée par le serveur avec l'identifiant de la requête (`X-Request-Id`). |
-| 503 | `unavailable` | Service momentanément indisponible : partition du mois en cours de création pendant un import, serveur saturé (budget d'octets en vol plein), import déjà en cours, trop de connexions en cours de vérification. `Retry-After` dit quand réessayer. |
+| 503 | `unavailable` | Service momentanément indisponible : partition du mois en cours de création pendant un import, serveur saturé (budget d'octets en vol plein), import déjà en cours, trop de connexions en cours de vérification, plusieurs analyses déjà en calcul. `Retry-After` dit quand réessayer. |
+| 503 | `too_heavy` | Analyse trop lourde pour aboutir : plus de trente secondes, ou trop de place sur le disque. Sans `Retry-After` : la même demande échouerait encore, le message dit quoi réduire. |
 
-Un code nouveau n'apparaît qu'avec un statut nouveau ; un client qui reçoit un code qu'il ne connaît pas se fie au statut HTTP.
+Un code nouveau n'apparaît qu'avec un statut nouveau ou sur une route nouvelle ; un client qui reçoit un code qu'il ne connaît pas se fie au statut HTTP.
 
 ## Site mesuré sans bandeau
 
 Un site créé sans rien préciser est mesuré sans bandeau de consentement : `exempt_mode` vaut `true` dans le projet, dans `GET /api/v1/me` et dans l'aperçu de l'organisation. `PATCH /api/v1/projects/{project_id}` le change. Ce que ce mode garde et pourquoi : [Mesurer sans bandeau](sans-bandeau.md). Dans l'API, quel que soit l'appelant :
 
-- **Fermé (`403`)** : tout filtre sur un rapport, les dimensions `channel` et `utm_…`, `interval=hour`, une étape d'entonnoir autre que `equals`, un objectif `page_prefix`, la rétention, les personnes et les enregistrements. Un enregistrement déjà pris reste supprimable ; un objectif `page_prefix` créé avant ce mode vaut `0` dans le rapport.
-- **Arrondi** : `rounded` vaut `true` dans les répartitions, le temps réel, les objectifs, les entonnoirs et les parcours. Leurs nombres sont à la dizaine la plus proche ; leur ordre, leurs taux et leurs abandons se calculent sur ces nombres. Sous cinq visiteurs, un objectif, une étape ou un passage vaut `0`, quel que soit le nombre de visites. Une répartition réunit ses lignes de moins de cinq visiteurs dans `others`, quel que soit `limit` : `labels` en donne le nombre, puis vient celui qui s'additionne, `sessions`, `pageviews` ou `count` selon la dimension. Tous deux sont à la dizaine : `0` ne veut pas dire que rien ne manque. `next_after_drop` et `dropped_sessions` d'un entonnoir sont vides, et `max_nodes` d'un parcours est sans effet.
-- **Exact** : les totaux d'une période et la série par jour (les visiteurs de plusieurs jours sont estimés dès qu'un jour est archivé : `visitors_estimated`). Dans les rapports arrondis, le nombre de visites de la période (`sessions` d'un objectif, `sessions_in_period` d'un entonnoir ou d'un parcours) et le temps médian entre deux étapes, donné à partir de cinq visiteurs.
+- **Fermé (`403`)** : tout filtre sur un rapport, les dimensions `channel` et `utm_…`, `interval=hour`, une étape d'entonnoir autre que `equals`, un objectif `page_prefix`, la rétention, les personnes et les enregistrements ; dans les [analyses](analyses.md), les conditions, les répartitions, les calculs autres que `total`, `visitors` et `sessions`, l'assiduité, le cycle de vie et le catalogue des propriétés et des valeurs. Un enregistrement déjà pris reste supprimable ; un objectif `page_prefix` créé avant ce mode vaut `0` dans le rapport.
+- **Arrondi** : `rounded` vaut `true` dans les répartitions, le temps réel, les objectifs, les entonnoirs, les parcours et les analyses. Leurs nombres sont à la dizaine la plus proche ; leur ordre, leurs taux et leurs abandons se calculent sur ces nombres. Sous cinq visiteurs, un objectif, une étape ou un passage vaut `0`, quel que soit le nombre de visites. Une répartition réunit ses lignes de moins de cinq visiteurs dans `others`, quel que soit `limit` : `labels` en donne le nombre, puis vient celui qui s'additionne, `sessions`, `pageviews` ou `count` selon la dimension. Tous deux sont à la dizaine : `0` ne veut pas dire que rien ne manque. `next_after_drop` et `dropped_sessions` d'un entonnoir sont vides, et `max_nodes` d'un parcours est sans effet.
+- **Exact** : les visites, les visiteurs et les pages vues d'une période, au total et par jour (les visiteurs de plusieurs jours sont estimés dès qu'un jour est archivé : `visitors_estimated`). Dans les rapports arrondis, le nombre de visites de la période (`sessions` d'un objectif, `sessions_in_period` d'un entonnoir ou d'un parcours) et le temps médian entre deux étapes, donné à partir de cinq visiteurs.
+- **À la dizaine, `0` sous cinq visiteurs** : `events`, au total et par jour. Son écart avec les pages vues dirait sinon l'action d'un visiteur seul. Il peut donc être inférieur à `pageviews`.
 - **`null` sous cinq visiteurs** : `bounce_rate` et `avg_session_seconds`. Un client l'affiche comme « non donné », pas comme zéro.
 - **À l'heure près** : `last_visit_at`.
 - **Refusé à l'écriture (`400`)** : une conservation de plus de 760 jours.
-- **Rapports compatibles Matomo** : mêmes règles ; `Referrers.getReferrerType` rend une liste vide, et `nb_actions` compte aussi les conversions d'objectifs.
+- **Rapports compatibles Matomo** : mêmes règles ; `Referrers.getReferrerType` rend une liste vide. `nb_actions` compte aussi les conversions d'objectifs ; il est à la dizaine, sans descendre sous `nb_pageviews`.
 
 ## Pagination
 
@@ -98,10 +100,11 @@ Les totaux qui accompagnent une liste (`total`, `users`, `stored_bytes`) ne sont
 | `GET /api/v1/projects/{project_id}/visitors` | dernière visite, de la plus récente à la plus ancienne | 1 à 200, 50 par défaut |
 | `GET /api/v1/projects/{project_id}/visitors/{visitor_id}/events` | instant, du plus récent au plus ancien | 1 à 500, 100 par défaut |
 | `GET /api/v1/projects/{project_id}/recordings` | début, du plus récent au plus ancien | 1 à 200, 50 par défaut |
+| `GET /api/v1/projects/{project_id}/insights` | dernière modification, de la plus récente à la plus ancienne | 1 à 200, 50 par défaut |
 | `GET /api/v1/orgs/{org_id}/audit` | instant, du plus récent au plus ancien | 1 à 200, 50 par défaut |
 | `GET /api/v1/orgs/{org_id}/overview` | création du site, du plus récent au plus ancien | 1 à 100, 50 par défaut ; moins si la période est longue (10 000 journées de site par page) |
 
-Les autres listes (projets, jetons, membres, objectifs, entonnoirs, accès du support) restent bornées par nature et ne sont pas paginées. Les rapports (répartitions, parcours) se bornent par leurs propres paramètres (`limit`, `depth`, `max_nodes`).
+Les autres listes (projets, jetons, membres, objectifs, entonnoirs, accès du support) restent bornées par nature et ne sont pas paginées. Les rapports (répartitions, parcours) se bornent par leurs propres paramètres (`limit`, `depth`, `max_nodes`), et les analyses par leur définition ([limites](analyses.md#limites)).
 
 ## Formats
 

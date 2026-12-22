@@ -83,7 +83,7 @@ Sans numéro, `synalyse migrate verify` fait la vérification générale d'une b
 
 Revenir à la version précédente, c'est restaurer la sauvegarde : l'ancien binaire ne reconnaît pas le schéma 9 et ne doit pas être relancé sur une base migrée.
 
-Deux définitions changent avec la migration 9. `nb_actions` (API compatible Matomo) ne compte plus les conversions d'objectifs, sauf pour un site mesuré sans bandeau, où l'écart en donnerait le nombre exact. Un ancien événement personnalisé dont le nom commence par `$`, préfixe désormais réservé aux événements système, n'est plus compté ni comme action ni comme événement personnalisé ; le rapport de `migrate verify` en donne le nombre.
+Deux définitions changent avec la migration 9. `nb_actions` (API compatible Matomo) ne compte plus les conversions d'objectifs, sauf pour un site mesuré sans bandeau, où elles y restent et où le nombre est à la dizaine. Un ancien événement personnalisé dont le nom commence par `$`, préfixe désormais réservé aux événements système, n'est plus compté ni comme action ni comme événement personnalisé ; le rapport de `migrate verify` en donne le nombre.
 
 En développement, `bin/dev reprise` rejoue ce parcours sur une base d'essai au schéma 8 (`tests/reprise/0008.sql`) et compare les réponses de l'API avant et après.
 
@@ -216,7 +216,7 @@ Associez le même identifiant de site et le même fuseau horaire sur les deux se
 node bin/compare-matomo.mjs 3 2026-11-01 2026-11-21 --sans 2026-11-11
 ```
 
-Les bornes sont incluses. Le rapport compare les visites, les visiteurs uniques (somme des uniques de chaque jour), les pages vues et les actions, en total et par jour, puis les visites par source, les dix premières pages de chaque côté par chemin sans paramètres, et les événements suivis. `--sans` écarte des jours de tous les totaux, séparés par des virgules. `--json` écrit à la place les totaux seuls, sans chemin de page ni nom d’événement : de quoi les archiver. Si le site est mesuré sans bandeau dans Synalyse, seuls les totaux se comparent : ses listes sont arrondies à la dizaine et ses sources ne sont pas données. Ses actions comprennent les conversions d'objectifs, que Matomo compte à part. Les jetons sont envoyés uniquement dans le corps des requêtes de rapports.
+Les bornes sont incluses. Le rapport compare les visites, les visiteurs uniques (somme des uniques de chaque jour), les pages vues et les actions, en total et par jour, puis les visites par source, les dix premières pages de chaque côté par chemin sans paramètres, et les événements suivis. `--sans` écarte des jours de tous les totaux, séparés par des virgules. `--json` écrit à la place les totaux seuls, sans chemin de page ni nom d’événement : de quoi les archiver. Si le site est mesuré sans bandeau dans Synalyse, seuls les totaux se comparent : ses listes sont arrondies à la dizaine et ses sources ne sont pas données. Ses actions sont à la dizaine et comprennent les conversions d'objectifs, que Matomo compte à part. Les jetons sont envoyés uniquement dans le corps des requêtes de rapports.
 
 ## Exclure ses propres visites
 

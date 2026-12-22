@@ -248,9 +248,9 @@ impl Totals {
         }
         let average = if self.visits > 0 { self.seconds / self.visits as f64 } else { 0.0 };
         let shown = !scope.hides(self.visitors);
-        // Sans bandeau, un nombre de conversions est arrondi : l'écart avec tous les événements, connus
-        // ailleurs, le donnerait exact. Les conversions sont donc comptées ici.
-        let actions = if scope.exempt { self.events } else { self.actions };
+        // Sans bandeau, les événements sont arrondis, conversions comprises : l'écart avec un compte sans elles
+        // les donnerait. Une page vue, elle, est comptée exactement.
+        let actions = if scope.exempt { self.events.max(self.pageviews) } else { self.actions };
         let mut totals = json!({"nb_visits": self.visits, "nb_actions": actions, "nb_pageviews": self.pageviews,
             "bounce_count": shown.then_some(self.bounces), "sum_visit_length": shown.then_some(self.seconds),
             "avg_time_on_site": shown.then_some(average)});

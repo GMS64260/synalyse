@@ -9,6 +9,7 @@ mod admin;
 mod cursor;
 pub mod doc;
 mod goals;
+mod insights;
 pub mod matomo;
 mod people;
 mod product;
@@ -88,6 +89,16 @@ pub fn router() -> Router<AppState> {
         .route("/projects/{project_id}/goals", get(goals::list).post(goals::create))
         .route("/projects/{project_id}/goals/report", get(goals::report))
         .route("/projects/{project_id}/goals/{goal_id}", put(goals::update).delete(goals::delete))
+        .route("/projects/{project_id}/insights", get(insights::list).post(insights::create))
+        .route("/projects/{project_id}/insights/preview", post(insights::preview))
+        .route("/projects/{project_id}/insights/catalog/events", get(insights::events))
+        .route("/projects/{project_id}/insights/catalog/properties", get(insights::properties))
+        .route("/projects/{project_id}/insights/catalog/values", get(insights::values))
+        .route(
+            "/projects/{project_id}/insights/{insight_id}",
+            get(insights::get).patch(insights::update).delete(insights::delete),
+        )
+        .route("/projects/{project_id}/insights/{insight_id}/report", get(insights::report))
         .route("/projects/{project_id}/funnels", get(product::list_funnels).post(product::create_funnel))
         .route("/projects/{project_id}/funnels/preview", post(product::preview_funnel))
         .route("/projects/{project_id}/funnels/{funnel_id}", put(product::update_funnel).delete(product::delete_funnel))

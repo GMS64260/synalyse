@@ -23,6 +23,49 @@ pub struct GoalReport {
     pub sessions: i64,
 }
 
+/// Règle d'un objectif : ce qui le remplit.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Goal {
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
+    pub value: String,
+}
+
+/// Objectif actif du projet, s'il existe encore.
+pub async fn find(client: &impl GenericClient, project: i64, id: i64) -> Result<Option<Goal>, AppError> {
+    let row = client
+        .query_opt(
+            "SELECT id, name, kind, value FROM goals WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL",
+            &[&id, &project],
+        )
+        .await?;
+    Ok(row.map(|r| Goal { id: r.get(0), name: r.get(1), kind: r.get(2), value: r.get(3) }))
+}
+
+/// Vrai quand l'événement `e` remplit l'objectif dont ces expressions SQL donnent la règle ; `legacy` donne les
+/// noms de `LEGACY_SYSTEM_NAMES`. Un objectif « événement » nommé comme un ancien événement du pont Matomo
+/// (outlink, download, matomo_goal) continue de compter ces événements sous leur nom système. Une page vue
+/// n'est jamais un événement, même pour un objectif enregistré sous le nom « $pageview ». En mode sans
+/// bandeau, un début de chemin ne compte rien.
+pub(crate) fn matches_sql(scope: &QueryContext, kind: &str, value: &str, legacy: &str) -> String {
+    let by_prefix = !scope.exempt;
+    format!(
+        "CASE {kind}
+             WHEN 'page' THEN e.name = '{PAGEVIEW}' AND e.path = {value}
+             WHEN 'page_prefix' THEN {by_prefix} AND e.name = '{PAGEVIEW}' AND starts_with(e.path, {value})
+             WHEN 'event' THEN e.name <> '{PAGEVIEW}'
+                               AND (e.name = {value} OR ({value} = ANY({legacy}) AND e.name = '$' || {value}))
+             WHEN 'matomo' THEN e.name = '$matomo_goal' AND e.props->>'goal_id' = {value}
+         END"
+    )
+}
+
+/// Anciens noms du pont Matomo, tels que [`matches_sql`] les attend.
+pub(crate) fn legacy_names() -> Vec<String> {
+    LEGACY_SYSTEM_NAMES.iter().map(|name| name.to_string()).collect()
+}
+
 /// Conversions de chaque objectif actif du projet, triés par nom. En mode sans bandeau, à la dizaine
 /// comme une ligne de liste, et rien sous cinq visiteurs : un objectif peut viser n'importe quelle page,
 /// et se calcule aussi sur le passé. Celui qui vise un début de chemin, créé avant ce mode, y vaut zéro.
@@ -37,11 +80,7 @@ pub async fn report(
     let project = sql.bind(scope.id);
     let lower = sql.bind(range.start);
     let upper = sql.bind(range.events_end());
-    let legacy = sql.bind(LEGACY_SYSTEM_NAMES.iter().map(|n| n.to_string()).collect::<Vec<String>>());
-    let by_prefix = !scope.exempt;
-    // Un objectif « événement » nommé comme un ancien événement du pont Matomo (outlink, download,
-    // matomo_goal) continue de compter ces événements sous leur nom système. Une page vue n'est
-    // jamais un événement, même pour un objectif enregistré sous le nom « $pageview ».
+    let matches = matches_sql(scope, "g.kind", "g.value", &sql.bind(legacy_names()));
     sql.text = format!(
         "WITH selected AS (SELECT id, name, kind, value FROM goals WHERE project_id = {project} AND deleted_at IS NULL),
               visits AS (SELECT s.id, s.actor_id FROM sessions s WHERE {filter}),
@@ -49,13 +88,7 @@ pub async fn report(
                   SELECT g.id, COUNT(*) AS hits, COUNT(DISTINCT e.session_id) AS converted,
                          COUNT(DISTINCT v.actor_id) AS visitors
                   FROM events e JOIN visits v ON v.id = e.session_id
-                  JOIN selected g ON CASE g.kind
-                      WHEN 'page' THEN e.name = '{PAGEVIEW}' AND e.path = g.value
-                      WHEN 'page_prefix' THEN {by_prefix} AND e.name = '{PAGEVIEW}' AND starts_with(e.path, g.value)
-                      WHEN 'event' THEN e.name <> '{PAGEVIEW}'
-                                        AND (e.name = g.value OR (g.value = ANY({legacy}) AND e.name = '$' || g.value))
-                      WHEN 'matomo' THEN e.name = '$matomo_goal' AND e.props->>'goal_id' = g.value
-                  END
+                  JOIN selected g ON {matches}
                   WHERE e.project_id = {project} AND e.ts >= {lower} AND e.ts < {upper}
                   GROUP BY g.id)
          SELECT g.id, g.name, g.kind, g.value, COALESCE(c.hits, 0), COALESCE(c.converted, 0),

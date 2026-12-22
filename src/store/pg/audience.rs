@@ -53,10 +53,30 @@ impl Totals {
         self.bounces += day.bounces;
         self.seconds += day.seconds;
     }
+
+    /// Les totaux tels qu'ils se montrent. Sans bandeau, visites, visiteurs et pages vues restent exacts ; les
+    /// événements sont à la dizaine, et nuls sous cinq visiteurs : ôter les pages vues d'un compte exact dirait
+    /// l'événement d'un visiteur seul.
+    fn shown(mut self, scope: &QueryContext) -> Self {
+        for count in [&mut self.events, &mut self.actions] {
+            *count = if scope.hides(self.visitors) { 0 } else { scope.rounded(*count) };
+        }
+        self
+    }
 }
 
 /// Totaux des visites détaillées de la période, filtres compris.
 pub async fn totals(
+    client: &impl GenericClient,
+    scope: &QueryContext,
+    range: &DayRange,
+    filters: &Filters,
+) -> Result<Totals, AppError> {
+    Ok(counted(client, scope, range, filters).await?.shown(scope))
+}
+
+/// Les mêmes, avant tout arrondi.
+async fn counted(
     client: &impl GenericClient,
     scope: &QueryContext,
     range: &DayRange,
@@ -80,7 +100,8 @@ pub async fn daily(
     let day = session_day(&sql.bind(scope.tz.name().to_string()));
     sql.text =
         format!("SELECT {day} AS bucket, {METRICS} FROM sessions s WHERE {filter} GROUP BY bucket ORDER BY bucket");
-    Ok(client.query(&sql.text, &sql.refs()).await?.iter().map(|r| (r.get(0), Totals::from_row(r, 1))).collect())
+    let rows = client.query(&sql.text, &sql.refs()).await?;
+    Ok(rows.iter().map(|r| (r.get(0), Totals::from_row(r, 1).shown(scope))).collect())
 }
 
 /// Série par heure locale (0 à 23) d'une journée.
@@ -97,7 +118,8 @@ pub async fn hourly(
         "SELECT EXTRACT(HOUR FROM s.anchor_at AT TIME ZONE {tz})::int AS bucket, {METRICS}
            FROM sessions s WHERE {filter} GROUP BY bucket ORDER BY bucket"
     );
-    Ok(client.query(&sql.text, &sql.refs()).await?.iter().map(|r| (r.get(0), Totals::from_row(r, 1))).collect())
+    let rows = client.query(&sql.text, &sql.refs()).await?;
+    Ok(rows.iter().map(|r| (r.get(0), Totals::from_row(r, 1).shown(scope))).collect())
 }
 
 /// Journée lue soit sur les visites détaillées, soit sur les agrégats archivés.
@@ -110,6 +132,17 @@ pub struct AudienceDay {
 
 /// Chaque journée de la période, sans filtre : détail et archives réunis.
 pub async fn audience_days(
+    client: &impl GenericClient,
+    scope: &QueryContext,
+    range: &DayRange,
+) -> Result<Vec<AudienceDay>, AppError> {
+    let mut days = counted_days(client, scope, range).await?;
+    days.iter_mut().for_each(|day| day.totals = day.totals.shown(scope));
+    Ok(days)
+}
+
+/// Les mêmes, avant tout arrondi.
+async fn counted_days(
     client: &impl GenericClient,
     scope: &QueryContext,
     range: &DayRange,
@@ -151,16 +184,19 @@ pub struct Audience {
 /// Lit l'audience d'une période entière. Le résumé d'un site et l'aperçu d'une organisation passent
 /// par ici, donc rendent les mêmes chiffres.
 pub async fn whole(client: &impl GenericClient, scope: &QueryContext, range: &DayRange) -> Result<Audience, AppError> {
-    let mut sum = totals(client, scope, range, &Filters::default()).await?;
+    let mut sum = counted(client, scope, range, &Filters::default()).await?;
     let detailed = sum.sessions;
-    let days = audience_days(client, scope, range).await?;
+    let mut days = counted_days(client, scope, range).await?;
     let mut archived_days = 0;
-    for day in days.iter().filter(|day| day.archived) {
-        sum.add(&day.totals);
-        archived_days += 1;
+    for day in &mut days {
+        if day.archived {
+            sum.add(&day.totals);
+            archived_days += 1;
+        }
+        day.totals = day.totals.shown(scope);
     }
     let estimated = archived_days > 1 || (archived_days == 1 && detailed > 0);
-    Ok(Audience { totals: sum, archived_days, estimated, days })
+    Ok(Audience { totals: sum.shown(scope), archived_days, estimated, days })
 }
 
 /// Nombre de journées archivées dans la période.

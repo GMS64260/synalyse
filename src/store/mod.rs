@@ -246,6 +246,13 @@ impl Filters {
         Ok(filters)
     }
 
+    /// Vrai si ce paramètre d'une requête HTTP est un filtre.
+    pub fn knows(param: &str) -> bool {
+        param == "page"
+            || TextDim::ALL.iter().any(|(name, _)| *name == param)
+            || IntDim::ALL.iter().any(|(name, _)| *name == param)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.text.is_empty() && self.int.is_empty() && self.page.is_none()
     }

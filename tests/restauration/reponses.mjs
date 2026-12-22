@@ -4,7 +4,7 @@
 //   node tests/restauration/reponses.mjs --comparer <fichier>   interroge le serveur sur la base
 //                                                               restaurée et compare, sans écart admis.
 // Les projets les plus récents des deux comptes d'essai : réglages, audience, objectifs, entonnoirs,
-// rétention, personnes et leur fil, enregistrements et leurs événements (qui viennent du dossier de
+// rétention, analyses enregistrées, personnes et leur fil, enregistrements et leurs événements (qui viennent du dossier de
 // données restauré), jetons, membres, journal d'audit (sans les connexions, que la capture elle-même
 // ajoute). La période couvre les 800 jours qui finissent aujourd'hui : capture et comparaison se font
 // le même jour.
@@ -40,7 +40,7 @@ async function collecter() {
     const me = await get('me', `${API}/me`);
     me.projects?.sort((a, b) => a.id - b.id);
     for (const org of me.organizations) {
-      for (const prefix of ['project.', 'token.', 'goal.', 'funnel.', 'recording.', 'member.']) {
+      for (const prefix of ['project.', 'token.', 'goal.', 'funnel.', 'insight.', 'recording.', 'member.']) {
         await get(`org ${org.id} audit ${prefix}`, `${API}/orgs/${org.id}/audit?action=${prefix}&limit=100`);
       }
       await get(`org ${org.id} support`, `${API}/orgs/${org.id}/support`);
@@ -58,6 +58,14 @@ async function collecter() {
       await get(`${p.id} conversions`, `${root}/goals/report?${range}`);
       const funnels = await get(`${p.id} entonnoirs`, `${root}/funnels`);
       for (const f of funnels.funnels ?? []) await get(`${p.id} entonnoir ${f.id}`, `${root}/funnels/${f.id}/report?${range}`);
+      const insights = await get(`${p.id} analyses`, `${root}/insights?limit=200`);
+      for (const one of insights.insights ?? []) {
+        await get(`${p.id} analyse ${one.id}`, `${root}/insights/${one.id}`);
+        const report = await get(`${p.id} calcul ${one.id}`, `${root}/insights/${one.id}/report?${range}&refresh=true`);
+        // L'instant du calcul, et celui où s'arrête la période comparée, avancent d'une lecture à l'autre.
+        delete report.computed_at;
+        delete report.compared?.until;
+      }
       await get(`${p.id} parcours`, `${root}/paths?${range}`);
       await get(`${p.id} rétention`, `${root}/retention?${range}&unit=month`);
       if (['owner', 'admin'].includes(project.role)) {

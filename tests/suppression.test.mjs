@@ -65,6 +65,7 @@ test('un site supprimé se ferme aussitôt, puis il n\'en reste que le journal d
   await call('PATCH', root, { cookie, body: { recording: { enabled: true }, matomo_site_id: 1_000_000 + project.id } });
   await call('POST', `${root}/goals`, { cookie, body: { name: 'Devis', kind: 'page', value: '/devis' } });
   await call('POST', `${root}/funnels`, { cookie, body: { name: 'Achat', steps: [{ kind: 'page', pattern: '/' }, { kind: 'page', pattern: '/devis' }] } });
+  await call('POST', `${root}/insights`, { cookie, body: { name: 'Visites', query: { kind: 'trends', series: [{}] } } });
   const admin = await newToken(cookie, project.id, 'admin');
   const recording = '0123456789abcdef0123456789abcdef';
   const sent = await fetch(`${BASE}/r?k=${project.public_key}&rid=${recording}`, {
@@ -76,7 +77,7 @@ test('un site supprimé se ferme aussitôt, puis il n\'en reste que le journal d
   });
   assert.equal(sent.status, 204);
   const before = await remains(project.id);
-  for (const table of ['events', 'sessions', 'persons', 'person_distinct_ids', 'goals', 'funnels', 'api_tokens', 'recordings', 'projects']) {
+  for (const table of ['events', 'sessions', 'persons', 'person_distinct_ids', 'goals', 'funnels', 'insights', 'api_tokens', 'recordings', 'projects']) {
     assert.ok(before[table] > 0, `${table} : ${JSON.stringify(before)}`);
   }
 

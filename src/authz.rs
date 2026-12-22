@@ -14,8 +14,8 @@
 //! - **Support** : un compte du personnel (`users.support_staff`) n'a aucun droit propre sur les
 //!   organisations dont il n'est pas membre. Un administrateur de l'organisation lui ouvre un
 //!   accès borné dans le temps (`support_grants`), en lecture seule par défaut, avec ou sans les
-//!   personnes et les enregistrements ; « avec modifications » ne couvre que les objectifs et les
-//!   entonnoirs, jamais les réglages d'un site. Chaque action passée par cet accès est écrite au
+//!   personnes et les enregistrements ; « avec modifications » ne couvre que les objectifs, les
+//!   entonnoirs et les analyses, jamais les réglages d'un site. Chaque action passée par cet accès est écrite au
 //!   journal d'audit de l'organisation, qui le lit, avec la personne ou l'enregistrement consulté.
 //!
 //! Un projet inconnu, d'une autre organisation ou fermé à l'utilisateur donne la même réponse
@@ -47,7 +47,7 @@ pub enum Permission {
     ReadAccount,
     /// Voir un projet et ses réglages.
     ReadProject,
-    /// Lire les analyses : audience, objectifs, entonnoirs, parcours, rétention.
+    /// Lire les analyses : audience, tendances, objectifs, entonnoirs, parcours, rétention.
     ReadAnalytics,
     /// Voir les personnes : liste, fiche, fil d'activité.
     ViewPeople,
@@ -55,7 +55,7 @@ pub enum Permission {
     ViewRecordings,
     /// Supprimer un enregistrement.
     DeleteRecordings,
-    /// Gérer les objectifs et les entonnoirs.
+    /// Gérer les objectifs, les entonnoirs et les analyses enregistrées.
     ManageDefinitions,
     /// Importer des événements datés.
     Ingest,
@@ -286,6 +286,7 @@ pub enum Resource<'a> {
     Recording(&'a str),
     Goal(i64),
     Funnel(i64),
+    Insight(i64),
     Token(i64),
     User(i64),
     Grant(i64),
@@ -300,6 +301,7 @@ impl Resource<'_> {
             Self::Recording(id) => Some(("recording", id.to_string())),
             Self::Goal(id) => Some(("goal", id.to_string())),
             Self::Funnel(id) => Some(("funnel", id.to_string())),
+            Self::Insight(id) => Some(("insight", id.to_string())),
             Self::Token(id) => Some(("token", id.to_string())),
             Self::User(id) => Some(("user", id.to_string())),
             Self::Grant(id) => Some(("support_grant", id.to_string())),

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "API de Synalyse",
-    "description": "API JSON de l'interface et des intégrations de Synalyse : comptes, organisations, projets, jetons, mesure d'audience, objectifs, entonnoirs, personnes et enregistrements. Authentification par la session de l'interface (cookie `synalyse_session`) ou par un jeton d'API (`Authorization: Bearer syn_…`) limité à un projet, ou à ceux d'une organisation, et à une portée. Erreurs : `{\"error\": {\"code\", \"message\"}}`, codes stables. Pagination par curseur opaque (`cursor`, `limit`, `next_cursor`). Versions et dépréciation : `docs/api.md` du dépôt.",
+    "description": "API JSON de l'interface et des intégrations de Synalyse : comptes, organisations, projets, jetons, mesure d'audience, objectifs, analyses, entonnoirs, personnes et enregistrements. Authentification par la session de l'interface (cookie `synalyse_session`) ou par un jeton d'API (`Authorization: Bearer syn_…`) limité à un projet, ou à ceux d'une organisation, et à une portée. Erreurs : `{\"error\": {\"code\", \"message\"}}`, codes stables. Pagination par curseur opaque (`cursor`, `limit`, `next_cursor`). Versions et dépréciation : `docs/api.md` du dépôt.",
     "license": {
       "name": "AGPL-3.0-or-later",
       "identifier": "AGPL-3.0-or-later"
@@ -4112,6 +4112,1614 @@
         ]
       }
     },
+    "/api/v1/projects/{project_id}/insights": {
+      "get": {
+        "tags": [
+          "analyses"
+        ],
+        "summary": "Lister les analyses enregistrées",
+        "operationId": "insights_list",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Celles dont le nom contient ce texte.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Analyses par page, de 1 à 200 (50 par défaut).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "`next_cursor` de la page précédente.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Analyses, de la dernière modifiée à la plus ancienne.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InsightList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Curseur invalide (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "jeton": [
+              "read"
+            ]
+          },
+          {
+            "jeton": [
+              "read_personal"
+            ]
+          },
+          {
+            "jeton": [
+              "admin"
+            ]
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "analyses"
+        ],
+        "summary": "Enregistrer une analyse",
+        "description": "Enregistre une définition (`docs/analyses.md`), avec les droits de lire ce qu'elle lit.",
+        "operationId": "insights_create",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewInsight"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "L'analyse enregistrée.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Insight"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Nom vide ou définition invalide (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Corps reçu trop lentement (`request_timeout`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Corps trop gros (`payload_too_large`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Corps qui n'est pas du JSON (`unsupported_media_type`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Corps JSON de forme inattendue (`invalid_body`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "jeton": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/insights/{insight_id}": {
+      "get": {
+        "tags": [
+          "analyses"
+        ],
+        "summary": "Lire une analyse enregistrée",
+        "operationId": "insights_get",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "insight_id",
+            "in": "path",
+            "description": "Identifiant de l'analyse",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "L'analyse et sa définition.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Insight"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Paramètre ou corps illisible (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Enregistrée par une version plus récente de Synalyse (`conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "jeton": [
+              "read"
+            ]
+          },
+          {
+            "jeton": [
+              "read_personal"
+            ]
+          },
+          {
+            "jeton": [
+              "admin"
+            ]
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "analyses"
+        ],
+        "summary": "Supprimer une analyse enregistrée",
+        "operationId": "insights_delete",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "insight_id",
+            "in": "path",
+            "description": "Identifiant de l'analyse",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Analyse supprimée.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Deleted"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Paramètre ou corps illisible (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "jeton": [
+              "admin"
+            ]
+          }
+        ]
+      },
+      "patch": {
+        "tags": [
+          "analyses"
+        ],
+        "summary": "Modifier une analyse enregistrée",
+        "description": "Change son nom, sa définition, ou les deux.",
+        "operationId": "insights_update",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "insight_id",
+            "in": "path",
+            "description": "Identifiant de l'analyse",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InsightChanges"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "L'analyse modifiée.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Insight"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Nom vide ou définition invalide (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Corps reçu trop lentement (`request_timeout`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Enregistrée par une version plus récente de Synalyse (`conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Corps trop gros (`payload_too_large`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Corps qui n'est pas du JSON (`unsupported_media_type`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Corps JSON de forme inattendue (`invalid_body`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "jeton": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/insights/{insight_id}/report": {
+      "get": {
+        "tags": [
+          "analyses"
+        ],
+        "summary": "Calculer une analyse enregistrée",
+        "description": "Calcule la définition sur sa période, ou sur celle que donne l'adresse. Les filtres s'ajoutent aux conditions de la définition.",
+        "operationId": "insights_report",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "insight_id",
+            "in": "path",
+            "description": "Identifiant de l'analyse",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "period",
+            "in": "query",
+            "description": "Période, à la place de celle de la définition.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Preset"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Ou premier jour (AAAA-MM-JJ), dans le fuseau du projet, avec `to`.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Dernier jour, compris ; trois ans au plus après `from`.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "refresh",
+            "in": "query",
+            "description": "`true` : refait le calcul au lieu de rendre une réponse gardée (une minute, ou dix si la période est finie).",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "channel",
+            "in": "query",
+            "description": "Canal : 0 direct, 1 moteur de recherche, 2 réseau social, 3 site référent, 4 campagne, 5 assistant d'IA.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "device",
+            "in": "query",
+            "description": "Appareil : 0 inconnu, 1 ordinateur, 2 téléphone, 3 tablette.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "referrer",
+            "in": "query",
+            "description": "Hôte du site référent.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "utm_source",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "utm_medium",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "utm_campaign",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "browser",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "os",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "lang",
+            "in": "query",
+            "description": "Langue du navigateur.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "entry",
+            "in": "query",
+            "description": "Chemin de la page d'entrée.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "exit",
+            "in": "query",
+            "description": "Chemin de la page de sortie.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "description": "Visites passées par ce chemin de page.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Une courbe par série, par formule et par valeur de la répartition.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Answer"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Période ou filtre invalide, objectif disparu (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Enregistrée par une version plus récente de Synalyse (`conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Calcul trop lourd (`too_heavy`), ou trop de calculs à la fois (`unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "jeton": [
+              "read"
+            ]
+          },
+          {
+            "jeton": [
+              "read_personal"
+            ]
+          },
+          {
+            "jeton": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/insights/preview": {
+      "post": {
+        "tags": [
+          "analyses"
+        ],
+        "summary": "Calculer une définition sans l'enregistrer",
+        "description": "Lecture seule : la portée `read` suffit, sauf si la définition lit une propriété d'événement ou de personne, ou le titre d'une page (`read_personal`).",
+        "operationId": "insights_preview",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "period",
+            "in": "query",
+            "description": "Période, à la place de celle de la définition.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Preset"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Ou premier jour (AAAA-MM-JJ), dans le fuseau du projet, avec `to`.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Dernier jour, compris ; trois ans au plus après `from`.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "refresh",
+            "in": "query",
+            "description": "`true` : refait le calcul au lieu de rendre une réponse gardée (une minute, ou dix si la période est finie).",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "channel",
+            "in": "query",
+            "description": "Canal : 0 direct, 1 moteur de recherche, 2 réseau social, 3 site référent, 4 campagne, 5 assistant d'IA.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "device",
+            "in": "query",
+            "description": "Appareil : 0 inconnu, 1 ordinateur, 2 téléphone, 3 tablette.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "referrer",
+            "in": "query",
+            "description": "Hôte du site référent.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "utm_source",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "utm_medium",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "utm_campaign",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "browser",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "os",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "lang",
+            "in": "query",
+            "description": "Langue du navigateur.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "entry",
+            "in": "query",
+            "description": "Chemin de la page d'entrée.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "exit",
+            "in": "query",
+            "description": "Chemin de la page de sortie.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "description": "Visites passées par ce chemin de page.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InsightQuery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Une courbe par série, par formule et par valeur de la répartition.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Answer"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Définition, période ou filtre invalide (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Corps reçu trop lentement (`request_timeout`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Corps trop gros (`payload_too_large`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Corps qui n'est pas du JSON (`unsupported_media_type`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Corps JSON de forme inattendue (`invalid_body`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Calcul trop lourd (`too_heavy`), ou trop de calculs à la fois (`unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "jeton": [
+              "read"
+            ]
+          },
+          {
+            "jeton": [
+              "read_personal"
+            ]
+          },
+          {
+            "jeton": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/insights/catalog/events": {
+      "get": {
+        "tags": [
+          "analyses"
+        ],
+        "summary": "Événements connus du site",
+        "operationId": "insights_events",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Noms des événements des trente derniers jours, du plus fréquent au plus rare.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EventCatalog"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Paramètre ou corps illisible (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "jeton": [
+              "read"
+            ]
+          },
+          {
+            "jeton": [
+              "read_personal"
+            ]
+          },
+          {
+            "jeton": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/insights/catalog/properties": {
+      "get": {
+        "tags": [
+          "analyses"
+        ],
+        "summary": "Propriétés connues du site",
+        "description": "Lues sur les 5 000 derniers événements ou les 5 000 dernières personnes : des suggestions, pas une mesure. Les propriétés des personnes demandent la portée `read_personal`. Fermé (403) pour un site mesuré sans bandeau.",
+        "operationId": "insights_properties",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "on",
+            "in": "query",
+            "description": "`event` ou `person`.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "event",
+            "in": "query",
+            "description": "Seulement celles de cet événement.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Propriétés, de la plus fréquente à la plus rare.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PropertyCatalog"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Paramètre invalide (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "jeton": [
+              "read"
+            ]
+          },
+          {
+            "jeton": [
+              "read_personal"
+            ]
+          },
+          {
+            "jeton": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/insights/catalog/values": {
+      "get": {
+        "tags": [
+          "analyses"
+        ],
+        "summary": "Valeurs connues d'une propriété",
+        "description": "Lues sur les 5 000 derniers événements, visites ou personnes. Les valeurs d'une propriété d'événement ou de personne, et les titres de page, demandent la portée `read_personal`. Fermé (403) pour un site mesuré sans bandeau.",
+        "operationId": "insights_values",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "on",
+            "in": "query",
+            "description": "`event`, `page`, `session` ou `person`.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "key",
+            "in": "query",
+            "description": "Propriété, ou trait de la page ou de la visite.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "event",
+            "in": "query",
+            "description": "Seulement celles de cet événement.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Seulement celles qui contiennent ce texte.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cinquante valeurs au plus, de la plus fréquente à la plus rare.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValueCatalog"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Paramètre invalide (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "jeton": [
+              "read"
+            ]
+          },
+          {
+            "jeton": [
+              "read_personal"
+            ]
+          },
+          {
+            "jeton": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
     "/api/v1/projects/{project_id}/funnels": {
       "get": {
         "tags": [
@@ -6395,6 +8003,170 @@
           }
         }
       },
+      "Answer": {
+        "type": "object",
+        "description": "Réponse d'une analyse.",
+        "required": [
+          "kind",
+          "from",
+          "to",
+          "interval",
+          "axis",
+          "incomplete",
+          "lines",
+          "unread",
+          "rounded",
+          "computed_at"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "`trends`, `stickiness` ou `lifecycle`."
+          },
+          "from": {
+            "type": "string",
+            "format": "date",
+            "description": "Premier et dernier jour lus, dans le fuseau du site."
+          },
+          "to": {
+            "type": "string",
+            "format": "date"
+          },
+          "interval": {
+            "$ref": "#/components/schemas/Interval",
+            "description": "Pas retenu : celui de la définition, ou celui que le serveur a choisi."
+          },
+          "axis": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Début de chaque pas : `2026-12-01`, ou `2026-12-01T13:00` au pas de l'heure. Pour l'assiduité, le nombre\nde pas : `1`, `2`, `3`…"
+          },
+          "incomplete": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "description": "Rangs des pas entamés : coupés par la période, par le début de la mesure, ou en cours."
+          },
+          "compared": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Compared",
+                "description": "Période à laquelle celle-ci se compare."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AnswerLine"
+            },
+            "description": "Une courbe par série, puis par formule, et par valeur de la répartition."
+          },
+          "unread": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Unread"
+            },
+            "description": "Événements laissés de côté : leur propriété à calculer est donnée, mais n'est pas un nombre."
+          },
+          "rounded": {
+            "type": "boolean",
+            "description": "Site mesuré sans bandeau : hors totaux du site, les nombres sont à la dizaine la plus proche, et nuls sous\ncinq visiteurs."
+          },
+          "measured_from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date",
+            "description": "Premier jour mesuré ; null si le site n'a encore rien reçu."
+          },
+          "detail_from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date",
+            "description": "Premier jour dont le détail existe encore ; null si rien n'est archivé. Avant lui, seuls les totaux du site\nse lisent."
+          },
+          "computed_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "AnswerLine": {
+        "type": "object",
+        "required": [
+          "id",
+          "labels",
+          "rest",
+          "adds",
+          "estimated",
+          "values"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Lettre de la série, `F1` à `F9` d'une formule, ou étape du cycle de vie : `new`, `returning`, `back`, `gone`."
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Valeur de chaque critère de la répartition ; vide sans répartition. Un critère non renseigné vaut `\"\"`."
+          },
+          "rest": {
+            "type": "boolean",
+            "description": "Tout ce qui n'est pas dans les valeurs montrées."
+          },
+          "adds": {
+            "type": "boolean",
+            "description": "Ses valeurs s'additionnent, d'un pas ou d'une courbe à l'autre : un cumul, un empilement ou des parts ont\nun sens."
+          },
+          "estimated": {
+            "type": "boolean",
+            "description": "Des visiteurs y sont additionnés d'un jour à l'autre : un majorant."
+          },
+          "values": {
+            "type": "array",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            },
+            "description": "Une valeur par pas ; null quand elle n'existe pas (moyenne sans événement, détail effacé, avant la mesure)."
+          },
+          "total": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Valeur sur toute la période, calculée à part : des visiteurs ne s'additionnent pas."
+          },
+          "previous": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Previous"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
       "AuditActor": {
         "type": "object",
         "required": [
@@ -6658,6 +8430,61 @@
           }
         }
       },
+      "CatalogEvent": {
+        "type": "object",
+        "description": "Événement connu du site.",
+        "required": [
+          "name",
+          "count"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Nombre de fois sur les trente derniers jours."
+          }
+        }
+      },
+      "CatalogProperty": {
+        "type": "object",
+        "description": "Propriété connue du site.",
+        "required": [
+          "key",
+          "count",
+          "numeric"
+        ],
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Nombre d'événements, ou de personnes, de l'échantillon qui l'ont."
+          },
+          "numeric": {
+            "type": "boolean",
+            "description": "Toutes ses valeurs y sont des nombres : elle se somme, se moyenne."
+          }
+        }
+      },
+      "Chart": {
+        "type": "string",
+        "enum": [
+          "line",
+          "area",
+          "bars",
+          "stacked",
+          "cumulative",
+          "number",
+          "totals",
+          "shares",
+          "table"
+        ]
+      },
       "Closed": {
         "type": "object",
         "required": [
@@ -6695,6 +8522,74 @@
             "description": "Visiteurs revenus, période après période ; la première vaut `size`."
           }
         }
+      },
+      "Compare": {
+        "type": "string",
+        "enum": [
+          "previous",
+          "year"
+        ]
+      },
+      "Compared": {
+        "type": "object",
+        "required": [
+          "from",
+          "to",
+          "axis"
+        ],
+        "properties": {
+          "from": {
+            "type": "string",
+            "format": "date"
+          },
+          "to": {
+            "type": "string",
+            "format": "date"
+          },
+          "axis": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Ses pas répondent un à un à ceux de la période. Un mois peut en avoir un de plus ou de moins."
+          },
+          "until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Instant où elle s'arrête quand la période court encore : une matinée se compare à une matinée. Null si\nelle est lue entière."
+          }
+        }
+      },
+      "Condition": {
+        "type": "object",
+        "required": [
+          "on",
+          "key",
+          "op"
+        ],
+        "properties": {
+          "on": {
+            "$ref": "#/components/schemas/PropertySource"
+          },
+          "key": {
+            "type": "string",
+            "description": "Nom de la propriété, ou trait de la page ou de la visite."
+          },
+          "op": {
+            "$ref": "#/components/schemas/Op"
+          },
+          "values": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Toujours des textes, même pour un nombre ou une date."
+          }
+        },
+        "additionalProperties": false
       },
       "CreatedToken": {
         "type": "object",
@@ -6816,7 +8711,7 @@
       },
       "ErrorCode": {
         "type": "string",
-        "description": "Code stable d'une erreur de l'API. Chaque statut HTTP d'erreur a le sien ; un client\ndécide d'après ce code, jamais d'après le message.",
+        "description": "Code stable d'une erreur de l'API : un client décide d'après lui, jamais d'après le message. Un\nstatut HTTP peut en porter plusieurs ; le premier de [`ErrorCode::ALL`] est celui des refus d'axum.",
         "enum": [
           "bad_request",
           "unauthorized",
@@ -6831,7 +8726,8 @@
           "invalid_body",
           "too_many_requests",
           "internal",
-          "unavailable"
+          "unavailable",
+          "too_heavy"
         ]
       },
       "ErrorDetail": {
@@ -6848,6 +8744,26 @@
           "message": {
             "type": "string",
             "description": "Explication destinée à une personne, en français ; peut changer d'une version à l'autre."
+          }
+        }
+      },
+      "EventCatalog": {
+        "type": "object",
+        "description": "Événements connus du site.",
+        "required": [
+          "events",
+          "rounded"
+        ],
+        "properties": {
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CatalogEvent"
+            }
+          },
+          "rounded": {
+            "type": "boolean",
+            "description": "Site mesuré sans bandeau : nombres à la dizaine, événements de moins de cinq visiteurs tus."
           }
         }
       },
@@ -6913,6 +8829,46 @@
             "description": "Visite de l'événement, en texte ; null hors visite."
           }
         }
+      },
+      "Figure": {
+        "type": "string",
+        "enum": [
+          "total",
+          "average",
+          "last"
+        ]
+      },
+      "Format": {
+        "type": "string",
+        "enum": [
+          "number",
+          "percent",
+          "euro",
+          "seconds"
+        ]
+      },
+      "FormulaDef": {
+        "type": "object",
+        "required": [
+          "expr"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "`F1` à `F9`. Le serveur la numérote si elle ne l'est pas."
+          },
+          "expr": {
+            "type": "string",
+            "description": "`A/B*100` : quatre opérations, des parenthèses et les lettres des séries."
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
       },
       "Funnel": {
         "type": "object",
@@ -7226,6 +9182,24 @@
           }
         }
       },
+      "Group": {
+        "type": "object",
+        "required": [
+          "filters"
+        ],
+        "properties": {
+          "match": {
+            "$ref": "#/components/schemas/Matching"
+          },
+          "filters": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Condition"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
       "HourPoint": {
         "type": "object",
         "required": [
@@ -7459,6 +9433,253 @@
           }
         }
       },
+      "Insight": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/InsightSummary"
+          },
+          {
+            "type": "object",
+            "required": [
+              "restricted"
+            ],
+            "properties": {
+              "query": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightQuery",
+                    "description": "Sa définition ; null si `restricted`."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "restricted": {
+                "type": "boolean",
+                "description": "Vrai si elle lit des propriétés qui peuvent nommer quelqu'un, et que l'appelant n'a pas le droit de voir\nles personnes : ni sa définition ni son résultat ne lui sont ouverts."
+              }
+            }
+          }
+        ],
+        "description": "Analyse enregistrée."
+      },
+      "InsightBreakdown": {
+        "type": "object",
+        "description": "Ventilation : une courbe par valeur des critères réunis.",
+        "required": [
+          "by"
+        ],
+        "properties": {
+          "by": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Property"
+            },
+            "description": "De 1 à 3 critères."
+          },
+          "limit": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Valeurs montrées (10 par défaut, 50 au plus) ; le reste est réuni."
+          }
+        },
+        "additionalProperties": false
+      },
+      "InsightChanges": {
+        "type": "object",
+        "description": "Ce qui change dans une analyse ; un champ absent reste tel quel.",
+        "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Nom (100 caractères au plus)."
+          },
+          "query": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/InsightQuery"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "InsightList": {
+        "type": "object",
+        "description": "Page d'analyses, de la dernière modifiée à la plus ancienne.",
+        "required": [
+          "insights"
+        ],
+        "properties": {
+          "insights": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InsightSummary"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Curseur de la page suivante ; null à la dernière."
+          }
+        }
+      },
+      "InsightQuery": {
+        "oneOf": [
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Trends"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "trends"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Stickiness"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "stickiness"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Lifecycle"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "lifecycle"
+                    ]
+                  }
+                }
+              }
+            ]
+          }
+        ],
+        "description": "Analyse d'un site. `kind` dit laquelle."
+      },
+      "InsightSummary": {
+        "type": "object",
+        "description": "Analyse enregistrée, sans sa définition.",
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "name": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`trends`, `stickiness` ou `lifecycle`."
+          },
+          "created_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Nom de qui l'a créée ; null si un jeton l'a fait, ou si son compte n'existe plus."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "Interval": {
+        "type": "string",
+        "enum": [
+          "hour",
+          "day",
+          "week",
+          "month"
+        ]
+      },
+      "Lifecycle": {
+        "type": "object",
+        "description": "Cycle de vie : à chaque pas, les personnes reconnues nouvelles, fidèles, revenues ou parties.",
+        "required": [
+          "series"
+        ],
+        "properties": {
+          "series": {
+            "$ref": "#/components/schemas/Series"
+          },
+          "interval": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Interval"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "where": {
+            "$ref": "#/components/schemas/Where"
+          },
+          "period": {
+            "$ref": "#/components/schemas/Period"
+          },
+          "look": {
+            "$ref": "#/components/schemas/Look"
+          }
+        },
+        "additionalProperties": false
+      },
       "Login": {
         "type": "object",
         "description": "Identifiants de connexion.",
@@ -7475,6 +9696,71 @@
           }
         }
       },
+      "Look": {
+        "type": "object",
+        "description": "Affichage : sans effet sur le calcul.",
+        "properties": {
+          "chart": {
+            "$ref": "#/components/schemas/Chart"
+          },
+          "format": {
+            "$ref": "#/components/schemas/Format"
+          },
+          "decimals": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "prefix": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Texte devant ou derrière chaque nombre, douze caractères au plus."
+          },
+          "suffix": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "targets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Target"
+            },
+            "description": "Seuils dessinés sur le graphique, cinq au plus."
+          },
+          "figure": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Figure",
+                "description": "Ce que montre l'affichage en grand chiffre."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "smooth": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Moyenne glissante, en jours : 7 ou 28.",
+            "minimum": 0
+          },
+          "values": {
+            "type": "boolean",
+            "description": "Écrit les valeurs sur le graphique."
+          }
+        },
+        "additionalProperties": false
+      },
       "MatchOp": {
         "type": "string",
         "enum": [
@@ -7483,6 +9769,33 @@
           "starts_with",
           "ends_with",
           "regex"
+        ]
+      },
+      "Matching": {
+        "type": "string",
+        "enum": [
+          "all",
+          "any"
+        ]
+      },
+      "Math": {
+        "type": "string",
+        "enum": [
+          "total",
+          "visitors",
+          "sessions",
+          "active_7d",
+          "active_30d",
+          "per_visitor",
+          "sum",
+          "avg",
+          "min",
+          "max",
+          "median",
+          "p75",
+          "p90",
+          "p95",
+          "p99"
         ]
       },
       "Me": {
@@ -7692,6 +10005,24 @@
           }
         }
       },
+      "NewInsight": {
+        "type": "object",
+        "description": "Analyse à enregistrer.",
+        "required": [
+          "name",
+          "query"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Nom (100 caractères au plus)."
+          },
+          "query": {
+            "$ref": "#/components/schemas/InsightQuery"
+          }
+        },
+        "additionalProperties": false
+      },
       "NewProject": {
         "type": "object",
         "description": "Projet à créer.",
@@ -7765,6 +10096,29 @@
             "minimum": 0
           }
         }
+      },
+      "Op": {
+        "type": "string",
+        "description": "Comparaison. `is` et `is_not` comparent à l'identique ; les autres ne regardent pas la casse. Une\ncomparaison négative retient aussi ce qui n'a pas la propriété.",
+        "enum": [
+          "is",
+          "is_not",
+          "contains",
+          "not_contains",
+          "starts_with",
+          "ends_with",
+          "matches",
+          "not_matches",
+          "gt",
+          "gte",
+          "lt",
+          "lte",
+          "between",
+          "before",
+          "after",
+          "set",
+          "not_set"
+        ]
       },
       "OrgPatch": {
         "type": "object",
@@ -8012,6 +10366,17 @@
           }
         }
       },
+      "Period": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/Preset"
+          },
+          {
+            "$ref": "#/components/schemas/Span"
+          }
+        ],
+        "description": "Période d'une analyse : un nom, ou deux dates."
+      },
       "PeriodFigures": {
         "type": "object",
         "description": "Chiffres d'une période.",
@@ -8059,6 +10424,48 @@
           "visitors_estimated": {
             "type": "boolean",
             "description": "Visiteurs additionnés sur plusieurs journées archivées : un majorant."
+          }
+        }
+      },
+      "Preset": {
+        "type": "string",
+        "description": "Période nommée. Toutes finissent aujourd'hui, sauf `yesterday` et `last_month`.",
+        "enum": [
+          "today",
+          "yesterday",
+          "7d",
+          "14d",
+          "30d",
+          "90d",
+          "month",
+          "last_month",
+          "12m",
+          "year"
+        ]
+      },
+      "Previous": {
+        "type": "object",
+        "required": [
+          "values"
+        ],
+        "properties": {
+          "values": {
+            "type": "array",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            }
+          },
+          "total": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Null si la période comparée n'est pas entièrement connue : l'écart serait faux."
           }
         }
       },
@@ -8312,6 +10719,48 @@
           "admin",
           "owner",
           "support"
+        ]
+      },
+      "Property": {
+        "type": "object",
+        "description": "Une propriété, et où la lire.",
+        "required": [
+          "on",
+          "key"
+        ],
+        "properties": {
+          "on": {
+            "$ref": "#/components/schemas/PropertySource"
+          },
+          "key": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "PropertyCatalog": {
+        "type": "object",
+        "description": "Propriétés connues du site.",
+        "required": [
+          "properties"
+        ],
+        "properties": {
+          "properties": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CatalogProperty"
+            }
+          }
+        }
+      },
+      "PropertySource": {
+        "type": "string",
+        "description": "Où lire une propriété.",
+        "enum": [
+          "event",
+          "page",
+          "session",
+          "person"
         ]
       },
       "Realtime": {
@@ -8724,6 +11173,69 @@
           "admin"
         ]
       },
+      "Series": {
+        "type": "object",
+        "description": "Ce que compte une série : des événements, une page ou un objectif, et comment. Sans l'un des trois, elle\ncompte tout le site.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Lettre de la série, `A` à `Z`, que citent les formules. Le serveur la donne si elle manque ; elle ne\npasse jamais à une autre série de la même analyse."
+          },
+          "events": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Noms d'événements, l'un ou l'autre. `$pageview` est une page vue."
+          },
+          "page": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Page, par son chemin exact, sans paramètre."
+          },
+          "goal": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Objectif du site, par son identifiant."
+          },
+          "math": {
+            "$ref": "#/components/schemas/Math"
+          },
+          "property": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Property",
+                "description": "Propriété à calculer, pour `sum`, `avg`, `min`, `max`, `median` et les centiles. Les valeurs qui ne sont\npas des nombres ne comptent pas. Seules les propriétés d'événement s'y prêtent."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "filters": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Condition"
+            },
+            "description": "Conditions propres à la série, toutes à remplir."
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
       "Server": {
         "type": "object",
         "required": [
@@ -8936,6 +11448,25 @@
           }
         }
       },
+      "Span": {
+        "type": "object",
+        "description": "Jours, à l'heure du site, bornes comprises.",
+        "required": [
+          "from",
+          "to"
+        ],
+        "properties": {
+          "from": {
+            "type": "string",
+            "format": "date"
+          },
+          "to": {
+            "type": "string",
+            "format": "date"
+          }
+        },
+        "additionalProperties": false
+      },
       "StepDef": {
         "type": "object",
         "required": [
@@ -9022,6 +11553,41 @@
             "description": "Visites qui ont abandonné là, en exemple ; aucune pour un site mesuré sans bandeau."
           }
         }
+      },
+      "Stickiness": {
+        "type": "object",
+        "description": "Assiduité : combien de personnes reconnues ont fait un événement pendant 1, 2, 3… pas de la période.",
+        "required": [
+          "series"
+        ],
+        "properties": {
+          "series": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Series"
+            }
+          },
+          "interval": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Interval"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "where": {
+            "$ref": "#/components/schemas/Where"
+          },
+          "period": {
+            "$ref": "#/components/schemas/Period"
+          },
+          "look": {
+            "$ref": "#/components/schemas/Look"
+          }
+        },
+        "additionalProperties": false
       },
       "Summary": {
         "type": "object",
@@ -9170,7 +11736,7 @@
           },
           "write": {
             "type": "boolean",
-            "description": "Le support peut créer et modifier les objectifs et les entonnoirs."
+            "description": "Le support peut créer et modifier les objectifs, les entonnoirs et les analyses."
           },
           "personal_data": {
             "type": "boolean",
@@ -9220,6 +11786,22 @@
             }
           }
         }
+      },
+      "Target": {
+        "type": "object",
+        "required": [
+          "value"
+        ],
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "value": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "additionalProperties": false
       },
       "TaskState": {
         "type": "object",
@@ -9349,6 +11931,100 @@
             "items": {
               "$ref": "#/components/schemas/Token"
             }
+          }
+        }
+      },
+      "Trends": {
+        "type": "object",
+        "description": "Tendances : des séries dans le temps, leur valeur sur la période, et des formules entre elles.",
+        "required": [
+          "series"
+        ],
+        "properties": {
+          "series": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Series"
+            },
+            "description": "De 1 à 10 séries."
+          },
+          "interval": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Interval",
+                "description": "Absent : le pas qui donne une courbe lisible, d'après la longueur de la période."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "where": {
+            "$ref": "#/components/schemas/Where",
+            "description": "Conditions communes à toutes les séries."
+          },
+          "breakdown": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/InsightBreakdown"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "formulas": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FormulaDef"
+            }
+          },
+          "compare": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Compare"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "period": {
+            "$ref": "#/components/schemas/Period"
+          },
+          "look": {
+            "$ref": "#/components/schemas/Look"
+          }
+        },
+        "additionalProperties": false
+      },
+      "Unread": {
+        "type": "object",
+        "required": [
+          "id",
+          "events"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Lettre de la série."
+          },
+          "events": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "ValueCatalog": {
+        "type": "object",
+        "description": "Valeurs connues d'une propriété.",
+        "required": [
+          "values"
+        ],
+        "properties": {
+          "values": {
+            "type": "array",
+            "items": {}
           }
         }
       },
@@ -9506,6 +12182,22 @@
             "description": "Personnes identifiées par le site ; sur la première page seulement, null ensuite."
           }
         }
+      },
+      "Where": {
+        "type": "object",
+        "description": "Conditions communes, en groupes : `(a et b) ou (c)`.",
+        "properties": {
+          "match": {
+            "$ref": "#/components/schemas/Matching"
+          },
+          "groups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Group"
+            }
+          }
+        },
+        "additionalProperties": false
       }
     },
     "securitySchemes": {
@@ -9553,6 +12245,10 @@
     {
       "name": "objectifs",
       "description": "Objectifs et leurs conversions."
+    },
+    {
+      "name": "analyses",
+      "description": "Tendances, assiduité et cycle de vie : enregistrées ou calculées à la volée."
     },
     {
       "name": "analyse produit",

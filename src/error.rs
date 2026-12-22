@@ -9,8 +9,8 @@ use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use utoipa::ToSchema;
 
-/// Code stable d'une erreur de l'API. Chaque statut HTTP d'erreur a le sien ; un client
-/// décide d'après ce code, jamais d'après le message.
+/// Code stable d'une erreur de l'API : un client décide d'après lui, jamais d'après le message. Un
+/// statut HTTP peut en porter plusieurs ; le premier de [`ErrorCode::ALL`] est celui des refus d'axum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
@@ -43,10 +43,13 @@ pub enum ErrorCode {
     Internal,
     /// 503 : service momentanément indisponible ; `Retry-After` dit quand réessayer.
     Unavailable,
+    /// 503 : calcul trop lourd pour aboutir. Le refaire tel quel échouerait encore : le message dit
+    /// quoi réduire.
+    TooHeavy,
 }
 
 impl ErrorCode {
-    pub const ALL: [ErrorCode; 14] = [
+    pub const ALL: [ErrorCode; 15] = [
         Self::BadRequest,
         Self::Unauthorized,
         Self::Forbidden,
@@ -61,6 +64,7 @@ impl ErrorCode {
         Self::TooManyRequests,
         Self::Internal,
         Self::Unavailable,
+        Self::TooHeavy,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -79,6 +83,7 @@ impl ErrorCode {
             Self::TooManyRequests => "too_many_requests",
             Self::Internal => "internal",
             Self::Unavailable => "unavailable",
+            Self::TooHeavy => "too_heavy",
         }
     }
 
@@ -97,7 +102,7 @@ impl ErrorCode {
             Self::InvalidBody => StatusCode::UNPROCESSABLE_ENTITY,
             Self::TooManyRequests => StatusCode::TOO_MANY_REQUESTS,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
-            Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Unavailable | Self::TooHeavy => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 
@@ -127,6 +132,7 @@ impl ErrorCode {
             Self::TooManyRequests => "Trop de tentatives. Réessayez dans quelques minutes.",
             Self::Internal => "Erreur interne du serveur.",
             Self::Unavailable => "Service momentanément indisponible.",
+            Self::TooHeavy => "Calcul trop lourd : réduisez la période.",
         }
     }
 }
@@ -178,6 +184,8 @@ pub enum AppError {
         message: String,
         retry_after: u64,
     },
+    /// Calcul trop long ou trop gros pour aboutir : le message dit quoi réduire.
+    TooHeavy(String),
     /// Erreur interne : journalisée, jamais renvoyée telle quelle.
     Internal(String),
     /// Erreur de la base, journalisée comme une erreur interne. Son code SQLSTATE dit au
@@ -206,6 +214,7 @@ impl AppError {
             Self::RequestTimeout => ErrorCode::RequestTimeout,
             Self::InvalidBody(_) => ErrorCode::InvalidBody,
             Self::Unavailable { .. } => ErrorCode::Unavailable,
+            Self::TooHeavy(_) => ErrorCode::TooHeavy,
             Self::Internal(_) | Self::Database { .. } => ErrorCode::Internal,
         }
     }
@@ -220,6 +229,7 @@ impl std::fmt::Display for AppError {
             | Self::Gone(m)
             | Self::Internal(m)
             | Self::InvalidBody(m)
+            | Self::TooHeavy(m)
             | Self::TooLarge(m) => write!(f, "{m}"),
             Self::RequestTimeout => write!(f, "corps reçu trop lentement"),
             Self::Unavailable { message, .. } | Self::Database { message, .. } => write!(f, "{message}"),
@@ -241,6 +251,7 @@ impl IntoResponse for AppError {
             | Self::Conflict(m)
             | Self::Gone(m)
             | Self::InvalidBody(m)
+            | Self::TooHeavy(m)
             | Self::TooLarge(m) => error_response(code, m),
             Self::Unavailable { message, retry_after } => {
                 let mut response = error_response(code, message);
@@ -293,20 +304,18 @@ mod tests {
         assert_eq!(response.headers().get(header::RETRY_AFTER).unwrap(), "15");
     }
 
-    /// Chaque code a son statut, et son nom sérialisé est celui que documente `docs/api.md`.
+    /// Un code est unique, et son nom sérialisé est celui que documente `docs/api.md`.
     #[test]
     fn error_codes_are_stable_and_unique() {
         let mut names: Vec<&str> = ErrorCode::ALL.iter().map(|c| c.as_str()).collect();
-        let mut statuses: Vec<u16> = ErrorCode::ALL.iter().map(|c| c.status().as_u16()).collect();
         for code in ErrorCode::ALL {
             assert_eq!(serde_json::to_value(code).unwrap(), code.as_str());
-            assert_eq!(ErrorCode::from_status(code.status()), code);
+            assert_eq!(ErrorCode::from_status(code.status()).status(), code.status());
         }
         names.sort_unstable();
         names.dedup();
-        statuses.sort_unstable();
-        statuses.dedup();
-        assert_eq!((names.len(), statuses.len()), (ErrorCode::ALL.len(), ErrorCode::ALL.len()));
+        assert_eq!(names.len(), ErrorCode::ALL.len());
+        assert_eq!(ErrorCode::from_status(StatusCode::SERVICE_UNAVAILABLE), ErrorCode::Unavailable);
         assert_eq!(ErrorCode::from_status(StatusCode::IM_A_TEAPOT), ErrorCode::BadRequest);
         assert_eq!(ErrorCode::from_status(StatusCode::BAD_GATEWAY), ErrorCode::Internal);
         let documented = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/api.md")).unwrap();

@@ -55,6 +55,7 @@ test('les rapports Matomo suivent le contrat d’une intégration existante et r
   assert.equal(summary.status, 200);
   assert.equal(summary.headers.get('cache-control'), 'no-store');
   assert.deepEqual([summary.body.nb_visits, summary.body.nb_actions, summary.body.nb_pageviews, summary.body.avg_time_on_site], [1, 3, 1, 60]);
+  assert.deepEqual((await read('API.get', { columns: 'nb_visits,nb_pageviews' })).body, summary.body);
   const daily = (await read('VisitsSummary.get', { period: 'day' })).body;
   assert.equal(Object.keys(daily).length, 7);
   assert.deepEqual([daily[day].nb_visits, daily[day].nb_uniq_visitors], [1, 1]);

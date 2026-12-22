@@ -167,7 +167,7 @@ pub struct StepResult {
     /// Temps médian depuis l'étape précédente, en secondes.
     pub median_seconds_from_previous: Option<u64>,
     /// Où sont allées les visites qui ont abandonné après cette étape, les cinq cas les plus fréquents.
-    /// Pour un site mesuré sans bandeau, les lignes dont la somme tient dans `dropped`.
+    /// Vide pour un site mesuré sans bandeau.
     pub next_after_drop: Vec<NextPage>,
     /// Visites qui ont abandonné là, en exemple ; aucune pour un site mesuré sans bandeau.
     pub dropped_sessions: Vec<String>,
@@ -187,8 +187,8 @@ pub struct FunnelResult {
 struct Tally {
     reached: Crowd,
     gaps: Vec<u64>,
-    exits: Crowd,
-    next: HashMap<String, Crowd>,
+    exits: u64,
+    next: HashMap<String, u64>,
     sample: Vec<i64>,
 }
 
@@ -199,8 +199,8 @@ pub struct FunnelCalculator {
     exempt: bool,
     tallies: Vec<Tally>,
     sessions: u64,
-    /// Visite en cours de lecture, et son visiteur.
-    current: Option<(i64, i64)>,
+    /// Visite en cours de lecture.
+    current: Option<i64>,
     index: usize,
     last_match_ms: i64,
     awaiting_next: bool,
@@ -226,9 +226,9 @@ impl FunnelCalculator {
 
     /// Les événements doivent arriver groupés par session et triés par date.
     pub fn push(&mut self, hit: &Hit) {
-        if self.current.is_none_or(|(session, _)| session != hit.session) {
+        if self.current != Some(hit.session) {
             self.close_session();
-            self.current = Some((hit.session, hit.visitor));
+            self.current = Some(hit.session);
             self.sessions += 1;
             self.index = 0;
             self.last_match_ms = 0;
@@ -254,18 +254,20 @@ impl FunnelCalculator {
         }
     }
 
+    /// Retient ce que devient une visite qui abandonne. Rien en mode sans bandeau : qui lit choisit
+    /// l'étape suivante, donc les visites qui ne l'atteignent pas. Mettre là une page tue ferait basculer
+    /// l'arrondi, et dirait qu'une visite l'a vue.
     fn close_session(&mut self) {
-        let Some((session, visitor)) = self.current else { return };
-        if self.index == 0 || self.index >= self.steps.len() {
+        let Some(session) = self.current else { return };
+        if self.exempt || self.index == 0 || self.index >= self.steps.len() {
             return;
         }
-        let visitor = self.exempt.then_some(visitor);
         let tally = &mut self.tallies[self.index - 1];
         match self.next_page.take() {
-            Some(path) => tally.next.entry(path).or_default().add(visitor),
-            None => tally.exits.add(visitor),
+            Some(path) => *tally.next.entry(path).or_default() += 1,
+            None => tally.exits += 1,
         }
-        if !self.exempt && tally.sample.len() < SAMPLE_SIZE {
+        if tally.sample.len() < SAMPLE_SIZE {
             tally.sample.push(session);
         }
     }
@@ -275,8 +277,8 @@ impl FunnelCalculator {
     pub fn finish(mut self) -> FunnelResult {
         self.close_session();
         let exempt = self.exempt;
-        let shown = |crowd: &Crowd| if exempt { crowd.shown() } else { crowd.visits };
-        let reached: Vec<u64> = self.tallies.iter().map(|tally| shown(&tally.reached)).collect();
+        let shown = |tally: &Tally| if exempt { tally.reached.shown() } else { tally.reached.visits };
+        let reached: Vec<u64> = self.tallies.iter().map(shown).collect();
         let (entered, converted) = (reached.first().copied().unwrap_or(0), reached.last().copied().unwrap_or(0));
         let steps = self
             .tallies
@@ -284,22 +286,14 @@ impl FunnelCalculator {
             .enumerate()
             .map(|(i, mut tally)| {
                 let dropped = reached.get(i + 1).map_or(0, |next| reached[i] - next);
-                let mut next: Vec<NextPage> = tally
-                    .next
-                    .into_iter()
-                    .map(|(path, crowd)| NextPage { exit: false, path, sessions: shown(&crowd) })
-                    .collect();
-                next.push(NextPage { exit: true, path: String::new(), sessions: shown(&tally.exits) });
-                next.retain(|line| line.sessions > 0);
+                let mut next: Vec<NextPage> =
+                    tally.next.into_iter().map(|(path, sessions)| NextPage { exit: false, path, sessions }).collect();
+                if tally.exits > 0 {
+                    next.push(NextPage { exit: true, path: String::new(), sessions: tally.exits });
+                }
                 // Tri déterministe : les plus fréquents d'abord, puis par chemin.
                 next.sort_by(|a, b| b.sessions.cmp(&a.sessions).then_with(|| a.path.cmp(&b.path)));
                 next.truncate(NEXT_PAGES);
-                // Arrondi, le détail peut dépasser les abandons et les contredire : ses plus petites lignes
-                // partent, les égales ensemble, pour n'en préférer aucune.
-                while next.iter().map(|line| line.sessions).sum::<u64>() > dropped {
-                    let least = next.last().map(|line| line.sessions);
-                    next.retain(|line| Some(line.sessions) != least);
-                }
                 if exempt && !tally.reached.enough() {
                     tally.gaps.clear();
                 }
@@ -444,48 +438,33 @@ mod tests {
         assert_eq!((r.steps[2].rate_from_start, r.steps[2].rate_from_previous), (0.0, 0.0));
         assert_eq!(r.steps[1].median_seconds_from_previous, Some(60));
         assert_eq!(r.steps[2].median_seconds_from_previous, None, "trois durées seulement");
-        let blog = NextPage { exit: false, path: "/blog".into(), sessions: 10 };
-        assert_eq!(r.steps[0].next_after_drop, [blog], "2 vers /contact et 3 sorties sont tues");
-        assert!(r.steps.iter().all(|s| s.dropped_sessions.is_empty()));
+        assert!(r.steps.iter().all(|s| s.next_after_drop.is_empty() && s.dropped_sessions.is_empty()));
 
         // Les mêmes visites, faites par une seule personne : rien que leur nombre.
         let alone: Vec<Hit> = hits.iter().map(|hit| Hit { visitor: 1, ..*hit }).collect();
         let r = read(&defs, &alone, true);
         assert_eq!((r.sessions_in_period, r.entered), (23, 0));
-        assert!(r.steps.iter().all(|s| s.sessions == 0
-            && s.dropped == 0
-            && s.next_after_drop.is_empty()
-            && s.median_seconds_from_previous.is_none()));
+        assert!(
+            r.steps.iter().all(|s| (s.sessions, s.dropped, s.median_seconds_from_previous) == (0, 0, None)),
+            "{r:?}"
+        );
     }
 
-    /// Arrondi, le détail des abandons ne dépasse pas leur nombre, et sa coupe ne suit pas l'ordre exact.
+    /// Mode sans bandeau : une page tue, choisie comme étape suivante, donne la même réponse qu'une page que
+    /// personne n'a vue.
     #[test]
-    fn an_exempt_detail_never_exceeds_the_drops() {
-        let defs = [step(StepKind::Page, MatchOp::Equals, "/"), step(StepKind::Page, MatchOp::Equals, "/merci")];
-        // Chaque destination et son nombre de visites ; vide : la visite s'arrête à l'accueil.
-        let steps = |to: &[(&'static str, i64)]| {
-            let sessions = to.iter().flat_map(|(path, n)| (0..*n).map(move |_| *path)).zip(1..);
-            let hits: Vec<Hit> = sessions
-                .flat_map(|(path, session)| {
-                    let next = (!path.is_empty()).then(|| page(session, 5, path));
-                    std::iter::once(page(session, 0, "/")).chain(next)
-                })
-                .collect();
-            let first = read(&defs, &hits, true).steps.remove(0);
-            let next = first.next_after_drop.into_iter().map(|n| (n.path, n.sessions)).collect::<Vec<_>>();
-            (first.sessions, first.dropped, next)
+    fn an_exempt_funnel_never_betrays_a_rare_page() {
+        let hits: Vec<Hit> = (1..=5)
+            .flat_map(|session| [page(session, 0, "/"), page(session, 5, "/blog"), page(session, 9, "/aide")])
+            .filter(|hit| hit.path != "/aide" || hit.session == 1)
+            .collect();
+        let steps = |second: &str| {
+            let defs = [step(StepKind::Page, MatchOp::Equals, "/"), step(StepKind::Page, MatchOp::Equals, second)];
+            let mut steps = read(&defs, &hits, true).steps;
+            steps.iter_mut().for_each(|step| step.name.clear());
+            steps
         };
-        assert_eq!(steps(&[("/merci", 5), ("", 5), ("/x", 5)]), (20, 10, vec![]), "deux fois 10 pour 10 abandons");
-        assert_eq!(steps(&[("/merci", 9), ("", 5)]), (10, 0, vec![]), "aucun abandon montré");
-        assert_eq!(
-            steps(&[("/merci", 9), ("", 16), ("/x", 5)]),
-            (30, 20, vec![(String::new(), 20)]),
-            "la plus petite ligne part d'abord"
-        );
-        // Six pages montrées à 10 : les cinq gardées sont les premières par chemin, pas les plus vues.
-        let (_, dropped, next) = steps(&[("/a", 5), ("/b", 14), ("/c", 14), ("/d", 14), ("/e", 14), ("/f", 14)]);
-        assert_eq!(dropped, 80);
-        assert_eq!(next.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(), ["/a", "/b", "/c", "/d", "/e"]);
+        assert_eq!(steps("/aide"), steps("/jamais-vue"));
     }
 
     #[test]

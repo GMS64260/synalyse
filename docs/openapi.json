@@ -5091,7 +5091,7 @@
           {
             "name": "max_nodes",
             "in": "query",
-            "description": "Pages distinctes par étape, de 2 à 15 (6 par défaut).",
+            "description": "Pages distinctes par étape, de 2 à 15 (6 par défaut). Sans effet sur un site mesuré sans bandeau : toujours 6.",
             "required": false,
             "schema": {
               "type": "integer",
@@ -6495,7 +6495,7 @@
       },
       "BreakdownOthers": {
         "type": "object",
-        "description": "Lignes de moins de cinq visiteurs, et celles qui dépassent `limit`. Dimensions de visite :\n`sessions` ; `page` : `pageviews` ; `event` : `count`.",
+        "description": "Lignes de moins de cinq visiteurs, quel que soit `limit`. Dimensions de visite : `sessions` ;\n`page` : `pageviews` ; `event` : `count`.",
         "required": [
           "labels"
         ],
@@ -7131,7 +7131,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "`page` (chemin exact), `page_prefix` (début du chemin), `event` (nom d'événement) ou\n`matomo` (identifiant d'objectif Matomo)."
+            "description": "`page` (chemin exact), `page_prefix` (début du chemin), `event` (nom d'événement) ou\n`matomo` (identifiant d'objectif Matomo). `page_prefix` est refusé (`403`) sur un site mesuré\nsans bandeau."
           },
           "value": {
             "type": "string",
@@ -7204,7 +7204,7 @@
           },
           "visitor": {
             "type": "string",
-            "description": "Identifiant du visiteur dans le système d'origine, tiré au hasard ; il est haché, jamais stocké.\nUn numéro de client ou une adresse e-mail se retrouverait en essayant toutes les valeurs."
+            "description": "Identifiant du visiteur dans le système d'origine, différent pour chaque personne et tiré au\nhasard ; il est haché, jamais stocké. Un numéro de client ou une adresse e-mail se retrouverait\nen essayant toutes les valeurs."
           },
           "user": {
             "type": [
@@ -8925,7 +8925,7 @@
             "items": {
               "$ref": "#/components/schemas/NextPage"
             },
-            "description": "Où sont allées les visites qui ont abandonné après cette étape, les cinq cas les plus fréquents.\nPour un site mesuré sans bandeau, les lignes dont la somme tient dans `dropped`."
+            "description": "Où sont allées les visites qui ont abandonné après cette étape, les cinq cas les plus fréquents.\nVide pour un site mesuré sans bandeau."
           },
           "dropped_sessions": {
             "type": "array",

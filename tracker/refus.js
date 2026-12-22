@@ -19,8 +19,8 @@
     try { if (w.localStorage.getItem('synalyse_optout') === '1') return true; } catch (e) {}
     return /(?:^|;\s*)(?:mtm_consent_removed|matomo_ignore)=[^;]/.test(cookies());
   }
-  function oppose(on) {
-    var refusal = 'mtm_consent_removed=' + Date.now();
+  function oppose(on, mark) {
+    var refusal = 'mtm_consent_removed=' + Date.now() + (mark || '');
     var written = on ? [refusal + '; Max-Age=31536000'] : ['mtm_consent_removed=; Max-Age=0', 'matomo_ignore=; Max-Age=0'];
     // Du domaine le plus large au plus précis. Le navigateur écarte de lui-même un domaine trop large (« fr »).
     var labels = w.location.hostname.split('.');
@@ -72,12 +72,14 @@
       var requested = input.checked;
       oppose(requested);
       sync();
-      status.textContent = input.checked === requested ? '' : (english ?
-        ' Your browser could not save this choice.' : ' Votre navigateur n’a pas pu enregistrer ce choix.');
+      // Sans le cookie, le refus ne vaut au mieux qu'à cette adresse, ou dans ce cadre : il n'est pas acquis.
+      var saved = input.checked === requested && (!requested || /mtm_consent_removed=[^;]/.test(cookies()));
+      status.textContent = saved ? '' : english ? ' Your browser could not save this choice.' :
+        ' Votre navigateur n’a pas pu enregistrer ce choix.';
     });
-    // Refus donné ou retiré ailleurs : un autre onglet, une autre case, un bouton du site. Au retour sur une
-    // page, le navigateur remet aussi la case comme il l'avait laissée.
-    ['storage', 'synalyse_optout', 'pageshow'].forEach(function (name) { w.addEventListener(name, sync); });
+    // Refus donné ou retiré ailleurs : une autre case, un bouton du site, un autre onglet, y compris d'un autre
+    // sous-domaine. Au retour sur une page, le navigateur remet aussi la case comme il l'avait laissée.
+    ['storage', 'synalyse_optout', 'pageshow', 'visibilitychange'].forEach(function (name) { w.addEventListener(name, sync); });
     root.append(label, status);
   }
 

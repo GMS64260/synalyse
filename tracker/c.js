@@ -37,8 +37,8 @@
     try { if (w.localStorage.getItem('synalyse_optout') === '1') return true; } catch (e) {}
     return /(?:^|;\s*)(?:mtm_consent_removed|matomo_ignore)=[^;]/.test(cookies());
   }
-  function oppose(on) {
-    var refusal = 'mtm_consent_removed=' + Date.now();
+  function oppose(on, mark) {
+    var refusal = 'mtm_consent_removed=' + Date.now() + (mark || '');
     var written = on ? [refusal + '; Max-Age=31536000'] : ['mtm_consent_removed=; Max-Age=0', 'matomo_ignore=; Max-Age=0'];
     // Du domaine le plus large au plus précis. Le navigateur écarte de lui-même un domaine trop large (« fr »).
     var labels = w.location.hostname.split('.');
@@ -59,24 +59,25 @@
 
   function send(event) {
     if (opposed()) return;
-    var body = JSON.stringify({
-      k: key,
-      d: distinct || undefined,
-      sw: w.screen && w.screen.width,
-      l: navigator.language,
-      tr: distinct ? traits : undefined,
-      e: [event]
-    });
-    // sendBeacon envoie en text/plain : pas de requête préalable CORS, et l'envoi survit au changement de page.
-    if (navigator.sendBeacon && navigator.sendBeacon(api, body)) return;
     try {
+      var body = JSON.stringify({
+        k: key,
+        d: distinct || undefined,
+        sw: w.screen && w.screen.width,
+        l: navigator.language,
+        tr: distinct ? traits : undefined,
+        e: [event]
+      });
+      // sendBeacon envoie en text/plain : pas de requête préalable CORS, et l'envoi survit au changement de page.
+      if (navigator.sendBeacon && navigator.sendBeacon(api, body)) return;
       fetch(api, { method: 'POST', body: body, keepalive: true }).catch(function () {});
-    } catch (e) {}
+    } catch (e) {} // Une propriété qui ne s'écrit pas en JSON ne casse pas la page.
   }
 
   function page() {
     var url = location.href;
-    if (url === lastUrl) return;
+    // Avec data-manual, un appel du site compte toujours : le visiteur revient peut-être d'une page non comptée.
+    if (!manual && url === lastUrl) return;
     var referrer = lastUrl === null ? d.referrer : lastUrl;
     lastUrl = url;
     send({ t: 'pageview', u: url, r: referrer || undefined, ti: d.title || undefined });

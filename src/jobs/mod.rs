@@ -30,6 +30,7 @@ use chrono::{DateTime, Utc};
 use deadpool_postgres::{Client, Pool, Transaction};
 
 use crate::audit;
+use crate::auth::limiter;
 use crate::error::AppError;
 use crate::ingest::salts;
 use crate::recording;
@@ -381,7 +382,9 @@ impl Runner {
         match task {
             Task::Retention => retention::step(tx, project, now).await,
             Task::SaltsPurge => {
-                let purged = salts::purge(&**tx, now).await?;
+                let purged = salts::purge(tx, now).await?;
+                // Fenêtres échues du limiteur de connexions : le sel du jour sale aussi ses clés.
+                limiter::purge(&**tx).await?;
                 let line = (purged > 0).then(|| format!("salts_purge : {purged} sel(s) effacé(s)"));
                 // Une seconde après l'heure : l'horloge de la base peut avancer un peu sur celle du serveur.
                 Ok(Step::new(Next::After(salts::next_purge(now) - now + chrono::Duration::seconds(1)), line))

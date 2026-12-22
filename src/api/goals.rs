@@ -16,8 +16,9 @@ use crate::{
     auth::Principal,
     authz::{self, On, Permission, Resource},
     error::{AppError, ErrorBody},
+    exempt,
     ingest::clip,
-    store::pg::goals,
+    store::{QueryContext, pg::goals},
 };
 
 const COLUMNS: &str = "id, name, kind, value";
@@ -36,7 +37,8 @@ pub struct Rule {
     /// Nom (100 caractères au plus).
     name: String,
     /// `page` (chemin exact), `page_prefix` (début du chemin), `event` (nom d'événement) ou
-    /// `matomo` (identifiant d'objectif Matomo).
+    /// `matomo` (identifiant d'objectif Matomo). `page_prefix` est refusé (`403`) sur un site mesuré
+    /// sans bandeau.
     kind: String,
     /// Chemin commençant par `/` sans paramètre, nom d'événement, ou entier positif.
     value: String,
@@ -72,6 +74,15 @@ impl Rule {
             return Err(AppError::bad("La règle de l’objectif ne peut pas être vide."));
         }
         Ok(Self { name, kind: self.kind, value })
+    }
+
+    /// En mode sans bandeau, un objectif vise une page précise : essayer des débuts de chemin l'un après
+    /// l'autre donnerait l'adresse d'une page que les listes taisent.
+    fn precise(&self, scope: &QueryContext) -> Result<(), AppError> {
+        if scope.exempt && self.kind == "page_prefix" {
+            return Err(exempt::closed("un objectif y vise une page précise, pas un début de chemin."));
+        }
+        Ok(())
     }
 }
 
@@ -131,8 +142,10 @@ pub async fn create(
     let access =
         authz::check(&**client, &principal, On::Project(project), Permission::ManageDefinitions, Resource::None)
             .await?;
-    let Rule { name, kind, value } = rule.clean()?;
+    let rule = rule.clean()?;
     let tx = client.transaction().await?;
+    rule.precise(&project_scope(&*tx, project).await?)?;
+    let Rule { name, kind, value } = rule;
     let row = tx
         .query_one(
             &format!("INSERT INTO goals (project_id, name, kind, value) VALUES ($1, $2, $3, $4) RETURNING {COLUMNS}"),
@@ -169,8 +182,10 @@ pub async fn update(
     let access =
         authz::check(&**client, &principal, On::Project(project), Permission::ManageDefinitions, Resource::Goal(id))
             .await?;
-    let Rule { name, kind, value } = rule.clean()?;
+    let rule = rule.clean()?;
     let tx = client.transaction().await?;
+    rule.precise(&project_scope(&*tx, project).await?)?;
+    let Rule { name, kind, value } = rule;
     let before = tx
         .query_opt(
             &format!("SELECT {COLUMNS} FROM goals WHERE project_id = $1 AND id = $2 AND deleted_at IS NULL FOR UPDATE"),

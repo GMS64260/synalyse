@@ -618,8 +618,9 @@ pub(super) async fn drop_token(
 pub struct ImportEvent<'a> {
     /// Horodatage Unix en millisecondes.
     ts: i64,
-    /// Identifiant du visiteur dans le système d'origine, tiré au hasard ; il est haché, jamais stocké.
-    /// Un numéro de client ou une adresse e-mail se retrouverait en essayant toutes les valeurs.
+    /// Identifiant du visiteur dans le système d'origine, différent pour chaque personne et tiré au
+    /// hasard ; il est haché, jamais stocké. Un numéro de client ou une adresse e-mail se retrouverait
+    /// en essayant toutes les valeurs.
     visitor: String,
     /// Identifiant d'utilisateur connu du site : le visiteur est alors un utilisateur identifié.
     #[serde(default)]
@@ -693,14 +694,15 @@ fn json_refusal(error: &serde_json::Error, rank: Option<usize>) -> AppError {
     }
 }
 
-/// Identifiant déterministe d'un événement importé : même visiteur, même instant, même nom et même
-/// adresse donnent le même uuid. Ni l'utilisateur, ni le mode, ni le fuseau du site n'y entrent : un
-/// import se rejoue après un changement de réglage, et l'utilisateur ne s'y retrouve pas par essais.
-fn import_uuid(project_id: i64, visitor: &str, ts: i64, event: &ingest::CanonicalEvent) -> ids::Uuid {
+/// Identifiant déterministe d'un événement importé : même visiteur, même utilisateur, même instant,
+/// même nom et même adresse donnent le même uuid, quel que soit le fuseau du site. En mode sans
+/// bandeau, `user` est vide : l'utilisateur, que le site ne garde pas, s'y retrouverait par essais.
+fn import_uuid(project_id: i64, visitor: &str, user: &str, ts: i64, event: &ingest::CanonicalEvent) -> ids::Uuid {
     ids::uuid_v8(&[
         b"synalyse:import",
         &project_id.to_be_bytes(),
         visitor.as_bytes(),
+        user.as_bytes(),
         &ts.to_be_bytes(),
         event.name.as_bytes(),
         event.host.as_bytes(),
@@ -956,7 +958,10 @@ async fn import_inner(
             continue;
         };
         dropped += u64::from(props_dropped || cleaned_away);
-        event.uuid = Some(given.unwrap_or_else(|| import_uuid(project_id, &item.visitor, item.ts, &event)));
+        event.uuid = Some(given.unwrap_or_else(|| {
+            let user = item.user.as_deref().filter(|_| !project.exempt).unwrap_or("");
+            import_uuid(project_id, &item.visitor, user, item.ts, &event)
+        }));
         need += metrics::event_bytes(&event) - std::mem::size_of::<ingest::CanonicalEvent>();
         if base + need > ceiling {
             return Err(fail(AppError::TooLarge(
@@ -1019,6 +1024,19 @@ mod tests {
         let huge_number = RawValue::from_string(r#"{"n":1e999}"#.into()).unwrap();
         assert_eq!(raw_object(Some(&*huge_number)), (None, true));
         assert_eq!(raw_object(None), (None, false));
+    }
+
+    /// Valeurs figées : une version qui les changerait compterait deux fois un import rejoué.
+    #[test]
+    fn import_ids_never_change() {
+        let event = ingest::normalize::test_event(json!({}));
+        let id = |user| import_uuid(7, "v", user, 1_700_000_000_000, &event);
+        assert_eq!(Some(id("42")), ids::Uuid::parse("c7998ad6-0751-863c-be8e-8b264196fca7"));
+        assert_eq!(
+            Some(id("")),
+            ids::Uuid::parse("19b04cf5-79c7-8cba-b6a2-5328cb80ccff"),
+            "sans utilisateur, ou sans bandeau"
+        );
     }
 
     /// Un JSON d'import illisible donne 400, de forme inattendue 422, que le défaut soit dans la

@@ -15,8 +15,9 @@
 //!   provenance, appareil, étape) est arrondi à la dizaine, et rien ne se montre sous [`MIN_COUNT`]
 //!   visiteurs ([`rounded`], [`Crowd`]) : cinq visites peuvent être celles d'une seule personne. Un ordre,
 //!   un écart ou un taux se calcule sur les nombres arrondis et ne dit rien de plus qu'eux. Qui lit un
-//!   rapport ne choisit pas un ensemble de pages : y ajouter une page tue ferait basculer l'arrondi et la
-//!   trahirait. Seuls les totaux d'une période restent exacts.
+//!   rapport ne choisit pas non plus quelles pages un nombre réunit ou laisse de côté, par un motif, par
+//!   l'étape suivante d'un entonnoir ou par le nombre de lignes : y mettre une page tue ferait basculer
+//!   l'arrondi et la trahirait. Seuls les totaux d'une période restent exacts.
 //! - **À l'archivage** : un jour de moins de cinq visiteurs ne laisse que ses totaux (`store::pg::archive`).
 //!
 //! Le mode s'applique à toute lecture, même de ce qui a été reçu avant lui ; il n'efface rien.

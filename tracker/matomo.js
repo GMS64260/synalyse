@@ -23,8 +23,8 @@
     try { if (w.localStorage.getItem('synalyse_optout') === '1') return true; } catch (e) {}
     return /(?:^|;\s*)(?:mtm_consent_removed|matomo_ignore)=[^;]/.test(cookies());
   }
-  function oppose(on) {
-    var refusal = 'mtm_consent_removed=' + Date.now();
+  function oppose(on, mark) {
+    var refusal = 'mtm_consent_removed=' + Date.now() + (mark || '');
     var written = on ? [refusal + '; Max-Age=31536000'] : ['mtm_consent_removed=; Max-Age=0', 'matomo_ignore=; Max-Age=0'];
     // Du domaine le plus large au plus précis. Le navigateur écarte de lui-même un domaine trop large (« fr »).
     var labels = w.location.hostname.split('.');
@@ -89,13 +89,19 @@
     d.addEventListener('auxclick', onLink, true);
   }
 
-  function consent() {
+  // Des bandeaux redisent à chaque page l'accord du visiteur, ou qu'il manque. Le refus écrit faute d'accord porte
+  // donc une marque, et l'accord ne lève que celui-là. Un refus donné par le visiteur, par la case ou optUserOut,
+  // ne se retire que de même.
+  function agree() {
+    var refusals = cookies().match(/(?:mtm_consent_removed|matomo_ignore)=[^;]+/g) || [];
+    if (refusals.length && refusals.every(function (refusal) { return /\.site$/.test(refusal); })) oppose(false);
     waiting = false;
     held.splice(0).forEach(post);
   }
   function remember(seconds) {
     try { d.cookie = 'mtm_consent=' + (seconds ? Date.now() : '') + '; Max-Age=' + seconds + '; Path=/; SameSite=Lax'; } catch (_) {}
   }
+  function remembered() { return /(?:^|;\s*)mtm_consent=[^;]/.test(cookies()); }
 
   var commands = {
     setSiteId: function (id) { siteId = /^[1-9]\d*$/.test(String(id)) ? String(id) : null; },
@@ -121,15 +127,15 @@
     },
     trackLink: trackLink,
     enableLinkTracking: enableLinkTracking,
-    // Refus et accord, pour un bouton ou un bandeau fait avec les commandes de Matomo. L'accord que le site
-    // répète à chaque page ne lève pas un refus ; celui qu'il fait retenir est un nouveau choix du visiteur.
+    // Refus et accord, pour un bouton ou un bandeau fait avec les commandes de Matomo.
     optUserOut: function () { oppose(true); },
-    forgetUserOptOut: function () { oppose(false); },
-    isUserOptedOut: opposed,
-    requireConsent: function () { waiting = !/(?:^|;\s*)mtm_consent=[^;]/.test(cookies()); },
-    setConsentGiven: consent,
-    rememberConsentGiven: function (hours) { remember(hours > 0 ? hours * 3600 : 31536000); if (opposed()) oppose(false); consent(); },
-    forgetConsentGiven: function () { remember(0); waiting = true; held = []; oppose(true); }
+    forgetUserOptOut: function () { oppose(false); agree(); },
+    isUserOptedOut: function () { return waiting || opposed(); },
+    requireConsent: function () { waiting = !remembered(); },
+    hasRememberedConsent: remembered,
+    setConsentGiven: agree,
+    rememberConsentGiven: function (hours) { remember(hours > 0 ? hours * 3600 : 31536000); agree(); },
+    forgetConsentGiven: function () { remember(0); waiting = true; if (!opposed()) oppose(true, '.site'); }
   };
 
   function run(command) {

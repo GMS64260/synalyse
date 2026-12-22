@@ -367,7 +367,8 @@ pub async fn preview_funnel(
         ("project_id" = i64, Path, description = "Identifiant du projet"),
         doc::PeriodParams,
         ("depth" = Option<i64>, Query, description = "Pages suivies par parcours, de 2 à 8 (5 par défaut)."),
-        ("max_nodes" = Option<i64>, Query, description = "Pages distinctes par étape, de 2 à 15 (6 par défaut)."),
+        ("max_nodes" = Option<i64>, Query, description = "Pages distinctes par étape, de 2 à 15 (6 par défaut). \
+            Sans effet sur un site mesuré sans bandeau : toujours 6."),
         ("start" = Option<String>, Query, description = "Chemin de la page de départ."),
         doc::FilterParams,
     ),
@@ -392,7 +393,10 @@ pub async fn paths(
     let range = period.range(&scope)?;
     let number = |key: &str, default: usize| query.get(key).and_then(|v| v.parse().ok()).unwrap_or(default);
     let start = query.get("start").cloned();
-    let mut calculator = PathCalculator::new(number("depth", 5), number("max_nodes", 6), start, scope.exempt);
+    // Sans bandeau, le nombre de pages nommées ne se choisit pas : en nommer une de plus dirait qui passait
+    // par elle parmi les « autres pages ».
+    let max_nodes = if scope.exempt { 6 } else { number("max_nodes", 6) };
+    let mut calculator = PathCalculator::new(number("depth", 5), max_nodes, start, scope.exempt);
     each_event(&*tx, &scope, &range, &filters, true, |event| calculator.push(event.session, event.visitor, event.path))
         .await?;
     let sessions = visits(&*tx, &scope, &range, &filters).await?;

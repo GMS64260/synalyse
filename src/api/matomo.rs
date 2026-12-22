@@ -109,7 +109,8 @@ async fn read(state: &AppState, params: &HashMap<String, String>) -> Result<Valu
     let (period, series) = dates(today, get("period"), get("date"))?;
     let scope = QueryContext::new(ProjectScope { id: project, tz }, row.get(2));
     let range = period.range(&scope)?;
-    if matches!(method, "VisitsSummary.get" | "Actions.get") {
+    // « API.get » réunit chez Matomo les totaux de plusieurs rapports : ceux-ci y sont déjà ensemble.
+    if matches!(method, "VisitsSummary.get" | "API.get" | "Actions.get") {
         return summary(&**client, &scope, &range, series, method == "Actions.get").await;
     }
     if series.is_some() {

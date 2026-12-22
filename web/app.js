@@ -426,7 +426,7 @@ function exemptSettings(project, changed) {
       } catch (error) { result.textContent = error.message; }
       finally { save.disabled = false; }
     } }, label,
-    h('p', { class: 'hint flush', text: 'Le réglage vaut aussi pour la lecture de ce qui a déjà été reçu. Ce qui est fermé redevient lisible si vous quittez ce mode, sauf les canaux et les campagnes des jours archivés pendant qu’il était actif.' }),
+    h('p', { class: 'hint flush', text: 'Le réglage vaut aussi pour la lecture de ce qui a déjà été reçu. Quitter ce mode rouvre ce qu’il ferme, mais ne rend pas ce qu’il n’a pas gardé : les campagnes, les utilisateurs et les propriétés des visites reçues entre-temps ; et, pour les jours archivés entre-temps, les canaux, les campagnes, et toutes les listes d’un jour de moins de cinq visiteurs.' }),
     result, save));
 }
 
@@ -478,7 +478,7 @@ function audienceSettings(project) {
       finally { save.disabled = false; }
     } },
     h('label', {}, 'Visites détaillées (jours)', days),
-    h('p', { class: 'hint', text: 'Une fois le délai écoulé, Synalyse conserve les totaux et répartitions par jour. Les analyses qui nécessitent le détail utilisent les visites encore conservées.' }),
+    h('p', { class: 'hint', text: 'Une fois le délai écoulé, Synalyse conserve les totaux et répartitions par jour. Sans bandeau de consentement, un jour de moins de cinq visiteurs ne garde que ses totaux. Les analyses qui nécessitent le détail utilisent les visites encore conservées.' }),
     result, save));
 }
 
@@ -641,7 +641,7 @@ function renderDashboard(project, params) {
   });
 
   ctx.show(archiveNotice, slab, h('div', { class: 'panels' }, panels.map((p) => p.el)), exempt ? h('p', { class: 'hint',
-    text: 'Site mesuré sans bandeau de consentement : les listes sont arrondies à la dizaine, et les lignes de moins de cinq visiteurs réunies dans « Autres ». Les chiffres clés sont exacts ; le taux de rebond et la durée moyenne ne sont pas donnés sous cinq visiteurs.' }) : null);
+    text: 'Site mesuré sans bandeau de consentement : les listes sont arrondies à la dizaine et ne nomment pas les lignes de moins de cinq visiteurs. Les chiffres clés ne sont pas arrondis ; le taux de rebond et la durée moyenne ne sont pas donnés sous cinq visiteurs.' }) : null);
 
   // Chiffres clés : période demandée et période précédente de même longueur.
   const interval = hourly ? '&interval=hour' : '';
@@ -652,7 +652,8 @@ function renderDashboard(project, params) {
         archiveNotice.hidden = false;
         archiveNotice.textContent = current.archive_excluded || previous.archive_excluded
           ? 'Les résultats filtrés et horaires portent sur les visites détaillées encore conservées.'
-          : `${current.archived_days ? 'Cette période' : 'La période précédente'} contient des jours archivés. Les visiteurs uniques sur plusieurs jours sont estimés.`;
+          : `${current.archived_days ? 'Cette période' : 'La période précédente'} contient des jours archivés. Les visiteurs uniques sur plusieurs jours sont estimés.${
+            exempt ? ' Un jour archivé de moins de cinq visiteurs n’a gardé que ses totaux : ses visites manquent dans les listes.' : ''}`;
       }
       for (const m of metricEls) {
         const format = m.format || ((v) => nf.format(v));
@@ -694,12 +695,13 @@ function renderDashboard(project, params) {
           const few = data.rounded && totalVisitors > 0;
           const none = panel.dim === 'event'
             ? `Aucun événement ${few ? 'de cinq visiteurs ou plus ' : ''}sur cette période. Envoyez-en avec synalyse('event', 'Nom').`
-            : few ? 'Moins de cinq visiteurs par ligne : choisissez une période plus longue.' : 'Aucune donnée sur cette période.';
+            : few ? 'Aucune ligne de cinq visiteurs ou plus à montrer sur cette période.' : 'Aucune donnée sur cette période.';
           return panel.body.replaceChildren(h('p', { class: 'empty', text: none }));
         }
-        // À la dizaine lui aussi : zéro ligne ne veut pas dire qu'il n'en manque aucune.
+        // Leur nombre est à la dizaine lui aussi : zéro, à côté d'un volume, veut dire quelques-unes.
         const { labels = 0, ...volume } = data.others ?? {};
-        const rest = labels ? `Autres : environ ${count(labels, 'ligne', 'lignes')}` : Object.values(volume).some(Boolean) ? 'Autres' : null;
+        const rest = labels || Object.values(volume).some(Boolean)
+          ? `Moins de cinq visiteurs : ${labels ? `environ ${nf.format(labels)}` : 'quelques'} lignes` : null;
         const max = Math.max(...data.rows.map((r) => r.visitors));
         const canFilter = panel.dim in FILTER_NAMES && !data.rounded;
         panel.body.replaceChildren(h('ul', { class: 'rows' },
@@ -844,16 +846,20 @@ async function renderGoals(project, params) {
         h('div', { class: 'goal-rule' },
           canWrite ? h('a', { href: ctx.href({ edit: String(goal.id) }), text: goal.name }) : h('strong', { text: goal.name }),
           h('p', { text: `${GOAL_RULES[goal.kind][0]} · ${goal.value}` })),
-        h('dl', { class: 'goal-numbers' }, metric('Déclenchements', shown(goal.hits)),
-          metric('Visites converties', `${shown(goal.converted_sessions)}${rounded ? '' : ` / ${nf.format(goal.sessions)}`}`),
-          metric('Taux', goal.sessions && !(rounded && !goal.converted_sessions) ? share(goal.rate, rounded) : '—'))))),
+        rounded && goal.kind === 'page_prefix'
+          ? h('p', { class: 'goal-closed', text: 'Fermé sans bandeau de consentement : un objectif y vise une page précise.' })
+          : h('dl', { class: 'goal-numbers' }, metric('Déclenchements', shown(goal.hits)),
+            metric('Visites converties', `${shown(goal.converted_sessions)}${rounded ? '' : ` / ${nf.format(goal.sessions)}`}`),
+            metric('Taux', goal.sessions && !(rounded && !goal.converted_sessions) ? share(goal.rate, rounded) : '—'))))),
       ...(rounded ? [h('p', { class: 'hint', text: `Site mesuré sans bandeau de consentement : les conversions sont arrondies à la dizaine, sur ${count(goals[0].sessions, 'visite', 'visites')} dans la période, et le taux se calcule sur ces nombres. Un tiret veut dire moins de cinq visiteurs.` })] : []));
   } catch (error) { ctx.fail(body)(error); }
 }
 
 function goalEditor(ctx, existing) {
   const name = h('input', { class: 'field', name: 'name', required: true, maxlength: 100, autocomplete: 'off', value: existing?.name });
-  const kind = h('select', { class: 'field', name: 'kind' }, Object.entries(GOAL_RULES).map(([key, [label]]) =>
+  // Sans bandeau, un objectif vise une page précise ; un début de chemin d'avant ce mode reste lisible.
+  const kinds = Object.entries(GOAL_RULES).filter(([key]) => key !== 'page_prefix' || !ctx.project.exempt_mode || key === existing?.kind);
+  const kind = h('select', { class: 'field', name: 'kind' }, kinds.map(([key, [label]]) =>
     h('option', { value: key, text: label, selected: key === existing?.kind })));
   const value = h('input', { class: 'field', name: 'value', required: true, maxlength: 1024, autocomplete: 'off', value: existing?.value });
   const valueLabel = h('span');
@@ -1071,7 +1077,7 @@ async function renderPaths(project, params) {
     if (ctx.stale()) return;
     if (!data.matched) {
       const few = data.rounded && data.sessions_in_period > 0;
-      return diagram.replaceChildren(h('p', { class: 'empty', text: few ? `Moins de cinq visiteurs${start ? ` sont passés par ${start}` : ''} sur cette période.`
+      return diagram.replaceChildren(h('p', { class: 'empty', text: few ? `Moins de cinq visiteurs ${start ? `sont passés par ${start}` : 'ont vu une page'} sur cette période.`
         : start ? `Aucune visite n'est passée par ${start} sur cette période.` : 'Aucune visite sur cette période.' }));
     }
     note.textContent = (start
@@ -1145,9 +1151,11 @@ function drawPaths(container, data, onPick) {
       const count = svg('text', { x: node.x + nodeW + 8, y: node.y + Math.min(node.h / 2, 14) + 20, class: 'node-count' });
       count.textContent = nf.format(node.sessions);
       const title = svg('title');
-      title.textContent = `${text} : ${nf.format(node.sessions)} ${node.sessions > 1 ? 'visites' : 'visite'}`;
+      // Les sorties s'additionnent ici : une somme d'arrondis n'est l'arrondi de rien, elle ne s'écrit pas.
+      const counted = !(data.rounded && node.label === EXIT);
+      title.textContent = text + (counted ? ` : ${nf.format(node.sessions)} ${node.sessions > 1 ? 'visites' : 'visite'}` : '');
       group.append(title, name);
-      if (node.h >= 26) group.append(count);
+      if (counted && node.h >= 26) group.append(count);
       if (!special) {
         group.setAttribute('tabindex', '0');
         group.setAttribute('role', 'button');

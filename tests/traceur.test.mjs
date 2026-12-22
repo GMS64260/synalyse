@@ -88,12 +88,30 @@ test('une application à page unique envoie une page vue par adresse, avec la pr
   assert.equal(manual.sent.length, 0, 'data-manual : le site décide quand envoyer');
   manual.window.synalyse('event', 'Inscription', { offre: 'pro' });
   assert.deepEqual(manual.sent[0].body.e, [{ t: 'event', n: 'Inscription', u: 'https://demo.test/tarifs?jeton=1', ti: 'Tarifs', p: { offre: 'pro' } }]);
+  manual.window.synalyse('page');
+  manual.history.pushState(null, '', '/fiche');
+  manual.history.pushState(null, '', '/tarifs');
+  manual.window.synalyse('page');
+  assert.deepEqual(manual.sent.slice(1).map((s) => new URL(s.body.e[0].u).pathname), ['/tarifs', '/tarifs'], 'retour d\'une page non comptée');
+});
+
+test('une propriété qui ne s\'écrit pas en JSON ne casse ni la page ni les envois suivants', () => {
+  const page = load('https://stats.test/c.js', { attributes: { 'data-key': 'cle' } });
+  const user = {};
+  user.self = user;
+  page.window.synalyse('event', 'Achat', { total: 10n });
+  page.window.synalyse('event', 'Achat', user);
+  page.window.synalyse('identify', '42', user);
+  page.history.pushState(null, '', '/suite');
+  page.window.synalyse('identify', '42');
+  page.window.synalyse('event', 'Achat');
+  assert.deepEqual(page.sent.map((s) => s.body.e[0].n ?? s.body.e[0].t), ['pageview', 'Achat']);
 });
 
 /** Navigateur d'un visiteur : ses cookies, que les domaines partagent selon les règles du web, et un
  *  stockage local par adresse, dont les autres pages ouvertes de cette adresse sont prévenues. `blocked` : ni
- *  l'un ni l'autre, comme un navigateur réglé pour les refuser. */
-function browser({ blocked = false } = {}) {
+ *  l'un ni l'autre, comme un navigateur réglé pour les refuser ; `cookies` à faux : le stockage local seul. */
+function browser({ blocked = false, cookies = true } = {}) {
   const jar = new Map();
   const origins = new Map();
   const covers = (domain, host) => host === domain || host.endsWith(`.${domain}`);
@@ -127,6 +145,7 @@ function browser({ blocked = false } = {}) {
       },
       set cookie(text) {
         if (blocked) refuse();
+        if (!cookies) return;
         const [pair, ...rest] = text.split('; ');
         const [name, value] = pair.split('=');
         const attributes = Object.fromEntries(rest.map((a) => a.split('=')));
@@ -226,6 +245,12 @@ test('chaque case ouverte montre le refus tel qu\'il est', () => {
   other.box.checked = true;
   other.emit({ type: 'pageshow' });
   assert.equal(other.box.checked, false);
+  // Le stockage local ne prévient pas un onglet d'un autre sous-domaine : sa case se relit quand on y revient.
+  const elsewhere = visitor.open('https://boutique.demo.test/confidentialite', form);
+  page.tick(true);
+  assert.equal(elsewhere.box.checked, false);
+  elsewhere.emit({ type: 'visibilitychange' });
+  assert.equal(elsewhere.box.checked, true);
 });
 
 test('le bouton d\'un site fait la même chose que le formulaire', () => {
@@ -259,6 +284,13 @@ test('la case dit la vérité quand le navigateur ne garde rien, ou refuse déj�
   const english = browser({ blocked: true }).open('https://demo.test/privacy', form, { lang: 'en-GB' });
   english.tick(true);
   assert.match(english.status.textContent, /could not save/);
+  const local = browser({ cookies: false });
+  const here = local.open('https://www.demo.test/confidentialite', form);
+  here.tick(true);
+  assert.deepEqual([here.box.checked, here.status.textContent], [true, ' Votre navigateur n’a pas pu enregistrer ce choix.']);
+  assert.deepEqual(['www.demo.test', 'demo.test'].map((host) => local.open(`https://${host}/`, tracker).sent.length), [0, 1]);
+  here.tick(false);
+  assert.deepEqual([here.box.checked, here.status.textContent], [false, '']);
   for (const navigator of [{ doNotTrack: '1' }, { globalPrivacyControl: true }]) {
     assert.match(browser().open('https://demo.test/confidentialite', form, { navigator }).status.textContent, /ne sont pas comptées/);
   }
@@ -293,11 +325,39 @@ test('un site qui demande l\'accord avant de mesurer attend toujours sa réponse
   assert.equal(open().sent.length, 0, 'un accord pour cette page seulement');
   open().window._paq.push(['rememberConsentGiven']);
   assert.equal(open().sent.length, 1, 'un accord à retenir');
-  // L'accord que le site répète à chaque page ne lève pas un refus donné ensuite.
-  visitor.open('https://demo.test/confidentialite', form).tick(true);
-  const refused = open();
-  refused.window._paq.push(['setConsentGiven']);
-  assert.equal(refused.sent.length, 0);
+});
+
+test('un bandeau qui redit le choix du visiteur à chaque page n\'efface pas son refus, et ne l\'invente pas', () => {
+  const visitor = browser();
+  // À chaque page, le bandeau dit au traceur s'il connaît un accord, comme la documentation de Matomo le montre.
+  const open = (known) => visitor.open('https://www.demo.test/', bridge, { queue: [['requireConsent'], ['setSiteId', 4], ['trackPageView'], known] });
+  const elsewhere = () => visitor.open('https://boutique.demo.test/', tracker).sent.length;
+  const box = () => visitor.open('https://demo.test/confidentialite', form);
+
+  // Une première visite, aucun choix : rien ne part. Puis le visiteur accepte.
+  const first = open(['forgetConsentGiven']);
+  assert.deepEqual([first.sent.length, elsewhere(), box().box.checked], [0, 0, true]);
+  first.window._paq.push(['setConsentGiven'], ['trackEvent', 'Bandeau', 'Accepter']);
+  assert.deepEqual(first.sent.map((hit) => hit.e_a ?? 'arrivée'), ['arrivée', 'Accepter']);
+  assert.deepEqual([open(['setConsentGiven']).sent.length, elsewhere(), box().box.checked], [1, 1, false]);
+
+  // Il s'oppose par la case : ni l'accord répété, ni son absence, ne lève ce refus.
+  box().tick(true);
+  for (const known of [['setConsentGiven'], ['rememberConsentGiven'], ['forgetConsentGiven'], ['setConsentGiven']]) {
+    assert.deepEqual([open(known).sent.length, open(known).sent.length, elsewhere(), box().box.checked], [0, 0, 0, true], known[0]);
+  }
+  box().tick(false);
+  assert.deepEqual([open(['setConsentGiven']).sent.length, elsewhere()], [1, 1]);
+});
+
+test('un site qui attend l\'accord sait qu\'il manque, et sa case le donne', () => {
+  const visitor = browser();
+  const seen = [];
+  const read = [function () { seen.push([this.isUserOptedOut(), this.hasRememberedConsent()]); }];
+  const page = visitor.open('https://demo.test/', bridge, { queue: [['requireConsent'], ['setSiteId', 4], ['trackPageView'], read] });
+  page.window._paq.push(['forgetUserOptOut'], read, ['rememberConsentGiven'], read, ['forgetConsentGiven'], read);
+  assert.deepEqual(seen, [[true, false], [false, false], [false, true], [true, false]]);
+  assert.equal(page.sent.length, 1);
 });
 
 test('le référent choisi par le site remplace celui du navigateur, et une commande fautive ne casse rien', () => {

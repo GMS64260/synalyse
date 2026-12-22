@@ -431,14 +431,13 @@ pub(super) fn written(
         None => PAGEVIEW.to_string(),
         Some(name) => bridge_name(&name, props).map_or(name, str::to_string),
     };
-    if project.exempt {
-        let name = named(sent.as_ref());
-        let props = exempt::essential(&name, sent.as_ref());
-        return (name, Properties { props, ..Properties::default() });
-    }
     let title = clip_opt(title, 300);
     let mut kept = properties(sent, distinct, title_bytes(title.as_deref()));
     let name = named(kept.props.as_ref());
+    if project.exempt {
+        let props = exempt::essential(&name, kept.props.as_ref());
+        return (name, Properties { props, ..Properties::default() });
+    }
     kept.props = with_title(kept.props, title);
     (name, kept)
 }
@@ -787,8 +786,11 @@ mod tests {
         assert_eq!(named(link), ("$outlink".into(), None));
         let goal = r#"{"t":"event","n":"matomo_goal","u":"https://demo.test/","p":{"goal_id":3,"revenue":90}}"#;
         assert_eq!(named(goal), ("$matomo_goal".into(), Some(json!({"goal_id": 3}))));
-        let heavy = format!(r#"{{"u":"https://demo.test/","p":{{"a":["{}"]}}}}"#, "a".repeat(4000));
-        assert_eq!(named(&heavy), ("$pageview".into(), None));
+        // Le nom est alors celui que donnerait un site ordinaire : l'identifiant d'un import en dépend.
+        let texts = vec![format!(r#""{}""#, "a".repeat(400)); 10].join(",");
+        let heavy = link.replace(r#""p":{"#, &format!(r#""p":{{"a":[{texts}],"#));
+        assert_eq!(build_event(&ctx(&[]), Utc::now(), raw(&heavy)).unwrap().name, "outlink");
+        assert_eq!(named(&heavy), ("outlink".into(), None));
     }
 
     #[test]

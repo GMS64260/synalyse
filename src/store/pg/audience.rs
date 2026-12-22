@@ -266,10 +266,9 @@ impl BreakdownRow {
     }
 }
 
-/// Ce qu'une ventilation arrondie ne détaille pas : les lignes de moins de cinq visiteurs et celles
-/// qui dépassent la limite demandée. Les visiteurs n'y sont pas : une personne compte dans plusieurs
-/// lignes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Les lignes qu'une ventilation arrondie tait, celles de moins de cinq visiteurs. Les visiteurs n'y sont
+/// pas : une personne compte dans plusieurs lignes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Others {
     pub labels: i64,
     pub sessions: i64,
@@ -363,47 +362,48 @@ pub async fn breakdown(
         let rows = client.query(&sql.text, &sql.refs()).await?.iter().map(row).collect();
         return Ok(Breakdown { rows, others: None });
     }
-    // Les lignes à taire passent en dernier : la première rendue porte toujours les totaux. Les autres se
-    // suivent d'après les nombres arrondis, avant la limite : l'ordre exact, ou celle que la limite garde,
-    // dirait laquelle de deux lignes égales est la plus grande.
+    // Les lignes à taire passent en dernier, et chacune porte leur total. Les autres se suivent d'après les
+    // nombres arrondis, avant la limite : l'ordre exact, ou celle que la limite garde, dirait laquelle de deux
+    // lignes égales est la plus grande.
+    let silent = format!("visitors < {MIN_COUNT}");
     let keys = match rank {
         Rank::Visitors => ["visitors", "sessions", "hits"],
         Rank::Volume => ["hits", "sessions", "visitors"],
     };
     let sort = keys.map(|key| format!("({key} + {MIN_COUNT}) / 10 DESC")).join(", ");
     sql.text = format!(
-        "SELECT label, visitors, sessions, pageviews, bounces, hits, COUNT(*) OVER () AS labels,
-                (SUM(sessions) OVER ())::bigint AS all_sessions, (SUM(hits) OVER ())::bigint AS all_hits
-           FROM ({grouped}) listed ORDER BY visitors < {MIN_COUNT}, {sort}, label COLLATE \"C\" LIMIT {limit}"
+        "SELECT label, visitors, sessions, pageviews, bounces, hits,
+                COUNT(*) FILTER (WHERE {silent}) OVER (),
+                COALESCE(SUM(sessions) FILTER (WHERE {silent}) OVER (), 0)::bigint,
+                COALESCE(SUM(hits) FILTER (WHERE {silent}) OVER (), 0)::bigint
+           FROM ({grouped}) listed ORDER BY {silent}, {sort}, label COLLATE \"C\" LIMIT {limit}"
     );
     let read = client.query(&sql.text, &sql.refs()).await?;
-    let all = read.first().map_or((0, 0, 0), |r| (r.get(6), r.get(7), r.get(8)));
-    Ok(coarse(read.iter().map(row).collect(), all))
+    let others =
+        read.first().map_or_else(Others::default, |r| Others { labels: r.get(6), sessions: r.get(7), hits: r.get(8) });
+    Ok(coarse(read.iter().map(row).collect(), others))
 }
 
-/// Ventilation du mode sans bandeau, d'après ses lignes exactes et leurs totaux (libellés, visites,
-/// déclenchements).
-fn coarse(exact: Vec<BreakdownRow>, all: (i64, i64, i64)) -> Breakdown {
-    let mut left = Others { labels: all.0, sessions: all.1, hits: all.2 };
-    let mut rows = Vec::with_capacity(exact.len());
-    for row in exact.into_iter().filter(|row| row.visitors >= MIN_COUNT) {
-        left.labels -= 1;
-        left.sessions -= row.sessions;
-        left.hits -= row.hits;
-        rows.push(BreakdownRow {
+/// Ventilation du mode sans bandeau, d'après ses lignes exactes et le total de celles à taire. Une ligne
+/// que la limite coupe n'est pas dans ce total : d'une limite à la suivante, son arrondi basculerait et
+/// trahirait les lignes tues.
+fn coarse(exact: Vec<BreakdownRow>, others: Others) -> Breakdown {
+    let rows = exact
+        .into_iter()
+        .filter(|row| row.visitors >= MIN_COUNT)
+        .map(|row| BreakdownRow {
             visitors: exempt::rounded(row.visitors),
             sessions: exempt::rounded(row.sessions),
             pageviews: exempt::rounded(row.pageviews),
             bounces: exempt::rounded(row.bounces),
             hits: exempt::rounded(row.hits),
             label: row.label,
-        });
-    }
-    // Le nombre de lignes tues aussi : exact, il dirait parfois combien de visites elles comptent.
+        })
+        .collect();
     let others = Others {
-        labels: exempt::rounded(left.labels),
-        sessions: exempt::rounded(left.sessions),
-        hits: exempt::rounded(left.hits),
+        labels: exempt::rounded(others.labels),
+        sessions: exempt::rounded(others.sessions),
+        hits: exempt::rounded(others.hits),
     };
     Breakdown { rows, others: Some(others) }
 }
@@ -456,22 +456,17 @@ mod tests {
         assert!(!Dimension::Page.is_acquisition() && !Dimension::Event.is_acquisition());
     }
 
-    /// Mode sans bandeau : tout est à la dizaine, et les petites lignes sont réunies avec ce qui dépasse
-    /// la limite.
+    /// Mode sans bandeau : tout est à la dizaine, et les petites lignes sont réunies.
     #[test]
     fn coarse_lines_never_show_a_small_count() {
-        // Sept libellés en tout : les cinq lignes lues, plus deux au-delà de la limite.
+        let others = |labels, sessions, hits| Others { labels, sessions, hits };
         let exact = vec![row("/z", 41, 52, 90), row("/b", 14, 16, 33), row("/a", 12, 14, 31), row("/peu", 4, 9, 80)];
-        let read = coarse(exact, (7, 100, 250));
+        let read = coarse(exact, others(4, 18, 96));
         let shown: Vec<_> = read.rows.iter().map(|r| (r.label.as_str(), r.visitors, r.sessions, r.hits)).collect();
         assert_eq!(shown, [("/z", 40, 50, 90), ("/b", 10, 20, 30), ("/a", 10, 10, 30)]);
         assert_eq!(read.rows.iter().map(BreakdownRow::bounce_rate).collect::<Vec<_>>(), [0.2, 0.0, 0.0], "10 sur 50");
-        // 100 − 52 − 16 − 14 = 18 visites et 250 − 90 − 33 − 31 = 96 déclenchements.
-        assert_eq!(read.others, Some(Others { labels: 0, sessions: 20, hits: 100 }), "quatre libellés réunis");
-        let cut = coarse(vec![row("/a", 41, 52, 90)], (12, 100, 250));
-        assert_eq!(cut.others.map(|others| others.labels), Some(10), "onze");
-        let whole = coarse(vec![row("/a", 12, 12, 0), row("/b", 13, 13, 0)], (2, 25, 0));
-        assert_eq!(whole.others, Some(Others { labels: 0, sessions: 0, hits: 0 }));
-        assert_eq!(coarse(Vec::new(), (0, 0, 0)).rows, []);
+        assert_eq!(read.others, Some(others(0, 20, 100)), "quatre libellés tus");
+        assert_eq!(coarse(vec![row("/a", 12, 12, 0)], others(11, 13, 0)).others, Some(others(10, 10, 0)));
+        assert_eq!(coarse(Vec::new(), others(0, 0, 0)).rows, []);
     }
 }

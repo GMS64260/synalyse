@@ -637,8 +637,8 @@ pub struct Breakdown {
     others: Option<BreakdownOthers>,
 }
 
-/// Lignes de moins de cinq visiteurs, et celles qui dépassent `limit`. Dimensions de visite :
-/// `sessions` ; `page` : `pageviews` ; `event` : `count`.
+/// Lignes de moins de cinq visiteurs, quel que soit `limit`. Dimensions de visite : `sessions` ;
+/// `page` : `pageviews` ; `event` : `count`.
 #[derive(ToSchema)]
 pub struct BreakdownOthers {
     /// Nombre de lignes réunies, à la dizaine lui aussi : zéro veut dire aucune, ou moins de cinq.

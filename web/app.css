@@ -220,7 +220,7 @@ pre.snippet { background: var(--surface); border: 1px solid var(--schiste); bord
 .goal-rule a, .goal-rule strong { font-weight: 700; }
 .goal-rule a { color: var(--encre); text-decoration-color: var(--terre); text-underline-offset: 3px; }
 .goal-rule a:hover { color: var(--terre); }
-.goal-rule p, .goal-numbers dt { color: var(--granit); font-size: 13px; }
+.goal-rule p, .goal-numbers dt, .goal-closed { color: var(--granit); font-size: 13px; }
 .goal-numbers { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1.2fr) minmax(0, 0.5fr); gap: 12px; margin: 0; overflow-wrap: anywhere; }
 .goal-numbers dd { margin: 2px 0 0; font-weight: 700; }
 .goal-editor h2 { font-size: 22px; letter-spacing: -0.02em; }

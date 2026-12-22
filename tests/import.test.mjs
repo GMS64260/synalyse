@@ -83,6 +83,16 @@ test('des événements espacés de plus de trente minutes ouvrent une nouvelle s
   assert.equal(again.body.pageviews, 6);
 });
 
+test('deux utilisateurs au même instant font deux événements, reconnus au rejeu', async () => {
+  const cookie = await login();
+  const project = await newProject(cookie);
+  // Un serveur qui envoie les actions de ses clients : même visiteur, même seconde, même page.
+  const renewal = (user) => ({ ts: Date.parse('2026-11-10T00:00:00Z'), visitor: 'facturation', user, t: 'event', n: 'Renouvellement', u: 'https://demo.test/compte' });
+  const events = ['1001', '1002'].map(renewal);
+  assert.deepEqual((await importEvents({ cookie }, project.id, events)).body, { accepted: 2, rejected: 0, duplicates: 0 });
+  assert.deepEqual((await importEvents({ cookie }, project.id, events)).body, { accepted: 0, rejected: 0, duplicates: 2 });
+});
+
 test('l\'import écarte les événements invalides et les domaines non autorisés', async () => {
   const cookie = await login();
   const project = await newProject(cookie);

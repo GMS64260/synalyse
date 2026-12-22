@@ -50,6 +50,7 @@ pub const MIGRATIONS: &[Migration] = &[
     sql(14, "statistiques", include_str!("../../migrations/0014_statistiques.sql")),
     sql(15, "index_visite", include_str!("../../migrations/0015_index_visite.sql")),
     sql(16, "jetons_organisation", include_str!("../../migrations/0016_jetons_organisation.sql")),
+    sql(17, "sels", include_str!("../../migrations/0017_sels.sql")),
 ];
 
 /// Verrou consultatif : un seul processus migre à la fois.
@@ -331,8 +332,8 @@ async fn apply_sql(client: &mut Client, migration: &Migration, script: &str) -> 
 
 /// Droits du rôle application : lecture et écriture des données, aucun DDL, lecture seule de
 /// l'état des migrations, ajout seul dans le journal d'audit (ni UPDATE, ni DELETE, ni TRUNCATE),
-/// aucun accès aux anciennes tables `*_v1`. Les partitions créées plus tard par le propriétaire
-/// reçoivent les mêmes droits.
+/// aucun accès aux anciennes tables `*_v1`. La table des sels se vide (`ingest::salts::purge`). Les
+/// partitions créées plus tard par le propriétaire reçoivent les mêmes droits.
 pub async fn grant(owner: &Pool, app_role: &str) -> Result<(), AppError> {
     let client = owner.get().await?;
     let role = quote_ident(app_role);
@@ -350,6 +351,7 @@ pub async fn grant(owner: &Pool, app_role: &str) -> Result<(), AppError> {
              GRANT USAGE ON SCHEMA public TO {role};
              GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {role};
              GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO {role};
+             GRANT TRUNCATE ON visitor_salts TO {role};
              REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON schema_migrations FROM {role};
              REVOKE UPDATE, DELETE, TRUNCATE ON audit_log FROM {role};
              REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON instance FROM {role};
@@ -448,7 +450,7 @@ mod tests {
     #[test]
     fn versions_are_ordered_and_only_0009_is_heavy() {
         let versions: Vec<i32> = MIGRATIONS.iter().map(|m| m.version).collect();
-        assert_eq!(versions, (1..=16).collect::<Vec<_>>());
+        assert_eq!(versions, (1..=17).collect::<Vec<_>>());
         let heavy: Vec<i32> = MIGRATIONS.iter().filter(|m| m.heavy).map(|m| m.version).collect();
         assert_eq!(heavy, [9]);
         assert!(matches!(MIGRATIONS[8].step, Step::Rust(_)));
@@ -458,28 +460,25 @@ mod tests {
     fn schema_status_and_messages() {
         assert_eq!(status_of(None), Status::Empty);
         let old: Vec<(i32, bool)> = (1..=8).map(|v| (v, true)).collect();
-        assert_eq!(
-            status_of(Some(&old)),
-            Status::Behind { versions: vec![9, 10, 11, 12, 13, 14, 15, 16], heavy: true }
-        );
+        assert_eq!(status_of(Some(&old)), Status::Behind { versions: (9..=17).collect(), heavy: true });
         let message = refusal(&status_of(Some(&old))).unwrap();
         assert!(message.contains("synalyse migrate") && message.contains("lourde"), "{message}");
         let mut started = old.clone();
         started.push((9, false));
         assert_eq!(
             status_of(Some(&started)),
-            Status::Behind { versions: vec![9, 10, 11, 12, 13, 14, 15, 16], heavy: true },
+            Status::Behind { versions: (9..=17).collect(), heavy: true },
             "0009 interrompue"
         );
         let mut nine = old.clone();
         nine.push((9, true));
         assert_eq!(
             status_of(Some(&nine)),
-            Status::Behind { versions: vec![10, 11, 12, 13, 14, 15, 16], heavy: false },
-            "0010 à 0016 sont légères"
+            Status::Behind { versions: (10..=17).collect(), heavy: false },
+            "0010 à 0017 sont légères"
         );
         let mut done = nine.clone();
-        done.extend([(10, true), (11, true), (12, true), (13, true), (14, true), (15, true), (16, true)]);
+        done.extend((10..=17).map(|version| (version, true)));
         assert_eq!(status_of(Some(&done)), Status::UpToDate);
         assert_eq!(refusal(&Status::UpToDate), None);
         let light = refusal(&Status::Behind { versions: vec![10], heavy: false }).unwrap();

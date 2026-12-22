@@ -113,13 +113,9 @@ test('les listes sont arrondies à la dizaine, les totaux exacts', async () => {
     // est la plus grande.
     })).sort((a, b) => b.visitors - a.visitors || b.sessions - a.sessions || (volume === 'sessions' ? 0 : b[volume] - a[volume]) || (a.label < b.label ? -1 : 1));
     assert.deepEqual(list.rows, expected, dim);
-    const others = (kept) => {
-      const left = reference.rows.filter((r) => !kept.some((k) => k.label === r.label));
-      return { labels: rounded(left.length), [volume]: rounded(left.reduce((n, r) => n + r[volume], 0)) };
-    };
-    assert.deepEqual(list.others, others(list.rows), dim);
-    // Une limite garde les premières de ces lignes, et compte les suivantes avec les autres.
-    assert.deepEqual(short[dim], { ...list, rows: expected.slice(0, 3), others: others(expected.slice(0, 3)) }, `${dim} : limite`);
+    assert.deepEqual(list.others, { labels: rounded(hidden.length), [volume]: rounded(hidden.reduce((n, r) => n + r[volume], 0)) }, dim);
+    // Une limite garde les premières de ces lignes, et ne change rien aux lignes tues.
+    assert.deepEqual(short[dim], { ...list, rows: expected.slice(0, 3) }, `${dim} : limite`);
   }
 });
 
@@ -197,8 +193,9 @@ test('les visites répétées d\'une seule personne ne montrent rien d\'elle', a
   const [pages, goals, paths, summary] = await Promise.all(['/stats/breakdown?dim=page&', '/goals/report?', '/paths?depth=3&', '/stats/summary?'].map(read));
   assert.deepEqual([pages.rows.map((r) => [r.label, r.visitors, r.pageviews]), pages.others], [[['/', 10, 10], ['/commun', 10, 10]], { labels: 0, pageviews: 10 }]);
   assert.deepEqual(goals.goals.map((g) => [g.name, g.hits, g.converted_sessions]), [['/commun', 10, 10], ['/seule', 0, 0]]);
-  assert.deepEqual(reached.steps.map((s) => s.sessions), [10, 0]);
-  assert.deepEqual(lost.steps[0].next_after_drop.map((n) => [n.path, n.sessions]), [['/commun', 10]]);
+  assert.deepEqual(reached.steps.map((s) => [s.sessions, s.next_after_drop]), [[10, []], [0, []]]);
+  const unnamed = (read) => read.steps.map(({ name, ...step }) => step);
+  assert.deepEqual(unnamed(reached), unnamed(lost), 'une page tue ne se distingue pas d\'une page que personne n\'a vue');
   assert.deepEqual(paths.levels.map((level) => level.map((n) => [n.label, n.sessions])), [[['/', 10]], [['/commun', 10]]]);
   assert.deepEqual(paths.links.map((l) => [l.from, l.to, l.sessions]), [['/', '/commun', 10], ['/commun', '__sortie__', 10]]);
   assert.deepEqual([summary.sessions, reached.sessions_in_period, paths.sessions_in_period], [12, 12, 12], 'la visite sans page vue comprise');
@@ -218,7 +215,7 @@ test('un objectif suit la règle des listes : à la dizaine, et rien sous cinq v
     visit(5, 0, '/merci'),
   ]);
   for (const [name, value] of [['Demande', '/merci'], ['Rare', '/rare'], ['Toutes', '/']]) {
-    assert.equal((await call('POST', url(project, '/goals'), { cookie, body: { name, kind: 'page_prefix', value } })).status, 200);
+    assert.equal((await call('POST', url(project, '/goals'), { cookie, body: { name, kind: 'page', value } })).status, 200);
   }
   const report = async (range) => (await call('GET', url(project, `/goals/report?${range}`), { cookie })).body;
   const numbers = ({ goals }) => goals.map((g) => [g.name, g.hits, g.converted_sessions, g.sessions, g.rate]);
@@ -227,7 +224,7 @@ test('un objectif suit la règle des listes : à la dizaine, et rien sous cinq v
   assert.deepEqual(numbers(day), [
     ['Demande', 10, 10, 16, 10 / 16], // 12 déclenchements, 6 visites
     ['Rare', 0, 0, 16, 0], // 12 déclenchements, mais quatre visiteurs
-    ['Toutes', 40, 20, 16, 1], // 20 visites montrées sur 16 : jamais plus que tout
+    ['Toutes', 20, 20, 16, 1], // 20 visites montrées sur 16 : jamais plus que tout
   ]);
   // La visite du 5 se compte, mais ajouter ce jour ne dit pas ce qu'elle a fait.
   assert.deepEqual(numbers(await report('from=2026-11-03&to=2026-11-05')).map(([name, , converted, sessions]) => [name, converted, sessions]),
@@ -235,6 +232,23 @@ test('un objectif suit la règle des listes : à la dizaine, et rien sous cinq v
   assert.deepEqual(numbers(await report('from=2026-11-05&to=2026-11-05')), ['Demande', 'Rare', 'Toutes'].map((name) => [name, 0, 0, 1, 0]));
   const alone = (await call('GET', url(project, '/stats/summary?from=2026-11-05&to=2026-11-05'), { cookie })).body;
   assert.deepEqual([alone.sessions, alone.pageviews, alone.bounce_rate, alone.avg_session_seconds], [1, 1, null, null]);
+});
+
+test('un objectif vise une page précise, jamais un début de chemin', async () => {
+  const project = await newProject(cookie, { timezone: 'UTC' });
+  await load({ cookie }, project, [1, 2, 3, 4, 5, 6].map((i) => ({ ts: Date.UTC(2026, 10, 3, 8, i), visitor: `v${i}`, ua: BROWSER, u: 'https://demo.test/clients/a' })));
+  const save = (method, path, kind) => call(method, url(project, path), { cookie, body: { name: kind, kind, value: '/clients/a' } });
+  const { body: { id } } = await save('POST', '/goals', 'page_prefix');
+  const hits = async () => (await call('GET', url(project, `/goals/report?${RANGE}`), { cookie })).body.goals.map((g) => [g.kind, g.hits]);
+  assert.deepEqual(await hits(), [['page_prefix', 6]]);
+  await setMode(cookie, project, true);
+  for (const res of [await save('POST', '/goals', 'page_prefix'), await save('PUT', `/goals/${id}`, 'page_prefix')]) {
+    assert.equal(res.status, 403);
+    assert.match(res.body.error.message, /^Site mesuré sans bandeau de consentement : un objectif /);
+  }
+  assert.deepEqual(await hits(), [['page_prefix', 0]], 'créé avant ce mode, il n\'y compte rien');
+  assert.equal((await save('PUT', `/goals/${id}`, 'page')).status, 200);
+  assert.deepEqual(await hits(), [['page', 10]]);
 });
 
 test('après la conservation, un jour de moins de cinq visiteurs ne laisse que ses totaux', { skip: PSQL && CLI ? false : 'SYNALYSE_TEST_PSQL et SYNALYSE_TEST_CLI requis' }, async () => {
@@ -277,7 +291,7 @@ test('entonnoirs et parcours : à la dizaine, sans visite nommée ni page rare',
   const passed = exact.funnel.steps.map((s) => rounded(s.sessions));
   assert.deepEqual(funnel.steps.map((s) => [s.sessions, s.dropped]), passed.map((n, i) => [n, i + 1 < passed.length ? n - passed[i + 1] : 0]), 'abandons : l\'écart entre les nombres montrés');
   assert.ok(exact.funnel.steps[0].dropped_sessions.length > 0);
-  assert.ok(funnel.steps.every((s) => s.dropped_sessions.length === 0 && s.next_after_drop.every((n) => n.sessions >= 10 && n.sessions % 10 === 0)));
+  assert.ok(funnel.steps.every((s) => s.dropped_sessions.length === 0 && s.next_after_drop.length === 0));
   assert.equal(funnel.steps[1].median_seconds_from_previous, exact.funnel.steps[1].median_seconds_from_previous);
   assert.deepEqual([funnel.conversion_rate, ...funnel.steps.map((s) => s.rate_from_previous)],
     [funnel.converted / funnel.entered, 1, ...funnel.steps.slice(1).map((s, i) => s.sessions / funnel.steps[i].sessions)], 'des nombres montrés');
@@ -294,6 +308,8 @@ test('entonnoirs et parcours : à la dizaine, sans visite nommée ni page rare',
     }
   });
   assert.ok(paths.links.length > 0 && paths.links.every((l) => l.sessions >= 10 && l.sessions % 10 === 0));
+  const fewer = (await call('GET', url(site, `/paths?depth=4&max_nodes=2&${RANGE}`), { cookie })).body;
+  assert.deepEqual([fewer.levels, fewer.links], [paths.levels, paths.links], 'le nombre de pages nommées ne se choisit pas');
 });
 
 test('une visite reçue ne garde ni identité, ni campagne, ni propriété libre', { skip: PSQL ? false : 'SYNALYSE_TEST_PSQL requis' }, async () => {
@@ -418,10 +434,12 @@ test('un import ne relie pas un visiteur d\'un jour à l\'autre, mais garde sa v
   assert.deepEqual(await replay([{ ...hits[0], user: '43' }]), [0, 1]);
   await setMode(cookie, project, false);
   assert.equal((await call('GET', url(project, '/visitors'), { cookie })).body.visitors.length, 0, 'aucune fiche, même une fois le mode quitté');
-  // Ni du mode, ni du fuseau : le même fichier, rejoué après l'un ou l'autre changement, ne compte pas deux fois.
-  assert.deepEqual(await replay(hits), [0, 5]);
+  // Ni du mode, ni du fuseau : le même fichier sans utilisateur, rejoué après l'un ou l'autre changement, ne
+  // compte pas deux fois.
+  const nameless = hits.map(({ user, ...hit }) => hit);
+  assert.deepEqual(await replay(nameless), [0, 5]);
   assert.equal((await call('PATCH', url(project), { cookie, body: { timezone: 'America/New_York' } })).status, 200);
-  assert.deepEqual(await replay(hits), [0, 5]);
+  assert.deepEqual(await replay(nameless), [0, 5]);
   assert.equal((await call('PATCH', url(project), { cookie, body: { timezone: 'UTC' } })).status, 200);
   const campaigns = await call('GET', url(project, `/stats/breakdown?dim=utm_campaign&from=2026-11-03&to=2026-11-05`), { cookie });
   assert.deepEqual(campaigns.body.rows.map((r) => r.label), ['']);

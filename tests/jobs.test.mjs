@@ -173,6 +173,9 @@ test('le sel vit dans une table non journalisée et part deux heures après la f
     // après un redémarrage) : s'il croise l'essai, les deux sels de 2001 partent ensemble et
     // l'essai recommence.
     const days = () => sql("SELECT coalesce(string_agg(day::text, ',' ORDER BY day), '') FROM visitor_salts WHERE day < '2002-01-01'");
+    // Une ligne supprimée reste lisible dans le fichier de la table : il doit changer avec l'effacement.
+    const file = () => sql("SELECT pg_relation_filenode('visitor_salts')");
+    const current = () => sql("SELECT coalesce(string_agg(day || encode(salt, 'hex'), ',' ORDER BY day), '') FROM visitor_salts WHERE day >= '2002-01-01'");
     let done = false;
     for (let attempt = 0; attempt < 5 && !done; attempt++) {
       await sql(`INSERT INTO visitor_salts (day, salt) VALUES ('2001-01-01', decode(repeat('ab', 32), 'hex')),
@@ -183,12 +186,15 @@ test('le sel vit dans une table non journalisée et part deux heures après la f
       const before = await days();
       if (before === '') continue;
       assert.equal(before, '2001-01-01,2001-01-02', 'la veille sert jusqu\'à 2 h');
+      const [old, salts] = [await file(), await current()];
       const purged = await cli(['jobs', 'run', '--now', '2001-01-02T02:00:01Z', 'salts_purge']);
       assert.equal(purged.code, 0, purged.stderr);
       const after = await days();
       if (after === '') continue;
       assert.match(purged.stdout, /salts_purge : 1 sel\(s\) effacé\(s\)/);
       assert.equal(after, '2001-01-02');
+      assert.notEqual(await file(), old, 'l\'ancien sel ne reste pas dans le fichier de la table');
+      assert.equal(await current(), salts, 'les sels encore utiles sont remis');
       done = true;
     }
     assert.ok(done, 'essai sans effacement concurrent en cinq tentatives');

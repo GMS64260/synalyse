@@ -25,7 +25,7 @@ pub struct GoalReport {
 
 /// Conversions de chaque objectif actif du projet, triés par nom. En mode sans bandeau, à la dizaine
 /// comme une ligne de liste, et rien sous cinq visiteurs : un objectif peut viser n'importe quelle page,
-/// et se calcule aussi sur le passé.
+/// et se calcule aussi sur le passé. Celui qui vise un début de chemin, créé avant ce mode, y vaut zéro.
 pub async fn report(
     client: &impl GenericClient,
     scope: &QueryContext,
@@ -38,6 +38,7 @@ pub async fn report(
     let lower = sql.bind(range.start);
     let upper = sql.bind(range.events_end());
     let legacy = sql.bind(LEGACY_SYSTEM_NAMES.iter().map(|n| n.to_string()).collect::<Vec<String>>());
+    let by_prefix = !scope.exempt;
     // Un objectif « événement » nommé comme un ancien événement du pont Matomo (outlink, download,
     // matomo_goal) continue de compter ces événements sous leur nom système. Une page vue n'est
     // jamais un événement, même pour un objectif enregistré sous le nom « $pageview ».
@@ -50,7 +51,7 @@ pub async fn report(
                   FROM events e JOIN visits v ON v.id = e.session_id
                   JOIN selected g ON CASE g.kind
                       WHEN 'page' THEN e.name = '{PAGEVIEW}' AND e.path = g.value
-                      WHEN 'page_prefix' THEN e.name = '{PAGEVIEW}' AND starts_with(e.path, g.value)
+                      WHEN 'page_prefix' THEN {by_prefix} AND e.name = '{PAGEVIEW}' AND starts_with(e.path, g.value)
                       WHEN 'event' THEN e.name <> '{PAGEVIEW}'
                                         AND (e.name = g.value OR (g.value = ANY({legacy}) AND e.name = '$' || g.value))
                       WHEN 'matomo' THEN e.name = '$matomo_goal' AND e.props->>'goal_id' = g.value

@@ -2,7 +2,8 @@
 //!
 //! Sans consentement, un visiteur est reconnu par une empreinte de l'adresse et du navigateur,
 //! salée par un sel tiré chaque jour (UTC) et partagé entre les serveurs par la table
-//! `visitor_salts`. Une fois le sel effacé, l'empreinte ne permet plus de retrouver l'adresse.
+//! `visitor_salts`. Une fois le sel effacé, l'empreinte ne permet plus de retrouver l'adresse : la table
+//! est réécrite, l'ancien sel ne reste pas dans son fichier ([`purge`]).
 //!
 //! - La table est `UNLOGGED` (migration 0010) : ni journal, ni réplica, ni sauvegarde physique ;
 //!   `pg_dump` reçoit `--no-unlogged-table-data`.
@@ -21,8 +22,9 @@ use std::sync::{Mutex, RwLock};
 
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use deadpool_postgres::Pool;
-use tokio_postgres::GenericClient;
+use tokio_postgres::Transaction;
 
+use crate::auth::limiter;
 use crate::error::AppError;
 use crate::ids;
 
@@ -45,16 +47,25 @@ pub fn next_purge(now: DateTime<Utc>) -> DateTime<Utc> {
     if now < today { today } else { today + chrono::Duration::days(1) }
 }
 
-/// Efface les sels qui ne servent plus, et les fenêtres échues du limiteur de connexions (dont
-/// les clés sont salées par le sel du jour).
-pub async fn purge(client: &impl GenericClient, now: DateTime<Utc>) -> Result<u64, AppError> {
-    // Les sels d'abord : leur effacement tient la promesse faite aux visiteurs, et ne dépend pas
-    // du limiteur.
-    let purged = client.execute("DELETE FROM visitor_salts WHERE day < $1", &[&oldest_kept(now)]).await?;
-    if let Err(error) = crate::auth::limiter::purge(client).await {
-        tracing::warn!(%error, "fenêtres échues du limiteur de connexions non effacées");
+/// Efface les sels qui ne servent plus, et rend leur nombre. Un `DELETE` laisserait leurs lignes dans le
+/// fichier de la table, lisibles par l'administrateur de la base jusqu'à ce que PostgreSQL les écrase : la
+/// table est vidée, ce qui lui donne un fichier neuf, et les sels encore utiles y sont remis.
+pub async fn purge(tx: &Transaction<'_>, now: DateTime<Utc>) -> Result<usize, AppError> {
+    // Une sauvegarde en cours tient la table. Plutôt que de l'attendre, et de faire attendre la collecte
+    // derrière lui, l'effacement échoue après deux secondes et se refait une minute plus tard.
+    tx.batch_execute("SET LOCAL lock_timeout = '2s'; LOCK TABLE visitor_salts IN ACCESS EXCLUSIVE MODE").await?;
+    let salts = tx.query("SELECT day, salt FROM visitor_salts", &[]).await?;
+    let oldest = oldest_kept(now);
+    let kept: Vec<(NaiveDate, Vec<u8>)> =
+        salts.iter().map(|row| (row.get(0), row.get(1))).filter(|(day, _)| *day >= oldest).collect();
+    let expired = salts.len() - kept.len();
+    if expired > 0 {
+        tx.batch_execute("TRUNCATE visitor_salts").await?;
+        for (day, salt) in &kept {
+            tx.execute("INSERT INTO visitor_salts (day, salt) VALUES ($1, $2)", &[day, salt]).await?;
+        }
     }
-    Ok(purged)
+    Ok(expired)
 }
 
 /// Sels lus ou tirés par ce serveur, gardés en mémoire tant qu'ils servent. None : pas de sel
@@ -113,7 +124,15 @@ impl SaltStore {
     /// journalisé et retenté au premier événement une minute plus tard, sans bloquer la collecte.
     async fn purge_when_due(&self, pool: &Pool, now: DateTime<Utc>) {
         let Some(previous) = self.claim_purge(now) else { return };
-        let result = async { purge(&**pool.get().await?, now).await }.await;
+        let result = async {
+            let mut client = pool.get().await?;
+            let tx = client.transaction().await?;
+            purge(&tx, now).await?;
+            tx.commit().await?;
+            // Après les sels : leur effacement tient la promesse faite aux visiteurs, et ne dépend pas de lui.
+            limiter::purge(&**client).await
+        }
+        .await;
         if let Err(error) = result {
             self.purge.lock().expect("verrou de l'effacement").kept = previous;
             tracing::warn!(%error, "effacement des sels expirés");

@@ -1,6 +1,7 @@
 // Interface embarquée : fichiers servis, en-têtes de sécurité, cache.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readdirSync } from 'node:fs';
 import { BASE, login, newProject, probe } from './helpers.mjs';
 
 test('la page d\'accueil est servie avec une politique de sécurité stricte', async () => {
@@ -19,7 +20,9 @@ test('la page d\'accueil est servie avec une politique de sécurité stricte', a
 });
 
 test('les fichiers de l\'interface sont revalidés par ETag', async () => {
-  for (const [name, type] of [['app.js', /javascript/], ['app.css', /css/], ['manrope.woff2', /font\/woff2/], ['logo.svg', /svg/]]) {
+  // Un module oublié dans la liste des fichiers servis laisserait l'écran vide.
+  const modules = readdirSync(new URL('../web/', import.meta.url)).filter((name) => name.endsWith('.js'));
+  for (const [name, type] of [...modules.map((name) => [name, /javascript/]), ['app.css', /css/], ['manrope.woff2', /font\/woff2/], ['logo.svg', /svg/]]) {
     const res = await probe(`/assets/${name}`);
     assert.equal(res.status, 200, name);
     assert.match(res.headers.get('content-type'), type);

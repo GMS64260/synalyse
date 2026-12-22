@@ -1,24 +1,15 @@
 // Synalyse — interface. JavaScript simple, sans dépendance ni étape de build.
 // Tout texte venu des données passe par textContent : jamais de HTML construit à la main.
 
-const app = document.getElementById('app');
-const nf = new Intl.NumberFormat('fr-FR');
-const pf = new Intl.NumberFormat('fr-FR', { style: 'percent', maximumFractionDigits: 1 });
-const whole = new Intl.NumberFormat('fr-FR', { style: 'percent', maximumFractionDigits: 0 });
-/** Une part. Calculée sur des nombres arrondis, elle n'a pas de décimale à montrer, sauf quand elle seule dit
- *  que ce n'est ni rien ni tout. */
-const share = (part, rounded) => (rounded && (part === 0 || part === 1 || (part >= 0.005 && part < 0.995)) ? whole : pf).format(part);
+import { KIND_NAMES, goalAnalysis, renderAnalyses } from './analyses.js';
+import { periodText, propertyName } from './answer.js';
+import { timeChart } from './chart.js';
+import { CHANNELS, DEVICES, FILTER_NAMES, PERIODS, displayLabel, eventLabel } from './labels.js';
+import {
+  addDays, api, change, count, dayLabel, daysBetween, duration, h, longDay, nf, pf, share, stepLabel, svg, todayIn, validDay,
+} from './ui.js';
 
-const CHANNELS = { 0: 'Accès direct', 1: 'Moteurs de recherche', 2: 'Réseaux sociaux', 3: 'Sites référents', 4: 'Campagnes', 5: 'Assistants IA' };
-const DEVICES = { 0: 'Inconnu', 1: 'Ordinateur', 2: 'Mobile', 3: 'Tablette' };
-// Événements système : leur nom technique commence par « $ » ; l'interface affiche un libellé.
-const SYSTEM_EVENTS = { $pageview: 'Page vue', $outlink: 'Lien sortant', $download: 'Téléchargement', $matomo_goal: 'Objectif Matomo' };
-/** Libellé d'un nom d'événement : seuls les noms système ont le leur (un nom « constructor » reste tel quel). */
-const eventLabel = (name) => (Object.hasOwn(SYSTEM_EVENTS, name) ? SYSTEM_EVENTS[name] : name);
-const PERIODS = [
-  ['today', "Aujourd'hui"], ['yesterday', 'Hier'], ['7d', '7 derniers jours'], ['30d', '30 derniers jours'],
-  ['month', 'Ce mois-ci'], ['12m', '12 derniers mois'], ['custom', 'Période personnalisée'],
-];
+const app = document.getElementById('app');
 const METRICS = [
   { key: 'visitors', label: 'Visiteurs', chart: true },
   { key: 'sessions', label: 'Visites', chart: true },
@@ -37,32 +28,6 @@ const PANELS = [
 const EXEMPT_CLOSED = { tabs: ['channel', 'utm_campaign'], sections: ['retention', 'utilisateurs', 'enregistrements'] };
 const GUIDE = 'https://github.com/GMS64260/synalyse/blob/main/docs/sans-bandeau.md';
 const ROUNDED = 'Site mesuré sans bandeau de consentement : les nombres sont arrondis à la dizaine, zéro veut dire moins de cinq visiteurs.';
-const FILTER_NAMES = {
-  page: 'Page', entry: 'Entrée', exit: 'Sortie', channel: 'Canal', referrer: 'Site référent', utm_campaign: 'Campagne',
-  utm_source: 'Source', utm_medium: 'Support', device: 'Appareil', browser: 'Navigateur', os: 'Système', lang: 'Langue',
-};
-
-// ——— Outils ———
-
-/** Crée un élément. `attrs` : attributs, `on*` pour les écouteurs, `text` pour le contenu texte. */
-function h(tag, attrs = {}, ...children) {
-  const el = document.createElement(tag);
-  for (const [key, value] of Object.entries(attrs)) {
-    if (value === null || value === undefined || value === false) continue;
-    if (key === 'text') el.textContent = value;
-    else if (key.startsWith('on')) el.addEventListener(key.slice(2), value);
-    else el.setAttribute(key, value === true ? '' : value);
-  }
-  for (const child of children.flat()) if (child) el.append(child);
-  return el;
-}
-
-function svg(tag, attrs = {}, ...children) {
-  const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
-  for (const [key, value] of Object.entries(attrs)) el.setAttribute(key, value);
-  for (const child of children) el.append(child);
-  return el;
-}
 
 // Le signe de Synalyse : une courbe en S qui monte vers un point, la mesure.
 function logoMark() {
@@ -71,61 +36,36 @@ function logoMark() {
     svg('circle', { class: 'mark-point', cx: 26, cy: 7.5, r: 3.6 }));
 }
 
-function duration(seconds) {
-  const s = Math.round(seconds);
-  if (s < 60) return `${s} s`;
-  const m = Math.floor(s / 60);
-  return m < 60 ? `${m} min ${String(s % 60).padStart(2, '0')} s` : `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, '0')}`;
+// ——— Période de l'audience et des autres rapports ———
+
+/** Le même jour, des mois plus tôt ; le dernier jour d'un mois reste un dernier jour (src/analysis/period.rs). */
+function earlier(day, months) {
+  const [year, month, date] = day.split('-').map(Number);
+  const end = new Date(Date.UTC(year, month - months, 0)).getUTCDate();
+  const last = addDays(day, 1).endsWith('-01');
+  return new Date(Date.UTC(year, month - 1 - months, last ? end : Math.min(date, end))).toISOString().slice(0, 10);
 }
 
-class ApiError extends Error {
-  constructor(status, message) { super(message); this.status = status; }
-}
-
-async function api(path, { method = 'GET', body } = {}) {
-  const res = await fetch(path, {
-    method,
-    headers: body === undefined ? {} : { 'content-type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    credentials: 'same-origin',
-  });
-  const data = await res.json().catch(() => null);
-  if (!res.ok) throw new ApiError(res.status, data?.error?.message || 'Le serveur ne répond pas. Réessayez dans un instant.');
-  return data;
-}
-
-// ——— Dates : toujours des chaînes AAAA-MM-JJ, dans le fuseau du projet ———
-
-const toDay = (date) => date.toISOString().slice(0, 10);
-const addDays = (day, n) => toDay(new Date(Date.parse(day + 'T00:00:00Z') + n * 86400000));
-const daysBetween = (from, to) => Math.round((Date.parse(to) - Date.parse(from)) / 86400000);
-const todayIn = (timezone) => new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
-const validDay = (value) => /^\d{4}-\d{2}-\d{2}$/.test(value || '') && !Number.isNaN(Date.parse(value));
-const shortDay = new Intl.DateTimeFormat('fr-FR', { day: 'numeric', month: 'short', timeZone: 'UTC' });
-const longDay = new Intl.DateTimeFormat('fr-FR', { weekday: 'long', day: 'numeric', month: 'long', timeZone: 'UTC' });
-const dayLabel = (day, format = shortDay) => format.format(new Date(day + 'T00:00:00Z'));
-
+/** Jours de la période choisie, et de celle d'avant : un mois se compare à un mois, une année à une année, toute
+ *  autre période à la même durée juste avant. */
 function resolvePeriod(params, timezone) {
   const today = todayIn(timezone);
-  let preset = params.get('period') || '30d';
-  let from; let to = today;
-  switch (preset) {
-    case 'today': from = today; break;
-    case 'yesterday': from = to = addDays(today, -1); break;
-    case '7d': from = addDays(today, -6); break;
-    case 'month': from = today.slice(0, 8) + '01'; break;
-    case '12m': from = addDays(today, -364); break;
-    case 'custom':
-      if (validDay(params.get('from')) && validDay(params.get('to')) && params.get('from') <= params.get('to')) {
-        from = params.get('from'); to = params.get('to');
-        break;
-      }
-      preset = '30d'; // période personnalisée incomplète : on retombe sur le défaut
-    // falls through
-    default: preset = PERIODS.some(([key]) => key === preset) ? preset : '30d'; from = addDays(today, -29);
-  }
+  const first = `${today.slice(0, 8)}01`;
+  const back = (days) => [addDays(today, -days), today];
+  const picked = [params.get('from'), params.get('to')];
+  const spans = {
+    today: back(0), yesterday: [addDays(today, -1), addDays(today, -1)], '7d': back(6), '14d': back(13), '30d': back(29), '90d': back(89),
+    month: [first, today], last_month: [earlier(first, 1), addDays(first, -1)], '12m': [earlier(first, 11), today], year: [`${today.slice(0, 4)}-01-01`, today],
+    // Deux dates incomplètes ou à l'envers : on retombe sur le défaut.
+    custom: picked.every(validDay) && picked[0] <= picked[1] ? picked : null,
+  };
+  const asked = params.get('period');
+  const preset = Object.hasOwn(spans, asked) && spans[asked] ? asked : '30d';
+  const [from, to] = spans[preset];
+  const months = { month: 1, last_month: 1, '12m': 12, year: 12 }[preset];
   const length = daysBetween(from, to) + 1;
-  return { preset, from, to, prevFrom: addDays(from, -length), prevTo: addDays(from, -1), hourly: from === to };
+  const [prevFrom, prevTo] = months ? [earlier(from, months), earlier(to, months)] : [addDays(from, -length), addDays(from, -1)];
+  return { preset, from, to, prevFrom, prevTo, hourly: from === to, today, timezone };
 }
 
 // ——— Adresse : l'état de l'écran vit dans le fragment d'URL, donc se partage et suit le bouton Retour ———
@@ -169,6 +109,9 @@ function render() {
   if (!me.projects.length) return renderNewProject(true);
   if (!project) return go(`p/${me.projects[0].id}`);
   if (route.sub === 'installation') return renderInstall(project);
+  if (route.sub === 'analyses') {
+    return renderAnalyses(shell(project, route.params, 'analyses', { dated: false }), canDefine(project));
+  }
   if (route.sub === 'objectifs') return renderGoals(project, route.params);
   if (route.sub === 'entonnoirs') return renderFunnels(project, route.params);
   if (route.sub === 'parcours') return renderPaths(project, route.params);
@@ -179,6 +122,9 @@ function render() {
   if (route.sub === 'journal') return renderJournal(project, route.params);
   renderDashboard(project, route.params);
 }
+
+/** Vrai si l'appelant peut enregistrer objectifs, entonnoirs et analyses de ce site. */
+const canDefine = (project) => ['owner', 'admin', 'member'].includes(project.role) || Boolean(project.support?.write);
 
 const brand = () => h('a', { class: 'brand', href: '#', translate: 'no' }, logoMark(), h('span', { text: 'Synalyse' }));
 
@@ -303,10 +249,10 @@ async function renderInstall(summary) {
 // Portées proposées à la création d'un jeton, dans l'ordre des droits (docs/api.md), et leur effet ;
 // en dernier, celui d'un jeton d'organisation quand il va plus loin.
 const SCOPE_CHOICES = [
-  ['read', 'Lecture des analyses', 'Audience, objectifs, entonnoirs, parcours et rétention.'],
+  ['read', 'Lecture des analyses', 'Audience, analyses, objectifs, entonnoirs, parcours et rétention.'],
   ['read_personal', 'Analyses, personnes et enregistrements', 'En plus des analyses : les utilisateurs reconnus et les enregistrements de session.'],
   ['ingest', 'Import d’événements', 'Envoi d’événements datés, par exemple une reprise d’historique.'],
-  ['admin', 'Administration', 'Tout le site : réglages, jetons, objectifs, entonnoirs, données personnelles.', 'Tous les sites : réglages, jetons, objectifs, entonnoirs, données personnelles. Peut aussi en ajouter.'],
+  ['admin', 'Administration', 'Tout le site : réglages, jetons, objectifs, entonnoirs, analyses, données personnelles.', 'Tous les sites : réglages, jetons, objectifs, entonnoirs, analyses, données personnelles. Peut aussi en ajouter.'],
 ];
 const scopeLabel = (scope) => SCOPE_CHOICES.find(([value]) => value === scope)?.[1] ?? scope;
 
@@ -556,7 +502,7 @@ function renderDeleted(project) {
 
 // ——— Cadre commun aux écrans d'un site : barre du haut, sections, période, filtres ———
 
-const SECTIONS = [['', 'Audience'], ['objectifs', 'Objectifs'], ['entonnoirs', 'Entonnoirs'], ['parcours', 'Parcours'], ['retention', 'Rétention'], ['utilisateurs', 'Utilisateurs'], ['enregistrements', 'Enregistrements']];
+const SECTIONS = [['', 'Audience'], ['analyses', 'Analyses'], ['objectifs', 'Objectifs'], ['entonnoirs', 'Entonnoirs'], ['parcours', 'Parcours'], ['retention', 'Rétention'], ['utilisateurs', 'Utilisateurs'], ['enregistrements', 'Enregistrements']];
 const SHARED_PARAMS = ['period', 'from', 'to', ...Object.keys(FILTER_NAMES)];
 
 function shell(project, params, section, { dated = true, filtered = dated, title: heading = null } = {}) {
@@ -614,7 +560,7 @@ function shell(project, params, section, { dated = true, filtered = dated, title
       'aria-current': name === section ? 'page' : null, text: label });
   }));
   const support = project.support ? h('p', { class: 'notice' }, h('strong', { text: 'Accès du support. ' }),
-    `Ouvert par l'organisation jusqu'au ${fullDate.format(new Date(project.support.until))}, ${project.support.write ? 'objectifs et entonnoirs modifiables' : 'en lecture seule'}${project.support.personal_data ? ', personnes et enregistrements compris' : ''}. Chaque page consultée est inscrite à son journal d'audit.`) : null;
+    `Ouvert par l'organisation jusqu'au ${fullDate.format(new Date(project.support.until))}, ${project.support.write ? 'objectifs, entonnoirs et analyses modifiables' : 'en lecture seule'}${project.support.personal_data ? ', personnes et enregistrements compris' : ''}. Chaque page consultée est inscrite à son journal d'audit.`) : null;
   const chips = h('div', { class: 'filters' }, (filtered ? filters : []).map(([key, value]) => h('span', { class: 'chip' },
     h('span', { text: FILTER_NAMES[key] }), displayLabel(key, value),
     h('button', { type: 'button', 'aria-label': `Retirer le filtre ${FILTER_NAMES[key]}`, text: '×', onclick: () => update({ [key]: null }) }))));
@@ -623,7 +569,9 @@ function shell(project, params, section, { dated = true, filtered = dated, title
   const fail = (target) => (error) => {
     if (stale()) return;
     if (error.status === 401) { me = null; return renderLogin(); }
-    target.replaceChildren(h('p', { class: 'empty', text: error.message }));
+    // Une panne passe souvent : l'écran se refait sans recharger la page.
+    target.replaceChildren(h('div', { class: 'empty', role: 'alert' }, h('p', { text: error.message }),
+      error.status >= 500 || !error.status ? h('div', { class: 'row-actions' }, h('button', { class: 'btn quiet', type: 'button', text: 'Réessayer', onclick: render })) : null));
   };
   // Temps réel, rafraîchi toutes les trente secondes tant que l'écran est affiché.
   const refreshLive = () => api(`${root}/stats/realtime`).then((data) => {
@@ -634,7 +582,7 @@ function shell(project, params, section, { dated = true, filtered = dated, title
     live.lastChild.replaceChildren(data.rounded ? 'Environ ' : '', h('b', { text: nf.format(n) }), n > 1 ? ' visiteurs en ce moment' : ' visiteur en ce moment');
   }).catch(() => {});
   const show = (...nodes) => {
-    const title = heading || `${[...SECTIONS, ...ADMIN_SECTIONS].find(([name]) => name === section)[1]} de ${project.name}`;
+    const title = heading || `${[...SECTIONS, ...ADMIN_SECTIONS].find(([name]) => name === section)?.[1] ?? 'Audience'} de ${project.name}`;
     document.title = `${title} · Synalyse`;
     mount(h('a', { class: 'skip', href: '#contenu', text: 'Aller au contenu', onclick: (e) => { e.preventDefault(); document.getElementById('contenu').focus(); } }),
       topbar, h('main', { id: 'contenu', tabindex: '-1' }, h('h1', { class: 'sr-only', text: title }), nav, support, chips, ...nodes));
@@ -666,7 +614,7 @@ function renderDashboard(project, params) {
       : h('div', { class: 'metric' }, h('span', { class: 'label', text: m.label }), value, delta);
     return { ...m, el, value, delta };
   });
-  const chart = h('div', { class: 'chart' });
+  const chart = h('div', { class: 'under' });
   const archiveNotice = h('p', { class: 'hint archive-notice', role: 'status', hidden: true });
   const slab = h('section', { class: 'slab', 'aria-label': 'Chiffres clés' }, h('div', { class: 'metrics' }, metricEls.map((m) => m.el)), chart);
 
@@ -702,20 +650,19 @@ function renderDashboard(project, params) {
         const known = current[m.key] !== null;
         m.value.textContent = known ? (m.key === 'visitors' && current.visitors_estimated ? '≈ ' : '') + format(current[m.key]) : '–';
         const before = previous[m.key];
-        if (known && before > 0 && current.sessions > 0) {
-          const change = (current[m.key] - before) / before;
-          const good = m.lowerIsBetter ? change < 0 : change > 0;
-          m.delta.textContent = `${change > 0 ? '+' : change < 0 ? '−' : ''}${pf.format(Math.abs(change))}`;
-          m.delta.title = 'Par rapport à la période précédente de même durée';
-          m.delta.className = 'delta' + (Math.abs(change) < 0.001 ? '' : good ? ' up' : ' down');
-        } else {
-          m.delta.textContent = '';
-        }
+        const averaged = m.chart ? undefined : [current.sessions, previous.sessions];
+        // Une journée entamée ne se compare pas à une journée entière : la veille se lit à côté, sans écart.
+        const gap = !known || before === null ? null : period.preset === 'today' ? { text: `hier : ${format(before)}`, tone: '' }
+          : change(current[m.key], before, { format, weight: averaged, lowerIsBetter: m.lowerIsBetter });
+        m.delta.textContent = previous.sessions && gap ? gap.text : '';
+        m.delta.className = `delta ${gap?.tone ?? ''}`;
+        m.delta.title = `Par rapport à la période ${periodText(period.prevFrom, period.prevTo).replace(/^le /, 'du ')}`;
       }
       if (period.hourly && !hourly && current.sessions) {
         chart.replaceChildren(h('p', { class: 'empty', text: 'Sans bandeau de consentement, une journée ne se détaille pas par heure. Choisissez une période plus longue pour voir la courbe.' }));
       } else {
-        drawChart(chart, seriesOf(current, period, metric, period.from), seriesOf(previous, period, metric, period.prevFrom), METRICS.find((m) => m.key === metric).label, current.sessions === 0);
+        chart.replaceChildren(current.sessions ? audienceChart(current, previous, period, metric)
+          : h('p', { class: 'empty', text: "Aucune visite sur cette période. Si le site vient d'être ajouté, vérifiez que le code est bien posé sur vos pages." }));
       }
       for (const panel of panels) loadPanel(panel, current.visitors);
     })
@@ -762,93 +709,27 @@ function renderDashboard(project, params) {
   }
 }
 
-function displayLabel(dim, label) {
-  if (dim === 'channel') return CHANNELS[label] ?? label;
-  if (dim === 'device') return DEVICES[label] ?? label;
-  if (dim === 'event') return eventLabel(label);
-  if (label === '') return dim === 'referrer' ? 'Aucun site référent' : dim === 'utm_campaign' ? 'Hors campagne' : '(non renseigné)';
-  return label;
-}
-
-/** Série complète de la période : les jours (ou heures) sans visite valent zéro. */
-function seriesOf(summary, period, metric, from) {
-  if (period.hourly) {
-    const byHour = new Map((summary.by_hour || []).map((p) => [p.hour, p[metric]]));
-    return Array.from({ length: 24 }, (_, hour) => ({ label: `${hour} h`, title: `${dayLabel(from, longDay)}, ${hour} h`, value: byHour.get(hour) || 0 }));
-  }
-  const byDay = new Map((summary.by_day || []).map((p) => [p.day, p[metric]]));
-  const length = daysBetween(period.from, period.to) + 1;
-  return Array.from({ length }, (_, i) => {
-    const day = addDays(from, i);
-    return { label: dayLabel(day), title: dayLabel(day, longDay), value: byDay.get(day) || 0 };
-  });
-}
-
-/** Plafond de l'axe vertical : quatre intervalles égaux, toujours entiers. */
-function niceMax(value) {
-  const target = Math.max(1, value / 4);
-  const pow = 10 ** Math.floor(Math.log10(target));
-  const step = [1, 2, 5, 10].map((m) => m * pow).find((candidate) => candidate >= target);
-  return Math.max(1, Math.ceil(step)) * 4;
-}
-
-function drawChart(container, points, previous, metricLabel, empty) {
-  if (empty) {
-    return container.replaceChildren(h('p', { class: 'empty', text: "Aucune visite sur cette période. Si le site vient d'être ajouté, vérifiez que le code est bien posé sur vos pages." }));
-  }
-  const W = Math.max(320, container.clientWidth - 24); const H = 260;
-  const pad = { top: 10, right: 12, bottom: 26, left: 44 };
-  const max = niceMax(Math.max(1, ...points.map((p) => p.value), ...previous.map((p) => p.value)));
-  const x = (i) => pad.left + (points.length === 1 ? (W - pad.left - pad.right) / 2 : (i * (W - pad.left - pad.right)) / (points.length - 1));
-  const y = (v) => pad.top + (1 - v / max) * (H - pad.top - pad.bottom);
-  const path = (list) => list.map((p, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(p.value).toFixed(1)}`).join('');
-
-  const root = svg('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': `${metricLabel} sur la période : ${nf.format(points.reduce((s, p) => s + p.value, 0))} au total, maximum ${nf.format(Math.max(...points.map((p) => p.value)))}.` });
-  for (let i = 0; i <= 4; i++) {
-    const value = (max / 4) * i;
-    root.append(svg('line', { class: 'grid', x1: pad.left, x2: W - pad.right, y1: y(value), y2: y(value) }));
-    const text = svg('text', { class: 'axis', x: pad.left - 8, y: y(value) + 4, 'text-anchor': 'end' });
-    text.textContent = nf.format(value);
-    root.append(text);
-  }
-  const every = Math.max(1, Math.ceil(points.length / Math.max(2, Math.floor(W / 90))));
-  points.forEach((p, i) => {
-    if (i % every !== 0 || (points.length - 1 - i < every / 2 && i !== points.length - 1 && points.length > every)) return;
-    const text = svg('text', { class: 'axis', x: x(i), y: H - 6, 'text-anchor': i === 0 ? 'start' : 'middle' });
-    text.textContent = p.label;
-    root.append(text);
-  });
-  if (previous.some((p) => p.value > 0)) root.append(svg('path', { class: 'prev', d: path(previous.slice(0, points.length)) }));
-  const base = y(0);
-  root.append(svg('path', { class: 'area', d: `${path(points)}L${x(points.length - 1).toFixed(1)},${base}L${x(0).toFixed(1)},${base}Z` }));
-  root.append(svg('path', { class: 'line', d: path(points) }));
-  const cursor = svg('line', { class: 'cursor', y1: pad.top, y2: base, visibility: 'hidden' });
-  const dot = svg('circle', { class: 'dot', r: 4, visibility: 'hidden' });
-  root.append(cursor, dot);
-
-  const tip = h('div', { class: 'tip', hidden: true });
-  const show = (clientX) => {
-    const box = root.getBoundingClientRect();
-    const ratio = (clientX - box.left) / box.width;
-    const px = ratio * W;
-    const i = points.length === 1 ? 0 : Math.max(0, Math.min(points.length - 1, Math.round(((px - pad.left) / (W - pad.left - pad.right)) * (points.length - 1))));
-    cursor.setAttribute('x1', x(i)); cursor.setAttribute('x2', x(i));
-    dot.setAttribute('cx', x(i)); dot.setAttribute('cy', y(points[i].value));
-    cursor.setAttribute('visibility', 'visible'); dot.setAttribute('visibility', 'visible');
-    tip.replaceChildren(h('span', { text: points[i].title }), h('strong', { text: `${nf.format(points[i].value)} ${metricLabel.toLowerCase()}` }),
-      previous[i] && previous.some((p) => p.value > 0) ? h('span', { text: `${nf.format(previous[i].value)} sur la période précédente` }) : null);
-    tip.hidden = false;
-    const left = Math.max(90, Math.min(box.width - 90, (x(i) / W) * box.width));
-    tip.style.left = `${left + 12}px`;
-    tip.style.top = `${(y(points[i].value) / H) * box.height + 6}px`;
+/** Courbe d'un chiffre, jour par jour ou heure par heure, sur celle de la période d'avant. */
+function audienceChart(current, previous, period, metric) {
+  const { label } = METRICS.find((m) => m.key === metric);
+  const { hourly, from, to, today } = period;
+  // Un jour ou une heure sans visite vaut zéro.
+  const read = (summary, first) => {
+    const known = new Map((hourly ? summary.by_hour ?? [] : summary.by_day ?? []).map((p) => [hourly ? p.hour : p.day, p[metric]]));
+    return (i) => known.get(hourly ? i : addDays(first, i)) ?? 0;
   };
-  const hide = () => { tip.hidden = true; cursor.setAttribute('visibility', 'hidden'); dot.setAttribute('visibility', 'hidden'); };
-  root.addEventListener('pointermove', (e) => show(e.clientX));
-  root.addEventListener('pointerleave', hide);
-
-  const legend = h('div', { class: 'legend' }, h('span', {}, h('i'), 'Période affichée'),
-    previous.some((p) => p.value > 0) ? h('span', {}, h('i', { class: 'dashed' }), 'Période précédente') : null);
-  container.replaceChildren(legend, root, tip);
+  const [now, before] = [read(current, from), read(previous, period.prevFrom)];
+  const running = to === today;
+  const hour = Number(new Intl.DateTimeFormat('en-GB', { hour: '2-digit', hourCycle: 'h23', timeZone: period.timezone }).format(new Date()));
+  const last = hourly ? (running ? hour : 23) : daysBetween(from, to);
+  const steps = Array.from({ length: hourly ? 24 : last + 1 }, (_, i) => ({
+    ...stepLabel(hourly ? `${from}T${String(i).padStart(2, '0')}` : addDays(from, i), hourly ? 'hour' : 'day'), incomplete: running && i === last,
+  }));
+  const compared = daysBetween(period.prevFrom, period.prevTo);
+  return timeChart({
+    steps, kind: 'area', label, previousLabel: 'Période d’avant',
+    series: [{ name: label, color: 'x', values: steps.map((_, i) => (i > last ? null : now(i))), previous: steps.map((_, i) => (!hourly && i > compared ? null : before(i))) }],
+  });
 }
 
 // ——— Objectifs ———
@@ -862,7 +743,7 @@ const GOAL_RULES = {
 
 async function renderGoals(project, params) {
   const ctx = shell(project, params, 'objectifs');
-  const canWrite = ['owner', 'admin', 'member'].includes(project.role) || Boolean(project.support?.write);
+  const canWrite = canDefine(project);
   const body = h('div', {}, h('p', { class: 'empty', role: 'status', text: 'Calcul des objectifs…' }));
   ctx.show(body);
   try {
@@ -886,7 +767,9 @@ async function renderGoals(project, params) {
       h('ul', { class: 'slab goal-list' }, goals.map((goal) => h('li', {},
         h('div', { class: 'goal-rule' },
           canWrite ? h('a', { href: ctx.href({ edit: String(goal.id) }), text: goal.name }) : h('strong', { text: goal.name }),
-          h('p', { text: `${GOAL_RULES[goal.kind][0]} · ${goal.value}` })),
+          h('p', { text: `${GOAL_RULES[goal.kind][0]} · ${goal.value}` }),
+          rounded && goal.kind === 'page_prefix' ? null
+            : h('a', { class: 'evolution', href: `#p/${project.id}/analyses?def=${goalAnalysis(goal)}`, 'aria-label': `Voir l’évolution de « ${goal.name} »`, text: 'Voir l’évolution' })),
         rounded && goal.kind === 'page_prefix'
           ? h('p', { class: 'goal-closed', text: 'Fermé sans bandeau de consentement : un objectif y vise une page précise.' })
           : h('dl', { class: 'goal-numbers' }, metric('Déclenchements', shown(goal.hits)),
@@ -1494,7 +1377,6 @@ const span = (s) => (s < 120 ? `${nf.format(s)} s` : s < 7200 ? `${nf.format(Mat
 const ago = (s) => (s === null || s === undefined ? 'jamais' : s < 5 ? 'à l’instant' : `il y a ${span(s)}`);
 const gigabytes = (bytes) => `${new Intl.NumberFormat('fr-FR', { maximumFractionDigits: 1 }).format(bytes / 1e9)} Go`;
 const capitalize = (text) => text.charAt(0).toUpperCase() + text.slice(1);
-const count = (n, one, many) => `${nf.format(n)} ${n > 1 ? many : one}`;
 const clock = new Intl.DateTimeFormat('fr-FR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 const logDay = new Intl.DateTimeFormat('fr-FR', { day: 'numeric', month: 'short', year: 'numeric' });
 /** Pastille d'état : la couleur double toujours un mot. */
@@ -1738,7 +1620,7 @@ function storagePanel(s) {
 
 const AUDIT_FILTERS = [
   ['', 'Toutes les actions'], ['auth.', 'Connexions'], ['support.', 'Support'], ['token.', 'Jetons d’API'], ['project.', 'Sites'],
-  ['member.', 'Rôles'], ['goal.', 'Objectifs'], ['funnel.', 'Entonnoirs'], ['recording.', 'Enregistrements'], ['org.', 'Organisation'],
+  ['member.', 'Rôles'], ['goal.', 'Objectifs'], ['funnel.', 'Entonnoirs'], ['insight.', 'Analyses'], ['recording.', 'Enregistrements'], ['org.', 'Organisation'],
   ['account.', 'Comptes'], ['jobs.', 'Tâches de fond'], ['audit.', 'Purges du journal'],
 ];
 const AUDIT_ACTIONS = {
@@ -1748,6 +1630,7 @@ const AUDIT_ACTIONS = {
   'token.create': 'Jeton d’API créé', 'token.revoke': 'Jeton d’API révoqué',
   'goal.create': 'Objectif créé', 'goal.update': 'Objectif modifié', 'goal.delete': 'Objectif supprimé',
   'funnel.create': 'Entonnoir créé', 'funnel.update': 'Entonnoir modifié', 'funnel.delete': 'Entonnoir supprimé',
+  'insight.create': 'Analyse créée', 'insight.update': 'Analyse modifiée', 'insight.delete': 'Analyse supprimée',
   'recording.delete': 'Enregistrement supprimé',
   'support.open': 'Accès du support ouvert', 'support.close': 'Accès du support fermé',
   'support.access': 'Consultation par le support', 'support.denied': 'Action refusée au support',
@@ -1765,6 +1648,7 @@ const AUDIT_FIELDS = {
   'recording.mask_text': 'Texte masqué', 'recording.max_mb': 'Plafond de stockage (Mo)',
   'excluded_ips.count': 'Adresses exclues', 'excluded_ips.changed': 'Liste des adresses exclues modifiée',
   scope: 'Portée', matomo_compatible: 'Compatible Matomo', kind: 'Règle', value: 'Valeur', steps: 'Étapes',
+  series: 'Séries', conditions: 'Propriétés filtrées', breakdown: 'Répartition', digest: 'Empreinte',
   project_id: 'Site', hours: 'Durée (heures)', write: 'Modifications permises', personal_data: 'Personnes et enregistrements', reason: 'Motif',
   project_role: 'Rôle sur le site', role: 'Rôle', support_staff: 'Compte du support', permission: 'Permission demandée',
   'audit.ip': 'Adresse IP au journal', 'audit.ip_days': 'Garde des adresses (jours)', 'audit.retention_days': 'Garde du journal (jours)',
@@ -1847,9 +1731,13 @@ function auditValue(key, value, names) {
   if (key === 'role' || key === 'project_role') return ROLE_NAMES[value] || value;
   if (key === 'scope') return TOKEN_SCOPES[value] || value;
   if (key === 'audit.ip') return (IP_MODES.find(([mode]) => mode === value) || [, value])[1].toLowerCase();
-  if (key === 'kind' && GOAL_RULES[value]) return GOAL_RULES[value][0];
+  if (key === 'kind') return GOAL_RULES[value]?.[0] ?? KIND_NAMES[value] ?? value;
   if (key === 'duration_ms') return duration(value / 1000);
   if (key === 'bytes') return megabytes(value);
+  if (key === 'series') return value.map((one) => (one === '*' ? 'tout le site' : one.goal ? `objectif n° ${one.goal}` : [one].flat().map(eventLabel).join(' ou '))).join(', ');
+  if (key === 'conditions' || key === 'breakdown') {
+    return value.map((one) => propertyName({ on: one.slice(0, one.indexOf('.')), key: one.slice(one.indexOf('.') + 1) })).join(', ') || 'aucune';
+  }
   if (Array.isArray(value)) return value.every((item) => typeof item !== 'object') ? value.join(', ') || '—' : count(value.length, 'élément', 'éléments');
   if (typeof value === 'number') return nf.format(value);
   if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(value)) return fullDate.format(new Date(value));
@@ -1874,7 +1762,7 @@ function auditEntry(entry, names) {
   const label = (entry.after || entry.before || {}).name;
   const target = {
     token: `Jeton${label ? ` « ${label} »` : ''}`, goal: `Objectif${label ? ` « ${label} »` : ''}`, funnel: `Entonnoir${label ? ` « ${label} »` : ''}`,
-    recording: 'Un enregistrement', visitor: `Visiteur n° ${entry.target.id}`, support_grant: `Accès n° ${entry.target.id}`, route: entry.target.id,
+    insight: `Analyse${label ? ` « ${label} »` : ''}`, recording: 'Un enregistrement', visitor: `Visiteur n° ${entry.target.id}`, support_grant: `Accès n° ${entry.target.id}`, route: entry.target.id,
   }[entry.target.type] || (entry.target.type === 'user' && !entry.action.startsWith('auth.') ? `Compte n° ${entry.target.id}` : null);
   let changes = null;
   if (REFUSED_ACTIONS.includes(entry.action) && entry.action.startsWith('auth.')) {
@@ -1935,13 +1823,13 @@ function supportPanel(ctx, base, org, grants, names) {
     }
   } },
   h('div', { class: 'settings-grid' }, h('label', {}, 'Sites ouverts', site), h('label', {}, 'Durée', hours)),
-  h('label', { class: 'check' }, write, h('span', {}, 'Permettre de modifier les objectifs et entonnoirs', h('small', { text: 'Objectifs et entonnoirs seulement : jamais les réglages des sites, les jetons ni les rôles. Sans cette case, le support ne fait que lire.' }))),
+  h('label', { class: 'check' }, write, h('span', {}, 'Permettre de modifier les objectifs, entonnoirs et analyses', h('small', { text: 'Rien d’autre : jamais les réglages des sites, les jetons ni les rôles. Sans cette case, le support ne fait que lire.' }))),
   h('label', { class: 'check' }, personal, h('span', {}, 'Montrer les personnes et les enregistrements', h('small', { text: 'Utilisateurs reconnus et enregistrements de session. Sans cette case, le support ne voit que les statistiques.' }))),
   h('label', { class: 'narrow' }, 'Motif', reason, h('small', { text: 'Visible dans ce journal.' })),
   error, submit);
   const line = (grant) => {
     const where = grant.project_id ? grant.project_name || names.get(grant.project_id) || `Site n° ${grant.project_id}` : 'Tous les sites';
-    const rights = [grant.write ? 'Lecture, objectifs et entonnoirs' : 'Lecture seule', grant.personal_data ? 'personnes et enregistrements compris' : null].filter(Boolean).join(', ');
+    const rights = [grant.write ? 'Lecture, objectifs, entonnoirs et analyses' : 'Lecture seule', grant.personal_data ? 'personnes et enregistrements compris' : null].filter(Boolean).join(', ');
     const failure = h('p', { class: 'problem', role: 'alert' });
     const close = grant.open ? h('button', { class: 'btn quiet danger', type: 'button', text: 'Fermer l’accès', onclick: async () => {
       close.disabled = true;
@@ -2009,6 +1897,6 @@ window.addEventListener('beforeunload', (event) => { if (funnelDraft) event.prev
 let resizeTimer = null;
 window.addEventListener('resize', () => {
   clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(() => me && readRoute().view === 'p' && ['', 'parcours'].includes(readRoute().sub) && render(), 200);
+  resizeTimer = setTimeout(() => me && readRoute().view === 'p' && readRoute().sub === 'parcours' && render(), 200);
 });
 boot();

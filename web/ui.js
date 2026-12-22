@@ -1,0 +1,145 @@
+// Outils de l'interface : éléments, nombres, dates, appels à l'API. Rien ici ne connaît un écran.
+// Tout texte venu des données passe par textContent : jamais de HTML construit à la main.
+
+export const nf = new Intl.NumberFormat('fr-FR');
+export const pf = new Intl.NumberFormat('fr-FR', { style: 'percent', maximumFractionDigits: 1 });
+const whole = new Intl.NumberFormat('fr-FR', { style: 'percent', maximumFractionDigits: 0 });
+/** Une part. Calculée sur des nombres arrondis, elle n'a pas de décimale à montrer, sauf quand elle seule dit
+ *  que ce n'est ni rien ni tout. */
+export const share = (part, rounded) => (rounded && (part === 0 || part === 1 || (part >= 0.005 && part < 0.995)) ? whole : pf).format(part);
+
+/** Crée un élément. `attrs` : attributs, `on*` pour les écouteurs, `text` pour le contenu texte. */
+export function h(tag, attrs = {}, ...children) {
+  const el = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (value === null || value === undefined || value === false) continue;
+    if (key === 'text') el.textContent = value;
+    else if (key.startsWith('on')) el.addEventListener(key.slice(2), value);
+    else el.setAttribute(key, value === true ? '' : value);
+  }
+  for (const child of children.flat()) if (child) el.append(child);
+  return el;
+}
+
+export function svg(tag, attrs = {}, ...children) {
+  const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [key, value] of Object.entries(attrs)) if (value !== null && value !== undefined) el.setAttribute(key, value);
+  for (const child of children) el.append(child);
+  return el;
+}
+
+export function duration(seconds) {
+  const s = Math.round(seconds);
+  if (s < 60) return `${s} s`;
+  const m = Math.floor(s / 60);
+  return m < 60 ? `${m} min ${String(s % 60).padStart(2, '0')} s` : `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, '0')}`;
+}
+
+export const count = (n, one, many) => `${nf.format(n)} ${Math.abs(n) >= 2 ? many : one}`;
+
+export class ApiError extends Error {
+  /** `code` : celui de docs/api.md ; `retryAfter` : secondes à attendre quand un nouvel essai peut aboutir. */
+  constructor(status, message, code = null, retryAfter = 0) { super(message); Object.assign(this, { status, code, retryAfter }); }
+}
+
+/** Appel de l'API. `signal` abandonne la requête : le serveur arrête alors le calcul en cours. */
+export async function api(path, { method = 'GET', body, signal } = {}) {
+  const res = await fetch(path, {
+    method,
+    signal,
+    headers: body === undefined ? {} : { 'content-type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    credentials: 'same-origin',
+  });
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new ApiError(res.status, data?.error?.message || 'Le serveur ne répond pas. Réessayez dans un instant.',
+      data?.error?.code, Number(res.headers.get('retry-after')) || 0);
+  }
+  return data;
+}
+
+// ——— Écarts ———
+
+/** Sous ce nombre, un pourcentage trompe : de 2 à 3 visites, « +50 % » ne dit rien. */
+const FEW = 30;
+const ROUNDED_FEW = 100;
+
+/**
+ * Écart entre deux valeurs, tel qu'il se lit : { text, tone }, ou null s'il n'y en a pas à dire.
+ * weight : ce que comptent les deux périodes, quand la valeur est une moyenne ou un taux ; par défaut, elle-même.
+ * rounded : valeurs à la dizaine, où une visite de plus peut en montrer dix.
+ */
+export function change(now, before, { format = nf.format, weight = [now, before], rounded = false, lowerIsBetter = false } = {}) {
+  if (now === null || before === null || now === undefined || before === undefined) return null;
+  const small = Math.min(...weight) < (rounded ? ROUNDED_FEW : FEW);
+  if (rounded && small) return { text: `contre ${format(before)}`, tone: '' };
+  const gap = now - before;
+  const sign = gap > 0 ? '+' : gap < 0 ? '−' : '';
+  if (small || before === 0) {
+    const own = weight[0] === now && weight[1] === before;
+    return own ? { text: gap ? `${sign}${format(Math.abs(gap))}` : 'stable', tone: '' } : null;
+  }
+  const part = gap / Math.abs(before);
+  if (Math.abs(part) < 0.001) return { text: 'stable', tone: '' };
+  return { text: `${sign}${pf.format(Math.abs(part))}`, tone: (gap < 0) === lowerIsBetter ? 'up' : 'down' };
+}
+
+// ——— Fichiers et adresses ———
+
+/** Texte d'un tableur : « ; » entre les colonnes, virgule décimale. Un nom vient du site, par une clé publique :
+ *  une apostrophe empêche qu'il soit lu comme une formule. */
+export function csv(rows) {
+  const cell = (value) => {
+    if (value === null || value === undefined) return '';
+    if (typeof value === 'number') return String(value).replace('.', ',');
+    const text = /^[\s]*[=+\-@]/.test(value) ? `'${value}` : value;
+    return /[;"\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+  };
+  return `\ufeff${rows.map((row) => row.map(cell).join(';')).join('\r\n')}\r\n`;
+}
+
+export function download(name, text, type = 'text/csv') {
+  const href = URL.createObjectURL(new Blob([text], { type: `${type};charset=utf-8` }));
+  h('a', { href, download: name }).click();
+  setTimeout(() => URL.revokeObjectURL(href), 10_000);
+}
+
+/** Un objet dans une adresse, et retour ; null si le texte est coupé ou illisible. */
+export const packed = (value) => btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify(value))))
+  .replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
+export function unpacked(text) {
+  try {
+    const bytes = Uint8Array.from(atob(text.replaceAll('-', '+').replaceAll('_', '/')), (c) => c.charCodeAt(0));
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+  } catch { return null; }
+}
+
+// ——— Dates : toujours des chaînes AAAA-MM-JJ, dans le fuseau du projet ———
+
+export const toDay = (date) => date.toISOString().slice(0, 10);
+export const addDays = (day, n) => toDay(new Date(Date.parse(day + 'T00:00:00Z') + n * 86400000));
+export const daysBetween = (from, to) => Math.round((Date.parse(to) - Date.parse(from)) / 86400000);
+export const todayIn = (timezone) => new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+export const validDay = (value) => /^\d{4}-\d{2}-\d{2}$/.test(value || '') && !Number.isNaN(Date.parse(value));
+export const shortDay = new Intl.DateTimeFormat('fr-FR', { day: 'numeric', month: 'short', timeZone: 'UTC' });
+export const longDay = new Intl.DateTimeFormat('fr-FR', { weekday: 'long', day: 'numeric', month: 'long', timeZone: 'UTC' });
+export const longYear = new Intl.DateTimeFormat('fr-FR', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
+const shortMonth = new Intl.DateTimeFormat('fr-FR', { month: 'short', timeZone: 'UTC' });
+const longMonth = new Intl.DateTimeFormat('fr-FR', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+/** Un jour, en toutes lettres : « 1er janvier », ce que le navigateur écrit « 1 janvier ». */
+export const dayLabel = (day, format = shortDay) => format.format(new Date(day + 'T00:00:00Z')).replace(/(^|\s)1 (?=\p{L})/u, '$11er ');
+
+/** Libellés d'un pas de l'axe, court et long, d'après son début tel que l'API le donne. */
+export function stepLabel(start, interval) {
+  const day = start.slice(0, 10);
+  switch (interval) {
+    case 'hour': {
+      const hour = `${Number(start.slice(11, 13))} h`;
+      return { short: hour === '0 h' ? dayLabel(day) : hour, long: `${dayLabel(day, longDay)}, ${hour}` };
+    }
+    case 'week': return { short: dayLabel(day), long: `semaine du ${dayLabel(day, longYear)}` };
+    case 'month': return { short: day.slice(5, 7) === '01' ? day.slice(0, 4) : dayLabel(day, shortMonth), long: dayLabel(day, longMonth) };
+    default: return { short: dayLabel(day), long: dayLabel(day, longDay) };
+  }
+}

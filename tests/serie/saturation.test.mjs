@@ -78,7 +78,8 @@ test('budget d\'admission : les envois lents ne tiennent que ce qu\'ils ont envo
       bulk = await settled();
     }
     assert.ok(bulk <= budget - FLOOR + 64 * KIB, `les morceaux laissent la part des traceurs : ${bulk} sur ${budget}`);
-    assert.ok(bulk >= budget - FLOOR - 2 * MIB, `part des envois en gros remplie : ${bulk}`);
+    // Le morceau refusé demandait ce qu'il a envoyé, plus un pas de lecture (16 Kio) et son adresse.
+    assert.ok(bulk >= budget - FLOOR - 2 * MIB - 64 * KIB, `part des envois en gros remplie : ${bulk}`);
     assert.equal((await track(p.public_key, [{ u: 'https://demo.test/part' }])).status, 204, 'les traceurs passent');
 
     // Des envois publics lents prennent le reste, quelques-uns de plus que la place : budget

@@ -181,8 +181,8 @@ const replaced = (view) => !view.lifecycle && SUMS.some(([key]) => key === view.
 /** Vrai si lisser a un sens ici : une tendance au jour, dont le graphique suit les dates. */
 export const smooths = (view) => view.answer.kind === 'trends' && view.answer.interval === 'day' && ['line', 'bars', 'stacked', 'area'].includes(view.look.chart);
 
-/** Graphique de la réponse ; null quand l'affichage choisi n'en a pas. */
-export function chartOf(view, label) {
+/** Graphique de la réponse ; null quand l'affichage choisi n'en a pas. `height` : voir `timeChart`. */
+export function chartOf(view, label, { height = null } = {}) {
   const { answer, look, steps, lifecycle, drawn } = view;
   const chart = lifecycle ? 'stacked' : replaced(view) ? 'line' : look.chart;
   if (chart === 'number') return figures(view, { large: true });
@@ -198,7 +198,7 @@ export function chartOf(view, label) {
   const kind = chart === 'cumulative' ? 'line' : chart;
   const compare = drawn.length <= COMPARED && kind !== 'stacked';
   return timeChart({
-    steps, kind, format, label, written: Boolean(look.values), axis: GRADUATIONS[look.format] ?? axisNumber,
+    steps, kind, format, label, height, written: Boolean(look.values), axis: GRADUATIONS[look.format] ?? axisNumber,
     goals: look.targets.filter((target) => Number.isFinite(target.value)),
     whole: drawn.every((line) => line.values.every((value) => !known(value) || Number.isInteger(value))) && !look.smooth,
     say: (value, { line }) => line.say(value),
@@ -314,6 +314,15 @@ export function legendText(view) {
   return `${text[0].toUpperCase()}${text.slice(1)}${compared ? `. Comparé à la période ${periodText(compared.from, compared.to).replace(/^le /, 'du ')}${until}` : ''}.`;
 }
 
+/** La même chose en plus court, sous une tuile : le découpage si le graphique en a un, la comparaison sans ses dates. */
+export function briefText(view) {
+  const { answer, draft, look, lifecycle } = view;
+  if (answer.kind === 'stickiness') return legendText(view);
+  const whole = !lifecycle && ['number', 'totals', 'shares', 'table'].includes(look.chart);
+  const text = `${periodText(answer.from, answer.to)}${whole ? '' : `, ${PER_STEP[answer.interval]}`}`;
+  return `${text[0].toUpperCase()}${text.slice(1)}.${answer.compared ? ` Écart avec ${draft.compare === 'year' ? 'l’année' : 'la période'} d’avant.` : ''}`;
+}
+
 /** Ce que la période demandée a d'inconnu. */
 function unknowns({ answer }) {
   const day = (text) => dayLabel(text, longYear);
@@ -345,7 +354,8 @@ export function notes(view) {
   return out.map(fr);
 }
 
-/** Pourquoi une réponse ne montre rien, et ce qu'on peut y faire ; null si elle a quelque chose à montrer. */
+/** Pourquoi une réponse ne montre rien, et ce qu'on peut y faire ; null si elle a quelque chose à montrer. `brief` :
+ *  la même raison, sans la manière d'y remédier, quand elle est plus courte. */
 export function emptiness(view) {
   const why = silence(view);
   return why && { ...why, text: fr(why.text) };
@@ -360,7 +370,7 @@ function silence(view) {
   if (missing.length && lines.every((line) => !known(line.total) && !line.values.some(known))) return { text: missing.join(' '), actions: ['days', 'year'] };
   const people = answer.kind !== 'trends' || draft.series.every((one) => one.math.startsWith('active_'));
   if (people) {
-    return { text: 'Aucune personne reconnue sur cette période. Cette analyse suit les visiteurs qui ont donné leur accord (synalyse(\'consent\', true)) et les utilisateurs connectés (synalyse(\'identify\', identifiant)) ; les autres sont anonymes d’un jour à l’autre.', actions: ['year'] };
+    return { brief: 'Aucune personne reconnue sur cette période.', text: 'Aucune personne reconnue sur cette période. Cette analyse suit les visiteurs qui ont donné leur accord (synalyse(\'consent\', true)) et les utilisateurs connectés (synalyse(\'identify\', identifiant)) ; les autres sont anonymes d’un jour à l’autre.', actions: ['year'] };
   }
   if (answer.unread.length) {
     const series = draft.series.find((one) => one.id === answer.unread[0].id);

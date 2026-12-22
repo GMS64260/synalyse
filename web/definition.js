@@ -2,7 +2,8 @@
 // ne touche à la page.
 
 import { STEP_NAMES, propertyName, seriesName } from './answer.js';
-import { count, validDay } from './ui.js';
+import { displayLabel } from './labels.js';
+import { count, dayLabel, longYear, validDay } from './ui.js';
 
 export const KIND_NAMES = { trends: 'Tendances', stickiness: 'Assiduité', lifecycle: 'Cycle de vie' };
 export const LETTERS = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'];
@@ -25,15 +26,23 @@ export const kindOf = (op) => ([['number', NUMBER_OPS], ['date', DATE_OPS], ['no
 export const blankSeries = (id) => ({ id, what: 'site', page: '', events: [''], goal: '', math: 'sessions', property: '', filters: [], label: '' });
 export const blankCondition = () => ({ on: 'page', key: 'path', op: 'is', values: [''] });
 
+/** Conditions de l'API, telles qu'un éditeur les tient. Une valeur vide veut dire « non renseigné ». Seule, elle se
+ *  dit par une comparaison ; parmi d'autres, elle est à part : dans l'éditeur, un champ vide est un champ à remplir. */
+export const conditions = (filters = []) => filters.map(({ on, key, op, values = [] }) => {
+  const filled = values.filter((value) => value !== '');
+  if (!listing(op) || filled.length === values.length) return { on, key, op, values: [...values] };
+  return filled.length ? { on, key, op, values: filled, unset: true } : { on, key, op: op === 'is' ? 'not_set' : 'set', values: [] };
+});
+
+const OP_NAMES = Object.fromEntries([...TEXT_OPS, ...NUMBER_OPS, ...DATE_OPS, ...PRESENCE_OPS]);
+/** Une condition, en quelques mots. */
+export function conditionText({ on, key, op, values = [] }) {
+  const said = kindOf(op) === 'date' ? values.map((day) => dayLabel(day, longYear)) : values.map((value) => displayLabel(on === 'session' ? key : '', value));
+  return [propertyName({ on, key }), OP_NAMES[op] ?? op, said.join(op === 'between' ? ' et ' : ' ou ')].filter(Boolean).join(' ');
+}
+
 /** Définition de l'API, mise à plat pour l'éditeur : toutes les listes y sont, même vides. */
 export function draftOf(query) {
-  // Une valeur vide veut dire « non renseigné ». Seule, elle se dit par une comparaison ; parmi d'autres, elle est
-  // à part : dans l'éditeur, un champ vide est un champ à remplir.
-  const conditions = (filters = []) => filters.map(({ on, key, op, values = [] }) => {
-    const filled = values.filter((value) => value !== '');
-    if (!listing(op) || filled.length === values.length) return { on, key, op, values: [...values] };
-    return filled.length ? { on, key, op, values: filled, unset: true } : { on, key, op: op === 'is' ? 'not_set' : 'set', values: [] };
-  });
   return {
     kind: query.kind,
     series: query.series.map((one, i) => ({
@@ -58,6 +67,12 @@ export function plainNumber(text) {
 
 /** Repères dont la valeur se lit. */
 export const marksOf = ({ targets }) => targets.map(({ label, text }) => ({ label, value: Number(plainNumber(text) ?? NaN) })).filter((one) => Number.isFinite(one.value));
+
+/** Définition à montrer (`viewOf`), quand personne ne la modifie. */
+export function lookOf(query) {
+  const draft = draftOf(query);
+  return { ...draft, look: { ...draft.look, targets: marksOf(draft.look) } };
+}
 
 /** Condition telle que l'API l'attend, ou null si elle n'est pas finie. */
 export function conditionOf({ on, key, op, values, unset }) {
@@ -128,6 +143,20 @@ export function queryOf(draft) {
   if (!Object.keys(query.look).length) delete query.look;
   return { query: series.length ? query : null, missing };
 }
+
+/** Réglages d'une tuile : les siens, puis ceux du tableau, comme le serveur les compose (src/analysis/board.rs). */
+export function composed(common = {}, own = {}) {
+  const replaced = (one) => (own.filters ?? []).some((mine) => mine.on === one.on && mine.key === one.key);
+  return {
+    period: own.period ?? common.period ?? null,
+    interval: own.interval ?? (own.period ? null : common.interval ?? null),
+    filters: [...(own.alone ? [] : (common.filters ?? []).filter((one) => !replaced(one))), ...(own.filters ?? [])],
+  };
+}
+
+/** Vrai si un site mesuré sans bandeau peut calculer cette définition (docs/sans-bandeau.md). */
+export const fitsExempt = (query) => query.kind === 'trends' && !query.where && !query.breakdown && query.interval !== 'hour'
+  && query.series.every((one) => !one.filters?.length && !one.property && ['total', 'visitors', 'sessions'].includes(one.math ?? 'total') && (one.events?.length ?? 0) <= 1);
 
 /** Une définition sous sa forme la plus courte : deux qui disent la même chose sont alors le même texte. */
 export const canonical = (query) => JSON.stringify(queryOf(draftOf(query)).query);

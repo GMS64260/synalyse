@@ -83,9 +83,10 @@ function barPath(left, width, foot, head) {
  * steps : [{ short, long, incomplete }] ; series : [{ name, color, values, previous? }], une valeur absente vaut null.
  * kind : line, area (empilée au-delà d'une série), bars, stacked. goals : [{ label, value }]. written : écrit les
  * valeurs sur le graphique. axis(value) : une graduation ; say(value, série) : une valeur telle qu'elle se lit.
+ * height : hauteur du dessin ; sans elle, celle qui va à la largeur.
  */
 export function timeChart({
-  steps, series, kind = 'line', goals = [], format = nf.format, axis = axisNumber, whole = true, written = false, label, previousLabel = 'Période précédente',
+  steps, series, kind = 'line', goals = [], format = nf.format, axis = axisNumber, whole = true, written = false, height = null, label, previousLabel = 'Période précédente',
   say = (value) => (value === null || value === undefined ? '—' : format(value)),
 }) {
   const hidden = new Set();
@@ -114,7 +115,7 @@ export function timeChart({
     if (!piled) shown.forEach((s) => s.previous?.forEach(seen));
     const marks = graduations(min, max, whole);
 
-    const W = width; const H = W < 560 ? 210 : 270;
+    const W = width; const H = height ?? (W < 560 ? 210 : 270);
     const texts = marks.map(axis);
     // Le nom au bout de chaque courbe, quand il y a la place : l'œil n'a pas à chercher la couleur dans la légende.
     const named = !bars && kind === 'line' && W >= 640 && shown.length > 1 && shown.length <= NAMED;

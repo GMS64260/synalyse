@@ -4,6 +4,9 @@ import assert from 'node:assert/strict';
 import { readdirSync } from 'node:fs';
 import { BASE, login, newProject, probe } from './helpers.mjs';
 import { csvOf, emptiness, notes, viewOf } from '../web/answer.js';
+import { composed, conditionText, fitsExempt } from '../web/definition.js';
+import { modelsOf } from '../web/modeles.js';
+import { blocks, inline, safeUrl } from '../web/texte.js';
 import { csv } from '../web/ui.js';
 
 test('la page d\'accueil est servie avec une politique de sécurité stricte', async () => {
@@ -86,4 +89,58 @@ test('ce qui est inconnu ne se dit pas zéro', () => {
   assert.match(emptiness(none).text, /Aucun résultat/);
   const stacked = viewOf(answer([{ id: 'A', values: [1, 2], total: 3, adds: false }, { id: 'B', values: [1, 2], total: 3, adds: false }]), draft([{ id: 'A' }, { id: 'B' }], { look: { chart: 'stacked', format: 'number', targets: [] } }), []);
   assert.ok(notes(stacked).some((text) => /une courbe remplace l’affichage « Barres empilées »/.test(plain(text))));
+});
+
+// ——— Tableaux de bord : ce qui se calcule sans navigateur ———
+
+test('le texte d\'une tuile ne devient jamais du HTML, et ses liens n\'ouvrent que le web ou un e-mail', () => {
+  assert.deepEqual(blocks('# Titre\nUne **ligne**\nsuite\n\n- a\n- b\n3. c\n<img src=x>'), [
+    { tag: 'h1', lines: ['Titre'] }, { tag: 'p', lines: ['Une **ligne**', 'suite'] }, { tag: 'ul', lines: ['a', 'b'] }, { tag: 'ol', lines: ['c'], start: '3' }, { tag: 'p', lines: ['<img src=x>'] },
+  ]);
+  assert.deepEqual(inline('un **deux *trois*** `<b>` fin'), ['un ', { tag: 'strong', parts: ['deux ', { tag: 'em', parts: ['trois'] }] }, ' ', { tag: 'code', parts: ['<b>'] }, ' fin']);
+  assert.deepEqual(inline('[là](https://exemple.fr/a)'), [{ tag: 'a', href: 'https://exemple.fr/a', parts: ['là'] }]);
+  for (const url of ['javascript:alert(1)', 'JaVaScRiPt:alert(1)', 'data:text/html,x', 'vbscript:x', '//exemple.fr', '/chemin', 'exemple.fr']) assert.equal(safeUrl(url), null, url);
+  assert.deepEqual(inline('[x](javascript:alert`1`)').filter((part) => part.tag === 'a'), []);
+  assert.equal(safeUrl('mailto:contact@exemple.fr'), 'mailto:contact@exemple.fr');
+  // Un texte de la plus grande taille se lit aussitôt, quels que soient ses signes.
+  for (const text of ['*'.repeat(2000), '['.repeat(2000), '**a'.repeat(660), '`'.repeat(1999), '[a](b'.repeat(400)]) {
+    const from = performance.now();
+    inline(text);
+    assert.ok(performance.now() - from < 200, text.slice(0, 5));
+  }
+});
+
+test('l\'écran compose les réglages d\'une tuile comme le serveur', () => {
+  const device = { on: 'session', key: 'device', op: 'is', values: ['2'] }; const other = { ...device, values: ['1'] }; const lang = { on: 'session', key: 'lang', op: 'is', values: ['fr'] };
+  const common = { period: '30d', interval: 'week', filters: [device, lang] };
+  assert.deepEqual(composed(common, {}), { period: '30d', interval: 'week', filters: [device, lang] });
+  // Le pas choisi pour la période du tableau n'est pas celui d'une autre.
+  assert.deepEqual(composed(common, { period: '7d' }), { period: '7d', interval: null, filters: [device, lang] });
+  assert.deepEqual(composed(common, { filters: [other] }).filters, [lang, other]);
+  assert.deepEqual(composed(common, { alone: true, filters: [other] }).filters, [other]);
+  assert.equal(plain(conditionText(device)), 'Appareil est Mobile');
+});
+
+test('chaque modèle de tableau s\'enregistre et se calcule, avec ou sans bandeau', async () => {
+  const cookie = await login();
+  const ok = async (method, path, body) => {
+    const res = await fetch(`${BASE}/api/v1${path}`, { method, headers: { cookie, origin: BASE, 'content-type': 'application/json' }, body: body && JSON.stringify(body) });
+    assert.equal(res.status, 200, `${method} ${path} ${await res.clone().text()}`);
+    return res.json();
+  };
+  const other = await newProject(cookie);
+  for (const exempt of [false, true]) {
+    const project = await newProject(cookie, { exempt });
+    for (const [name, kind, value] of [['Contact', 'page', '/contact'], ['Devis', 'event', 'Devis'], ...(exempt ? [] : [['Blog', 'page_prefix', '/blog/']])]) await ok('POST', `/projects/${project.id}/goals`, { name, kind, value });
+    const { goals } = await ok('GET', `/projects/${project.id}/goals`);
+    const models = modelsOf(project, goals, { sites: [project, other], writes: () => true, org: 'Démo' });
+    assert.deepEqual(models.map(([title]) => title), ['Vue d’ensemble', 'Objectifs', 'Tous les sites de Démo']);
+    for (const [title, , model] of models) {
+      const board = await ok('POST', `/projects/${project.id}/dashboards`, model);
+      assert.equal(board.insights.length, model.insights.length, title);
+      if (exempt && title !== 'Tous les sites de Démo') assert.ok(board.insights.every((one) => fitsExempt(one.query)), title);
+      for (const tile of board.content.groups[0].tiles) await ok('POST', `/projects/${project.id}/dashboards/${board.id}/tiles/${tile.id}/report`, {});
+    }
+  }
+  assert.deepEqual(modelsOf(other, [], {}).map(([title]) => title), ['Vue d’ensemble']);
 });

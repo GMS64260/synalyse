@@ -106,6 +106,9 @@ export function csv(rows) {
   return `\ufeff${rows.map((row) => row.map(cell).join(';')).join('\r\n')}\r\n`;
 }
 
+/** Nom de fichier tiré d'un nom libre : des lettres, des chiffres et des tirets. */
+export const fileName = (text) => text.normalize('NFKD').replace(/\p{M}/gu, '').replace(/\W+/g, '-').replace(/^-+|-+$/g, '').toLowerCase();
+
 export function download(name, text, type = 'text/csv') {
   const href = URL.createObjectURL(new Blob([text], { type: `${type};charset=utf-8` }));
   h('a', { href, download: name }).click();

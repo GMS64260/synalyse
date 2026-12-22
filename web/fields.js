@@ -41,12 +41,13 @@ let pointing = false;
 for (const [event, down] of [['pointerdown', true], ['pointerup', false], ['pointercancel', false]]) window.addEventListener(event, () => { pointing = down; }, true);
 const released = (run) => (pointing ? window.addEventListener('pointerup', () => { setTimeout(run); }, { once: true }) : setTimeout(run));
 
+let numbered = 0;
 /** Listes de suggestions, une par propriété, partagées par tous les champs qui la lisent et rangées dans `place`. */
 export function suggestions(place) {
   const datalists = new Map();
   return (key, load, label = null) => {
     if (!datalists.has(key)) {
-      const list = h('datalist', { id: `choix-${datalists.size}` });
+      const list = h('datalist', { id: `choix-${numbered += 1}` });
       datalists.set(key, list);
       place.append(list);
       load().then((values) => list.replaceChildren(...values.map((value) => h('option', { value, label: label?.(value) }))));

@@ -1,0 +1,52 @@
+// Modèles de tableaux de bord : ce qu'un site peut montrer sans rien régler. Rien ici ne touche à la page.
+
+import { LETTERS } from './definition.js';
+import { count } from './ui.js';
+
+/** Sites d'un même tableau, au plus : au-delà, il ne se lit plus d'un coup d'œil. */
+const SITES = 24;
+const sized = (text, most = 100) => (text.length > most ? `${text.slice(0, most - 1)}…` : text);
+
+/** Modèles : [titre, ce qu'il montre, tableau prêt à créer]. Ils ne proposent que ce que le site peut montrer. */
+export function modelsOf(project, goals, { sites = [], writes = () => false, org = '' } = {}) {
+  const exempt = project.exempt_mode;
+  const one = (series, more = {}) => ({ kind: 'trends', series: [{ id: 'A', ...series }], period: '30d', ...more });
+  const figure = (series) => one(series, { compare: 'previous', look: { chart: 'number' } });
+  const by = (key, limit, chart, series = { math: 'sessions' }, on = 'session') => one(series, { breakdown: { by: [{ on, key }], limit }, look: { chart } });
+  /** `parts` : [nom, largeur, hauteur, définition, site, réglages de la tuile]. */
+  const model = (name, settings, parts) => ({
+    name,
+    content: { settings, groups: [{ id: 'g1', tiles: parts.map(([, width, height, , , own], i) => ({ id: `t${i + 1}`, width, height, ...(own ? { own } : {}) })) }] },
+    insights: parts.map(([title, , , query, site], i) => ({ tile: `t${i + 1}`, ...(site ? { project_id: site } : {}), name: sized(title), query })),
+  });
+  const pageviews = { events: ['$pageview'] };
+  const both = { kind: 'trends', series: [{ id: 'A', math: 'sessions' }, { id: 'B', math: 'visitors' }], period: '30d', compare: 'previous' };
+  const out = [['Vue d’ensemble', exempt ? 'Visites, visiteurs et pages vues, sur trente jours et sur un an.' : 'Visites, provenance, appareils et pages, sur trente jours et sur un an.', model('Vue d’ensemble', {}, [
+    ['Visites', 2, 'small', figure({ math: 'sessions' })], ['Visiteurs', 2, 'small', figure({ math: 'visitors' })], ['Pages vues', 2, 'small', figure(pageviews)],
+    ['Visites et visiteurs, jour par jour', 6, 'medium', { ...both, interval: 'day' }],
+    ...(exempt ? [] : [
+      ['Pages les plus vues', 3, 'medium', by('path', 10, 'totals', pageviews, 'page')], ['D’où viennent les visites', 3, 'medium', by('channel', 6, 'totals')],
+      ['Ordinateur ou mobile', 3, 'medium', by('device', 4, 'shares')], ['Visites venues d’une campagne', 3, 'medium', { ...by('utm_campaign', 10, 'totals'), where: { groups: [{ filters: [{ on: 'session', key: 'utm_campaign', op: 'set' }] }] } }],
+    ]),
+    ['Visites, mois par mois', 6, 'medium', { ...one({ math: 'sessions' }), period: '12m', interval: 'month', look: { chart: 'bars' } }],
+  ])]];
+  const reached = goals.filter((goal) => !exempt || goal.kind !== 'page_prefix').slice(0, 6);
+  if (reached.length) {
+    const first = reached.slice(0, 5);
+    const series = first.map((goal, i) => ({ id: LETTERS[i], goal: goal.id, math: 'sessions' }));
+    const site = LETTERS[first.length];
+    const monthly = { period: '12m', interval: 'month' };
+    out.push(['Objectifs', reached.length > 1 ? 'Les visites qui atteignent chacun de vos objectifs, mois par mois.' : `Les visites qui atteignent « ${reached[0].name} », mois par mois.`, model('Objectifs', {}, [
+      ...(exempt ? [] : [['Taux de conversion', 6, 'medium', { kind: 'trends', series: [...series, { id: site, math: 'sessions' }], ...monthly,
+        formulas: first.map((goal, i) => ({ id: `F${i + 1}`, expr: `${LETTERS[i]}/${site}*100`, label: sized(goal.name) })), look: { format: 'percent' } }]]),
+      ...reached.map((goal) => [goal.name, reached.length > 1 ? 3 : 6, 'medium', { ...one({ goal: goal.id, math: 'sessions' }), ...monthly, look: { chart: 'bars' } }]),
+    ])]);
+  }
+  const mine = sites.filter(writes).slice(0, SITES);
+  if (mine.length > 1) {
+    const all = mine.length === sites.length;
+    out.push([`Tous les sites de ${org}`, all ? `Visites et visiteurs de ${count(mine.length, 'site', 'sites')}, côte à côte.` : `Visites et visiteurs de ${count(mine.length, 'site', 'sites')} sur ${sites.length}, côte à côte.`,
+      model(sized(`Tous les sites de ${org}`), {}, mine.map((site) => ['Visites et visiteurs', 3, 'medium', both, site.id]))]);
+  }
+  return out;
+}

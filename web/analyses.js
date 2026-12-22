@@ -4,16 +4,17 @@
 import {
   PER_STEP, SUMS, addsUp, chartOf, csvOf, detailTable, emptiness, figures, legendText, notes, sentence, seriesName, smooths, summaryTable, viewOf,
 } from './answer.js';
+import { addToBoard } from './ajout.js';
 import { KIND_NAMES, LETTERS, NUMBERS, blankCondition, blankSeries, canonical, draftOf, marksOf, onProperty, proposed, queryOf, titleOf } from './definition.js';
 import { SESSION_KEYS, catalogue, conditionFields, formFields, suggestions } from './fields.js';
-import { FILTER_NAMES, PERIODS } from './labels.js';
-import { api, daysBetween, download, fr, h, packed, unpacked, validDay } from './ui.js';
+import { FILTER_NAMES, INTERVALS, PERIODS } from './labels.js';
+import { savedList, signature } from './liste.js';
+import { api, count, daysBetween, download, fileName, fr, h, packed, unpacked, validDay } from './ui.js';
 
 const KINDS = [['trends', 'Tendances : un chiffre qui évolue'], ['stickiness', 'Assiduité : qui revient, et combien'], ['lifecycle', 'Cycle de vie : qui arrive, qui part']];
 const TARGETS = [['site', 'Tout le site'], ['page', 'Une page'], ['event', 'Un événement'], ['goal', 'Un objectif']];
 const COUNTS = [['sessions', 'Visites'], ['visitors', 'Visiteurs'], ['total', 'Nombre de fois']];
 const PEOPLE_COUNTS = [['per_visitor', 'Moyenne par visiteur'], ['active_7d', 'Utilisateurs actifs sur 7 jours'], ['active_30d', 'Utilisateurs actifs sur 30 jours']];
-const INTERVALS = [['', 'Automatique'], ['hour', 'Par heure'], ['day', 'Par jour'], ['week', 'Par semaine'], ['month', 'Par mois']];
 const COMPARES = [['', 'Rien'], ['previous', 'La période d’avant'], ['year', 'Un an plus tôt']];
 const CHARTS = [['line', 'Courbe'], ['bars', 'Barres'], ['number', 'Chiffre'], ['totals', 'Classement'], ['table', 'Tableau']];
 const LIMITS = { series: 10, formulas: 5, conditions: 30, criteria: 3, values: 20, targets: 5 };
@@ -35,8 +36,9 @@ export const goalAnalysis = (goal) => packed({ kind: 'trends', series: [{ id: 'A
 
 // ——— Écran ———
 
-/** `ctx` : le cadre de app.js ; `canWrite` : l'appelant peut enregistrer. */
-export async function renderAnalyses(ctx, canWrite) {
+/** `ctx` : le cadre de app.js ; `access` : ce que l'appelant peut enregistrer, et où (tableaux.js). */
+export async function renderAnalyses(ctx, access) {
+  const { canWrite } = access;
   const { params, root, project } = ctx;
   const body = h('div', {}, h('p', { class: 'empty', role: 'status', text: 'Chargement…' }));
   ctx.show(body);
@@ -54,7 +56,7 @@ export async function renderAnalyses(ctx, canWrite) {
     let draft;
     try { draft = draftOf(def ? unpacked(def) : saved.query); } catch { draft = null; }
     if (!draft || !KIND_NAMES[draft.kind] || !draft.series.length) return body.replaceChildren(blank(ctx, 'Ce lien est incomplet', 'Une partie de l’adresse manque. Demandez-la de nouveau, ou partez d’une nouvelle analyse.'));
-    editor(ctx, body, { draft, saved, goals, canWrite, exempt: project.exempt_mode });
+    editor(ctx, body, { draft, saved, goals, access, exempt: project.exempt_mode });
   } catch (error) {
     if (ctx.stale()) return;
     if (error.status === 404) return body.replaceChildren(blank(ctx, 'Analyse introuvable', 'Elle a été supprimée, ou vous n’y avez pas accès.'));
@@ -66,46 +68,22 @@ const blank = (ctx, title, text) => h('section', { class: 'slab blank' }, h('h2'
   h('div', { class: 'row-actions' }, h('a', { class: 'btn', href: ctx.href({ id: null, def: packed(starter(ctx)) }), text: 'Nouvelle analyse' }),
     h('a', { class: 'btn quiet', href: ctx.href({ id: null, def: null }), text: 'Toutes les analyses' })));
 
-const savedDate = new Intl.DateTimeFormat('fr-FR', { day: 'numeric', month: 'long', year: 'numeric' });
-
 async function listScreen(ctx, body, goals) {
   const { root, project } = ctx;
   const link = (query) => ctx.href({ id: null, def: packed(query) });
   const models = h('ul', { class: 'models' });
-  const rows = h('ul', { class: 'lines' });
-  const more = h('button', { class: 'btn quiet', type: 'button', text: 'Afficher la suite', hidden: true });
-  const none = h('p', { class: 'empty', role: 'status' });
-  const slab = h('section', { class: 'slab', 'aria-label': 'Analyses enregistrées' }, rows, none);
-  let search = ''; let cursor = null; let timer = null; let asked = 0;
-  async function load(next) {
-    const mine = ++asked;
-    more.disabled = true;
-    try {
-      const page = await api(`${root}/insights?limit=50${search ? `&q=${encodeURIComponent(search)}` : ''}${next ? `&cursor=${encodeURIComponent(next)}` : ''}`);
-      if (mine !== asked || ctx.stale()) return;
-      if (!next) rows.replaceChildren();
-      rows.append(...page.insights.map((one) => h('li', {}, h('strong', {}, h('a', { href: ctx.href({ id: one.id, def: null }), text: one.name })), h('span', { class: 'fig', text: KIND_NAMES[one.kind] ?? one.kind }),
-        h('span', { class: 'fig', text: one.created_by ? `Par ${one.created_by}` : '' }), h('span', { class: 'fig', text: `Modifiée le ${savedDate.format(new Date(one.updated_at))}` }))));
-      cursor = page.next_cursor;
-      more.hidden = !cursor;
-      none.hidden = rows.children.length > 0;
-      none.textContent = search ? fr(`Aucune analyse ne contient « ${search} » dans son nom.`) : 'Aucune analyse enregistrée. Partez d’un modèle, ou créez la vôtre.';
-      if (!next && !search) finder.hidden = !cursor && rows.children.length < 10;
-    } catch (error) { if (mine === asked) ctx.fail(none)(error); } finally { more.disabled = false; }
-  }
-  more.addEventListener('click', () => load(cursor));
-  const finder = h('input', { class: 'field', type: 'search', name: 'q', 'aria-label': 'Chercher une analyse par son nom', placeholder: 'Chercher…', autocomplete: 'off', hidden: true, oninput: (event) => {
-    search = event.target.value.trim();
-    clearTimeout(timer);
-    timer = setTimeout(load, 300);
-  } });
+  const list = savedList(ctx, {
+    url: `${root}/insights`, key: 'insights', name: 'Analyses enregistrées', search: 'Chercher une analyse par son nom',
+    row: (one) => [h('strong', {}, h('a', { href: ctx.href({ id: one.id, def: null }), text: one.name })), h('span', { class: 'fig', text: KIND_NAMES[one.kind] ?? one.kind }), ...signature(one, 'Modifiée')],
+    none: 'Aucune analyse enregistrée. Partez d’un modèle, ou créez la vôtre.', missing: (text) => `Aucune analyse ne contient « ${text} » dans son nom.`,
+  });
   body.replaceChildren(
-    h('div', { class: 'toolbar' }, h('a', { class: 'btn', href: link(starter(ctx)), text: 'Nouvelle analyse' }), finder),
-    slab, h('div', { class: 'row-actions' }, more),
+    h('div', { class: 'toolbar' }, h('a', { class: 'btn', href: link(starter(ctx)), text: 'Nouvelle analyse' }), list.finder),
+    ...list.el,
     h('h2', { class: 'part-title', text: 'Partir d’un modèle' }), models);
-  await load(null);
+  await list.load();
 
-  const add = (list) => models.append(...list.filter(Boolean).map(([title, why, query]) => h('li', {}, h('a', { href: link(query), text: fr(title) }), h('span', { text: fr(why) }))));
+  const add = (choices) => models.append(...choices.filter(Boolean).map(([title, why, query]) => h('li', {}, h('a', { href: link(query), text: fr(title) }), h('span', { text: fr(why) }))));
   const one = (series, more_ = {}) => ({ kind: 'trends', series: [{ id: 'A', ...series }], ...more_ });
   const monthly = { period: '12m', interval: 'month' };
   const bars = { look: { chart: 'bars' } };
@@ -142,8 +120,9 @@ async function listScreen(ctx, body, goals) {
 
 /** Quand l'éditeur en remplace un autre : `focus`, le champ où remettre le clavier ; `after`, ce qui vient de réussir
  *  et les réglages qui étaient ouverts. */
-function editor(ctx, body, { draft, saved, goals, canWrite, exempt, focus = null, after = {} }) {
+function editor(ctx, body, { draft, saved, goals, access, exempt, focus = null, after = {} }) {
   const { root } = ctx;
+  const { canWrite } = access;
   const known = catalogue(ctx);
   let reference = saved ? canonical(saved.query) : null;
   let name = saved?.name ?? '';
@@ -560,6 +539,9 @@ function editor(ctx, body, { draft, saved, goals, canWrite, exempt, focus = null
   const actions = h('div', { class: 'insight-actions' });
   heading.append(title, actions, notice);
 
+  /** Une analyse changée l'est partout où elle se montre. */
+  const stored = ({ dashboards }) => (dashboards ? `Enregistrée, aussi dans ${dashboards > 1 ? `les ${dashboards} tableaux qui la montrent` : 'le tableau qui la montre'}` : 'Enregistrée');
+
   async function save(copy) {
     const { query, missing } = state();
     if (!query || missing.length) {
@@ -587,11 +569,11 @@ function editor(ctx, body, { draft, saved, goals, canWrite, exempt, focus = null
       // Le serveur a réécrit la définition, ou quelqu'un d'autre l'a changée depuis : l'éditeur repart d'elle.
       if (canonical(done.query) !== JSON.stringify(query)) {
         const elsewhere = update && !change.query;
-        return editor(ctx, body, { draft: draftOf(done.query), saved: done, goals, canWrite, exempt, focus: 'modifier', after: {
-          told: elsewhere ? 'Enregistrée, avec les réglages changés entre-temps' : 'Enregistrée', open, advanced: settings.querySelector('.advanced')?.open,
+        return editor(ctx, body, { draft: draftOf(done.query), saved: done, goals, access, exempt, focus: 'modifier', after: {
+          told: elsewhere ? 'Enregistrée, avec les réglages changés entre-temps' : stored(done), open, advanced: settings.querySelector('.advanced')?.open,
         } });
       }
-      [saved, reference, name, told] = [done, canonical(done.query), done.name, 'Enregistrée'];
+      [saved, reference, name, told] = [done, canonical(done.query), done.name, stored(done)];
       title.value = name;
       drawActions();
       live.textContent = 'Analyse enregistrée.';
@@ -618,7 +600,7 @@ function editor(ctx, body, { draft, saved, goals, canWrite, exempt, focus = null
         // L'adresse peut déjà être celle-là, quand seul le nom a changé.
         event.preventDefault();
         history.pushState(null, '', ctx.href({ id: saved.id, def: null }));
-        editor(ctx, body, { draft: draftOf(saved.query), saved, goals, canWrite, exempt, focus: 'modifier' });
+        editor(ctx, body, { draft: draftOf(saved.query), saved, goals, access, exempt, focus: 'modifier' });
       } }) : null,
       button('modifier', open ? 'Masquer les réglages' : 'Modifier', () => { open = !open; redraw(open ? null : 'modifier'); drawActions(); if (open) settings.querySelector('select, input')?.focus(); }, { 'aria-expanded': String(open), 'aria-controls': 'reglages' }),
       button('lien', 'Copier le lien', async (event) => {
@@ -629,11 +611,19 @@ function editor(ctx, body, { draft, saved, goals, canWrite, exempt, focus = null
       }),
       answer ? button('csv', 'Télécharger (CSV)', () => {
         const view = shownView();
-        const file = (name.trim() || titleOf(source, goals)).normalize('NFKD').replace(/\p{M}/gu, '').replace(/\W+/g, '-').replace(/^-+|-+$/g, '').toLowerCase();
-        download(`${file || 'analyse'}.csv`, csvOf(view));
+        download(`${fileName(name.trim() || titleOf(source, goals)) || 'analyse'}.csv`, csvOf(view));
       }) : null,
+      canWrite && saved && !changed ? button('tableau', 'Ajouter à un tableau', () => addToBoard(access, ctx.project, saved, (board) => {
+        saved = { ...saved, dashboards: saved.dashboards + 1 };
+        notice.replaceChildren();
+        told = '';
+        drawActions();
+        actions.prepend(h('span', { class: 'told' }, 'Ajoutée à ', h('a', { href: `#p/${board.project_id}/tableaux?id=${board.id}`, text: board.name })));
+        live.textContent = `Ajoutée à ${board.name}.`;
+      })) : null,
       canWrite && saved ? button('supprimer', 'Supprimer', async () => {
-        if (!confirm(`Supprimer l’analyse « ${saved.name} » ?`)) return;
+        const shown = saved.dashboards ? ` ${count(saved.dashboards, 'tableau de bord la montre : sa tuile restera vide', 'tableaux de bord la montrent : leur tuile restera vide')}.` : '';
+        if (!confirm(fr(`Supprimer l’analyse « ${saved.name} » ?${shown}`))) return;
         try { await api(`${root}/insights/${saved.id}`, { method: 'DELETE' }); location.hash = ctx.href({ id: null, def: null }); } catch (error) { notice.textContent = error.message; }
       }, { class: 'btn quiet danger' }) : null,
     ].filter(Boolean));

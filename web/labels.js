@@ -13,6 +13,9 @@ export const PERIODS = [
   ['custom', 'Période personnalisée'],
 ];
 
+/** Découpage d'une période en dates. */
+export const INTERVALS = [['', 'Automatique'], ['hour', 'Par heure'], ['day', 'Par jour'], ['week', 'Par semaine'], ['month', 'Par mois']];
+
 export const FILTER_NAMES = {
   page: 'Page', entry: 'Entrée', exit: 'Sortie', channel: 'Canal', referrer: 'Site référent', utm_campaign: 'Campagne',
   utm_source: 'Source', utm_medium: 'Support', device: 'Appareil', browser: 'Navigateur', os: 'Système', lang: 'Langue',

@@ -6,6 +6,7 @@ import { periodText, propertyName } from './answer.js';
 import { timeChart } from './chart.js';
 import { KIND_NAMES } from './definition.js';
 import { CHANNELS, DEVICES, FILTER_NAMES, PERIODS, displayLabel, eventLabel } from './labels.js';
+import { renderDashboards } from './tableaux.js';
 import {
   addDays, api, change, count, dayLabel, daysBetween, duration, h, longDay, nf, pf, share, stepLabel, svg, todayIn, validDay,
 } from './ui.js';
@@ -112,8 +113,9 @@ function render() {
   if (!project) return go(`p/${me.projects[0].id}`);
   if (route.sub === 'installation') return renderInstall(project);
   if (route.sub === 'analyses') {
-    return renderAnalyses(shell(project, route.params, 'analyses', { dated: false }), canDefine(project));
+    return renderAnalyses(shell(project, route.params, 'analyses', { dated: false }), accessTo(project));
   }
+  if (route.sub === 'tableaux') return renderDashboards(shell(project, route.params, 'tableaux', { dated: false }), accessTo(project));
   if (route.sub === 'objectifs') return renderGoals(project, route.params);
   if (route.sub === 'entonnoirs') return renderFunnels(project, route.params);
   if (route.sub === 'parcours') return renderPaths(project, route.params);
@@ -125,8 +127,13 @@ function render() {
   renderDashboard(project, route.params);
 }
 
-/** Vrai si l'appelant peut enregistrer objectifs, entonnoirs et analyses de ce site. */
+/** Vrai si l'appelant peut enregistrer objectifs, entonnoirs, analyses et tableaux de ce site. */
 const canDefine = (project) => ['owner', 'admin', 'member'].includes(project.role) || Boolean(project.support?.write);
+/** Ce que l'appelant peut enregistrer sur ce site, et sur les autres de la même organisation, qu'un tableau réunit. */
+const accessTo = (project) => ({
+  canWrite: canDefine(project), writes: canDefine, sites: me.projects.filter((one) => one.org_id === project.org_id),
+  org: me.organizations.find((one) => one.id === project.org_id)?.name ?? 'l’organisation',
+});
 
 const brand = () => h('a', { class: 'brand', href: '#', translate: 'no' }, logoMark(), h('span', { text: 'Synalyse' }));
 
@@ -504,7 +511,7 @@ function renderDeleted(project) {
 
 // ——— Cadre commun aux écrans d'un site : barre du haut, sections, période, filtres ———
 
-const SECTIONS = [['', 'Audience'], ['analyses', 'Analyses'], ['objectifs', 'Objectifs'], ['entonnoirs', 'Entonnoirs'], ['parcours', 'Parcours'], ['retention', 'Rétention'], ['utilisateurs', 'Utilisateurs'], ['enregistrements', 'Enregistrements']];
+const SECTIONS = [['', 'Audience'], ['tableaux', 'Tableaux de bord'], ['analyses', 'Analyses'], ['objectifs', 'Objectifs'], ['entonnoirs', 'Entonnoirs'], ['parcours', 'Parcours'], ['retention', 'Rétention'], ['utilisateurs', 'Utilisateurs'], ['enregistrements', 'Enregistrements']];
 const SHARED_PARAMS = ['period', 'from', 'to', ...Object.keys(FILTER_NAMES)];
 
 function shell(project, params, section, { dated = true, filtered = dated, title: heading = null } = {}) {
@@ -562,7 +569,7 @@ function shell(project, params, section, { dated = true, filtered = dated, title
       'aria-current': name === section ? 'page' : null, text: label });
   }));
   const support = project.support ? h('p', { class: 'notice' }, h('strong', { text: 'Accès du support. ' }),
-    `Ouvert par l'organisation jusqu'au ${fullDate.format(new Date(project.support.until))}, ${project.support.write ? 'objectifs, entonnoirs et analyses modifiables' : 'en lecture seule'}${project.support.personal_data ? ', personnes et enregistrements compris' : ''}. Chaque page consultée est inscrite à son journal d'audit.`) : null;
+    `Ouvert par l'organisation jusqu'au ${fullDate.format(new Date(project.support.until))}, ${project.support.write ? 'objectifs, entonnoirs, analyses et tableaux modifiables' : 'en lecture seule'}${project.support.personal_data ? ', personnes et enregistrements compris' : ''}. Chaque page consultée est inscrite à son journal d'audit.`) : null;
   const chips = h('div', { class: 'filters' }, (filtered ? filters : []).map(([key, value]) => h('span', { class: 'chip' },
     h('span', { text: FILTER_NAMES[key] }), displayLabel(key, value),
     h('button', { type: 'button', 'aria-label': `Retirer le filtre ${FILTER_NAMES[key]}`, text: '×', onclick: () => update({ [key]: null }) }))));
@@ -1622,7 +1629,7 @@ function storagePanel(s) {
 
 const AUDIT_FILTERS = [
   ['', 'Toutes les actions'], ['auth.', 'Connexions'], ['support.', 'Support'], ['token.', 'Jetons d’API'], ['project.', 'Sites'],
-  ['member.', 'Rôles'], ['goal.', 'Objectifs'], ['funnel.', 'Entonnoirs'], ['insight.', 'Analyses'], ['recording.', 'Enregistrements'], ['org.', 'Organisation'],
+  ['member.', 'Rôles'], ['goal.', 'Objectifs'], ['funnel.', 'Entonnoirs'], ['insight.', 'Analyses'], ['dashboard.', 'Tableaux de bord'], ['recording.', 'Enregistrements'], ['org.', 'Organisation'],
   ['account.', 'Comptes'], ['jobs.', 'Tâches de fond'], ['audit.', 'Purges du journal'],
 ];
 const AUDIT_ACTIONS = {
@@ -1632,6 +1639,7 @@ const AUDIT_ACTIONS = {
   'token.create': 'Jeton d’API créé', 'token.revoke': 'Jeton d’API révoqué',
   'goal.create': 'Objectif créé', 'goal.update': 'Objectif modifié', 'goal.delete': 'Objectif supprimé',
   'funnel.create': 'Entonnoir créé', 'funnel.update': 'Entonnoir modifié', 'funnel.delete': 'Entonnoir supprimé',
+  'dashboard.create': 'Tableau de bord créé', 'dashboard.update': 'Tableau de bord modifié', 'dashboard.delete': 'Tableau de bord supprimé',
   'insight.create': 'Analyse créée', 'insight.update': 'Analyse modifiée', 'insight.delete': 'Analyse supprimée',
   'recording.delete': 'Enregistrement supprimé',
   'support.open': 'Accès du support ouvert', 'support.close': 'Accès du support fermé',
@@ -1650,7 +1658,7 @@ const AUDIT_FIELDS = {
   'recording.mask_text': 'Texte masqué', 'recording.max_mb': 'Plafond de stockage (Mo)',
   'excluded_ips.count': 'Adresses exclues', 'excluded_ips.changed': 'Liste des adresses exclues modifiée',
   scope: 'Portée', matomo_compatible: 'Compatible Matomo', kind: 'Règle', value: 'Valeur', steps: 'Étapes',
-  series: 'Séries', conditions: 'Propriétés filtrées', breakdown: 'Répartition', 'definition.changed': 'Définition modifiée',
+  series: 'Séries', conditions: 'Propriétés filtrées', breakdown: 'Répartition', 'definition.changed': 'Définition modifiée', insights: 'Analyses montrées', 'content.changed': 'Contenu modifié',
   project_id: 'Site', hours: 'Durée (heures)', write: 'Modifications permises', personal_data: 'Personnes et enregistrements', reason: 'Motif',
   project_role: 'Rôle sur le site', role: 'Rôle', support_staff: 'Compte du support', permission: 'Permission demandée',
   'audit.ip': 'Adresse IP au journal', 'audit.ip_days': 'Garde des adresses (jours)', 'audit.retention_days': 'Garde du journal (jours)',
@@ -1825,7 +1833,7 @@ function supportPanel(ctx, base, org, grants, names) {
     }
   } },
   h('div', { class: 'settings-grid' }, h('label', {}, 'Sites ouverts', site), h('label', {}, 'Durée', hours)),
-  h('label', { class: 'check' }, write, h('span', {}, 'Permettre de modifier les objectifs, entonnoirs et analyses', h('small', { text: 'Rien d’autre : jamais les réglages des sites, les jetons ni les rôles. Sans cette case, le support ne fait que lire.' }))),
+  h('label', { class: 'check' }, write, h('span', {}, 'Permettre de modifier les objectifs, entonnoirs, analyses et tableaux de bord', h('small', { text: 'Rien d’autre : jamais les réglages des sites, les jetons ni les rôles. Sans cette case, le support ne fait que lire.' }))),
   h('label', { class: 'check' }, personal, h('span', {}, 'Montrer les personnes et les enregistrements', h('small', { text: 'Utilisateurs reconnus et enregistrements de session. Sans cette case, le support ne voit que les statistiques.' }))),
   h('label', { class: 'narrow' }, 'Motif', reason, h('small', { text: 'Visible dans ce journal.' })),
   error, submit);

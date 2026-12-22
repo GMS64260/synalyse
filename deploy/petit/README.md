@@ -98,7 +98,7 @@ Ce que le serveur peut tenir en mémoire est borné, poste par poste :
 | Vérification d'un mot de passe (Argon2) | 19 Mio |
 | **Total des réserves** | **71 Mio** |
 
-S'y ajoutent le programme et ses caches (23 Mio au repos, après la charge), et les résultats des requêtes de statistiques en cours (cinq à la fois ; l'aperçu de tous les sites se limite à 10 000 journées de site par page, environ 1 Mio). Au-delà du budget ou de la file, les envois reçoivent 503 avec `Retry-After`, et la page État le signale ; au-delà des connexions, les suivantes attendent. La tâche « petit » remplit toutes ces réserves en même temps (phase « bornes ») et vérifie que rien n'est tué.
+S'y ajoutent le programme et ses caches (23 Mio au repos, après la charge), et les résultats des requêtes de statistiques en cours (cinq à la fois ; l'aperçu de tous les sites se limite à 10 000 journées de site par page, environ 1 Mio ; un entonnoir garde 15 Mio au plus, celui dont les réglages en demanderaient davantage étant refusé d'avance). Au-delà du budget ou de la file, les envois reçoivent 503 avec `Retry-After`, et la page État le signale ; au-delà des connexions, les suivantes attendent. La tâche « petit » remplit toutes ces réserves en même temps (phase « bornes ») et vérifie que rien n'est tué.
 
 PostgreSQL arrêté ou qui redémarre, la mesure continue : les visites des sites déjà connus du serveur attendent dans la file d'écriture et s'écrivent à son retour. Seules sont perdues, et comptées, celles qui n'y tiennent plus, ou celles qui y attendent encore quand Synalyse s'arrête à son tour.
 

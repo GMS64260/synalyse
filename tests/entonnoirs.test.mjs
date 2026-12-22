@@ -310,6 +310,7 @@ test('au même instant, une étape large ne prend pas la place d\'une autre', as
 
 test('une répartition montre les valeurs qui comptent le plus d\'entrées', async () => {
   const { shop } = await shopWith([
+    ['ancien', 20, 0, '/ailleurs'],
     ...crowd(20, (who) => [[who, 8, 0, '/essai'], [who, 6, 0, '/achat', { u: 'https://demo.test/achat?utm_campaign=noel' }]]),
     ...Array.from({ length: 12 }, (_, n) => [0, 1].map((i) => [`petit${n}-${i}`, 8, 0, '/essai', { u: `https://demo.test/essai?utm_campaign=petite${n}` }])).flat(),
     // Jamais entrés : ils ne prennent la place de personne.

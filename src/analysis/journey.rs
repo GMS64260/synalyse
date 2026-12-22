@@ -130,6 +130,9 @@ struct Machine {
     /// Ce que cet instant a changé, à défaire si un autre événement y arrive : un chemin par étape, et celui retenu.
     undo: Vec<(usize, Option<Path>)>,
     before: Path,
+    /// Exclusions de cet instant, jugées quand on sait quels événements y ont servi d'étapes : instant, rang de lecture,
+    /// bits.
+    barred: Vec<(i64, u32, u8)>,
     /// Ordre strict : étapes atteintes par l'événement d'avant, et les derniers événements.
     reached: u16,
     recent: VecDeque<Place>,
@@ -161,6 +164,7 @@ impl Machine {
         self.tied.clear();
         self.undo.clear();
         self.before = Path::default();
+        self.barred.clear();
         self.reached = 0;
         self.recent.clear();
         self.sets.fill(Path::default());
@@ -168,24 +172,47 @@ impl Machine {
 
     /// `start` : une suite peut commencer à cet événement.
     fn push(&mut self, rules: &Rules, hit: &Hit, seq: u32, start: bool) {
+        if self.barred.last().is_some_and(|(ts, ..)| *ts != hit.ts) {
+            self.judge(rules);
+        }
         let place = Place { ts: hit.ts, visit: hit.visit, seq, rank: hit.rank as u16, blank: hit.blank };
         match rules.order {
             Order::Loose => self.loose(rules, hit, place, start),
             Order::Strict => self.strict(rules, hit, place, start),
             Order::Any => self.any(rules, hit, place, start),
         }
-        for (_, (after, before)) in rules.exclude.iter().enumerate().filter(|(bit, _)| hit.excluded >> bit & 1 == 1) {
-            for path in self.best.iter_mut().chain([&mut self.kept]) {
-                let between = path.len > *after && path.len <= *before && hit.ts > path.places[*after].ts;
-                if between && path.places[path.len - 1].seq != seq && rules.within(path.places[0].ts, hit.ts) {
-                    path.out = true;
+        // Un chemin en contient un par étape, au plus : un de plus suffit à l'exclure.
+        if hit.excluded != 0 && self.barred.iter().filter(|(.., bits)| *bits == hit.excluded).count() <= rules.steps {
+            self.barred.push((hit.ts, seq, hit.excluded));
+        }
+    }
+
+    /// Fait sortir les chemins où une exclusion tombe entre ses deux étapes, sans être elle-même une étape.
+    fn judge(&mut self, rules: &Rules) {
+        for (ts, seq, bits) in self.barred.drain(..) {
+            for (_, (after, before)) in rules.exclude.iter().enumerate().filter(|(bit, _)| bits >> bit & 1 == 1) {
+                for path in self.best.iter_mut().chain([&mut self.kept]) {
+                    let between = path.len > *after && path.len <= *before && ts > path.places[*after].ts;
+                    let step = path.steps().iter().any(|place| place.seq == seq);
+                    if between && !step && rules.within(path.places[0].ts, ts) {
+                        path.out = true;
+                    }
                 }
             }
         }
     }
 
+    /// Le chemin retenu, une fois tout lu.
+    fn result(&mut self, rules: &Rules) -> Path {
+        self.judge(rules);
+        self.kept
+    }
+
+    /// Le plus profond ; à la même profondeur et au même instant, celui qui part le plus tard.
     fn keep(&mut self, path: Path) {
-        if path.len > self.kept.len {
+        let end = |path: &Path| path.steps().last().map(|place| place.ts);
+        let later = path.len == self.kept.len && end(&path) == end(&self.kept) && path.starts_after(&self.kept);
+        if path.len > self.kept.len || later {
             self.kept = path;
         }
     }
@@ -525,8 +552,8 @@ impl Calculator {
         let window = rules.window;
         let over = |last: i64| window.is_some_and(|window| hit.ts - last > window);
         while unit.live.front().is_some_and(|(_, last, _)| over(*last)) {
-            let (bucket, _, machine) = unit.live.pop_front().expect("il vient d'être lu");
-            unit.shelve(self.entry(bucket, &machine.kept));
+            let (bucket, _, mut machine) = unit.live.pop_front().expect("il vient d'être lu");
+            unit.shelve(self.entry(bucket, &machine.result(&self.rules)));
             self.free(machine);
         }
         if let Some(bucket) = hit.entry.filter(|_| begins) {
@@ -572,9 +599,9 @@ impl Calculator {
     /// Compte ce qu'a fait une personne, une fois lue en entier. `line` : la valeur que suit cette suite ; 0 pour
     /// l'ensemble.
     fn count(&mut self, unit: &mut Unit, line: usize) {
-        let (path, settled) = (unit.whole.kept, unit.settled.kept);
-        while let Some((bucket, _, machine)) = unit.live.pop_front() {
-            unit.shelve(self.entry(bucket, &machine.kept));
+        let (path, settled) = (unit.whole.result(&self.rules), unit.settled.result(&self.rules));
+        while let Some((bucket, _, mut machine)) = unit.live.pop_front() {
+            unit.shelve(self.entry(bucket, &machine.result(&self.rules)));
             self.free(machine);
         }
         if let Some(bucket) = unit.entry.take() {
@@ -1007,5 +1034,25 @@ mod tests {
         let unknown = |who: i64| Hit { who, known: false, ..at(1, &[0]) };
         let outcome = run(&rules, false, 0, 1, 0, &[at(1, &[0]), unknown(2), unknown(2), unknown(3)]);
         assert_eq!((outcome.whole.reached, outcome.unknown), (vec![1, 0], 2));
+    }
+
+    #[test]
+    fn at_the_same_instant_a_step_is_not_its_own_exclusion() {
+        let rules = Rules { exclude: vec![(0, 2)], ..rules(3, Order::Loose) };
+        let barred = |hit: Hit| Hit { excluded: 1, ..hit };
+        // Deux événements exclus à l'instant de la dernière étape : l'un d'eux l'a franchie, rien n'est entre les deux.
+        let twice = [at(1, &[0]), barred(at(2, &[1, 2])), barred(at(3, &[1, 2])), barred(at(3, &[1, 2]))];
+        let done = run(&rules, true, 0, 1, 0, &twice);
+        assert_eq!((done.whole.reached, done.excluded), (vec![1, 1, 1], 0));
+        // Un seul, avant elle, et qui n'est pas une étape : la visite sort.
+        let once = [at(1, &[0]), at(2, &[1]), barred(at(3, &[])), at(4, &[2])];
+        let done = run(&rules, true, 0, 1, 0, &once);
+        assert_eq!((done.whole.reached, done.excluded), (vec![0, 0, 0], 1));
+    }
+
+    #[test]
+    fn in_any_order_the_latest_start_wins_at_the_same_instant() {
+        let hits = [at(1, &[1]), at(5, &[0, 1]), at(5, &[1])];
+        assert_eq!(run(&rules(2, Order::Any), true, 0, 1, 0, &hits).whole.median, [Some(0.0)]);
     }
 }

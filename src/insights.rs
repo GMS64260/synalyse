@@ -29,8 +29,8 @@ use crate::store::{DayRange, Filters, QueryContext, day_start};
 
 /// Valeurs d'une réponse au plus, période comparée comprise : environ 400 Kio.
 const MAX_POINTS: usize = 40_000;
-/// Suites gardées pour une seule personne d'un entonnoir, au plus : environ 30 Mio.
-const MAX_PATHS: usize = 100_000;
+/// Suites gardées pour une seule personne d'un entonnoir, au plus : environ 15 Mio.
+const MAX_PATHS: usize = 50_000;
 
 /// Analyse prête à calculer.
 pub struct Plan {

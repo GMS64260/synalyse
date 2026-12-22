@@ -59,7 +59,7 @@ BEGIN
                       INTO plain, slashed FROM events e
                      WHERE e.project_id = funnel.project_id AND e.ts >= now() - interval '90 days'
                        AND e.name = '$pageview' AND e.path IN (bare, bare || '/');
-                    review := review OR (plain > 0 AND slashed > 0) OR left(pattern, 1) <> '/';
+                    review := review OR (plain > 0 AND slashed > 0) OR left(pattern, 1) <> '/' OR pattern ~ '[?#]';
                     one := jsonb_build_object('page', CASE
                         WHEN plain = 0 AND slashed = 0 AND left(pattern, 1) = '/' THEN pattern
                         WHEN slashed > plain THEN bare || '/' ELSE bare END);
@@ -73,9 +73,7 @@ BEGIN
                 END IF;
             ELSE
                 names := ARRAY[pattern];
-                IF op <> 'equals' THEN
-                    review := true;
-                END IF;
+                review := review OR op <> 'equals' OR length(pattern) > 200;
                 IF op = 'equals' AND pattern IN ('outlink', 'download', 'matomo_goal') THEN
                     -- Sans bandeau, une étape n'a qu'un nom : celui sous lequel l'événement est rangé.
                     names := CASE WHEN funnel.exempt_mode THEN ARRAY['$' || pattern] ELSE ARRAY['$' || pattern, pattern] END;
@@ -91,7 +89,8 @@ BEGIN
                                    WHEN 'contains' THEN strpos(e.name, pattern) > 0
                                    WHEN 'starts_with' THEN starts_with(e.name, pattern)
                                    WHEN 'ends_with' THEN right(e.name, length(pattern)) = pattern
-                                   ELSE e.name ~ pattern END
+                                   -- Une limite de mot s'écrit autrement ici.
+                                   ELSE e.name ~ replace(pattern, '\b', '\y') END
                              GROUP BY e.name ORDER BY count(*) DESC, e.name LIMIT 20) found;
                     EXCEPTION WHEN invalid_regular_expression THEN names := ARRAY[pattern];
                     END;

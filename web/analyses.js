@@ -7,8 +7,11 @@ import {
 import { giveBack } from './chart.js';
 import { addToBoard } from './ajout.js';
 import { KIND_NAMES, LETTERS, NUMBERS, blankCondition, blankSeries, canonical, draftOf, marksOf, onProperty, proposed, queryOf, titleOf } from './definition.js';
+import { entry, menu } from './dialogue.js';
 import { SESSION_KEYS, catalogue, conditionFields, formFields, suggestions } from './fields.js';
+import { saveImage } from './image.js';
 import { FILTER_NAMES, INTERVALS, PERIODS } from './labels.js';
+import { shareDialog } from './liens.js';
 import { savedList, signature } from './liste.js';
 import { noteBook, noteLinks, readNotes } from './notes.js';
 import { api, count, daysBetween, download, fileName, fr, h, packed, todayIn, unpacked, validDay } from './ui.js';
@@ -601,6 +604,13 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, focus = null, 
     }
   }
 
+  /** Une phrase courte, à la place de la précédente. */
+  function mention(text) {
+    actions.querySelector('.told')?.remove();
+    actions.prepend(h('span', { class: 'told', text }));
+    live.textContent = text;
+  }
+
   function drawActions() {
     const { query } = state();
     const changed = dirty(query);
@@ -618,29 +628,34 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, focus = null, 
         editor(ctx, body, { draft: draftOf(saved.query), saved, goals, access, exempt, focus: 'modifier' });
       } }) : null,
       button('modifier', open ? 'Masquer les réglages' : 'Modifier', () => { open = !open; redraw(open ? null : 'modifier'); drawActions(); if (open) settings.querySelector('select, input')?.focus(); }, { 'aria-expanded': String(open), 'aria-controls': 'reglages' }),
-      button('lien', 'Copier le lien', async (event) => {
-        const { target } = event;
-        if (location.href.length > LONG_LINK) { notice.textContent = canWrite ? 'Cette adresse est trop longue pour certaines messageries : enregistrez l’analyse, son lien sera court.' : 'Cette adresse est longue : une messagerie peut la couper.'; }
-        try { await navigator.clipboard.writeText(location.href); target.textContent = 'Lien copié'; } catch { target.textContent = 'Copiez l’adresse de la page'; }
-        live.textContent = target.textContent;
-      }),
-      answer ? button('csv', 'Télécharger (CSV)', () => {
-        const view = shownView();
-        download(`${fileName(name.trim() || titleOf(source, goals)) || 'analyse'}.csv`, csvOf(view));
-      }) : null,
-      canWrite && saved && !changed ? button('tableau', 'Ajouter à un tableau', () => addToBoard(access, ctx.project, saved, (board) => {
-        saved = { ...saved, dashboards: saved.dashboards + 1 };
-        notice.replaceChildren();
-        told = '';
-        drawActions();
-        actions.prepend(h('span', { class: 'told' }, 'Ajoutée à ', h('a', { href: `#p/${board.project_id}/tableaux?id=${board.id}`, text: board.name })));
-        live.textContent = `Ajoutée à ${board.name}.`;
-      })) : null,
-      canWrite && saved ? button('supprimer', 'Supprimer', async () => {
-        const shown = saved.dashboards ? ` ${count(saved.dashboards, 'tableau de bord la montre : sa tuile restera vide', 'tableaux de bord la montrent : leur tuile restera vide')}.` : '';
-        if (!confirm(fr(`Supprimer l’analyse « ${saved.name} » ?${shown}`))) return;
-        try { await api(`${root}/insights/${saved.id}`, { method: 'DELETE' }); location.hash = ctx.href({ id: null, def: null }); } catch (error) { notice.textContent = error.message; }
-      }, { class: 'btn quiet danger' }) : null,
+      menu('Plus', 'Autres actions pour cette analyse', () => {
+        const view = answer ? shownView() : null;
+        const file = fileName(name.trim() || titleOf(source, goals)) || 'analyse';
+        return [
+          entry('Copier le lien', async () => {
+            if (location.href.length > LONG_LINK) { notice.textContent = canWrite ? 'Cette adresse est trop longue pour certaines messageries : enregistrez l’analyse, son lien sera court.' : 'Cette adresse est longue : une messagerie peut la couper.'; }
+            try { await navigator.clipboard.writeText(location.href); mention('Lien copié'); } catch { mention('Copiez l’adresse de la page'); }
+          }, { name: 'lien' }),
+          access.canShare && saved && !changed ? entry('Partager…', () => shareDialog({ root, what: { insight_id: saved.id }, name: saved.name, exempt }), { name: 'partager' }) : null,
+          view && !emptiness(view) && view.look.chart !== 'table' ? entry('Télécharger l’image (PNG)', async () => {
+            try { await saveImage(view, { name: name.trim() || titleOf(source, goals), site: ctx.project.name, file }); } catch (error) { notice.textContent = error.message; }
+          }, { name: 'image' }) : null,
+          view ? entry('Télécharger (CSV)', () => download(`${file}.csv`, csvOf(view)), { name: 'csv' }) : null,
+          canWrite && saved && !changed ? entry('Ajouter à un tableau…', () => addToBoard(access, ctx.project, saved, (board) => {
+            saved = { ...saved, dashboards: saved.dashboards + 1 };
+            notice.replaceChildren();
+            told = '';
+            drawActions();
+            actions.prepend(h('span', { class: 'told' }, 'Ajoutée à ', h('a', { href: `#p/${board.project_id}/tableaux?id=${board.id}`, text: board.name })));
+            live.textContent = `Ajoutée à ${board.name}.`;
+          }), { name: 'tableau' }) : null,
+          canWrite && saved ? entry('Supprimer…', async () => {
+            const shown = saved.dashboards ? ` ${count(saved.dashboards, 'tableau de bord la montre : sa tuile restera vide', 'tableaux de bord la montrent : leur tuile restera vide')}.` : '';
+            if (!confirm(fr(`Supprimer l’analyse « ${saved.name} » ?${shown}`))) return;
+            try { await api(`${root}/insights/${saved.id}`, { method: 'DELETE' }); location.hash = ctx.href({ id: null, def: null }); } catch (error) { notice.textContent = error.message; }
+          }, { name: 'supprimer', class: 'danger' }) : null,
+        ];
+      }, { name: 'plus' }),
     ].filter(Boolean));
     if (held) (actions.querySelector(`[name="${held}"]`) ?? actions.querySelector('[name="modifier"]')).focus();
   }

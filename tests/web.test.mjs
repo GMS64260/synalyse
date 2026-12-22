@@ -40,6 +40,12 @@ test('les fichiers de l\'interface sont revalidés par ETag', async () => {
   assert.ok(!/url\(["']?https?:/.test(css));
 });
 
+test('les couleurs sombres sont les mêmes, que l\'appareil ou l\'adresse les demande', async () => {
+  const css = await (await fetch(`${BASE}/assets/app.css`)).text();
+  const colors = (from) => { const at = css.indexOf(from); assert.ok(at > 0, from); return css.slice(css.indexOf('{', at) + 1, css.indexOf('}', at)).split(';').map((line) => line.trim()).filter(Boolean); };
+  assert.deepEqual(colors(':root:not([data-theme="light"])'), colors(':root[data-theme="dark"]'));
+});
+
 test('un projet donne l\'adresse publique de son traceur', async () => {
   const project = await newProject(await login());
   // null : SYNALYSE_BASE_URL n'est pas réglée, l'interface donne sa propre adresse.

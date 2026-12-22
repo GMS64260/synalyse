@@ -435,6 +435,16 @@ pub fn names_people(on: On, key: &str) -> bool {
 }
 
 impl Property {
+    /// Trait d'une visite que son éditeur montre d'ordinaire, et qui ne nomme personne : il sort par un lien de
+    /// partage sans autre accord.
+    pub fn common(&self) -> bool {
+        match self.on {
+            On::Session => matches!(self.key.as_str(), "channel" | "device" | "browser" | "os" | "lang" | "referrer"),
+            On::Page => self.key == "host",
+            On::Event | On::Person => false,
+        }
+    }
+
     /// Refuse un trait inconnu, ou un nom vide ou trop long.
     pub fn checked(self) -> Result<Self, String> {
         let key = self.key.as_str();
@@ -872,6 +882,50 @@ impl Query {
         self.split().0.iter().any(|one| names_people(one.on, &one.key))
             || self.series().iter().any(|series| series.property.is_some())
             || self.conditions().any(|one| names_people(one.on, &one.key))
+    }
+
+    /// Vrai si l'analyse ne peut sortir par un lien de partage qu'avec l'accord d'un administrateur : elle lit ce qui
+    /// peut nommer quelqu'un, ou se répartit par une valeur que le site n'a pas choisie de montrer (page, campagne).
+    pub fn sensitive(&self) -> bool {
+        self.reads_people() || self.split().0.iter().any(|one| !one.common())
+    }
+
+    /// Séries qui portent des conditions à elles.
+    pub fn partial(&self) -> Vec<String> {
+        self.series().iter().filter(|one| !one.filters.is_empty()).map(|one| one.id.clone()).collect()
+    }
+
+    /// La définition telle qu'elle sort par un lien : de quoi nommer et dessiner ses courbes, sans aucune de ses
+    /// conditions. Chaque champ y est cité : un nouveau ne sort pas sans qu'on en décide ici.
+    pub fn disclosed(self) -> Self {
+        let bare = |series: Vec<Series>| {
+            let bare = |one: Series| {
+                let Series { id, events, page, goal, math, property, filters: _, label } = one;
+                Series { id, events, page, goal, math, property, filters: Vec::new(), label }
+            };
+            series.into_iter().map(bare).collect()
+        };
+        let open = Where::default;
+        match self {
+            Self::Trends(Trends { series, interval, conditions: _, breakdown, formulas, compare, period, look }) => {
+                Self::Trends(Trends {
+                    series: bare(series),
+                    interval,
+                    conditions: open(),
+                    breakdown,
+                    formulas,
+                    compare,
+                    period,
+                    look,
+                })
+            }
+            Self::Stickiness(Stickiness { series, interval, conditions: _, period, look }) => {
+                Self::Stickiness(Stickiness { series: bare(series), interval, conditions: open(), period, look })
+            }
+            Self::Lifecycle(Lifecycle { series, interval, conditions: _, period, look }) => {
+                Self::Lifecycle(Lifecycle { series: bare(series), interval, conditions: open(), period, look })
+            }
+        }
     }
 }
 

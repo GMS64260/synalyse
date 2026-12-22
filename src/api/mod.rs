@@ -17,6 +17,8 @@ mod people;
 mod product;
 mod projects;
 mod recordings;
+mod shared;
+mod shares;
 mod stats;
 
 use axum::Router;
@@ -24,7 +26,7 @@ use axum::extract::Request;
 use axum::http::header;
 use axum::middleware::Next;
 use axum::response::Response;
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, patch, post, put};
 
 pub use projects::{NewToken, add_token};
 
@@ -112,6 +114,17 @@ pub fn router() -> Router<AppState> {
             get(dashboards::get).patch(dashboards::update).delete(dashboards::delete),
         )
         .route("/projects/{project_id}/dashboards/{dashboard_id}/tiles/{tile_id}/report", post(dashboards::report))
+        .route("/projects/{project_id}/shares", get(shares::list).post(shares::create))
+        .route("/projects/{project_id}/shares/{share_id}", patch(shares::update).delete(shares::delete))
+        .route("/projects/{project_id}/shares/{share_id}/passwords", post(shares::create_password))
+        .route("/projects/{project_id}/shares/{share_id}/passwords/{password_id}", delete(shares::delete_password))
+        .route(
+            "/projects/{project_id}/shares/{share_id}/approvals/{seal}",
+            put(shares::approve).delete(shares::disapprove),
+        )
+        .route("/shared/{token}", get(shared::get))
+        .route("/shared/{token}/unlock", post(shared::unlock))
+        .route("/shared/{token}/tiles/{tile_id}/report", get(shared::report))
         .route("/projects/{project_id}/funnels", get(product::list_funnels).post(product::create_funnel))
         .route("/projects/{project_id}/funnels/preview", post(product::preview_funnel))
         .route("/projects/{project_id}/funnels/{funnel_id}", put(product::update_funnel).delete(product::delete_funnel))

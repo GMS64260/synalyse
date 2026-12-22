@@ -6,6 +6,7 @@ import { periodText, propertyName } from './answer.js';
 import { giveBack, timeChart } from './chart.js';
 import { KIND_NAMES } from './definition.js';
 import { CHANNELS, DEVICES, FILTER_NAMES, PERIODS, displayLabel, eventLabel } from './labels.js';
+import { siteShares } from './liens.js';
 import { noteBook, noteLinks, readNotes } from './notes.js';
 import { renderDashboards } from './tableaux.js';
 import {
@@ -130,10 +131,12 @@ function render() {
 
 /** Vrai si l'appelant peut enregistrer objectifs, entonnoirs, analyses et tableaux de ce site. */
 const canDefine = (project) => ['owner', 'admin', 'member'].includes(project.role) || Boolean(project.support?.write);
+/** Vrai s'il peut en ouvrir des liens au public : le support ne le peut jamais. */
+const canShare = (project) => ['owner', 'admin', 'member'].includes(project.role);
 /** Ce que l'appelant peut enregistrer sur ce site, et sur les autres de la même organisation, qu'un tableau réunit. */
 const accessTo = (project) => ({
   canWrite: canDefine(project), writes: canDefine, sites: me.projects.filter((one) => one.org_id === project.org_id),
-  org: me.organizations.find((one) => one.id === project.org_id)?.name ?? 'l’organisation',
+  org: me.organizations.find((one) => one.id === project.org_id)?.name ?? 'l’organisation', canShare: canShare(project),
 });
 
 const brand = () => h('a', { class: 'brand', href: '#', translate: 'no' }, logoMark(), h('span', { text: 'Synalyse' }));
@@ -253,6 +256,7 @@ async function renderInstall(summary) {
     canAdmin ? matomoSettings(project) : null,
     canAdmin ? audienceSettings(project) : null,
     canAdmin ? tokenSettings(`/api/v1/projects/${project.id}`) : null,
+    canShare(summary) ? siteShares(project) : null,
     summary.role === 'owner' ? deletionSettings(project) : null));
 }
 
@@ -371,7 +375,7 @@ function exemptSettings(project, changed) {
   return h('details', { class: 'slab settings' }, summary,
     h('form', { class: 'form', onsubmit: async (event) => {
       event.preventDefault();
-      if (current && !box.checked && !confirm('Quitter la mesure sans bandeau ? Il faudra le consentement de vos visiteurs avant de les mesurer. Les visites déjà reçues s’ouvriront aussi aux filtres et au détail par heure : pour les garder fermées, créez plutôt un second site.')) return;
+      if (current && !box.checked && !confirm('Quitter la mesure sans bandeau ? Il faudra le consentement de vos visiteurs avant de les mesurer. Les visites déjà reçues s’ouvriront aussi aux filtres et au détail par heure : pour les garder fermées, créez plutôt un second site. Les liens de partage qui montrent ce site seront coupés.')) return;
       save.disabled = true;
       result.textContent = '';
       try {
@@ -383,7 +387,7 @@ function exemptSettings(project, changed) {
       } catch (error) { result.textContent = error.message; }
       finally { save.disabled = false; }
     } }, label,
-    h('p', { class: 'hint flush', text: 'Le réglage vaut aussi pour la lecture de ce qui a déjà été reçu. Quitter ce mode rouvre ce qu’il ferme, mais ne rend pas ce qu’il n’a pas gardé : les campagnes, les utilisateurs et les propriétés des visites reçues entre-temps ; et, pour les jours archivés entre-temps, les canaux, les campagnes, et toutes les listes d’un jour de moins de cinq visiteurs.' }),
+    h('p', { class: 'hint flush', text: 'Le réglage vaut aussi pour la lecture de ce qui a déjà été reçu. Le changer coupe les liens de partage qui montrent ce site. Quitter ce mode rouvre ce qu’il ferme, mais ne rend pas ce qu’il n’a pas gardé : les campagnes, les utilisateurs et les propriétés des visites reçues entre-temps ; et, pour les jours archivés entre-temps, les canaux, les campagnes, et toutes les listes d’un jour de moins de cinq visiteurs.' }),
     result, save));
 }
 
@@ -1656,6 +1660,8 @@ const AUDIT_ACTIONS = {
   'goal.create': 'Objectif créé', 'goal.update': 'Objectif modifié', 'goal.delete': 'Objectif supprimé',
   'funnel.create': 'Entonnoir créé', 'funnel.update': 'Entonnoir modifié', 'funnel.delete': 'Entonnoir supprimé',
   'dashboard.create': 'Tableau de bord créé', 'dashboard.update': 'Tableau de bord modifié', 'dashboard.delete': 'Tableau de bord supprimé',
+  'share.create': 'Lien de partage ouvert', 'share.update': 'Lien de partage réglé', 'share.revoke': 'Lien de partage coupé', 'share.password_create': 'Mot de passe de partage créé', 'share.password_delete': 'Mot de passe de partage retiré',
+  'share.approve': 'Analyse sensible montrée par un lien', 'share.disapprove': 'Analyse sensible refermée',
   'annotation.create': 'Note ajoutée', 'annotation.update': 'Note modifiée', 'annotation.delete': 'Note supprimée',
   'insight.create': 'Analyse créée', 'insight.update': 'Analyse modifiée', 'insight.delete': 'Analyse supprimée',
   'recording.delete': 'Enregistrement supprimé',
@@ -1671,6 +1677,7 @@ const TOKEN_SCOPES = { read: 'lecture des analyses', read_personal: 'analyses, p
 const AUDIT_FIELDS = {
   name: 'Nom', domains: 'Domaines', timezone: 'Fuseau horaire', matomo_site_id: 'Site Matomo', audience_retention_days: 'Conservation des visites (jours)',
   exempt_mode: 'Mesure sans bandeau',
+  locked: 'Mot de passe demandé', embed: 'Affichable dans une autre page', notes: 'Notes montrées', until: 'Dernier jour', projects: 'Sites montrés', dashboard: 'Tableau de bord', password: 'Mot de passe n°',
   'recording.enabled': 'Enregistrements', 'recording.sample': 'Part enregistrée (%)', 'recording.retention_days': 'Garde des enregistrements (jours)',
   'recording.mask_text': 'Texte masqué', 'recording.max_mb': 'Plafond de stockage (Mo)',
   'excluded_ips.count': 'Adresses exclues', 'excluded_ips.changed': 'Liste des adresses exclues modifiée',

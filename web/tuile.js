@@ -25,8 +25,21 @@ export function lane(size) {
   return (run) => new Promise((resolve, reject) => { waiting.push(() => run().then(resolve, reject)); next(); });
 }
 
+/** Pourquoi une analyse ne se montre pas. */
+const CLOSED = {
+  restricted: 'Elle lit des valeurs qui peuvent nommer quelqu’un. Votre accès ne permet pas de voir les personnes.',
+  newer: 'Une version plus récente de Synalyse l’a enregistrée.',
+  unshared: 'Ce lien ne la montre pas.',
+};
+
+/** Séries d'une analyse partagée qui ne comptent qu'une partie des visites : le lien le dit, sans dire laquelle. */
+const partial = (insight, view) => [...new Set(view.lines.filter((line) => insight.partial?.includes(line.id)).map((line) => line.name))];
+
 /** Ce que des conditions laissent de côté, dit en une phrase ; vide sans condition. */
-function scope(query, filters) {
+function scope({ query, filtered, ...insight }, filters, view) {
+  if (filtered) return 'Une partie des visites seulement.';
+  const some = partial(insight, view);
+  if (some.length) return view.lines.length === 1 ? 'Une partie des visites seulement.' : `Une partie des visites seulement pour ${some.map((name) => `« ${name} »`).join(', ')}.`;
   const groups = query.where?.groups ?? [];
   const all = [...groups.flatMap((group) => group.filters), ...filters];
   if (!all.length) return '';
@@ -42,7 +55,7 @@ const seen = new IntersectionObserver((entries) => {
 
 /**
  * Tuile. `ask(tuile, { refresh, signal })` : la réponse de l'API ; `queue` : la file des calculs ([`lane`]) ;
- * `goalsOf(site)` : ses objectifs ; `marksOf(analyse, réponse)` : ses notes, et `open(analyse, notes)` les ouvre ;
+ * `goalsOf(analyse)` : les objectifs de son site ; `marksOf(analyse, réponse)` : ses notes, et `open(analyse, notes)` les ouvre ;
  * `href(analyse)` : son adresse, ou null ; `done(tuile)` : un calcul vient de finir ; `lost(erreur)` : la session est finie.
  */
 export function tileCard({ ask, queue, goalsOf, marksOf, open, href, done, lost }) {
@@ -86,7 +99,7 @@ export function tileCard({ ask, queue, goalsOf, marksOf, open, href, done, lost 
     if (tile.closed) say('Votre accès n’ouvre pas ce site.');
     else if (tile.insight && !insight) say('Cette analyse a été supprimée.');
     else if (insight?.state === 'waiting') say('Calcul…');
-    else if (insight && !readable) say(insight.state === 'restricted' ? 'Elle lit des valeurs qui peuvent nommer quelqu’un. Votre accès ne permet pas de voir les personnes.' : 'Une version plus récente de Synalyse l’a enregistrée.');
+    else if (insight && !readable) say(CLOSED[insight.state]);
     // Ce qui change la réponse, et rien d'autre : déplacer une tuile ne refait pas son calcul.
     wanted = readable ? JSON.stringify([tile.insight, insight.query, composed(common, tile.own)]) : null;
     if (!wanted) { request?.abort(); request = null; asked = null; card.answer = card.view = null; }
@@ -117,7 +130,7 @@ export function tileCard({ ask, queue, goalsOf, marksOf, open, href, done, lost 
     try {
       const [answer, goals] = await Promise.all([
         queue(() => patient(() => ask(tile, { refresh, signal: mine.signal }), mine.signal)),
-        insight.query.series.some((one) => one.goal) ? goalsOf(insight.project_id) : [],
+        insight.query.series.some((one) => one.goal) ? goalsOf(insight) : [],
       ]);
       if (request !== mine) return;
       const marks = await marksOf(insight, answer);
@@ -129,7 +142,7 @@ export function tileCard({ ask, queue, goalsOf, marksOf, open, href, done, lost 
       card.answer = card.view = null;
       card.failed = true;
       if (error.status === 401) return lost(error);
-      say(error.status === 404 ? 'Cette analyse a été supprimée.' : error.message, ...(!error.status || error.status >= 500 ? [again()] : []));
+      say(error.status === 404 ? 'Cette analyse n’est plus disponible.' : error.message, ...(!error.status || error.status >= 500 ? [again()] : []));
     } finally {
       if (request === mine) { request = null; body.classList.remove('pending'); done(card); }
     }
@@ -157,7 +170,7 @@ export function tileCard({ ask, queue, goalsOf, marksOf, open, href, done, lost 
   function paint() {
     const { view, tile, insight, filters } = card;
     const empty = emptiness(view);
-    const small = h('p', { class: 'tile-note', text: [briefText(view), scope(insight.query, filters)].filter(Boolean).map(fr).join(' ') });
+    const small = h('p', { class: 'tile-note', text: [briefText(view), scope(insight, filters, view)].filter(Boolean).map(fr).join(' ') });
     if (empty) return body.replaceChildren(message(empty.brief ?? empty.text), small);
     const { chart } = view.look;
     const table = chart === 'table' ? summaryTable(view) : null;
@@ -179,6 +192,8 @@ export function tileCard({ ask, queue, goalsOf, marksOf, open, href, done, lost 
     if (card.answer === answer) { card.marks = marks; draw(); }
   };
   card.csv = () => csvOf(card.view);
+  /** Vrai si elle montre un graphique, dont on peut faire une image. */
+  card.drawn = () => Boolean(card.view) && !emptiness(card.view) && card.view.look.chart !== 'table';
   card.sentence = () => sentence(card.view);
   card.busy = () => Boolean(request);
   card.pending = () => Boolean(wanted && wanted !== asked);

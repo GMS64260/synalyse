@@ -1,6 +1,6 @@
 # Analyses
 
-Une analyse répond à une question sur un site : combien de commandes par semaine, quelle part des visites arrive au paiement, combien de personnes reviennent. Elle se définit en JSON, se calcule à la demande, et s'enregistre pour être relue. La description exacte des champs et des réponses est dans [`openapi.json`](openapi.json) ; cette page dit ce qu'ils signifient. Plusieurs analyses se lisent ensemble dans un [tableau de bord](tableaux.md).
+Une analyse répond à une question sur un site : combien de commandes par semaine, quelle part des visites arrive au paiement, combien de personnes reviennent. Elle se définit en JSON, se calcule à la demande, et s'enregistre pour être relue. La description exacte des champs et des réponses est dans [`openapi.json`](openapi.json) ; cette page dit ce qu'ils signifient. Plusieurs analyses se lisent ensemble dans un [tableau de bord](tableaux.md), et se montrent à quelqu'un sans compte par un [lien de partage](partage.md).
 
 | Opération | Effet |
 |---|---|

@@ -75,7 +75,7 @@ fn moment(text: &str) -> Option<(NaiveDateTime, bool)> {
     (2000..=2100).contains(&at.year()).then_some((at, whole_day))
 }
 
-fn written(at: NaiveDateTime, whole_day: bool) -> String {
+pub(super) fn written(at: NaiveDateTime, whole_day: bool) -> String {
     at.format(if whole_day { "%Y-%m-%d" } else { "%Y-%m-%dT%H:%M" }).to_string()
 }
 

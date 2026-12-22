@@ -1,0 +1,99 @@
+# Liens de partage
+
+Un lien de partage montre un [tableau de bord](tableaux.md) ou une [analyse](analyses.md) à quelqu'un qui n'a pas de compte : les chiffres à jour, sans pouvoir rien y changer ni voir le reste. Il se crée depuis le tableau ou l'analyse, par « Partager », et se retrouve avec tous ceux du site dans les réglages, « Liens de partage ».
+
+## Ce que voit le destinataire
+
+- **Le nom, les textes, les liens et les graphiques**, avec la période et le découpage choisis par vous. Pour une analyse, la page n'en montre qu'une.
+- **Pas les conditions** : une analyse filtrée dit seulement qu'elle compte « une partie des visites ». Son nom, lui, se lit : nommez-la en conséquence.
+- **Pas ce qui peut nommer quelqu'un**, sans un accord ([plus bas](#ce-qui-demande-un-accord)).
+- **Pas les notes datées**, sauf si vous cochez « Montrer les notes datées » : leur date et leur texte, jamais leur auteur.
+
+La page suit vos modifications : elle montre le tableau tel qu'il est au moment où on l'ouvre. Elle se met à jour toutes les demi-heures.
+
+## Le mot de passe
+
+Il est demandé par défaut. Synalyse le tire au hasard et ne l'affiche qu'une fois ; seule son empreinte est gardée. Donnez-le par un autre chemin que l'adresse. Un lien peut en avoir vingt, un par destinataire : en retirer un referme la page à qui s'en est servi, sans déranger les autres.
+
+Une fois le mot de passe donné, le navigateur du destinataire garde un laissez-passer pendant vingt-quatre heures (`localStorage`, clé `synalyse.partage`). Rien d'autre n'y est écrit, et rien du tout pour un lien sans mot de passe. Cinquante essais manqués en un quart d'heure ferment la saisie à une adresse IP ; les comptes, eux, se connectent toujours.
+
+Sans mot de passe, **quiconque a l'adresse voit les chiffres** : la personne à qui on l'a transférée, et tout ce qui la garde en chemin, comme une messagerie ou un historique de navigation.
+
+## Ce qui demande un accord
+
+Une réponse peut contenir ce que le site reçoit : l'adresse d'une page, un titre, une campagne, une propriété d'événement ou de personne. Une telle analyse reste fermée dans le lien (« Analyse non partagée »), jusqu'à ce qu'un **administrateur de son site** accepte de la montrer, lien par lien.
+
+L'accord vise ce que l'analyse donne à lire. Changer sa période ou son affichage le garde ; changer ses séries, ses conditions ou sa répartition la referme, jusqu'à un nouvel accord. N'en ont pas besoin les répartitions par canal, appareil, navigateur, système, langue, site de provenance ou domaine.
+
+## Un site mesuré sans bandeau
+
+Pour un site [mesuré sans bandeau](sans-bandeau.md) :
+
+- **le mot de passe est obligatoire** : ces chiffres sont réservés aux personnes qui en ont besoin ;
+- **le lien compte jusqu'à la veille** : la journée en cours, qui grandit visite après visite, n'y paraît pas ;
+- les nombres sont arrondis comme à l'écran, et rien ne se montre sous cinq visiteurs ;
+- **changer le mode de mesure du site coupe tous les liens qui le montrent**, dans un sens comme dans l'autre : recréez ceux que vous voulez garder.
+
+Si vous ouvrez vos chiffres à un tiers, dites-le dans votre politique de confidentialité ([le texte à adapter](sans-bandeau.md#ce-que-votre-site-doit-faire)).
+
+## Qui fait quoi
+
+| Geste | Rôle, sur **tous** les sites que le lien montre |
+|---|---|
+| Créer un lien, le régler, donner ou retirer un mot de passe | Membre |
+| Accepter une analyse qui peut nommer quelqu'un | Administrateur du site de cette analyse |
+| Couper un lien, refermer une analyse | Membre d'**un seul** des sites montrés |
+
+Un jeton d'API et le support ne peuvent ni créer un lien, ni changer un tableau ou une analyse qu'un lien montre. Cent liens au plus par site. Le journal d'audit garde chaque geste, sans l'adresse ni le mot de passe ; un lien coupé ne se rouvre pas.
+
+## L'afficher dans une autre page
+
+Cochez « Permettre de l'afficher dans une autre page », puis collez le code donné :
+
+```html
+<iframe src="https://stats.exemple.fr/partage/…" title="Ventes" width="100%" height="600" loading="lazy"></iframe>
+```
+
+- `?theme=light` ou `?theme=dark` à la fin de l'adresse impose les couleurs ; sinon, elles suivent l'appareil du lecteur.
+- La page annonce sa hauteur à celle qui l'entoure. Pour que le cadre s'y ajuste :
+
+  ```html
+  <script>
+    addEventListener('message', (event) => {
+      if (event.origin !== 'https://stats.exemple.fr' || event.data?.type !== 'synalyse:height') return
+      for (const frame of document.querySelectorAll('iframe')) {
+        if (frame.contentWindow === event.source) frame.height = event.data.height
+      }
+    })
+  </script>
+  ```
+
+- Un mot de passe se donne dans le cadre. Selon le navigateur, il est redemandé à chaque visite. Sans mot de passe, l'adresse se lit dans le code de la page qui l'entoure.
+
+## Image d'un graphique
+
+Dans le menu d'une tuile ou d'une analyse, « Télécharger l'image (PNG) » enregistre le graphique avec son nom, son site et sa période, toujours en clair et à la même largeur. L'image est faite dans votre navigateur ; elle ne se met pas à jour, et ne dépend d'aucun lien.
+
+## Ce que le serveur fait d'une ouverture
+
+Il garde la date de la dernière ouverture du lien, à l'heure près, et rien sur la personne. Son propre journal ne contient ni l'adresse IP, ni l'adresse du lien. **Celui de votre serveur web, lui, écrit souvent les deux** : réglez-le, ou bornez sa durée.
+
+La page n'est ni gardée par le navigateur, ni référencée par les moteurs de recherche, et ne charge rien d'ailleurs. Les calculs demandés par des liens passent un par un, et leur réponse est gardée jusqu'à une demi-heure : une page très ouverte ne ralentit pas l'interface.
+
+Pour n'ouvrir au public que les liens, votre mandataire laisse passer `/partage/*`, `/api/v1/shared/*` et `/assets/*`.
+
+## Par l'API
+
+La description exacte est dans [`openapi.json`](openapi.json).
+
+| Opération | Effet |
+|---|---|
+| `GET`, `POST /api/v1/projects/{project_id}/shares` | Les liens qui montrent ce site (`?dashboard=` ou `?insight=` pour un seul objet) ; en crée un |
+| `PATCH`, `DELETE …/shares/{share_id}` | Règle, coupe |
+| `POST …/shares/{share_id}/passwords`, `DELETE …/passwords/{password_id}` | Donne, retire un mot de passe |
+| `PUT`, `DELETE …/shares/{share_id}/approvals/{seal}` | Accepte, referme une analyse. `seal` vient du lien ; `project_id` est le site de l'analyse |
+| `GET /api/v1/shared/{token}` | Sans compte : le contenu, ou `{"locked": true}` |
+| `POST /api/v1/shared/{token}/unlock` | Sans compte : échange un mot de passe contre un laissez-passer, à renvoyer dans l'en-tête `x-synalyse-pass` |
+| `GET /api/v1/shared/{token}/tiles/{tile_id}/report` | Sans compte : la réponse d'une tuile |
+
+Les quatre premières lignes demandent une session. Un lien inconnu, coupé, échu, ou dont le tableau n'existe plus répond la même chose : `404`.

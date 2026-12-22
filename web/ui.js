@@ -46,11 +46,11 @@ export class ApiError extends Error {
 }
 
 /** Appel de l'API. `signal` abandonne la requête : le serveur arrête alors le calcul en cours. */
-export async function api(path, { method = 'GET', body, signal } = {}) {
+export async function api(path, { method = 'GET', body, signal, headers = {} } = {}) {
   const res = await fetch(path, {
     method,
     signal,
-    headers: body === undefined ? {} : { 'content-type': 'application/json' },
+    headers: { ...headers, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
     body: body === undefined ? undefined : JSON.stringify(body),
     credentials: 'same-origin',
   }).catch((error) => {
@@ -109,8 +109,10 @@ export function csv(rows) {
 /** Nom de fichier tiré d'un nom libre : des lettres, des chiffres et des tirets. */
 export const fileName = (text) => text.normalize('NFKD').replace(/\p{M}/gu, '').replace(/\W+/g, '-').replace(/^-+|-+$/g, '').toLowerCase();
 
-export function download(name, text, type = 'text/csv') {
-  const href = URL.createObjectURL(new Blob([text], { type: `${type};charset=utf-8` }));
+export const download = (name, text, type = 'text/csv') => save(name, new Blob([text], { type: `${type};charset=utf-8` }));
+
+export function save(name, blob) {
+  const href = URL.createObjectURL(blob);
   h('a', { href, download: name }).click();
   setTimeout(() => URL.revokeObjectURL(href), 10_000);
 }

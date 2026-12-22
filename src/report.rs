@@ -8,6 +8,8 @@
 //!   fois : les suivants attendent sans place ni connexion, puis lisent la réponse gardée. Si le premier s'en va,
 //!   le deuxième prend son tour.
 //! - **Un délai pour le calcul entier**, et non par requête : une analyse en lance jusqu'à vingt.
+//! - **Un lien public passe à part.** N'importe qui peut l'ouvrir, et le rouvrir : ses réponses se gardent plus
+//!   longtemps, se calculent une à la fois pour tout le serveur, et sans attendre le lecteur ([`Reports::publish`]).
 //! - **Un abandon ferme la connexion.** Quand le navigateur s'en va, ou que le délai passe, le calcul est détruit
 //!   mais sa requête continue dans PostgreSQL, et le pool rendrait cette connexion occupée au suivant. Une demande
 //!   d'annulation arriverait quand elle peut, parfois sur la requête d'un autre. Si la requête ne finit pas dans
@@ -22,7 +24,7 @@ use bytes::Bytes;
 use deadpool_postgres::{Client, Object, Pool};
 use futures_util::future::BoxFuture;
 use sha2::{Digest, Sha256};
-use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, watch};
 use tokio_postgres::error::SqlState;
 
 use crate::error::AppError;
@@ -44,6 +46,9 @@ const CACHE_BYTES: usize = 8 << 20;
 /// une visite tardive peut encore modifier le passé.
 const FRESH: Duration = Duration::from_secs(60);
 const SETTLED: Duration = Duration::from_secs(600);
+/// Garde d'une réponse rendue par un lien public, et place de toutes ces réponses.
+const PUBLISHED: Duration = Duration::from_secs(1800);
+const PUBLISHED_BYTES: usize = 4 << 20;
 
 pub struct Reports {
     places: Arc<Semaphore>,
@@ -54,6 +59,34 @@ pub struct Reports {
     orgs: Mutex<HashMap<i64, Arc<Semaphore>>>,
     turns: Turns,
     cache: Mutex<Cache>,
+    public: Public,
+}
+
+/// Réponses aux liens publics.
+struct Public {
+    /// Un calcul à la fois.
+    place: Semaphore,
+    /// Un calcul trop lourd y laisse une réponse vide : le refaire à chaque lecteur occuperait le serveur pour rien.
+    cache: Mutex<Cache>,
+    /// Calculs demandés ; leur canal se ferme quand ils finissent.
+    jobs: Mutex<HashMap<Key, watch::Receiver<()>>>,
+}
+
+/// Calcul public en cours. Il quitte la liste quoi qu'il arrive, puis réveille ses lecteurs.
+struct Job {
+    reports: Arc<Reports>,
+    key: Key,
+    _done: watch::Sender<()>,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        locked(&self.reports.public.jobs).remove(&self.key);
+    }
+}
+
+fn locked<T>(shared: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Demandes en cours de calcul.
@@ -100,7 +133,12 @@ impl Reports {
             wait: WAIT,
             orgs: Mutex::default(),
             turns: Turns::default(),
-            cache: Mutex::default(),
+            cache: Mutex::new(Cache::of(CACHE_BYTES)),
+            public: Public {
+                place: Semaphore::new(1),
+                cache: Mutex::new(Cache::of(PUBLISHED_BYTES)),
+                jobs: Mutex::default(),
+            },
         }
     }
 
@@ -150,6 +188,71 @@ impl Reports {
         Ok(body)
     }
 
+    /// Réponse à un lien public. Le calcul n'appartient pas à qui le demande : fermer la page ne l'arrête pas, et cent
+    /// lecteurs n'en lancent qu'un. Une réponse gardée, même périmée, passe avant un refus.
+    pub async fn publish<T: serde::Serialize + Send>(
+        self: &Arc<Self>,
+        pool: &Pool,
+        org: i64,
+        key: Key,
+        work: impl for<'a> FnOnce(&'a tokio_postgres::Client) -> BoxFuture<'a, Result<T, AppError>> + Send + 'static,
+    ) -> Result<Bytes, AppError> {
+        let fresh = || locked(&self.public.cache).get(&key, Instant::now(), None);
+        if let Some(body) = fresh() {
+            return published(body);
+        }
+        let mut done = {
+            let mut jobs = locked(&self.public.jobs);
+            match jobs.get(&key) {
+                Some(job) => job.clone(),
+                // Fini entre les deux lectures : sa réponse y est avant qu'il quitte la liste.
+                None => match fresh() {
+                    Some(body) => return published(body),
+                    None => {
+                        let (tell, done) = watch::channel(());
+                        jobs.insert(key, done.clone());
+                        let job = Job { reports: self.clone(), key, _done: tell };
+                        let pool = pool.clone();
+                        tokio::spawn(async move { job.reports.prepare(&pool, org, key, work).await });
+                        done
+                    }
+                },
+            }
+        };
+        // Une erreur dit que le calcul est fini : rien ne passe jamais dans ce canal.
+        let _ = tokio::time::timeout(self.wait, done.changed()).await;
+        let kept = locked(&self.public.cache).last(&key);
+        kept.map_or_else(|| Err(busy()), published)
+    }
+
+    /// Calcule la réponse d'un lien public, et la garde.
+    async fn prepare<T: serde::Serialize + Send>(
+        &self,
+        pool: &Pool,
+        org: i64,
+        key: Key,
+        work: impl for<'a> FnOnce(&'a tokio_postgres::Client) -> BoxFuture<'a, Result<T, AppError>> + Send,
+    ) {
+        let Ok(_place) = self.public.place.acquire().await else { return };
+        let made = async {
+            let report = self.begin(pool, org).await?;
+            let out = within(work(report.client())).await?;
+            report.end().await?;
+            Ok(Bytes::from(serde_json::to_vec(&out).expect("réponse sérialisable")))
+        };
+        let body = match made.await {
+            Ok(body) => body,
+            Err(AppError::TooHeavy(_)) => Bytes::new(),
+            // Pas de place, ou une panne : le lecteur redemandera.
+            Err(error) => {
+                tracing::warn!(%error, "analyse d'un lien de partage non calculée");
+                return;
+            }
+        };
+        let now = Instant::now();
+        locked(&self.public.cache).put(key, body, now, now + PUBLISHED);
+    }
+
     /// Ouvre un calcul pour cette organisation : un instantané en lecture seule, sans boucle imbriquée
     /// (`api::stats::report_transaction` dit pourquoi).
     async fn begin(&self, pool: &Pool, org: i64) -> Result<Report, AppError> {
@@ -176,6 +279,15 @@ impl Reports {
         let now = Instant::now();
         let until = now + if settled { SETTLED } else { FRESH };
         self.cache.lock().unwrap_or_else(PoisonError::into_inner).put(key, body, now, until);
+    }
+}
+
+/// Réponse gardée d'un lien public.
+fn published(body: Bytes) -> Result<Bytes, AppError> {
+    if body.is_empty() {
+        Err(AppError::TooHeavy("Cette analyse est trop longue à calculer.".into()))
+    } else {
+        Ok(body)
     }
 }
 
@@ -255,8 +367,9 @@ pub fn key(parts: &impl serde::Serialize) -> Key {
 }
 
 /// Réponses gardées, la plus ancienne partant la première.
-#[derive(Default)]
 struct Cache {
+    /// Octets gardés au plus.
+    limit: usize,
     entries: HashMap<Key, Entry>,
     order: VecDeque<Key>,
     bytes: usize,
@@ -269,13 +382,22 @@ struct Entry {
 }
 
 impl Cache {
+    fn of(limit: usize) -> Self {
+        Self { limit, entries: HashMap::new(), order: VecDeque::new(), bytes: 0 }
+    }
+
+    /// La dernière réponse connue, même périmée.
+    fn last(&self, key: &Key) -> Option<Bytes> {
+        self.entries.get(key).map(|entry| entry.body.clone())
+    }
+
     fn get(&mut self, key: &Key, now: Instant, since: Option<Instant>) -> Option<Bytes> {
         let entry = self.entries.get(key).filter(|entry| entry.until > now)?;
         since.is_none_or(|since| entry.computed >= since).then(|| entry.body.clone())
     }
 
     fn put(&mut self, key: Key, body: Bytes, computed: Instant, until: Instant) {
-        if body.len() > CACHE_BYTES / 4 {
+        if body.len() > self.limit / 4 {
             return;
         }
         if let Some(old) = self.entries.remove(&key) {
@@ -285,7 +407,7 @@ impl Cache {
         self.bytes += body.len();
         self.order.push_back(key);
         self.entries.insert(key, Entry { body, computed, until });
-        while self.bytes > CACHE_BYTES {
+        while self.bytes > self.limit {
             let Some(oldest) = self.order.pop_front() else { return };
             if let Some(old) = self.entries.remove(&oldest) {
                 self.bytes -= old.body.len();
@@ -304,7 +426,7 @@ mod tests {
 
     #[test]
     fn the_oldest_answers_leave_first() {
-        let mut cache = Cache::default();
+        let mut cache = Cache::of(CACHE_BYTES);
         let now = Instant::now();
         let later = now + Duration::from_secs(60);
         (0..4u8).for_each(|n| cache.put([n; 32], body(2), now, later));
@@ -330,6 +452,41 @@ mod tests {
         drop(first);
         assert!(soon([1; 32]).await.is_ok_and(|turn| turn.is_ok()));
         assert_eq!(reports.turns.lock().unwrap().len(), 1, "un tour fini ne laisse rien");
+    }
+
+    /// Un lien public ne lance qu'un calcul pour tous ses lecteurs, et rend sa dernière réponse quand la place manque.
+    #[tokio::test]
+    async fn a_public_answer_outlives_its_readers() {
+        let reports = Arc::new(Reports { wait: Duration::from_millis(30), ..Reports::new(10) });
+        let pool = Pool::builder(deadpool_postgres::Manager::new(
+            "host=/nulle/part user=x".parse().unwrap(),
+            tokio_postgres::NoTls,
+        ))
+        .build()
+        .unwrap();
+        let ask = |key: Key| {
+            let (reports, pool) = (reports.clone(), pool.clone());
+            async move { reports.publish(&pool, 1, key, |_| Box::pin(async { Ok(3) })).await }
+        };
+        let held = reports.public.place.acquire().await.unwrap();
+        assert!(matches!(ask([1; 32]).await, Err(AppError::Unavailable { .. })));
+        assert!(matches!(ask([1; 32]).await, Err(AppError::Unavailable { .. })));
+        assert_eq!(locked(&reports.public.jobs).len(), 1, "le second attend le calcul du premier");
+        let now = Instant::now();
+        locked(&reports.public.cache).put([1; 32], Bytes::from_static(b"1"), now, now);
+        assert_eq!(ask([1; 32]).await.unwrap(), "1", "périmée, elle passe avant un refus");
+        locked(&reports.public.cache).put([2; 32], Bytes::new(), now, now + PUBLISHED);
+        assert!(matches!(ask([2; 32]).await, Err(AppError::TooHeavy(_))), "trop lourde, elle ne se recalcule pas");
+        drop(held);
+        // Sans base, le calcul échoue : il quitte quand même la liste, et rend sa place.
+        for _ in 0..100 {
+            if locked(&reports.public.jobs).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(locked(&reports.public.jobs).is_empty());
+        assert_eq!(reports.public.place.available_permits(), 1);
     }
 
     #[test]

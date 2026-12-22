@@ -29,12 +29,13 @@ use crate::analysis::insight::{self, Property, What};
 use crate::analysis::period::{Period, Preset, Span};
 use crate::audit;
 use crate::auth::Principal;
-use crate::authz::{self, Access, On, Permission, Resource};
+use crate::authz::{self, Access, On, Permission, Resource, Shown};
 use crate::error::{AppError, ErrorBody};
 use crate::exempt;
 use crate::ingest::clip;
 use crate::insights::{Answer, Plan, Settings};
 use crate::report::{self, Asked};
+use crate::share;
 use crate::store::pg::catalog;
 use crate::store::{Filters, QueryContext};
 
@@ -76,6 +77,8 @@ pub struct Insight {
     restricted: bool,
     /// Tableaux de bord qui la montrent, dans toute l'organisation.
     dashboards: i64,
+    /// Vrai si un lien de partage la montre au public, seule ou dans un tableau.
+    shared: bool,
 }
 
 /// Analyse à enregistrer.
@@ -228,6 +231,15 @@ pub(super) async fn deleted(tx: &Transaction<'_>, access: &Access, id: i64, row:
     audit::record(tx, access.audit("insight.delete").target("insight", id).before(before)).await
 }
 
+/// Retient ce qui changerait ce que montre un lien de partage, s'il y en a un.
+async fn kept(client: &impl GenericClient, principal: &Principal, access: &Access, id: i64) -> Result<(), AppError> {
+    if share::live(client, Shown::Insight(id)).await?.is_none() {
+        return Ok(());
+    }
+    let (org, project) = access.org_id.zip(access.project_id).ok_or(AppError::NotFound)?;
+    share::may_change(&authz::rights(client, principal, org, &[project]).await?, [project])
+}
+
 /// Nombre de tableaux de bord qui montrent une analyse.
 async fn boards(client: &impl GenericClient, id: i64) -> Result<i64, AppError> {
     let count = "SELECT count(*) FROM dashboard_insights o JOIN dashboards d ON d.id = o.dashboard_id
@@ -262,7 +274,8 @@ async fn shown(
             Err(other) => return Err(other),
         };
     let dashboards = boards(client, summary.id).await?;
-    Ok(Insight { summary, query: (!restricted).then_some(query), restricted, dashboards })
+    let shared = share::live(client, Shown::Insight(summary.id)).await?.is_some();
+    Ok(Insight { summary, query: (!restricted).then_some(query), restricted, dashboards, shared })
 }
 
 /// Définition reçue, prête à être enregistrée : elle se calcule, et l'appelant a le droit de la lire.
@@ -465,7 +478,13 @@ pub async fn create(
     let id = insert(&tx, &access, project, &name, &query).await?;
     let row = tx.query_one(&format!("SELECT {COLUMNS} FROM {TABLE} WHERE i.id = $1"), &[&id]).await?;
     tx.commit().await?;
-    Ok(Json(Insight { summary: summary(&principal, &row), query: Some(query), restricted: false, dashboards: 0 }))
+    Ok(Json(Insight {
+        summary: summary(&principal, &row),
+        query: Some(query),
+        restricted: false,
+        dashboards: 0,
+        shared: false,
+    }))
 }
 
 #[utoipa::path(
@@ -537,6 +556,7 @@ pub async fn update(
     let query = query.unwrap_or_else(|| before.clone());
     // Un enregistrement sans changement n'écrit rien, ni ici ni au journal.
     if let Some((before, after)) = edited((&old, &before), (&name, &query)) {
+        kept(&*tx, &principal, &access, id).await?;
         tx.execute(
             "UPDATE insights SET name = $2, kind = $3, query = $4, updated_at = now() WHERE id = $1",
             &[&id, &name, &query.kind(), &json!(query)],

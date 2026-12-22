@@ -164,7 +164,17 @@ pub mod limiter {
     /// Clé d'une adresse IP : l'adresse IPv4, ou le /64 d'une adresse IPv6 (un hôte en a
     /// d'ordinaire un entier, et en changerait à chaque essai).
     pub fn address_key(salt: &[u8; 32], ip: IpAddr) -> [u8; 32] {
-        let network = match ip {
+        ids::sha256(&[b"synalyse:login:ip", salt, network(ip).as_bytes()])
+    }
+
+    /// La même, pour les mots de passe des liens de partage : un lecteur qui se trompe ne ferme pas la connexion
+    /// des comptes à ses voisins de réseau.
+    pub fn visitor_key(salt: &[u8; 32], ip: IpAddr) -> [u8; 32] {
+        ids::sha256(&[b"synalyse:partage:ip", salt, network(ip).as_bytes()])
+    }
+
+    fn network(ip: IpAddr) -> String {
+        match ip {
             IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
                 Some(v4) => v4.to_string(),
                 None => {
@@ -173,8 +183,7 @@ pub mod limiter {
                 }
             },
             IpAddr::V4(v4) => v4.to_string(),
-        };
-        ids::sha256(&[b"synalyse:login:ip", salt, network.as_bytes()])
+        }
     }
 
     /// Vrai si la clé a atteint `max` échecs dans la fenêtre en cours.

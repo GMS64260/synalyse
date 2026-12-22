@@ -7127,6 +7127,1297 @@
         ]
       }
     },
+    "/api/v1/projects/{project_id}/shares": {
+      "get": {
+        "tags": [
+          "partage"
+        ],
+        "summary": "Lister les liens de partage",
+        "operationId": "shares_list",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "dashboard",
+            "in": "query",
+            "description": "Ceux de ce seul tableau.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "insight",
+            "in": "query",
+            "description": "Ceux de cette seule analyse.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Liens en service ou échus ; ceux qui ont été coupés n'y sont plus.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShareList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Identifiant invalide (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "partage"
+        ],
+        "summary": "Ouvrir un lien de partage",
+        "description": "Ouvre un tableau de bord ou une analyse à qui a l'adresse du lien, sans compte (`docs/partage.md`). Demande de gérer les liens de chaque site montré.",
+        "operationId": "shares_create",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewShare"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Le lien, et son premier mot de passe.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShareCreated"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Rien à montrer, ou mot de passe obligatoire (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Corps reçu trop lentement (`request_timeout`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Trop de liens sur ce site (`conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Corps trop gros (`payload_too_large`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Corps qui n'est pas du JSON (`unsupported_media_type`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Corps JSON de forme inattendue (`invalid_body`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/shares/{share_id}": {
+      "delete": {
+        "tags": [
+          "partage"
+        ],
+        "summary": "Couper un lien de partage",
+        "description": "Son adresse ne s'ouvre plus, et ne servira plus jamais. Gérer les liens d'un seul des sites montrés suffit.",
+        "operationId": "shares_delete",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "share_id",
+            "in": "path",
+            "description": "Identifiant du lien",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Lien coupé.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Deleted"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Paramètre ou corps illisible (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ]
+      },
+      "patch": {
+        "tags": [
+          "partage"
+        ],
+        "summary": "Régler un lien de partage",
+        "operationId": "shares_update",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "share_id",
+            "in": "path",
+            "description": "Identifiant du lien",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ShareChanges"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Le lien réglé.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Share"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Mot de passe obligatoire (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Corps reçu trop lentement (`request_timeout`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Corps trop gros (`payload_too_large`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Corps qui n'est pas du JSON (`unsupported_media_type`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Corps JSON de forme inattendue (`invalid_body`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/shares/{share_id}/passwords": {
+      "post": {
+        "tags": [
+          "partage"
+        ],
+        "summary": "Tirer un mot de passe pour un lien",
+        "description": "Vingt signes tirés au hasard, rendus une seule fois. Un lien en a vingt au plus : un par destinataire permet d'en retirer un sans déranger les autres.",
+        "operationId": "shares_create_password",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "share_id",
+            "in": "path",
+            "description": "Identifiant du lien",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewSharePassword"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Le mot de passe.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SharePasswordCreated"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Paramètre ou corps illisible (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Corps reçu trop lentement (`request_timeout`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Trop de mots de passe (`conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Corps trop gros (`payload_too_large`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Corps qui n'est pas du JSON (`unsupported_media_type`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Corps JSON de forme inattendue (`invalid_body`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/shares/{share_id}/passwords/{password_id}": {
+      "delete": {
+        "tags": [
+          "partage"
+        ],
+        "summary": "Retirer un mot de passe d'un lien",
+        "description": "Ceux qui étaient entrés avec lui n'y ont plus accès. Le lien reste fermé, même sans mot de passe.",
+        "operationId": "shares_delete_password",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "share_id",
+            "in": "path",
+            "description": "Identifiant du lien",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "password_id",
+            "in": "path",
+            "description": "Identifiant du mot de passe",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Mot de passe retiré.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Deleted"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Paramètre ou corps illisible (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/shares/{share_id}/approvals/{seal}": {
+      "put": {
+        "tags": [
+          "partage"
+        ],
+        "summary": "Laisser sortir une analyse sensible",
+        "description": "Réservé aux administrateurs du site de l'analyse, qui est celui de l'adresse. L'accord vise ce qu'elle lit en ce moment : sa définition ou les conditions du tableau changées, elle se referme.",
+        "operationId": "shares_approve",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du site de l'analyse",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "share_id",
+            "in": "path",
+            "description": "Identifiant du lien",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "seal",
+            "in": "path",
+            "description": "Empreinte de l'analyse, lue dans `sensitive`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Le lien, qui la montre.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Share"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Paramètre ou corps illisible (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "partage"
+        ],
+        "summary": "Refermer une analyse sensible",
+        "operationId": "shares_disapprove",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du site de l'analyse",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "share_id",
+            "in": "path",
+            "description": "Identifiant du lien",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "seal",
+            "in": "path",
+            "description": "Empreinte de l'analyse, lue dans `sensitive`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Le lien, qui ne la montre plus.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Share"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Paramètre ou corps illisible (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ]
+      }
+    },
+    "/api/v1/shared/{token}": {
+      "get": {
+        "tags": [
+          "partage"
+        ],
+        "summary": "Lire ce que montre un lien",
+        "description": "Sans compte ni jeton : l'adresse du lien suffit. S'il demande un mot de passe, la réponse ne dit que cela, jusqu'à ce qu'un laissez-passer l'accompagne (en-tête `x-synalyse-pass`).",
+        "operationId": "shared_get",
+        "parameters": [
+          {
+            "name": "token",
+            "in": "path",
+            "description": "Fin de l'adresse du lien",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "x-synalyse-pass",
+            "in": "header",
+            "description": "Laissez-passer remis contre un mot de passe",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Le tableau, ou `locked`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SharedPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Paramètre ou corps illisible (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Lien inconnu, coupé, échu, ou dont l'objet n'existe plus (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/api/v1/shared/{token}/unlock": {
+      "post": {
+        "tags": [
+          "partage"
+        ],
+        "summary": "Ouvrir un lien par son mot de passe",
+        "operationId": "shared_unlock",
+        "parameters": [
+          {
+            "name": "token",
+            "in": "path",
+            "description": "Fin de l'adresse du lien",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SharedUnlock"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Laissez-passer, valable vingt-quatre heures.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SharedPass"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Mot de passe incorrect (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Lien inconnu, coupé ou échu (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Corps reçu trop lentement (`request_timeout`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Corps trop gros (`payload_too_large`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Corps qui n'est pas du JSON (`unsupported_media_type`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Corps JSON de forme inattendue (`invalid_body`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Trop d'essais depuis cette adresse (`too_many_requests`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/api/v1/shared/{token}/tiles/{tile_id}/report": {
+      "get": {
+        "tags": [
+          "partage"
+        ],
+        "summary": "Lire l'analyse d'une tuile partagée",
+        "description": "Une réponse se garde trente minutes. Un site mesuré sans bandeau de consentement ne montre que des journées finies : la veille est le dernier jour compté.",
+        "operationId": "shared_report",
+        "parameters": [
+          {
+            "name": "token",
+            "in": "path",
+            "description": "Fin de l'adresse du lien",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tile_id",
+            "in": "path",
+            "description": "Identifiant de la tuile",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "x-synalyse-pass",
+            "in": "header",
+            "description": "Laissez-passer remis contre un mot de passe",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Les séries, et les bornes que le serveur a retenues.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SharedReport"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Paramètre ou corps illisible (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Le lien demande un mot de passe (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Lien ou tuile qui ne s'ouvre pas (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Calcul trop lourd (`too_heavy`), ou en attente (`unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
     "/api/v1/projects/{project_id}/funnels": {
       "get": {
         "tags": [
@@ -10131,7 +11422,8 @@
               "version",
               "content",
               "insights",
-              "restricted"
+              "restricted",
+              "shared"
             ],
             "properties": {
               "version": {
@@ -10152,6 +11444,10 @@
               "restricted": {
                 "type": "boolean",
                 "description": "Vrai s'il porte des conditions qui peuvent nommer quelqu'un, et que l'appelant n'a pas le droit de voir les\npersonnes. Elles manquent ici, et le contenu ne se modifie pas."
+              },
+              "shared": {
+                "type": "boolean",
+                "description": "Vrai si un lien de partage le montre au public."
               }
             }
           }
@@ -11290,7 +12586,8 @@
             "type": "object",
             "required": [
               "restricted",
-              "dashboards"
+              "dashboards",
+              "shared"
             ],
             "properties": {
               "query": {
@@ -11312,6 +12609,10 @@
                 "type": "integer",
                 "format": "int64",
                 "description": "Tableaux de bord qui la montrent, dans toute l'organisation."
+              },
+              "shared": {
+                "type": "boolean",
+                "description": "Vrai si un lien de partage la montre au public, seule ou dans un tableau."
               }
             }
           }
@@ -11936,6 +13237,59 @@
             "default": true
           }
         }
+      },
+      "NewShare": {
+        "type": "object",
+        "description": "Lien à ouvrir, sur un tableau ou sur une analyse du site.",
+        "required": [
+          "locked"
+        ],
+        "properties": {
+          "dashboard_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "insight_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "locked": {
+            "type": "boolean",
+            "description": "Demande un mot de passe : un premier est tiré avec lui. Obligatoire si un site montré est mesuré sans bandeau."
+          },
+          "embed": {
+            "type": "boolean"
+          },
+          "notes": {
+            "type": "boolean"
+          },
+          "until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date",
+            "description": "Dernier jour, compris, à l'heure du site ; absent : sans fin."
+          }
+        },
+        "additionalProperties": false
+      },
+      "NewSharePassword": {
+        "type": "object",
+        "description": "Mot de passe à tirer.",
+        "properties": {
+          "note": {
+            "type": "string",
+            "description": "À qui il est destiné, 100 caractères au plus."
+          }
+        },
+        "additionalProperties": false
       },
       "NewTileInsight": {
         "type": "object",
@@ -13195,6 +14549,608 @@
           }
         }
       },
+      "Share": {
+        "type": "object",
+        "description": "Lien de partage.",
+        "required": [
+          "id",
+          "project_id",
+          "managed",
+          "locked",
+          "embed",
+          "notes",
+          "exempt",
+          "expired",
+          "created_at",
+          "passwords",
+          "sensitive"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "project_id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Site du tableau, ou de l'analyse."
+          },
+          "dashboard_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Ce qu'il montre : un tableau, ou une analyse."
+          },
+          "insight_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Nom du tableau ou de l'analyse ; null si l'appelant ne lit pas son site."
+          },
+          "managed": {
+            "type": "boolean",
+            "description": "Vrai si l'appelant gère les liens de tous les sites montrés : il peut le régler. Sinon il ne peut que le\ncouper, et son adresse ne lui est pas donnée."
+          },
+          "token": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Fin de son adresse : `/partage/{token}`."
+          },
+          "locked": {
+            "type": "boolean",
+            "description": "Demande un mot de passe. Sans aucun mot de passe, il ne s'ouvre à personne."
+          },
+          "embed": {
+            "type": "boolean",
+            "description": "Peut s'afficher dans une page d'un autre site."
+          },
+          "notes": {
+            "type": "boolean",
+            "description": "Montre les notes datées, celles à venir comprises."
+          },
+          "exempt": {
+            "type": "boolean",
+            "description": "Montre un site mesuré sans bandeau : il garde son mot de passe."
+          },
+          "until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date",
+            "description": "Dernier jour, compris, à l'heure du site."
+          },
+          "expired": {
+            "type": "boolean",
+            "description": "Ce jour est passé."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "created_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_viewed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Dernière ouverture, à une heure près."
+          },
+          "passwords": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SharePassword"
+            }
+          },
+          "sensitive": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ShareSensitive"
+            },
+            "description": "Analyses qu'il ne montre pas sans l'accord d'un administrateur, ou qui l'ont eu."
+          }
+        }
+      },
+      "ShareChanges": {
+        "type": "object",
+        "description": "Ce qui change dans un lien ; un champ absent reste tel quel.",
+        "properties": {
+          "locked": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Faux est refusé si un site montré est mesuré sans bandeau."
+          },
+          "embed": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "notes": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date",
+            "description": "Dernier jour, compris ; null : sans fin."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ShareCreated": {
+        "type": "object",
+        "description": "Lien ouvert.",
+        "required": [
+          "share"
+        ],
+        "properties": {
+          "share": {
+            "$ref": "#/components/schemas/Share"
+          },
+          "password": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Son premier mot de passe : il ne sera plus jamais rendu."
+          }
+        }
+      },
+      "ShareList": {
+        "type": "object",
+        "description": "Liens du site, et ceux des tableaux d'autres sites qui montrent une de ses analyses.",
+        "required": [
+          "shares"
+        ],
+        "properties": {
+          "shares": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Share"
+            },
+            "description": "Du plus récent au plus ancien, 200 au plus."
+          }
+        }
+      },
+      "SharePassword": {
+        "type": "object",
+        "description": "Mot de passe d'un lien. Sa valeur n'est pas gardée.",
+        "required": [
+          "id",
+          "note",
+          "created_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "note": {
+            "type": "string",
+            "description": "À qui il a été donné, par exemple."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "created_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "SharePasswordCreated": {
+        "type": "object",
+        "description": "Mot de passe tiré.",
+        "required": [
+          "id",
+          "password"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "password": {
+            "type": "string",
+            "description": "Il ne sera plus jamais rendu."
+          }
+        }
+      },
+      "ShareSensitive": {
+        "type": "object",
+        "description": "Analyse qui pourrait nommer quelqu'un, ou qui se répartit par page, par campagne ou par propriété.",
+        "required": [
+          "seal",
+          "insight_id",
+          "project_id",
+          "name",
+          "approved",
+          "approvable"
+        ],
+        "properties": {
+          "seal": {
+            "type": "string",
+            "description": "Empreinte de ce qu'elle lit, à rendre pour l'accepter. Modifiée, l'analyse en a une autre, et se referme."
+          },
+          "insight_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "project_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "name": {
+            "type": "string"
+          },
+          "approved": {
+            "type": "boolean"
+          },
+          "approvable": {
+            "type": "boolean",
+            "description": "Vrai si l'appelant peut l'accepter : il est administrateur de son site."
+          }
+        }
+      },
+      "SharedAnswer": {
+        "type": "object",
+        "description": "Réponse d'une analyse à qui suit un lien de partage. Ses champs sont cités un par un : ce qui s'ajoute à\n[`Answer`] ne sort pas sans qu'on en décide ici.",
+        "required": [
+          "kind",
+          "from",
+          "to",
+          "interval",
+          "axis",
+          "incomplete",
+          "lines",
+          "rounded",
+          "computed_at"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "from": {
+            "type": "string",
+            "format": "date"
+          },
+          "to": {
+            "type": "string",
+            "format": "date"
+          },
+          "interval": {
+            "$ref": "#/components/schemas/Interval"
+          },
+          "axis": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "incomplete": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "compared": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Compared"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AnswerLine"
+            }
+          },
+          "rounded": {
+            "type": "boolean"
+          },
+          "measured_from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date"
+          },
+          "detail_from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date"
+          },
+          "computed_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "SharedBoard": {
+        "type": "object",
+        "description": "Tableau partagé. Une analyse partagée seule en est un, d'une tuile.",
+        "required": [
+          "name",
+          "tabs",
+          "groups"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "tabs": {
+            "type": "boolean",
+            "description": "Montre un groupe à la fois, par onglets."
+          },
+          "groups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SharedGroup"
+            }
+          }
+        }
+      },
+      "SharedGoal": {
+        "type": "object",
+        "required": [
+          "id",
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "SharedGroup": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "tiles"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "tiles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SharedTile"
+            }
+          }
+        }
+      },
+      "SharedInsight": {
+        "type": "object",
+        "description": "Analyse d'une tuile ouverte.",
+        "required": [
+          "name",
+          "query",
+          "goals",
+          "filtered",
+          "partial"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "site": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Son site, si le tableau en montre plusieurs."
+          },
+          "query": {
+            "$ref": "#/components/schemas/InsightQuery",
+            "description": "De quoi nommer et dessiner ses courbes, sans aucune de ses conditions."
+          },
+          "goals": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SharedGoal"
+            },
+            "description": "Objectifs que ses séries comptent."
+          },
+          "filtered": {
+            "type": "boolean",
+            "description": "Elle ne compte qu'une partie des visites : des conditions s'y appliquent, qui ne sont pas données."
+          },
+          "partial": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Lettres des séries qui portent leurs propres conditions."
+          }
+        }
+      },
+      "SharedNote": {
+        "type": "object",
+        "required": [
+          "at",
+          "text"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "description": "`AAAA-MM-JJ` pour un jour entier, `AAAA-MM-JJTHH:MM` pour un instant, à l'heure du site."
+          },
+          "text": {
+            "type": "string"
+          }
+        }
+      },
+      "SharedPage": {
+        "type": "object",
+        "description": "Ce qu'ouvre un lien.",
+        "required": [
+          "locked"
+        ],
+        "properties": {
+          "locked": {
+            "type": "boolean",
+            "description": "Il demande un mot de passe : rien d'autre n'est rendu."
+          },
+          "board": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SharedBoard"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "SharedPass": {
+        "type": "object",
+        "description": "Laissez-passer, à rendre dans l'en-tête `x-synalyse-pass`. Il ne vaut que pour ce lien.",
+        "required": [
+          "pass",
+          "expires_at"
+        ],
+        "properties": {
+          "pass": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "SharedReport": {
+        "type": "object",
+        "description": "Réponse d'une tuile.",
+        "required": [
+          "answer",
+          "notes"
+        ],
+        "properties": {
+          "answer": {
+            "$ref": "#/components/schemas/SharedAnswer"
+          },
+          "notes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SharedNote"
+            },
+            "description": "Notes de la période, de la plus récente à la plus ancienne, si le lien les montre."
+          }
+        }
+      },
+      "SharedTile": {
+        "type": "object",
+        "description": "Tuile : une analyse, un texte, un lien, ou rien si elle est fermée.",
+        "required": [
+          "id",
+          "width",
+          "height",
+          "closed"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "width": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "height": {
+            "$ref": "#/components/schemas/TileHeight"
+          },
+          "closed": {
+            "type": "boolean",
+            "description": "Ce qu'elle montre n'est pas ouvert à ce lien, ou n'existe plus."
+          },
+          "insight": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SharedInsight"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "link": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DashboardLink"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "SharedUnlock": {
+        "type": "object",
+        "description": "Mot de passe tapé.",
+        "required": [
+          "password"
+        ],
+        "properties": {
+          "password": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
       "SiteOverview": {
         "type": "object",
         "required": [
@@ -14297,6 +16253,10 @@
     {
       "name": "notes",
       "description": "Notes datées, montrées sous les graphiques."
+    },
+    {
+      "name": "partage",
+      "description": "Liens qui montrent un tableau ou une analyse sans compte."
     },
     {
       "name": "analyse produit",

@@ -1,6 +1,6 @@
 # Tableaux de bord
 
-Un tableau de bord réunit des [analyses](analyses.md) enregistrées, des textes et des liens. Il appartient à un site, et peut montrer les analyses de tous les sites de la même organisation : une agence y suit ses clients côte à côte. La description exacte des champs et des réponses est dans [`openapi.json`](openapi.json) ; cette page dit ce qu'ils signifient.
+Un tableau de bord réunit des [analyses](analyses.md) enregistrées, des textes et des liens. Il appartient à un site, et peut montrer les analyses de tous les sites de la même organisation : une agence y suit ses clients côte à côte. La description exacte des champs et des réponses est dans [`openapi.json`](openapi.json) ; cette page dit ce qu'ils signifient. Pour le montrer à quelqu'un sans compte : [liens de partage](partage.md).
 
 | Opération | Effet |
 |---|---|
@@ -63,3 +63,5 @@ Lire un tableau demande le droit de lire les analyses de son site ; le modifier,
 La liste d'un site rappelle dans `elsewhere` les tableaux d'autres sites qui montrent une de ses analyses, quand l'appelant les lit.
 
 Le journal d'audit garde la création, la suppression, et les modifications qui changent ce que le tableau donne à lire : son nom, ses analyses, ses conditions. Déplacer une tuile n'y laisse rien.
+
+Tant qu'un [lien](partage.md) montre le tableau (`shared`), seul un membre, par sa session, peut le modifier.

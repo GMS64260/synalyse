@@ -18,6 +18,9 @@
 //!   entonnoirs et les analyses, jamais les réglages d'un site. Chaque action passée par cet accès est écrite au
 //!   journal d'audit de l'organisation, qui le lit, avec la personne ou l'enregistrement consulté.
 //!
+//! - **Lien de partage** : [`shared`] ouvre à qui le suit un seul tableau, ou une seule analyse, sans compte. Le
+//!   créer demande [`Permission::ManageShares`], qu'aucun jeton ni accès du support ne donne.
+//!
 //! Un projet inconnu, d'une autre organisation ou fermé à l'utilisateur donne la même réponse
 //! (404) : son existence ne fuit pas. Un droit manquant sur un projet visible donne 403.
 //!
@@ -40,6 +43,7 @@ use crate::audit;
 use crate::auth::{Principal, Scope, Target};
 use crate::error::AppError;
 use crate::exempt;
+use crate::ids;
 
 /// Catalogue des permissions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -58,6 +62,11 @@ pub enum Permission {
     DeleteRecordings,
     /// Gérer les objectifs, les entonnoirs et les analyses enregistrées.
     ManageDefinitions,
+    /// Ouvrir un tableau ou une analyse par un lien, et changer ce qu'un lien montre déjà. Depuis une session
+    /// seulement : ce que voit le public se décide par une personne de l'organisation.
+    ManageShares,
+    /// Laisser sortir par un lien une analyse qui pourrait nommer quelqu'un. Depuis une session seulement.
+    ApproveShares,
     /// Importer des événements datés.
     Ingest,
     /// Gérer les jetons d'API.
@@ -84,7 +93,7 @@ pub enum Permission {
 
 impl Permission {
     #[cfg(test)]
-    pub const ALL: [Permission; 18] = [
+    pub const ALL: [Permission; 20] = [
         Self::ReadAccount,
         Self::ReadProject,
         Self::ReadAnalytics,
@@ -92,6 +101,8 @@ impl Permission {
         Self::ViewRecordings,
         Self::DeleteRecordings,
         Self::ManageDefinitions,
+        Self::ManageShares,
+        Self::ApproveShares,
         Self::Ingest,
         Self::ManageTokens,
         Self::ManageMembers,
@@ -114,6 +125,8 @@ impl Permission {
             Self::ViewRecordings => "view_recordings",
             Self::DeleteRecordings => "delete_recordings",
             Self::ManageDefinitions => "manage_definitions",
+            Self::ManageShares => "manage_shares",
+            Self::ApproveShares => "approve_shares",
             Self::Ingest => "ingest",
             Self::ManageTokens => "manage_tokens",
             Self::ManageMembers => "manage_members",
@@ -199,8 +212,8 @@ impl Role {
         match permission {
             ReadAccount => false,
             ReadProject | ReadAnalytics | ViewPeople | ViewRecordings | ReadOrganization => self >= Role::Viewer,
-            DeleteRecordings | ManageDefinitions => self >= Role::Member,
-            Ingest | ManageTokens | ManageMembers | AdminProject => self >= Role::Admin,
+            DeleteRecordings | ManageDefinitions | ManageShares => self >= Role::Member,
+            Ingest | ManageTokens | ManageMembers | AdminProject | ApproveShares => self >= Role::Admin,
             CreateProject | AdminOrganization | ReadAudit | ManageSupport | ViewStatus => self >= Role::Admin,
             // Sans retour possible : aux seuls propriétaires de l'organisation (un rôle de projet ne l'est jamais).
             DeleteProject => self >= Role::Owner,
@@ -218,8 +231,11 @@ pub fn token_allows(scope: Scope, permission: Permission) -> bool {
         Scope::Read => matches!(permission, ReadProject | ReadAnalytics),
         Scope::ReadPersonal => matches!(permission, ReadProject | ReadAnalytics | ViewPeople | ViewRecordings),
         Scope::Ingest => permission == Ingest,
-        // Un jeton ne donne jamais d'accès à une personne ; volé, il n'efface pas un site.
-        Scope::Admin => permission.level() == Level::Project && !matches!(permission, ManageMembers | DeleteProject),
+        // Un jeton ne donne jamais d'accès à une personne, ni au public ; volé, il n'efface pas un site.
+        Scope::Admin => {
+            permission.level() == Level::Project
+                && !matches!(permission, ManageMembers | ManageShares | ApproveShares | DeleteProject)
+        }
     }
 }
 
@@ -290,6 +306,7 @@ pub enum Resource<'a> {
     Insight(i64),
     Dashboard(i64),
     Annotation(i64),
+    Share(i64),
     Token(i64),
     User(i64),
     Grant(i64),
@@ -307,6 +324,7 @@ impl Resource<'_> {
             Self::Insight(id) => Some(("insight", id.to_string())),
             Self::Dashboard(id) => Some(("dashboard", id.to_string())),
             Self::Annotation(id) => Some(("annotation", id.to_string())),
+            Self::Share(id) => Some(("share", id.to_string())),
             Self::Token(id) => Some(("token", id.to_string())),
             Self::User(id) => Some(("user", id.to_string())),
             Self::Grant(id) => Some(("support_grant", id.to_string())),
@@ -652,6 +670,10 @@ pub struct Rights {
     pub people: bool,
     /// Enregistrer des analyses.
     pub write: bool,
+    /// Changer ce qu'un lien de partage en montre.
+    pub share: bool,
+    /// Y laisser sortir une analyse qui pourrait nommer quelqu'un.
+    pub approve: bool,
 }
 
 /// Parmi `projects`, les sites de l'organisation dont l'appelant lit les analyses, et ce qu'il y peut. Pour une
@@ -674,7 +696,9 @@ pub async fn rights(
                 .map(|one| {
                     let people = rights(&one, Permission::ViewPeople, |support| support.personal_data);
                     let write = rights(&one, Permission::ManageDefinitions, |support| support.write);
-                    (one.id, Rights { name: one.name, people, write })
+                    let share = rights(&one, Permission::ManageShares, |_| false);
+                    let approve = rights(&one, Permission::ApproveShares, |_| false);
+                    (one.id, Rights { name: one.name, people, write, share, approve })
                 })
                 .collect());
         }
@@ -683,8 +707,9 @@ pub async fn rights(
     if !token_allows(scope, Permission::ReadAnalytics) {
         return Ok(HashMap::new());
     }
-    let (people, write) =
-        (token_allows(scope, Permission::ViewPeople), token_allows(scope, Permission::ManageDefinitions));
+    let [people, write, share, approve] =
+        [Permission::ViewPeople, Permission::ManageDefinitions, Permission::ManageShares, Permission::ApproveShares]
+            .map(|permission| token_allows(scope, permission));
     let rows = client
         .query(
             "SELECT id, org_id, name FROM projects WHERE id = ANY($1) AND org_id = $2 AND archived_at IS NULL",
@@ -695,7 +720,84 @@ pub async fn rights(
         Target::Project(own) => *own == row.get::<_, i64>(0),
         Target::Org(own) => *own == row.get::<_, i64>(1),
     };
-    Ok(rows.iter().filter(open).map(|row| (row.get(0), Rights { name: row.get(2), people, write })).collect())
+    let rights = |row: &tokio_postgres::Row| Rights { name: row.get(2), people, write, share, approve };
+    Ok(rows.iter().filter(open).map(|row| (row.get(0), rights(row))).collect())
+}
+
+/// Ce qu'un lien de partage montre, et comment.
+#[derive(Debug, Clone)]
+pub struct Shared {
+    pub id: i64,
+    pub org: i64,
+    pub shown: Shown,
+    /// Les notes datées des sites montrés sortent aussi.
+    pub notes: bool,
+    /// Empreintes des analyses sensibles qu'un administrateur laisse sortir.
+    pub approved: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shown {
+    Dashboard(i64),
+    Insight(i64),
+}
+
+/// Lien de partage qui existe et n'est pas échu.
+pub struct Door {
+    pub id: i64,
+    /// La page peut s'afficher dans une autre.
+    pub embed: bool,
+    /// Ce qu'il ouvre ; None s'il demande un mot de passe, et que le laissez-passer manque ou ne vaut plus.
+    pub open: Option<Shared>,
+}
+
+/// Seule entrée des routes publiques d'un lien. Coupé, échu, inconnu, ou d'un tableau, d'une analyse ou d'un site
+/// supprimés : la même réponse (404), qui n'apprend rien. Un site mesuré sans bandeau ne se montre jamais sans mot
+/// de passe, même si un lien ouvert l'a précédé.
+pub async fn shared(client: &impl GenericClient, token: &str, pass: Option<&str>) -> Result<Door, AppError> {
+    let sound = |text: &str| text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit());
+    if !sound(token) {
+        return Err(AppError::NotFound);
+    }
+    let pass = pass.filter(|pass| sound(pass)).map(|pass| ids::sha256(&[pass.as_bytes()]).to_vec());
+    let row = client
+        .query_opt(
+            "SELECT s.id, p.org_id, s.dashboard_id, s.insight_id, s.embed, s.notes, s.approved, s.locked,
+                    EXISTS (SELECT 1 FROM share_passes a JOIN share_passwords w ON w.id = a.password_id
+                             WHERE a.token_hash = $2 AND w.share_id = s.id AND a.expires_at > now()),
+                    p.exempt_mode OR EXISTS (
+                        SELECT 1 FROM dashboard_insights o JOIN insights n ON n.id = o.insight_id
+                                 JOIN projects e ON e.id = n.project_id
+                         WHERE o.dashboard_id = s.dashboard_id AND n.deleted_at IS NULL AND e.exempt_mode)
+               FROM shares s
+               JOIN projects p ON p.id = s.project_id
+               LEFT JOIN dashboards d ON d.id = s.dashboard_id
+               LEFT JOIN insights i ON i.id = s.insight_id
+              WHERE s.token = $1 AND s.revoked_at IS NULL
+                AND (s.until IS NULL OR s.until >= (now() AT TIME ZONE p.timezone)::date)
+                AND p.archived_at IS NULL AND COALESCE(d.deleted_at, i.deleted_at) IS NULL",
+            &[&token, &pass],
+        )
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let (locked, passed, exempt): (bool, bool, bool) = (row.get(7), row.get(8), row.get(9));
+    if exempt && !locked {
+        return Err(AppError::NotFound);
+    }
+    let shown = match (row.get::<_, Option<i64>>(2), row.get::<_, Option<i64>>(3)) {
+        (Some(dashboard), _) => Shown::Dashboard(dashboard),
+        (None, Some(insight)) => Shown::Insight(insight),
+        (None, None) => return Err(AppError::NotFound),
+    };
+    let open = (!locked || passed).then(|| Shared {
+        id: row.get(0),
+        org: row.get(1),
+        shown,
+        notes: row.get(5),
+        approved: row.get(6),
+    });
+    mark();
+    Ok(Door { id: row.get(0), embed: row.get(4), open })
 }
 
 /// Garde du routeur de `/api` : une réponse réussie d'une route qui n'est passée ni par `check`
@@ -762,6 +864,7 @@ mod tests {
         assert!(token_allows(Scope::Admin, ManageTokens) && token_allows(Scope::Admin, Ingest));
         assert!(!token_allows(Scope::Admin, ManageMembers), "un jeton ne donne pas de rôle à une personne");
         assert!(!token_allows(Scope::Admin, DeleteProject), "un jeton ne supprime pas un site");
+        assert!(!token_allows(Scope::Admin, ManageShares), "un jeton n'ouvre rien au public");
         for permission in Permission::ALL.into_iter().filter(|p| p.level() != Level::Project) {
             assert!(!token_allows(Scope::Admin, permission), "{}", permission.name());
         }
@@ -794,7 +897,7 @@ mod tests {
         let personal = Grant { personal_data: true, ..read };
         assert!(personal.allows(ViewPeople) && personal.allows(ViewRecordings) && !personal.allows(AdminProject));
         let write = Grant { id: 2, write: true, personal_data: true };
-        assert!(write.allows(ManageDefinitions));
+        assert!(write.allows(ManageDefinitions) && !write.allows(ManageShares));
         // Domaines, conservation, enregistrement des sessions : jamais au support.
         for never in [
             AdminProject,
@@ -936,12 +1039,20 @@ mod tests {
         assert!(routes.len() >= 30, "routes lues : {}", routes.len());
         // Connexion, déconnexion et description OpenAPI : ouvertes sans principal.
         let public = [("account", "login"), ("account", "logout"), ("doc", "openapi")];
+        // Un lien de partage : l'entrée est la sienne, et elle seule.
+        let shared = [("shared", "get"), ("shared", "unlock"), ("shared", "report")];
         let mut missing = Vec::new();
         for (module, name) in &routes {
             let text = std::fs::read_to_string(root.join(format!("{module}.rs"))).unwrap();
             let body = function_body(&text, name).unwrap_or_else(|| panic!("{module}::{name} introuvable"));
-            let expected =
-                if public.contains(&(module.as_str(), name.as_str())) { "authz::public(" } else { "authz::check(" };
+            let route = (module.as_str(), name.as_str());
+            let expected = if public.contains(&route) {
+                "authz::public("
+            } else if shared.contains(&route) {
+                "authz::shared("
+            } else {
+                "authz::check("
+            };
             let direct = body.contains(expected);
             // Une fonction du même module appelée par le gestionnaire, qui vérifie elle-même.
             let helper = || {

@@ -25,11 +25,11 @@ use crate::analysis::board::{self, Content, Settings, Tile};
 use crate::analysis::insight;
 use crate::audit;
 use crate::auth::Principal;
-use crate::authz::{self, Access, On, Permission, Resource, Rights};
+use crate::authz::{self, Access, On, Permission, Resource, Rights, Shown};
 use crate::error::{AppError, ErrorBody};
 use crate::ingest::clip;
 use crate::insights::{Answer, Plan};
-use crate::store::Filters;
+use crate::share;
 
 const COLUMNS: &str = "d.id, d.project_id, d.name, d.created_at, d.updated_at, NULLIF(u.name, ''),
     (SELECT count(*) FROM jsonb_path_query(d.content, '$.groups[*].tiles[*]')), d.version, d.content";
@@ -86,6 +86,8 @@ pub struct Dashboard {
     /// Vrai s'il porte des conditions qui peuvent nommer quelqu'un, et que l'appelant n'a pas le droit de voir les
     /// personnes. Elles manquent ici, et le contenu ne se modifie pas.
     restricted: bool,
+    /// Vrai si un lien de partage le montre au public.
+    shared: bool,
 }
 
 /// Analyse que montre une tuile.
@@ -205,6 +207,8 @@ struct Cited {
     /// None : écrite par une version plus récente.
     query: Option<insight::Query>,
     elsewhere: bool,
+    /// Son site est mesuré sans bandeau de consentement.
+    exempt: bool,
 }
 
 /// Ce que l'appelant voit des analyses et des sites d'un tableau.
@@ -227,7 +231,8 @@ impl View {
             .query(
                 "SELECT i.id, i.project_id, i.name, i.query,
                         EXISTS (SELECT 1 FROM dashboard_insights o JOIN dashboards d ON d.id = o.dashboard_id
-                                 WHERE o.insight_id = i.id AND d.deleted_at IS NULL AND d.id IS DISTINCT FROM $3)
+                                 WHERE o.insight_id = i.id AND d.deleted_at IS NULL AND d.id IS DISTINCT FROM $3),
+                        p.exempt_mode
                    FROM insights i JOIN projects p ON p.id = i.project_id
                   WHERE i.id = ANY($1) AND i.deleted_at IS NULL AND p.org_id = $2 AND p.archived_at IS NULL",
                 &[&ids.into_iter().collect::<Vec<_>>(), &org, &dashboard],
@@ -237,7 +242,8 @@ impl View {
             .iter()
             .map(|row| {
                 let query = readable(row.get(3));
-                (row.get(0), Cited { project: row.get(1), name: row.get(2), query, elsewhere: row.get(4) })
+                let (project, name) = (row.get(1), row.get(2));
+                (row.get(0), Cited { project, name, query, elsewhere: row.get(4), exempt: row.get(5) })
             })
             .collect();
         let mut projects: Vec<i64> = cited.values().map(|one| one.project).chain([project]).collect();
@@ -307,7 +313,7 @@ impl View {
     }
 
     /// Le tableau tel que l'appelant peut le lire.
-    fn dashboard(&self, principal: &Principal, row: &Row, content: Content) -> Dashboard {
+    fn dashboard(&self, principal: &Principal, row: &Row, content: Content, shared: bool) -> Dashboard {
         let restricted = self.hides(&content);
         let shown = content.insights();
         let insights = self
@@ -333,7 +339,7 @@ impl View {
             })
             .collect();
         let content = self.shown(content);
-        Dashboard { summary: summary(principal, row), version: row.get(7), content, insights, restricted }
+        Dashboard { summary: summary(principal, row), version: row.get(7), content, insights, restricted, shared }
     }
 }
 
@@ -383,6 +389,28 @@ async fn writes(client: &impl GenericClient, principal: &Principal, project: i64
 /// Vérifie le droit de lire une analyse d'un autre site que celui du tableau.
 async fn reads(client: &impl GenericClient, principal: &Principal, project: i64, id: i64) -> Result<(), AppError> {
     authz::check(client, principal, On::Project(project), Permission::ReadAnalytics, Resource::Insight(id)).await?;
+    Ok(())
+}
+
+/// Retient ce qui changerait ce que montre un lien de partage : gérer les liens du site du tableau y suffit pour une
+/// mise en page ou un texte ; pour ce qu'il donne à lire, ceux de chaque site montré.
+async fn kept(
+    client: &impl GenericClient,
+    view: &View,
+    (project, id): (i64, i64),
+    (before, after): (&Content, &Content),
+) -> Result<(), AppError> {
+    let Some(live) = share::live(client, Shown::Dashboard(id)).await? else { return Ok(()) };
+    let shown = after.insights();
+    let cited = || view.cited.iter().filter(|(id, _)| shown.contains(id)).map(|(_, one)| one);
+    let read = cited().map(|one| one.project).filter(|_| !before.reads_like(after));
+    share::may_change(&view.rights, read.chain([project]))?;
+    if live.open && cited().any(|one| one.exempt) {
+        return Err(AppError::bad(
+            "Ce tableau s'ouvre par un lien sans mot de passe : une analyse d'un site mesuré sans bandeau de \
+             consentement ne peut pas s'y ajouter.",
+        ));
+    }
     Ok(())
 }
 
@@ -532,7 +560,8 @@ pub async fn create(
             entry.insert(access);
         }
         let query = accepted(&**client, &principal, site, new.query).await?;
-        let cited = Cited { project: site, name: insights::named(&new.name)?, query: Some(query), elsewhere: false };
+        let name = insights::named(&new.name)?;
+        let cited = Cited { project: site, name, query: Some(query), elsewhere: false, exempt: false };
         fresh.push((-1 - place as i64, cited));
     }
     let mut view = View::load(&**client, &principal, (org, project), None, content.insights()).await?;
@@ -563,7 +592,7 @@ pub async fn create(
     audit::record(&*tx, entry).await?;
     let row = saved(&*tx, project, id, "").await?;
     tx.commit().await?;
-    Ok(Json(view.dashboard(&principal, &row, content)))
+    Ok(Json(view.dashboard(&principal, &row, content, false)))
 }
 
 #[utoipa::path(
@@ -591,7 +620,8 @@ pub async fn get(
     let row = saved(&**client, project, id, "").await?;
     let content = content(&row)?;
     let view = View::load(&**client, &principal, (org_of(&access)?, project), Some(id), content.insights()).await?;
-    Ok(Json(view.dashboard(&principal, &row, content)))
+    let shared = share::live(&**client, Shown::Dashboard(id)).await?.is_some();
+    Ok(Json(view.dashboard(&principal, &row, content, shared)))
 }
 
 #[utoipa::path(
@@ -648,6 +678,7 @@ pub async fn update(
     }
     let (old, name) = (row.get::<_, String>(2), name.unwrap_or_else(|| row.get(2)));
     if (&old, &before) != (&name, &after) {
+        kept(&*tx, &view, (project, id), (&before, &after)).await?;
         tx.execute(
             "UPDATE dashboards SET name = $2, content = $3, version = version + 1, updated_at = now() WHERE id = $1",
             &[&id, &name, &json!(after)],
@@ -659,8 +690,9 @@ pub async fn update(
         audit::record(&*tx, access.audit("dashboard.update").target("dashboard", id).changes(&before, &after)).await?;
     }
     let row = saved(&*tx, project, id, "").await?;
+    let shared = share::live(&*tx, Shown::Dashboard(id)).await?.is_some();
     tx.commit().await?;
-    Ok(Json(view.dashboard(&principal, &row, after)))
+    Ok(Json(view.dashboard(&principal, &row, after, shared)))
 }
 
 #[utoipa::path(
@@ -806,7 +838,7 @@ pub async fn report(
         people(&**client, &principal, site, Resource::Insight(insight)).await?;
     }
     let Settings { period, interval, filters: extra } = settings;
-    let settings = crate::insights::Settings { period, interval, extra, filters: Filters::default() };
+    let settings = crate::insights::Settings { period, interval, extra, ..Default::default() };
     let scope = project_scope(&**client, site).await?;
     let plan = Plan::new(&**client, scope, query, settings, Utc::now()).await?;
     drop(client);

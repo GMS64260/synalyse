@@ -39,7 +39,9 @@ synalyse admin token --org 1 --name tableau-de-bord > jeton   # portée read par
 
 Il liste les projets (`GET /api/v1/orgs/{org_id}/projects`), sauf avec la portée `ingest`, et avec la portée `admin` en crée (`POST`, même adresse). `GET /api/v1/orgs/{org_id}/overview?from=…&to=…` rend d'un coup l'audience de chacun : la période, la précédente de même durée, la série par jour, les visiteurs actifs, la fin de la dernière visite, qui trahit une mesure muette, et le mode de mesure du site (`exempt_mode`). Tant que la période n'est pas finie (`partial`), la précédente ne compte que les visites commencées avant le même jour et la même heure : une matinée se compare à une matinée. Une visite commencée avant cette heure compte entière, avec ses pages et sa durée d'après : seuls `sessions` et `visitors` se comparent strictement. Une journée archivée ne se coupe pas non plus ; cela n'arrive que si la période a plus de jours que la conservation des visites détaillées du site. Pour un site mesuré sans bandeau, la précédente est toujours entière : la couper dirait à quelle heure sont venues ses visites. Le jeton n'est pas accepté par les rapports compatibles Matomo, qui demandent le jeton d'un projet.
 
-Un jeton n'ouvre jamais le compte, les réglages de l'organisation (journal d'audit, accès du support, état du service, jetons d'organisation) ni les rôles des membres : ces opérations demandent une session. Chaque opération de la description liste les exigences de sécurité qui l'ouvrent : ce sont des alternatives.
+Un jeton n'ouvre jamais le compte, les réglages de l'organisation (journal d'audit, accès du support, état du service, jetons d'organisation) ni les rôles des membres : ces opérations demandent une session. Les [liens de partage](partage.md) aussi : ni un jeton ni le support n'en créent, et aucun des deux ne modifie un tableau ou une analyse qu'un lien montre (`shared`). Chaque opération de la description liste les exigences de sécurité qui l'ouvrent : ce sont des alternatives.
+
+**Sans authentification** : ce que montre un lien de partage, sous `/api/v1/shared/{token}`. L'adresse du lien fait foi, avec son mot de passe s'il en a un.
 
 ## Erreurs
 
@@ -54,7 +56,7 @@ Le `code` est stable : un client décide d'après lui (ou d'après le statut HTT
 | Statut | Code | Sens |
 |---|---|---|
 | 400 | `bad_request` | Requête invalide : paramètre manquant ou hors bornes, valeur refusée, curseur illisible, JSON mal formé. |
-| 401 | `unauthorized` | Ni session ni jeton valide. |
+| 401 | `unauthorized` | Ni session ni jeton valide ; ou lien de partage dont le mot de passe est à donner. |
 | 403 | `forbidden` | La ressource est visible, mais la permission manque (rôle, portée du jeton), ou le site est mesuré sans bandeau et cette analyse y est fermée (voir ci-dessous) : le message dit lequel des deux. |
 | 404 | `not_found` | Ressource inconnue, ou hors de portée de l'appelant (une organisation dont il n'est pas membre répond 404, pas 403). |
 | 405 | `method_not_allowed` | Méthode non permise sur cette adresse ; l'en-tête `Allow` donne les autres. |
@@ -64,7 +66,7 @@ Le `code` est stable : un client décide d'après lui (ou d'après le statut HTT
 | 413 | `payload_too_large` | Corps de requête trop gros : 64 Kio pour l'API, 8 Mio pour l'import ; ou import dont le corps et les événements construits ne tiendraient jamais dans le budget de mémoire (12 Mio avec le budget par défaut : environ 1 500 événements à vingt propriétés, 300 à deux cents ; coupez-le). Le reste du corps est lu à vide avant la réponse, pour qu'elle arrive au client, jusqu'à 8 Mio (16 Mio pour l'import) ; un corps annoncé au-delà n'est pas lu. |
 | 415 | `unsupported_media_type` | Type de contenu non pris en charge : envoyez `Content-Type: application/json`. |
 | 422 | `invalid_body` | Corps JSON lisible mais de forme inattendue (champ manquant, mauvais type). |
-| 429 | `too_many_requests` | Trop de tentatives (connexion, par adresse électronique ou par adresse IP) : réessayez plus tard. |
+| 429 | `too_many_requests` | Trop de tentatives (connexion, par adresse électronique ou par adresse IP ; mot de passe d'un lien, par adresse IP) : réessayez plus tard. |
 | 500 | `internal` | Erreur interne, journalisée par le serveur avec l'identifiant de la requête (`X-Request-Id`). |
 | 503 | `unavailable` | Service momentanément indisponible : partition du mois en cours de création pendant un import, serveur saturé (budget d'octets en vol plein), import déjà en cours, trop de connexions en cours de vérification, plusieurs analyses déjà en calcul. `Retry-After` dit quand réessayer. |
 | 503 | `too_heavy` | Analyse trop lourde pour aboutir : plus de trente secondes, ou trop de place sur le disque. Sans `Retry-After` : la même demande échouerait encore, le message dit quoi réduire. |

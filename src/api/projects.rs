@@ -27,6 +27,7 @@ use crate::ingest::exclusion::{self, Network};
 use crate::ingest::{self, RawEvent};
 use crate::metrics;
 use crate::recording::{RecordingPatch, RecordingSettings};
+use crate::share;
 use crate::ua;
 
 const PROJECT_COLUMNS: &str = "id, org_id, name, public_key, timezone, domains, created_at, settings, matomo_site_id, \
@@ -412,6 +413,9 @@ pub async fn update(
                 error.into()
             }
         })?;
+    if row.get::<_, bool>(10) != before.get::<_, bool>(10) {
+        share::cut(&*tx, &access, project_id).await?;
+    }
     let after = project_json(&state, &row, true);
     let (old, new) = audited(project_json(&state, &before, true), after.clone());
     let entry = access.audit("project.update").target("project", project_id).changes(&old, &new);

@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde::Serialize;
 use tokio_postgres::GenericClient;
 use utoipa::ToSchema;
@@ -37,7 +37,10 @@ pub struct Plan {
     interval: Interval,
     span: Span,
     reference: Option<Span>,
+    /// Instant jusqu'où elle compte.
     now: DateTime<Utc>,
+    /// Instant de la demande.
+    asked: DateTime<Utc>,
 }
 
 /// Ce que la lecture change à la définition, sans y toucher.
@@ -52,6 +55,9 @@ pub struct Settings {
     /// Conditions en plus, toutes exigées. Elles restent à part : ajoutées aux groupes d'une définition qui se
     /// contente d'un seul, elles l'élargiraient.
     pub extra: Vec<Condition>,
+    /// Ne compte que des journées finies : la veille est le dernier jour. Une journée en cours, relue sans cesse,
+    /// montrerait chaque visite qui arrive.
+    pub finished: bool,
 }
 
 /// Réponse d'une analyse.
@@ -134,6 +140,58 @@ pub struct Unread {
     events: i64,
 }
 
+/// Réponse d'une analyse à qui suit un lien de partage. Ses champs sont cités un par un : ce qui s'ajoute à
+/// [`Answer`] ne sort pas sans qu'on en décide ici.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct SharedAnswer {
+    kind: &'static str,
+    from: NaiveDate,
+    to: NaiveDate,
+    interval: Interval,
+    axis: Vec<String>,
+    incomplete: Vec<usize>,
+    compared: Option<Compared>,
+    lines: Vec<AnswerLine>,
+    rounded: bool,
+    measured_from: Option<NaiveDate>,
+    detail_from: Option<NaiveDate>,
+    computed_at: DateTime<Utc>,
+}
+
+impl From<Answer> for SharedAnswer {
+    fn from(answer: Answer) -> Self {
+        let Answer {
+            kind,
+            from,
+            to,
+            interval,
+            axis,
+            incomplete,
+            compared,
+            lines,
+            unread: _,
+            rounded,
+            measured_from,
+            detail_from,
+            computed_at,
+        } = answer;
+        Self {
+            kind,
+            from,
+            to,
+            interval,
+            axis,
+            incomplete,
+            compared,
+            lines,
+            rounded,
+            measured_from,
+            detail_from,
+            computed_at,
+        }
+    }
+}
+
 impl Plan {
     pub async fn new(
         client: &impl GenericClient,
@@ -142,7 +200,7 @@ impl Plan {
         settings: Settings,
         now: DateTime<Utc>,
     ) -> Result<Self, AppError> {
-        let Settings { period, interval, filters, extra } = settings;
+        let Settings { period, interval, filters, extra, finished } = settings;
         trends::open(&scope, &query, &extra)?;
         insight::patterns_fit(query.conditions().chain(&extra)).map_err(AppError::BadRequest)?;
         let mut goals = Vec::with_capacity(query.series().len());
@@ -158,12 +216,19 @@ impl Plan {
         }
         let asked = interval.or(query.interval().filter(|_| period.is_none()));
         let period = period.unwrap_or(query.period());
-        let span = period.span(now.with_timezone(&scope.tz).date_naive());
+        let today = now.with_timezone(&scope.tz).date_naive();
+        let (span, until) = if finished {
+            let last = today - Duration::days(1);
+            let day = DayRange::new(last, last, scope.tz).ok_or_else(|| AppError::bad("Date invalide."))?;
+            (period.span(last), day.end)
+        } else {
+            (period.span(today), now)
+        };
         let whole_days =
             scope.exempt || query.kind() != "trends" || query.series().iter().any(|s| s.math.window().is_some());
         let interval = period::interval(asked, span, whole_days);
         let reference = query.compare().map(|compare| period.reference(span, interval, compare));
-        let plan = Self { scope, query, goals, filters, extra, interval, span, reference, now };
+        let plan = Self { scope, query, goals, filters, extra, interval, span, reference, now: until, asked: now };
         plan.bounded()?;
         Ok(plan)
     }
@@ -188,6 +253,11 @@ impl Plan {
 
     fn range(&self, span: Span) -> Result<DayRange, AppError> {
         DayRange::new(span.from, span.to, self.scope.tz).ok_or_else(|| AppError::bad("Date invalide."))
+    }
+
+    /// Premier et dernier jour lus.
+    pub fn span(&self) -> Span {
+        self.span
     }
 
     /// Vrai si la période est finie : la réponse ne changera plus guère.
@@ -245,7 +315,7 @@ impl Plan {
             rounded: self.scope.exempt,
             measured_from: frame.kept.measured_from,
             detail_from: frame.kept.detail_from,
-            computed_at: self.now,
+            computed_at: self.asked,
         }
     }
 

@@ -456,8 +456,6 @@ test('la conservation purge aussi les événements sans visite, projet par proje
   const cookie = await login();
   const short = await newProject(cookie, { timezone: 'UTC' });
   const long = await newProject(cookie, { timezone: 'UTC' });
-  assert.equal((await call('PATCH', `/api/v1/projects/${short.id}`, { cookie, body: { audience_retention_days: 2 } })).status, 200);
-  assert.equal((await call('PATCH', `/api/v1/projects/${long.id}`, { cookie, body: { audience_retention_days: 30 } })).status, 200);
   const fiveDays = Date.parse(`${dayIn('UTC', new Date(Date.now() - 5 * DAY))}T08:00:00Z`);
   const sixDays = fiveDays - DAY;
   // Une visite et une personne il y a cinq jours, pour le projet court.
@@ -472,6 +470,8 @@ test('la conservation purge aussi les événements sans visite, projet par proje
     ${serverEvent(long.id, fiveDays)}, ${serverEvent(long.id, sixDays)}`);
   const count = (project) => sql(`SELECT count(*) FROM events WHERE project_id = ${project} AND session_id IS NULL`);
   assert.equal(await count(short.id), '2');
+  // Réglées une fois tout écrit : un autre essai peut passer la conservation de tous les projets à tout moment.
+  for (const [project, days] of [[short, 2], [long, 30]]) assert.equal((await call('PATCH', `/api/v1/projects/${project.id}`, { cookie, body: { audience_retention_days: days } })).status, 200);
 
   const run = await cli(['jobs', 'run', '--now', '--project', String(short.id), 'retention']);
   assert.equal(run.code, 0, run.stderr);

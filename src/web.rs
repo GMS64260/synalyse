@@ -3,11 +3,12 @@
 //! En développement, `SYNALYSE_WEB_DIR` fait lire les fichiers sur le disque à chaque
 //! requête : on modifie l'interface sans recompiler.
 
-use axum::extract::Path;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 
-use crate::ids;
+use crate::error::AppError;
+use crate::{AppState, authz, ids};
 
 struct Asset {
     path: &'static str,
@@ -40,6 +41,10 @@ const ASSETS: &[Asset] = &[
     Asset { path: "labels.js", mime: "text/javascript; charset=utf-8", bytes: include_bytes!("../web/labels.js") },
     Asset { path: "ui.js", mime: "text/javascript; charset=utf-8", bytes: include_bytes!("../web/ui.js") },
     Asset { path: "logo.svg", mime: "image/svg+xml", bytes: include_bytes!("../web/logo.svg") },
+    Asset { path: "partage.html", mime: "text/html; charset=utf-8", bytes: include_bytes!("../web/partage.html") },
+    Asset { path: "partage.js", mime: "text/javascript; charset=utf-8", bytes: include_bytes!("../web/partage.js") },
+    Asset { path: "liens.js", mime: "text/javascript; charset=utf-8", bytes: include_bytes!("../web/liens.js") },
+    Asset { path: "image.js", mime: "text/javascript; charset=utf-8", bytes: include_bytes!("../web/image.js") },
     Asset { path: "player.html", mime: "text/html; charset=utf-8", bytes: include_bytes!("../web/player.html") },
     Asset { path: "player.css", mime: "text/css; charset=utf-8", bytes: include_bytes!("../web/player.css") },
     Asset { path: "player.js", mime: "text/javascript; charset=utf-8", bytes: include_bytes!("../web/player.js") },
@@ -71,10 +76,13 @@ const PLAYER_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self
                           media-src https: data: blob:; connect-src 'self'; frame-src 'self'; base-uri 'none'; \
                           form-action 'none'; frame-ancestors 'self'";
 
-async fn serve(name: &str, request: &HeaderMap) -> Response {
-    let Some(asset) = ASSETS.iter().find(|a| a.path == name) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
+/// Politique de la page d'un lien de partage, sans `frame-ancestors`, qui dépend du lien.
+const SHARED_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
+                          font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'";
+
+/// Contenu d'un fichier de l'interface.
+async fn read(asset: &Asset) -> Vec<u8> {
+    let name = asset.path;
     // La liste ci-dessus sert de liste blanche : `name` ne peut pas sortir du dossier.
     let disk = match std::env::var("SYNALYSE_WEB_DIR") {
         Ok(dir) => {
@@ -84,7 +92,14 @@ async fn serve(name: &str, request: &HeaderMap) -> Response {
         }
         Err(_) => None,
     };
-    let bytes: Vec<u8> = disk.unwrap_or_else(|| asset.bytes.to_vec());
+    disk.unwrap_or_else(|| asset.bytes.to_vec())
+}
+
+async fn serve(name: &str, request: &HeaderMap) -> Response {
+    let Some(asset) = ASSETS.iter().find(|a| a.path == name) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let bytes = read(asset).await;
     let etag = format!("\"{}\"", ids::hex(&ids::sha256(&[&bytes])[..8]));
     let fresh = request.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| v == etag);
 
@@ -116,8 +131,49 @@ pub async fn player(headers: HeaderMap) -> Response {
     serve("player.html", &headers).await
 }
 
+/// Thème qu'impose l'adresse d'un lien de partage ; absent ou inconnu, celui de l'appareil.
+fn theme(query: Option<&str>) -> Option<&'static str> {
+    let wanted = form_urlencoded::parse(query?.as_bytes()).find(|(key, _)| key == "theme")?.1;
+    ["light", "dark"].into_iter().find(|theme| *theme == wanted)
+}
+
+/// Page d'un lien de partage. Elle est la même quel que soit le lien : ce qu'il montre se lit ensuite par l'API.
+/// Un lien qui ne s'ouvre pas répond 404, avec la page qui le dit.
+pub async fn shared(State(state): State<AppState>, Path(token): Path<String>, uri: Uri) -> Response {
+    let door = match state.pool.get().await {
+        Ok(client) => authz::shared(&**client, &token, None).await,
+        Err(error) => Err(error.into()),
+    };
+    let (status, embed) = match door {
+        Ok(door) => (StatusCode::OK, door.embed),
+        Err(AppError::NotFound) => (StatusCode::NOT_FOUND, false),
+        Err(error) => return error.into_response(),
+    };
+    let Some(page) = ASSETS.iter().find(|a| a.path == "partage.html") else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut html = String::from_utf8_lossy(&read(page).await).into_owned();
+    if let Some(theme) = theme(uri.query()) {
+        html = html.replacen("<html lang=\"fr\">", &format!("<html lang=\"fr\" data-theme=\"{theme}\">"), 1);
+    }
+    let mut response = (status, html).into_response();
+    let headers = response.headers_mut();
+    let csp = format!("{SHARED_CSP}; frame-ancestors {}", if embed { "*" } else { "'none'" });
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(page.mime));
+    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_str(&csp).expect("politique ASCII"));
+    if !embed {
+        headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    }
+    // L'adresse vaut un accès : ni cache, ni moteur de recherche, ni page suivante ne doit la garder.
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert("x-robots-tag", HeaderValue::from_static("noindex, nofollow"));
+    response
+}
+
 pub async fn asset(Path(name): Path<String>, headers: HeaderMap) -> Response {
-    if name == "index.html" || name == "player.html" {
+    if name.ends_with(".html") {
         return StatusCode::NOT_FOUND.into_response();
     }
     serve(&name, &headers).await

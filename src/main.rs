@@ -24,6 +24,7 @@ mod report;
 mod request;
 mod security_txt;
 mod serve;
+mod share;
 mod status;
 mod store;
 mod ua;
@@ -779,6 +780,7 @@ fn app(state: AppState) -> Router {
         .route("/r.js", get(recorder))
         .route("/r/config", get(recording::config).options(recording::preflight))
         .route("/player", get(web::player))
+        .route("/partage/{token}", get(web::shared))
         // Envois publics : corps lus par `body::public`, bornés, dans le budget d'admission.
         .merge(
             Router::new()

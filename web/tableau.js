@@ -6,7 +6,9 @@ import { LIMITS, boardPicker, fresh, tilesOf, urlOf } from './ajout.js';
 import { blankCondition, conditionOf, conditionText, conditions, fitsExempt } from './definition.js';
 import { dialog, entry, menu } from './dialogue.js';
 import { catalogue, conditionFields, formFields, suggestions } from './fields.js';
+import { saveImage } from './image.js';
 import { INTERVALS, PERIODS } from './labels.js';
+import { shareDialog } from './liens.js';
 import { allNotes, noteBook, readNotes, writeNote } from './notes.js';
 import { safeUrl } from './texte.js';
 import { HEIGHTS, WIDTHS, lane, tileCard } from './tuile.js';
@@ -83,7 +85,7 @@ export function board(ctx, body, saved, access, { editing = ctx.params.has('modi
         queue, done: drawFoot, lost: ctx.fail(body),
         marksOf: (insight, answer) => bookOf(insight.project_id).on(answer, insight.id),
         open: (insight, notes) => readNotes(bookOf(insight.project_id), notes, { done: () => mark(insight.project_id) }),
-        goalsOf: (site) => {
+        goalsOf: ({ project_id: site }) => {
           if (!goals.has(site)) goals.set(site, api(`/api/v1/projects/${site}/goals`).then((data) => data.goals, () => []));
           return goals.get(site);
         },
@@ -126,6 +128,10 @@ export function board(ctx, body, saved, access, { editing = ctx.params.has('modi
     } else {
       const items = () => [
         h('a', { href: `#p/${card.insight.project_id}/analyses?id=${card.insight.id}`, text: 'Ouvrir l’analyse' }),
+        card.drawn() ? entry('Télécharger l’image (PNG)', async () => {
+          const { name: called, project: site } = card.insight;
+          try { await saveImage(card.view, { name: called, site, file: fileName(called) || 'analyse' }); } catch (error) { tell(error.message); }
+        }) : null,
         card.view ? entry('Télécharger (CSV)', () => download(`${fileName(card.insight.name) || 'analyse'}.csv`, card.csv())) : null,
         entry('Refaire le calcul', async () => { await card.load(true); if (card.view) announce(card.sentence()); }),
       ];
@@ -198,6 +204,7 @@ export function board(ctx, body, saved, access, { editing = ctx.params.has('modi
         access.canWrite ? entry('Ajouter une note…', () => writeNote(bookOf(project.id), { day: todayIn(project.timezone), done: () => mark(project.id) })) : null,
         entry('Toutes les notes', () => allNotes(bookOf(project.id), { day: todayIn(project.timezone), done: () => mark(project.id) })),
         entry('Imprimer, ou enregistrer en PDF', print),
+        access.canShare && !saved.restricted ? entry('Partager…', () => shareDialog({ root: ctx.root, what: { dashboard_id: saved.id }, name, exempt: project.exempt_mode || cited().some((one) => siteOf(one.project_id).exempt_mode), done: (live) => { saved.shared = live; drawHead(); } })) : null,
         access.canWrite ? entry('Dupliquer', duplicate) : null,
         access.sites.some((one) => one.id !== project.id && access.writes(one)) ? entry('Dupliquer pour un autre site…', duplicateFor) : null,
         writable ? entry('Supprimer…', remove, { class: 'danger' }) : null,

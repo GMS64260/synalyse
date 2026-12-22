@@ -163,7 +163,8 @@ pub enum AppError {
     BadRequest(String),
     Unauthorized,
     Forbidden,
-    /// Lecture que le mode sans bandeau du site ferme à tous (`crate::exempt`) : le message dit laquelle.
+    /// Refus dont le message dit la raison : lecture que le mode sans bandeau du site ferme à tous
+    /// (`crate::exempt`), écriture que retient un lien de partage (`crate::share`).
     Closed(String),
     NotFound,
     TooManyRequests,

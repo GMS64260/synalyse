@@ -10,7 +10,7 @@ import { siteShares } from './liens.js';
 import { noteBook, noteLinks, readNotes } from './notes.js';
 import { renderDashboards } from './tableaux.js';
 import {
-  addDays, api, change, count, dayLabel, daysBetween, duration, h, longDay, nf, pf, share, stepLabel, svg, todayIn, validDay,
+  addDays, api, change, count, dateField, dayLabel, daysBetween, duration, h, longDay, nf, pf, share, stepLabel, svg, todayIn, validDay,
 } from './ui.js';
 
 const app = document.getElementById('app');
@@ -547,8 +547,8 @@ function shell(project, params, section, { dated = true, filtered = dated, title
     update(value === 'custom' ? { period: 'custom', from: period.from, to: period.to } : { period: value, from: null, to: null });
   } }, PERIODS.map(([key, label]) => h('option', { value: key, text: label, selected: key === period.preset })));
   const custom = period.preset === 'custom' ? [
-    h('input', { class: 'field', type: 'date', 'aria-label': 'Du', value: period.from, max: period.to, onchange: (e) => validDay(e.target.value) && update({ from: e.target.value }) }),
-    h('input', { class: 'field', type: 'date', 'aria-label': 'Au', value: period.to, min: period.from, onchange: (e) => validDay(e.target.value) && update({ to: e.target.value }) }),
+    dateField({ 'aria-label': 'Du', value: period.from, max: period.to, required: true }, (from) => update({ from })),
+    dateField({ 'aria-label': 'Au', value: period.to, min: period.from, required: true }, (to) => update({ to })),
   ] : [];
   const projectPicker = me.projects.length > 1
     ? h('select', { class: 'field site', 'aria-label': 'Site', onchange: (e) => go(`p/${e.target.value}${section ? '/' + section : ''}`, new URLSearchParams([...shared()].filter(([key]) => ['period', 'from', 'to'].includes(key)))) },
@@ -1692,6 +1692,8 @@ const AUDIT_FIELDS = {
   account: 'Compte visé', route: 'Adresse consultée',
   started_at: 'Début', duration_ms: 'Durée', bytes: 'Taille',
 };
+/** Ce qui a coupé un lien de partage, quand ce n'est pas quelqu'un. */
+const CUTS = { exempt_mode: 'le mode de mesure a changé', deleted: 'ce qu’il montrait a été supprimé' };
 const LOGIN_REASONS = { password: 'mot de passe incorrect', unknown_account: 'compte inconnu' };
 
 async function renderJournal(project, params) {
@@ -1768,6 +1770,7 @@ function auditValue(key, value, names) {
   if (key === 'kind') return GOAL_RULES[value]?.[0] ?? KIND_NAMES[value] ?? value;
   if (key === 'duration_ms') return duration(value / 1000);
   if (key === 'bytes') return megabytes(value);
+  if (key === 'reason' && CUTS[value]) return CUTS[value];
   if (key === 'series') return value.map((one) => (one === '*' ? 'tout le site' : one.goal ? `objectif n° ${one.goal}` : [one].flat().map(eventLabel).join(' ou '))).join(', ');
   if (key === 'conditions' || key === 'breakdown') {
     return value.map((one) => propertyName({ on: one.slice(0, one.indexOf('.')), key: one.slice(one.indexOf('.') + 1) })).join(', ') || 'aucune';

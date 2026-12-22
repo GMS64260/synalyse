@@ -9,7 +9,7 @@ Un lien de partage montre un [tableau de bord](tableaux.md) ou une [analyse](ana
 - **Pas ce qui peut nommer quelqu'un**, sans un accord ([plus bas](#ce-qui-demande-un-accord)).
 - **Pas les notes datées**, sauf si vous cochez « Montrer les notes datées » : leur date et leur texte, jamais leur auteur.
 
-La page suit vos modifications : elle montre le tableau tel qu'il est au moment où on l'ouvre. Elle se met à jour toutes les demi-heures.
+La page suit vos modifications : elle montre le tableau tel qu'il est au moment où on l'ouvre. Laissée ouverte, elle refait ses chiffres toutes les demi-heures ; si le serveur ne répond pas, elle garde les derniers, le dit, et réessaie.
 
 ## Le mot de passe
 
@@ -21,17 +21,17 @@ Sans mot de passe, **quiconque a l'adresse voit les chiffres** : la personne à 
 
 ## Ce qui demande un accord
 
-Une réponse peut contenir ce que le site reçoit : l'adresse d'une page, un titre, une campagne, une propriété d'événement ou de personne. Une telle analyse reste fermée dans le lien (« Analyse non partagée »), jusqu'à ce qu'un **administrateur de son site** accepte de la montrer, lien par lien.
+Une réponse peut contenir ce que le site reçoit : l'adresse d'une page, un titre, une campagne, une propriété d'événement ou de personne. Une analyse qui se répartit ainsi, ou dont une série porte sur une page précise, reste fermée dans le lien (« Analyse non partagée »), jusqu'à ce qu'un **administrateur de son site** accepte de la montrer, lien par lien.
 
-L'accord vise ce que l'analyse donne à lire. Changer sa période ou son affichage le garde ; changer ses séries, ses conditions ou sa répartition la referme, jusqu'à un nouvel accord. N'en ont pas besoin les répartitions par canal, appareil, navigateur, système, langue, site de provenance ou domaine.
+L'accord vise ce que l'analyse donne à lire. Changer sa période ou son affichage le garde ; changer ses séries, la règle d'un objectif qu'elle compte, ses conditions ou sa répartition la referme, jusqu'à un nouvel accord. N'en ont pas besoin les répartitions par canal, appareil, navigateur, système, langue, site de provenance ou domaine.
 
 ## Un site mesuré sans bandeau
 
 Pour un site [mesuré sans bandeau](sans-bandeau.md) :
 
 - **le mot de passe est obligatoire** : ces chiffres sont réservés aux personnes qui en ont besoin ;
-- **le lien compte jusqu'à la veille** : la journée en cours, qui grandit visite après visite, n'y paraît pas ;
-- les nombres sont arrondis comme à l'écran, et rien ne se montre sous cinq visiteurs ;
+- **le lien compte jusqu'à la veille** : la journée en cours, qui grandit visite après visite, n'y paraît pas. Une période qui commence aujourd'hui y reste vide jusqu'au lendemain ;
+- les nombres sont ceux de l'écran : les visites, les visiteurs et les pages vues de tout le site sont exacts, même petits ; tout autre nombre est à la dizaine, et ne se donne pas sous cinq visiteurs ;
 - **changer le mode de mesure du site coupe tous les liens qui le montrent**, dans un sens comme dans l'autre : recréez ceux que vous voulez garder.
 
 Si vous ouvrez vos chiffres à un tiers, dites-le dans votre politique de confidentialité ([le texte à adapter](sans-bandeau.md#ce-que-votre-site-doit-faire)).
@@ -44,7 +44,9 @@ Si vous ouvrez vos chiffres à un tiers, dites-le dans votre politique de confid
 | Accepter une analyse qui peut nommer quelqu'un | Administrateur du site de cette analyse |
 | Couper un lien, refermer une analyse | Membre d'**un seul** des sites montrés |
 
-Un jeton d'API et le support ne peuvent ni créer un lien, ni changer un tableau ou une analyse qu'un lien montre. Cent liens au plus par site. Le journal d'audit garde chaque geste, sans l'adresse ni le mot de passe ; un lien coupé ne se rouvre pas.
+Un jeton d'API et le support ne peuvent ni créer un lien, ni changer ou supprimer ce qu'un lien montre : un tableau, une analyse, un objectif qu'elle compte, une note datée si le lien les donne. Cent liens au plus par site. Le journal d'audit garde chaque geste, sans l'adresse ni le mot de passe.
+
+Un lien coupé ne se rouvre pas, et ses mots de passe sont effacés, avec le nom de ceux à qui ils étaient. Supprimer un tableau ou une analyse coupe ses liens.
 
 ## L'afficher dans une autre page
 
@@ -78,7 +80,7 @@ Dans le menu d'une tuile ou d'une analyse, « Télécharger l'image (PNG) » enr
 
 Il garde la date de la dernière ouverture du lien, à l'heure près, et rien sur la personne. Son propre journal ne contient ni l'adresse IP, ni l'adresse du lien. **Celui de votre serveur web, lui, écrit souvent les deux** : réglez-le, ou bornez sa durée.
 
-La page n'est ni gardée par le navigateur, ni référencée par les moteurs de recherche, et ne charge rien d'ailleurs. Les calculs demandés par des liens passent un par un, et leur réponse est gardée jusqu'à une demi-heure : une page très ouverte ne ralentit pas l'interface.
+La page n'est ni gardée par le navigateur, ni référencée par les moteurs de recherche, et ne charge rien d'ailleurs. Les calculs demandés par des liens passent un par un, et leur réponse est gardée jusqu'à une demi-heure : une page très ouverte ne ralentit pas l'interface. Une réponse de plus d'un mébioctet, ou qui demande plus de trente secondes, ne sort pas, et la page le dit.
 
 Pour n'ouvrir au public que les liens, votre mandataire laisse passer `/partage/*`, `/api/v1/shared/*` et `/assets/*`.
 

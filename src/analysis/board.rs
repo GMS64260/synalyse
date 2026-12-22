@@ -325,12 +325,12 @@ impl Content {
     /// Vrai si les deux donnent à lire la même chose : les mêmes analyses, sous les mêmes conditions. Une place, un
     /// texte ou une période n'y changent rien.
     pub fn reads_like(&self, other: &Self) -> bool {
-        fn read(content: &Content) -> Vec<(i64, &[Condition], bool)> {
-            let mut read = Vec::new();
-            for tile in content.tiles() {
-                read.extend(tile.insight.map(|id| (id, tile.own.filters.as_slice(), tile.own.alone)));
-            }
-            read.sort_by_key(|one| one.0);
+        fn read(content: &Content) -> Vec<(i64, bool, String)> {
+            let one =
+                |tile: &Tile| Some((tile.insight?, tile.own.alone, serde_json::json!(tile.own.filters).to_string()));
+            let mut read: Vec<_> = content.tiles().filter_map(one).collect();
+            // Deux tuiles d'une même analyse, sous d'autres conditions, peuvent échanger leurs places.
+            read.sort_unstable();
             read
         }
         self.settings.filters == other.settings.filters && read(self) == read(other)
@@ -349,6 +349,16 @@ mod tests {
 
     fn on(key: &str, value: &str) -> Value {
         json!({ "on": "session", "key": key, "op": "is", "values": [value] })
+    }
+
+    #[test]
+    fn a_place_changes_nothing_to_what_is_read() {
+        let board = |tiles: Value| content(json!({ "groups": [{ "tiles": tiles }] })).checked().unwrap();
+        let tile = |id: &str, value: &str| json!({ "id": id, "insight": 7, "own": { "filters": [on("os", value)] } });
+        let here = board(json!([tile("t1", "iOS"), tile("t2", "Android"), { "id": "t3", "text": "Bonjour" }]));
+        assert!(here.reads_like(&board(json!([tile("t2", "Android"), tile("t1", "iOS")]))), "deux tuiles échangées");
+        assert!(!here.reads_like(&board(json!([tile("t1", "iOS"), tile("t2", "Linux")]))), "une autre condition");
+        assert!(!here.reads_like(&board(json!([tile("t1", "iOS")]))), "une tuile de moins");
     }
 
     #[test]

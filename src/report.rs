@@ -180,11 +180,13 @@ impl Reports {
         if let Some(body) = self.kept(&asked.key, asked.refresh.then_some(arrived)) {
             return Ok(body);
         }
+        // Elle ne connaît rien de ce qui est arrivé après cet instant.
+        let read = Instant::now();
         let report = self.begin(pool, org).await?;
         let out = within(work(report.client())).await?;
         report.end().await?;
         let body = Bytes::from(serde_json::to_vec(&out).expect("réponse sérialisable"));
-        self.keep(asked.key, body.clone(), asked.settled);
+        self.keep(asked.key, body.clone(), read, asked.settled);
         Ok(body)
     }
 
@@ -241,8 +243,9 @@ impl Reports {
             Ok(Bytes::from(serde_json::to_vec(&out).expect("réponse sérialisable")))
         };
         let body = match made.await {
-            Ok(body) => body,
-            Err(AppError::TooHeavy(_)) => Bytes::new(),
+            Ok(body) => Some(body),
+            // Rien n'y changera d'ici l'échéance.
+            Err(AppError::TooHeavy(_) | AppError::BadRequest(_) | AppError::Closed(_)) => None,
             // Pas de place, ou une panne : le lecteur redemandera.
             Err(error) => {
                 tracing::warn!(%error, "analyse d'un lien de partage non calculée");
@@ -250,7 +253,11 @@ impl Reports {
             }
         };
         let now = Instant::now();
-        locked(&self.public.cache).put(key, body, now, now + PUBLISHED);
+        let mut cache = locked(&self.public.cache);
+        match body.filter(|body| cache.fits(body)) {
+            Some(body) => cache.put(key, body, now, now + PUBLISHED),
+            None => cache.give_up(key, now, now + PUBLISHED),
+        }
     }
 
     /// Ouvre un calcul pour cette organisation : un instantané en lecture seule, sans boucle imbriquée
@@ -275,17 +282,18 @@ impl Reports {
         self.cache.lock().unwrap_or_else(PoisonError::into_inner).get(key, Instant::now(), since)
     }
 
-    fn keep(&self, key: Key, body: Bytes, settled: bool) {
-        let now = Instant::now();
-        let until = now + if settled { SETTLED } else { FRESH };
-        self.cache.lock().unwrap_or_else(PoisonError::into_inner).put(key, body, now, until);
+    fn keep(&self, key: Key, body: Bytes, read: Instant, settled: bool) {
+        let until = Instant::now() + if settled { SETTLED } else { FRESH };
+        self.cache.lock().unwrap_or_else(PoisonError::into_inner).put(key, body, read, until);
     }
 }
 
 /// Réponse gardée d'un lien public.
 fn published(body: Bytes) -> Result<Bytes, AppError> {
     if body.is_empty() {
-        Err(AppError::TooHeavy("Cette analyse est trop longue à calculer.".into()))
+        Err(AppError::TooHeavy(
+            "Cette analyse ne peut pas être montrée ici : son calcul est trop lourd, ou échoue.".into(),
+        ))
     } else {
         Ok(body)
     }
@@ -396,8 +404,22 @@ impl Cache {
         since.is_none_or(|since| entry.computed >= since).then(|| entry.body.clone())
     }
 
+    /// Vrai si cette réponse se garde : une trop grosse chasserait toutes les autres.
+    fn fits(&self, body: &Bytes) -> bool {
+        body.len() <= self.limit / 4
+    }
+
+    /// Un calcul qui n'aboutit pas ne se retente qu'à l'échéance : d'ici là, la réponse d'avant sert encore ; sans elle,
+    /// une réponse vide.
+    fn give_up(&mut self, key: Key, now: Instant, until: Instant) {
+        match self.entries.get_mut(&key).filter(|entry| !entry.body.is_empty()) {
+            Some(entry) => entry.until = until,
+            None => self.put(key, Bytes::new(), now, until),
+        }
+    }
+
     fn put(&mut self, key: Key, body: Bytes, computed: Instant, until: Instant) {
-        if body.len() > self.limit / 4 {
+        if !self.fits(&body) {
             return;
         }
         if let Some(old) = self.entries.remove(&key) {
@@ -440,6 +462,11 @@ mod tests {
         assert!(cache.get(&[5; 32], now, None).is_none(), "trop grosse pour être gardée");
         assert!(cache.get(&[1; 32], later, None).is_none(), "périmée");
         assert!(cache.get(&[1; 32], now, Some(now)).is_some() && cache.get(&[1; 32], now, Some(later)).is_none());
+        let after = later + Duration::from_secs(60);
+        cache.give_up([1; 32], later, after);
+        assert_eq!(cache.get(&[1; 32], later, None).map(|body| body.len()), Some(1 << 20), "la réponse d'avant");
+        cache.give_up([6; 32], later, after);
+        assert_eq!(cache.get(&[6; 32], later, None), Some(Bytes::new()), "sans elle, une réponse vide");
     }
 
     #[tokio::test]

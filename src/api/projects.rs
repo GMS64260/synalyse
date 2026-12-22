@@ -414,7 +414,7 @@ pub async fn update(
             }
         })?;
     if row.get::<_, bool>(10) != before.get::<_, bool>(10) {
-        share::cut(&*tx, &access, project_id).await?;
+        share::cut(&*tx, &access, share::Cut::Mode(project_id)).await?;
     }
     let after = project_json(&state, &row, true);
     let (old, new) = audited(project_json(&state, &before, true), after.clone());

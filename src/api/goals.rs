@@ -18,6 +18,7 @@ use crate::{
     error::{AppError, ErrorBody},
     exempt,
     ingest::clip,
+    share,
     store::{QueryContext, pg::goals},
 };
 
@@ -207,6 +208,9 @@ pub async fn update(
     let before = json!(Goal::from(&before));
     // Un enregistrement sans changement n'écrit rien au journal.
     if before != goal {
+        if share::counts(&*tx, project, id).await? {
+            share::retain(&*tx, &principal, &access).await?;
+        }
         audit::record(&*tx, access.audit("goal.update").target("goal", id).changes(&before, &goal)).await?;
     }
     tx.commit().await?;
@@ -233,6 +237,9 @@ pub async fn delete(
         authz::check(&**client, &principal, On::Project(project), Permission::ManageDefinitions, Resource::Goal(id))
             .await?;
     let tx = client.transaction().await?;
+    if share::counts(&*tx, project, id).await? {
+        share::retain(&*tx, &principal, &access).await?;
+    }
     let row = tx
         .query_opt(
             &format!(

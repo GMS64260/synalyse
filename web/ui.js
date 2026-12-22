@@ -134,6 +134,39 @@ export const addDays = (day, n) => toDay(new Date(Date.parse(day + 'T00:00:00Z')
 export const daysBetween = (from, to) => Math.round((Date.parse(to) - Date.parse(from)) / 86400000);
 export const todayIn = (timezone) => new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
 export const validDay = (value) => /^\d{4}-\d{2}-\d{2}$/.test(value || '') && !Number.isNaN(Date.parse(value));
+
+let pressed = false;
+for (const [type, now] of [['pointerdown', true], ['pointerup', false], ['pointercancel', false]]) document.addEventListener(type, () => { pressed = now; }, true);
+/** Attend que le clavier soit posé ailleurs, et le clic en cours fini : redessiner entre les deux le ferait manquer. */
+function afterwards(run) {
+  const soon = () => setTimeout(run);
+  if (pressed) document.addEventListener('pointerup', soon, { once: true, capture: true }); else soon();
+}
+/**
+ * Champ de date. Tapée au clavier, une date passe par d'autres avant d'être entière : elle n'est donnée à `done(jour)`
+ * qu'avec Entrée, ou en quittant le champ ; choisie à la souris ou au doigt, tout de suite. '' : on l'a effacée. Une
+ * date incomplète ou hors bornes ne l'est pas : le champ reprend la dernière, ou `wrong()` dit quoi faire. `done` rend
+ * false, ou sa promesse, quand la date n'a pas été gardée.
+ */
+export function dateField(attrs, done, wrong = null) {
+  let last = attrs.value ?? '';
+  let typed = false;
+  const give = async () => {
+    typed = false;
+    const { value } = field;
+    if (!field.checkValidity()) { if (wrong) wrong(); else field.value = last; return; }
+    if (value === last) return;
+    const before = last;
+    last = value;
+    if (await done(value) === false) last = before;
+  };
+  const field = h('input', { class: 'field', type: 'date', ...attrs,
+    onkeydown: (event) => { if (event.key === 'Enter') { event.preventDefault(); give(); } else if (event.key !== 'Tab') typed = true; },
+    onchange: () => { if (!typed) give(); },
+    onblur: () => { if (typed) afterwards(give); } });
+  return field;
+}
+
 export const shortDay = new Intl.DateTimeFormat('fr-FR', { day: 'numeric', month: 'short', timeZone: 'UTC' });
 export const longDay = new Intl.DateTimeFormat('fr-FR', { weekday: 'long', day: 'numeric', month: 'long', timeZone: 'UTC' });
 export const longYear = new Intl.DateTimeFormat('fr-FR', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });

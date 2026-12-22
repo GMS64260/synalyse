@@ -32,6 +32,8 @@ use crate::{AppState, ids, ingest};
 const PASS: &str = "x-synalyse-pass";
 /// Un mot de passe ouvre le lien pour une journée.
 const PASS_HOURS: i32 = 24;
+/// Laissez-passer vivants d'un mot de passe : au-delà, les plus anciens s'en vont.
+const MAX_PASSES: i64 = 1000;
 /// Notes rendues avec une analyse.
 const MAX_NOTES: i64 = 200;
 
@@ -311,6 +313,12 @@ pub async fn unlock(
         )
         .await?
         .get(0);
+    tx.execute(
+        "DELETE FROM share_passes WHERE token_hash IN (
+             SELECT token_hash FROM share_passes WHERE password_id = $1 ORDER BY expires_at DESC, token_hash OFFSET $2)",
+        &[&row.get::<_, i64>(0), &MAX_PASSES],
+    )
+    .await?;
     tx.commit().await?;
     Ok(private(Json(SharedPass { pass, expires_at })))
 }

@@ -13,6 +13,8 @@ const page = document.getElementById('partage');
 const AT_ONCE = 2;
 /** Un écran laissé ouvert se tient à jour, au rythme où le serveur refait ses réponses. */
 const AGAIN = 30 * 60 * 1000;
+/** Et réessaie plus tôt après une panne. */
+const SOON = 2 * 60 * 1000;
 
 // ——— Laissez-passer ———
 
@@ -44,6 +46,7 @@ function show(...content) {
   page.replaceChildren(...content.filter(Boolean));
   page.setAttribute('aria-busy', 'false');
 }
+const instant = new Intl.DateTimeFormat('fr-FR', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' });
 const plain = (title, ...content) => h('section', { class: 'slab shared-plain' }, h('h1', { text: title }), ...content);
 
 function dead() {
@@ -84,7 +87,11 @@ function board({ name, tabs, groups }) {
   const foot = h('div', { class: 'board-foot' });
   const drawFoot = () => {
     const all = [...new Set(cards.flatMap((card) => card.notes()))];
-    foot.replaceChildren(...(all.length ? [h('ul', { class: 'notes' }, all.map((text) => h('li', { text })))] : []));
+    const oldest = cards.filter((card) => card.failed && card.view).map((card) => card.answer.computed_at).toSorted()[0];
+    foot.replaceChildren(...[
+      all.length ? h('ul', { class: 'notes' }, all.map((text) => h('li', { text }))) : null,
+      oldest ? h('p', { class: 'hint', role: 'status', text: fr(`La mise à jour n’a pas abouti : des chiffres datent du ${instant.format(new Date(oldest))}. Elle se refera seule.`) }) : null,
+    ].filter(Boolean));
   };
   const made = new Map(tiles.map((tile) => {
     const card = tileCard({
@@ -133,7 +140,10 @@ async function enter() {
   } catch (error) { if (error.status === 404) dead(); else broken(error); }
 }
 
-setInterval(() => { if (document.visibilityState === 'visible') for (const card of cards) if (card.view && card.el.isConnected) card.load(); }, AGAIN);
+setInterval(() => {
+  if (document.visibilityState !== 'visible') return;
+  for (const card of cards) if (card.at && card.el.isConnected && !card.busy() && now() - card.at >= (card.failed ? SOON : AGAIN)) card.load(false, { keep: true });
+}, 60 * 1000);
 
 // Dans une page d'un autre site, le cadre peut prendre la hauteur de son contenu : il suffit d'écouter ce message.
 if (window !== window.parent) {

@@ -14,7 +14,7 @@ import { FILTER_NAMES, INTERVALS, PERIODS } from './labels.js';
 import { shareDialog } from './liens.js';
 import { savedList, signature } from './liste.js';
 import { noteBook, noteLinks, readNotes } from './notes.js';
-import { api, count, daysBetween, download, fileName, fr, h, packed, todayIn, unpacked, validDay } from './ui.js';
+import { api, count, dateField, daysBetween, download, fileName, fr, h, packed, todayIn, unpacked } from './ui.js';
 
 const KINDS = [['trends', 'Tendances : un chiffre qui évolue'], ['stickiness', 'Assiduité : qui revient, et combien'], ['lifecycle', 'Cycle de vie : qui arrive, qui part']];
 const TARGETS = [['site', 'Tout le site'], ['page', 'Une page'], ['event', 'Un événement'], ['goal', 'Un objectif']];
@@ -374,16 +374,14 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, focus = null, 
     const people = draft.kind !== 'trends' || draft.series.some((one) => one.math.startsWith('active_'));
     const steps = INTERVALS.filter(([key]) => key !== 'hour' || (!exempt && !people));
     const charts = draft.kind === 'trends' ? [...CHARTS, ['Qui additionnent', SUMS]] : CHARTS.filter(([key]) => ['line', 'bars', 'table'].includes(key));
-    const day = (key, label) => h('label', { class: 'setting' }, h('span', { text: label }), h('input', { class: 'field', type: 'date', name: key, value: draft.period[key], onchange: (event) => {
-      // Une année tapée chiffre par chiffre passe par l'an 2, 20 et 202.
-      if (!validDay(event.target.value) || event.target.value < '2000') return;
-      const next = { ...draft.period, [key]: event.target.value };
+    const day = (key, label) => h('label', { class: 'setting' }, h('span', { text: label }), dateField({ name: key, value: draft.period[key], min: '2000-01-01', max: '2100-12-31', required: true }, (value) => {
+      if (ctx.stale()) return;
+      const next = { ...draft.period, [key]: value };
       // Une date qui passe l'autre l'entraîne : la période reste toujours lisible.
-      if (next.from > next.to) next[key === 'from' ? 'to' : 'from'] = event.target.value;
+      if (next.from > next.to) next[key === 'from' ? 'to' : 'from'] = value;
       draft.period = next;
-      for (const side of ['from', 'to']) controls.querySelector(`[name="${side}"]`).value = next[side];
-      touched(key, { typed: true });
-    } }));
+      touched(key, { shape: true });
+    }));
     controls.replaceChildren(...[
       pick('period', 'Période', PERIODS, custom ? 'custom' : draft.period, (value) => { draft.period = value === 'custom' ? { from: answer?.from ?? recentDay(30), to: answer?.to ?? recentDay(0) } : value; }),
       custom ? day('from', 'Du') : null, custom ? day('to', 'Au') : null,

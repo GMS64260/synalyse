@@ -13,7 +13,8 @@ use tokio_postgres::GenericClient;
 use crate::analysis::board::{self, Content, Group, Height, Settings, Tile};
 use crate::analysis::insight::{Condition, Query};
 use crate::audit;
-use crate::authz::{Access, Rights, Shown};
+use crate::auth::Principal;
+use crate::authz::{self, Access, Rights, Shown};
 use crate::error::AppError;
 use crate::ids;
 
@@ -37,7 +38,12 @@ pub struct Cited {
     pub name: String,
     /// None : écrite par une version plus récente de Synalyse.
     pub query: Option<Query>,
+    /// Règle de chaque objectif qu'elle compte. Un objectif supprimé n'y est plus.
+    pub goals: Vec<Rule>,
 }
+
+/// Règle d'un objectif : son numéro, son type et ce qu'il vise.
+pub type Rule = (i64, String, String);
 
 /// Ce qu'un lien fait d'une tuile d'analyse.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,12 +83,27 @@ impl Board {
                 &[&content.insights().into_iter().collect::<Vec<_>>(), &org],
             )
             .await?;
-        let cited = |row: &tokio_postgres::Row| {
+        let mut cited: BTreeMap<i64, Cited> = BTreeMap::new();
+        for row in &rows {
             let query = serde_json::from_value(row.get(4)).ok();
-            let cited = Cited { project: row.get(1), site: row.get(2), exempt: row.get(5), name: row.get(3), query };
-            (row.get(0), cited)
+            let (project, site, exempt, name) = (row.get(1), row.get(2), row.get(5), row.get(3));
+            cited.insert(row.get(0), Cited { project, site, exempt, name, query, goals: Vec::new() });
+        }
+        let counted = |one: &Cited| -> Vec<i64> {
+            one.query.iter().flat_map(Query::series).filter_map(|series| series.goal).collect()
         };
-        Ok(Self { name, cited: rows.iter().map(cited).collect(), content })
+        let goals: Vec<i64> = cited.values().flat_map(counted).collect();
+        if !goals.is_empty() {
+            let text =
+                "SELECT id, kind, value, project_id FROM goals WHERE id = ANY($1) AND deleted_at IS NULL ORDER BY id";
+            let rows = client.query(text, &[&goals]).await?;
+            for one in cited.values_mut() {
+                let its = counted(one);
+                let its = rows.iter().filter(|row| row.get::<_, i64>(3) == one.project && its.contains(&row.get(0)));
+                one.goals = its.map(|row| (row.get(0), row.get(1), row.get(2))).collect();
+            }
+        }
+        Ok(Self { name, cited, content })
     }
 
     pub fn cited(&self, tile: &Tile) -> Option<&Cited> {
@@ -108,8 +129,17 @@ impl Board {
         if !query.sensitive() && !board::personal(&filters) {
             return State::Open;
         }
-        let seal = seal(cited.project, query, &filters);
+        let seal = seal(cited, query, &filters);
         if approved.contains(&seal) { State::Approved(seal) } else { State::Sensitive(seal) }
+    }
+
+    /// Parmi les empreintes acceptées, celles qui valent encore, quel que soit le site : une analyse modifiée ou
+    /// retirée perd la sienne.
+    pub fn still(&self, approved: &[String]) -> Vec<String> {
+        let states = self.content.tiles().map(|tile| self.state(tile, approved));
+        let kept: BTreeSet<String> =
+            states.filter_map(|state| if let State::Approved(seal) = state { Some(seal) } else { None }).collect();
+        kept.into_iter().collect()
     }
 }
 
@@ -139,6 +169,37 @@ pub async fn live(client: &impl GenericClient, shown: Shown) -> Result<Option<Li
     Ok(open.map(|open| Live { open }))
 }
 
+/// Liens vivants, et chaque analyse qu'ils montrent.
+const SHOWN: &str = "FROM shares s
+    JOIN projects p ON p.id = s.project_id AND p.archived_at IS NULL
+    JOIN insights i ON i.deleted_at IS NULL AND (i.id = s.insight_id OR EXISTS (
+             SELECT 1 FROM dashboard_insights o JOIN dashboards d ON d.id = o.dashboard_id
+              WHERE o.dashboard_id = s.dashboard_id AND o.insight_id = i.id AND d.deleted_at IS NULL))
+   WHERE s.revoked_at IS NULL AND (s.until IS NULL OR s.until >= (now() AT TIME ZONE p.timezone)::date)";
+
+/// Vrai si un lien vivant montre une analyse qui compte cet objectif : son nom et sa règle s'y lisent.
+pub async fn counts(client: &impl GenericClient, project: i64, goal: i64) -> Result<bool, AppError> {
+    let text = format!(
+        "SELECT EXISTS (SELECT 1 {SHOWN} AND i.project_id = $1
+            AND i.query -> 'series' @> jsonb_build_array(jsonb_build_object('goal', $2::bigint)))"
+    );
+    Ok(client.query_one(&text, &[&project, &goal]).await?.get(0))
+}
+
+/// Vrai si un lien vivant donne à lire les notes de ce site, ou celles de cette seule analyse.
+pub async fn tells(client: &impl GenericClient, project: i64, insight: Option<i64>) -> Result<bool, AppError> {
+    let text = format!(
+        "SELECT EXISTS (SELECT 1 {SHOWN} AND i.project_id = $1 AND s.notes AND ($2::bigint IS NULL OR i.id = $2))"
+    );
+    Ok(client.query_one(&text, &[&project, &insight]).await?.get(0))
+}
+
+/// Retient une écriture sur le site de `access` quand elle change ce que montre un lien vivant.
+pub async fn retain(client: &impl GenericClient, principal: &Principal, access: &Access) -> Result<(), AppError> {
+    let (org, project) = access.org_id.zip(access.project_id).ok_or(AppError::NotFound)?;
+    may_change(&authz::rights(client, principal, org, &[project]).await?, [project])
+}
+
 /// Refuse une écriture qui changerait ce que montre un lien vivant à qui n'en gère pas les liens : ce que voit le
 /// public se décide depuis une session, par une personne de l'organisation.
 pub fn may_change(rights: &HashMap<i64, Rights>, sites: impl IntoIterator<Item = i64>) -> Result<(), AppError> {
@@ -147,8 +208,8 @@ pub fn may_change(rights: &HashMap<i64, Rights>, sites: impl IntoIterator<Item =
         return Ok(());
     }
     Err(AppError::Closed(
-        "Un lien de partage la montre au public : seule une personne de l'organisation, connectée à son compte, peut \
-         changer ce qu'il montre."
+        "Un lien de partage le montre au public : seule une personne qui gère les liens de chaque site montré, connectée \
+         à son compte, peut changer ce qu'il montre."
             .into(),
     ))
 }
@@ -158,22 +219,42 @@ pub fn needs_password() -> AppError {
     AppError::bad("Un site mesuré sans bandeau de consentement ne se partage qu'avec un mot de passe.")
 }
 
-/// Coupe tous les liens qui montrent un site : son mode de mesure change, et ce qu'ils laisseraient voir avec lui.
-pub async fn cut(client: &impl GenericClient, access: &Access, project: i64) -> Result<(), AppError> {
-    let rows = client
-        .query(
-            "UPDATE shares s SET revoked_at = now()
-              WHERE s.revoked_at IS NULL
-                AND (s.project_id = $1 OR s.dashboard_id IN (
-                         SELECT o.dashboard_id FROM dashboard_insights o JOIN insights i ON i.id = o.insight_id
-                          WHERE i.project_id = $1))
-             RETURNING s.id",
-            &[&project],
-        )
-        .await?;
-    for row in rows {
-        let entry = access.audit("share.revoke").target("share", row.get::<_, i64>(0));
-        audit::record(client, entry.after(json!({ "reason": "exempt_mode" }))).await?;
+/// Ce qui coupe des liens.
+pub enum Cut {
+    /// On coupe ce lien.
+    One(i64),
+    /// Ce qu'ils montrent est supprimé.
+    Gone(Shown),
+    /// Le mode de mesure de ce site change, et ce qu'ils laisseraient voir avec lui.
+    Mode(i64),
+}
+
+/// Coupe des liens pour de bon : leurs mots de passe, avec le nom de qui les a reçus, et ce qu'ils ont ouvert n'ont
+/// plus de raison d'être gardés.
+pub async fn cut(client: &impl GenericClient, access: &Access, what: Cut) -> Result<(), AppError> {
+    let (which, id, reason) = match what {
+        Cut::One(id) => ("s.id = $1", id, None),
+        Cut::Gone(Shown::Dashboard(id)) => ("s.dashboard_id = $1", id, Some("deleted")),
+        Cut::Gone(Shown::Insight(id)) => ("s.insight_id = $1", id, Some("deleted")),
+        Cut::Mode(project) => (
+            "(s.project_id = $1 OR s.dashboard_id IN (
+                 SELECT o.dashboard_id FROM dashboard_insights o JOIN insights i ON i.id = o.insight_id
+                  WHERE i.project_id = $1 AND i.deleted_at IS NULL))",
+            project,
+            Some("exempt_mode"),
+        ),
+    };
+    let text = format!(
+        "WITH cut AS (UPDATE shares s SET revoked_at = now() WHERE s.revoked_at IS NULL AND {which} RETURNING s.id),
+              emptied AS (DELETE FROM share_passwords WHERE share_id IN (SELECT id FROM cut))
+         SELECT id FROM cut ORDER BY id"
+    );
+    for row in client.query(&text, &[&id]).await? {
+        let mut entry = access.audit("share.revoke").target("share", row.get::<_, i64>(0));
+        if let Some(reason) = reason {
+            entry = entry.after(json!({ "reason": reason }));
+        }
+        audit::record(client, entry).await?;
     }
     Ok(())
 }
@@ -206,16 +287,19 @@ pub fn password_hash(typed: &str) -> [u8; 32] {
     ids::sha256(&[b"synalyse:partage:mot-de-passe", text.as_bytes()])
 }
 
-/// Empreinte de ce qu'une analyse lit : son site, ses séries, sa répartition et toutes ses conditions. La période, le
-/// pas, la comparaison et l'affichage n'y changent rien.
-pub fn seal(project: i64, query: &Query, filters: &[Condition]) -> String {
+/// Empreinte de ce qu'une analyse lit : son site, ses séries, la règle de leurs objectifs, sa répartition et toutes ses
+/// conditions. La période, le pas, la comparaison et l'affichage n'y changent rien.
+fn seal(cited: &Cited, query: &Query, filters: &[Condition]) -> String {
     let mut read = json!(query);
     if let Value::Object(fields) = &mut read {
         for free in ["period", "interval", "compare", "look"] {
             fields.remove(free);
         }
     }
-    ids::hex(&ids::sha256(&[b"synalyse:partage", json!([project, read, filters]).to_string().as_bytes()]))
+    ids::hex(&ids::sha256(&[
+        b"synalyse:partage",
+        json!([cited.project, read, cited.goals, filters]).to_string().as_bytes(),
+    ]))
 }
 
 #[cfg(test)]
@@ -229,7 +313,8 @@ mod tests {
     fn board(definition: Value, settings: Value) -> Board {
         let content = json!({ "settings": settings, "groups": [{ "id": "g1", "tiles": [{ "id": "t1", "insight": 7 }, { "id": "t2", "insight": 8 }] }] });
         let (site, name) = ("Site".into(), "Visites".into());
-        let cited = Cited { project: 3, site, exempt: false, name, query: Some(query(definition)) };
+        let goals = vec![(4, "page".to_string(), "/merci".to_string())];
+        let cited = Cited { project: 3, site, exempt: false, name, query: Some(query(definition)), goals };
         Board {
             name: "Essai".into(),
             content: serde_json::from_value(content).unwrap(),
@@ -260,6 +345,8 @@ mod tests {
         }
         let sum = json!({ "kind": "trends", "series": [{ "events": ["Achat"], "math": "sum", "property": { "on": "event", "key": "prix" } }] });
         assert!(matches!(state(sum, json!({}), &[]), State::Sensitive(_)), "un calcul sur une propriété");
+        let page = json!({ "kind": "trends", "series": [{ "page": "/clients/jeanne-martin" }] });
+        assert!(matches!(state(page, json!({}), &[]), State::Sensitive(_)), "une série posée sur une page la nomme");
         let plain = || json!({ "kind": "trends", "series": [{}] });
         let person = json!({ "filters": [{ "on": "person", "key": "email", "op": "is", "values": ["a@b.fr"] }] });
         assert!(matches!(state(plain(), person, &[]), State::Sensitive(_)), "une condition du tableau");
@@ -298,5 +385,22 @@ mod tests {
         assert!(matches!(state(by(json!({})), filter, &approved), State::Sensitive(_)), "une condition de plus");
         let other = json!({ "breakdown": { "by": [{ "on": "page", "key": "title" }] } });
         assert!(matches!(state(by(other), json!({}), &approved), State::Sensitive(_)), "une autre répartition");
+    }
+
+    #[test]
+    fn an_approval_falls_with_the_rule_of_a_goal() {
+        let mut board = board(
+            json!({ "kind": "trends", "series": [{ "goal": 4 }], "breakdown": { "by": [{ "on": "page", "key": "path" }] } }),
+            json!({}),
+        );
+        let read = |board: &Board, approved: &[String]| board.state(board.content.tile("t1").unwrap(), approved);
+        let State::Sensitive(seal) = read(&board, &[]) else { panic!("fermée") };
+        let approved = [seal.clone(), "retirée".to_string()];
+        assert_eq!(board.still(&approved), [seal]);
+        board.cited.get_mut(&7).unwrap().goals[0] = (4, "page_prefix".into(), "/clients/".into());
+        assert!(matches!(read(&board, &approved), State::Sensitive(_)), "l'objectif vise autre chose");
+        board.cited.get_mut(&7).unwrap().goals.clear();
+        assert!(matches!(read(&board, &approved), State::Sensitive(_)), "supprimé");
+        assert!(board.still(&approved).is_empty());
     }
 }

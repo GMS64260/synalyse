@@ -885,9 +885,12 @@ impl Query {
     }
 
     /// Vrai si l'analyse ne peut sortir par un lien de partage qu'avec l'accord d'un administrateur : elle lit ce qui
-    /// peut nommer quelqu'un, ou se répartit par une valeur que le site n'a pas choisie de montrer (page, campagne).
+    /// peut nommer quelqu'un, se pose sur une page dont elle donne l'adresse, ou se répartit par une valeur que le site
+    /// n'a pas choisi de montrer (page, campagne).
     pub fn sensitive(&self) -> bool {
-        self.reads_people() || self.split().0.iter().any(|one| !one.common())
+        self.reads_people()
+            || self.series().iter().any(|one| one.page.is_some())
+            || self.split().0.iter().any(|one| !one.common())
     }
 
     /// Séries qui portent des conditions à elles.

@@ -65,7 +65,8 @@ export function tileCard({ ask, queue, goalsOf, marksOf, open, href, done, lost 
   const head = h('header', {}, h('div', { class: 'tile-title' }, title, site), tools);
   const body = h('div', { class: 'tile-body', tabindex: '-1' });
   const el = h('article', { class: 'tile slab' }, head, body);
-  const card = { el, tools, tile: null, insight: null, answer: null, view: null, failed: false };
+  // `at` : instant du dernier essai ; `failed` : il a échoué, même si la réponse d'avant est encore là.
+  const card = { el, tools, tile: null, insight: null, answer: null, view: null, failed: false, at: null };
   let common = {}; let wanted = null; let asked = null; let request = null;
 
   const message = (text, ...actions) => h('div', { class: 'empty' }, h('p', { text: fr(text) }), actions.length ? h('div', { class: 'row-actions' }, actions) : null);
@@ -116,7 +117,8 @@ export function tileCard({ ask, queue, goalsOf, marksOf, open, href, done, lost 
     seen.observe(el);
   };
 
-  card.load = async (refresh = false) => {
+  /** Calcule. `keep` : une panne laisse la réponse d'avant, pour un écran qui se tient à jour seul. */
+  card.load = async (refresh = false, { keep = false } = {}) => {
     if (!wanted) return;
     seen.unobserve(el);
     request?.abort();
@@ -139,12 +141,13 @@ export function tileCard({ ask, queue, goalsOf, marksOf, open, href, done, lost 
       draw();
     } catch (error) {
       if (request !== mine || error.name === 'AbortError') return;
-      card.answer = card.view = null;
       card.failed = true;
+      if (keep && card.view && (!error.status || error.status >= 500)) return;
+      card.answer = card.view = null;
       if (error.status === 401) return lost(error);
       say(error.status === 404 ? 'Cette analyse n’est plus disponible.' : error.message, ...(!error.status || error.status >= 500 ? [again()] : []));
     } finally {
-      if (request === mine) { request = null; body.classList.remove('pending'); done(card); }
+      if (request === mine) { request = null; card.at = Date.now(); body.classList.remove('pending'); done(card); }
     }
   };
 

@@ -64,4 +64,4 @@ La liste d'un site rappelle dans `elsewhere` les tableaux d'autres sites qui mon
 
 Le journal d'audit garde la création, la suppression, et les modifications qui changent ce que le tableau donne à lire : son nom, ses analyses, ses conditions. Déplacer une tuile n'y laisse rien.
 
-Tant qu'un [lien](partage.md) montre le tableau (`shared`), seul un membre, par sa session, peut le modifier.
+Tant qu'un [lien](partage.md) montre le tableau (`shared`), seul un membre, par sa session, peut le modifier ou le supprimer.

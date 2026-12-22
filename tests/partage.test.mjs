@@ -85,6 +85,7 @@ test('un lien ouvre une analyse sans compte, et ne dit rien de ses conditions', 
   assert.equal((await ok('PATCH', one, { until: '2020-01-01' })).expired, true);
   await closed('échu');
   assert.equal((await ok('PATCH', one, { until: null })).until, null);
+  for (const until of ['-5000-01-01', '+200000-01-01', '1999-12-31']) await refused(400, 'PATCH', one, { until });
   assert.equal((await open(link.token)).status, 200, 'rouvert');
   assert.equal((await open(link.token, null, '/tiles/t2/report')).status, 404, 'aucune autre tuile');
   await ok('DELETE', at(site, `insights/${id}`));
@@ -275,4 +276,118 @@ test('la page d\'un lien ne se garde pas, ne se référence pas, et ne s\'encadr
   const unknown = await page(UNKNOWN);
   assert.deepEqual([unknown.status, unknown.headers.get('x-frame-options'), unknown.text], [404, 'DENY', closed.text]);
   assert.equal((await fetch(`${BASE}/assets/partage.html`)).status, 404);
+});
+
+test('changer la règle d\'un objectif referme l\'analyse qu\'on avait acceptée', async () => {
+  const rule = (kind, value) => ({ name: 'Tarifs vus', kind, value });
+  const goal = await ok('POST', at(site, 'goals'), rule('page', '/tarifs'));
+  const id = await save(site, trends({ series: [{ goal: goal.id }], ...by('page', 'path') }), 'Objectif par page');
+  const { share: link } = await share(site, { insight_id: id });
+  const accept = (from) => ok('PUT', at(site, `shares/${link.id}/approvals/${from.sensitive[0].seal}`));
+  await accept(link);
+  assert.deepEqual((await report(link.token)).body.answer.lines.map((line) => line.labels), [['/tarifs']]);
+  await ok('PUT', at(site, `goals/${goal.id}`), { ...rule('page', '/tarifs'), name: 'Nouveau nom' });
+  assert.equal((await report(link.token)).status, 200, 'son nom n’y change rien');
+  await ok('PUT', at(site, `goals/${goal.id}`), rule('page_prefix', '/'));
+  assert.equal((await report(link.token)).status, 404);
+  const [seen] = (await ok('GET', at(site, `shares?insight=${id}`))).shares;
+  assert.equal(seen.sensitive[0].approved, false);
+  await accept(seen);
+  assert.equal((await report(link.token)).status, 200);
+  await ok('DELETE', at(site, `goals/${goal.id}`));
+  assert.equal((await report(link.token)).status, 404, 'supprimé');
+});
+
+test('une série posée sur une page attend un accord : la page publique en donnerait l\'adresse', async () => {
+  const { share: link } = await share(site, { insight_id: await save(site, trends({ series: [{ page: '/clients/jeanne-martin' }] }), 'Une page') });
+  assert.equal(link.sensitive.length, 1);
+  assert.ok(!JSON.stringify((await open(link.token)).body).includes('jeanne'));
+});
+
+test('ni jeton ni objectif ni note ne changent ce que lit le public, et ne suppriment ce qu\'il voit', async () => {
+  const project = await newProject(cookie);
+  const { token } = await newToken(cookie, project.id, 'admin');
+  const auth = { token };
+  const goal = await ok('POST', at(project, 'goals'), { name: 'Achat', kind: 'event', value: 'Achat' }, auth);
+  const free = await ok('POST', at(project, 'goals'), { name: 'Autre', kind: 'event', value: 'Autre' }, auth);
+  const [id, other] = [await save(project, trends({ series: [{ goal: goal.id }] })), await save(project, trends())];
+  const note = await ok('POST', at(project, 'annotations'), { at: '2026-11-05', text: 'Avant' }, auth);
+  const board = await create(project, [{ id: 'a', insight: id }]);
+  const { share: link } = await share(project, { dashboard_id: board.id });
+  const written = { name: 'Texte du jeton', kind: 'event', value: 'Achat' };
+  assert.match((await refused(403, 'PUT', at(project, `goals/${goal.id}`), written, auth)).message, /lien de partage/);
+  await refused(403, 'DELETE', at(project, `goals/${goal.id}`), undefined, auth);
+  await ok('PUT', at(project, `goals/${free.id}`), written, auth);
+  await refused(403, 'DELETE', at(project, `insights/${id}`), undefined, auth);
+  await refused(403, 'DELETE', at(project, `dashboards/${board.id}`), undefined, auth);
+  // Les notes ne sont retenues que si le lien les donne, et seulement là où il les donne.
+  await ok('PUT', at(project, `annotations/${note.id}`), { at: '2026-11-05', text: 'Encore libre' }, auth);
+  await ok('PATCH', at(project, `shares/${link.id}`), { notes: true });
+  await refused(403, 'POST', at(project, 'annotations'), { at: '2026-11-06', text: 'Par jeton' }, auth);
+  await refused(403, 'POST', at(project, 'annotations'), { at: '2026-11-06', text: 'Par jeton', insight_id: id }, auth);
+  await refused(403, 'PUT', at(project, `annotations/${note.id}`), { at: '2026-11-05', text: 'Par jeton', insight_id: other }, auth);
+  await refused(403, 'DELETE', at(project, `annotations/${note.id}`), undefined, auth);
+  const theirs = await ok('POST', at(project, 'annotations'), { at: '2026-11-06', text: 'Ailleurs', insight_id: other }, auth);
+  await refused(403, 'PUT', at(project, `annotations/${theirs.id}`), { at: '2026-11-06', text: 'Ici' }, auth);
+  await ok('PUT', at(project, `goals/${goal.id}`), { ...written, name: 'Par une membre' });
+  await ok('POST', at(project, 'annotations'), { at: '2026-11-07', text: 'Par une membre' });
+  assert.deepEqual((await report(link.token, 'a')).body.notes.map((one) => one.text), ['Par une membre', 'Encore libre']);
+});
+
+test('supprimer ce que montre un lien le coupe, et n\'en garde aucun mot de passe', { skip: !PSQL }, async () => {
+  const project = await newProject(cookie);
+  const id = await save(project, trends());
+  const board = await create(project, [{ id: 'a', insight: id }]);
+  const links = [(await share(project, { insight_id: id, locked: true })).share, (await share(project, { dashboard_id: board.id, locked: true })).share];
+  await ok('DELETE', at(project, `dashboards/${board.id}?insights=true`));
+  // Refuse de passer si un mot de passe reste, ou si un lien n'est pas coupé.
+  await sql(`SELECT 1 / (CASE WHEN count(*) = 0 THEN 1 ELSE 0 END) FROM share_passwords WHERE share_id IN (${links.map((one) => one.id)});
+    SELECT 1 / (CASE WHEN count(*) = 2 THEN 1 ELSE 0 END) FROM shares WHERE id IN (${links.map((one) => one.id)}) AND revoked_at IS NOT NULL;`);
+  assert.deepEqual((await journal(project)).slice(0, 2).map((e) => [e.action, e.after]), Array(2).fill(['share.revoke', { reason: 'deleted' }]));
+});
+
+test('un lien d\'un site sans bandeau ne lit jamais la journée en cours, et montre « hier » comme l\'écran', async () => {
+  const project = await newProject(cookie, { exempt: true });
+  const day = (n) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Paris' }).format(new Date(Date.now() + n * 86_400_000));
+  const visits = (n, count) => Array.from({ length: count }, (_, i) => ({ ts: Date.parse(`${day(n)}T00:00:01Z`) + i * 1000, visitor: `j${n}v${i}`, u: 'https://demo.test/' }));
+  assert.equal((await importEvents({ cookie }, project.id, [...visits(0, 7), ...visits(-1, 3), ...visits(-2, 5)].filter((one) => one.ts < Date.now()))).body.rejected, 0);
+  const sessions = (extra) => ({ kind: 'trends', series: [{ math: 'sessions' }], ...extra });
+  const read = async (query) => {
+    const id = await save(project, sessions(query), 'Visites');
+    const { share: link, password } = await share(project, { insight_id: id, locked: true });
+    const { body: { pass } } = await unlock(link.token, password);
+    const res = await report(link.token, 't1', pass);
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    return [res.body.answer, await ok('GET', at(project, `insights/${id}/report`))];
+  };
+  for (const [period, more] of [[{ from: day(0), to: day(30) }, {}], [{ from: day(0), to: day(30) }, { interval: 'week' }], [{ from: day(0), to: day(30) }, { interval: 'month' }], [{ from: day(1), to: day(30) }, { compare: 'previous' }], [{ from: day(7), to: day(37) }, { compare: 'previous', interval: 'week' }]]) {
+    const [answer] = await read({ period, ...more });
+    const [line] = answer.lines;
+    assert.deepEqual([line.values.filter((value) => value !== null), line.total, line.previous?.values.filter((value) => value !== null) ?? []], [[], null, []], JSON.stringify([period, more]));
+  }
+  const [shared, own] = await read({ period: 'yesterday' });
+  assert.deepEqual([shared.from, shared.to, shared.lines[0].total], [day(-1), day(-1), own.lines[0].total]);
+  const [running] = await read({ period: { from: day(-2), to: day(30) } });
+  assert.equal(running.to, day(-1));
+});
+
+test('un accord sur un site laisse ceux des autres sites, même fermés à qui le donne', { skip: !PSQL }, async () => {
+  const other = await newProject(cookie);
+  const board = await create(site, [{ id: 'a', insight: await save(site, trends(by('page', 'path')), 'Pages A') }, { id: 'b', insight: await save(other, trends(by('page', 'path')), 'Pages B') }]);
+  const { share: link } = await share(site, { dashboard_id: board.id });
+  const seal = (name) => link.sensitive.find((one) => one.name === name).seal;
+  await ok('PUT', at(other, `shares/${link.id}/approvals/${seal('Pages B')}`));
+  const email = `accord-${Date.now()}@synalyse.test`;
+  await sql(`WITH u AS (INSERT INTO users (email, password_hash) SELECT '${email}', password_hash FROM users WHERE email = 'dev@synalyse.test' RETURNING id),
+      m AS (INSERT INTO memberships (org_id, user_id, role) SELECT ${site.org_id}, id, 'member' FROM u)
+    INSERT INTO project_memberships (project_id, user_id, role) SELECT p, id, r FROM u, (VALUES (${site.id}, 'admin'), (${other.id}, 'none')) AS t(p, r);`);
+  const theirs = { cookie: await login(email) };
+  try {
+    const closed = async () => (await open(link.token)).body.board.groups[0].tiles.map((tile) => tile.closed);
+    const approvals = at(site, `shares/${link.id}/approvals/${seal('Pages A')}`);
+    await ok('PUT', approvals, undefined, theirs);
+    assert.deepEqual(await closed(), [false, false]);
+    await ok('DELETE', approvals, undefined, theirs);
+    assert.deepEqual(await closed(), [true, false]);
+  } finally { await sql(`DELETE FROM users WHERE email = '${email}';`); }
 });

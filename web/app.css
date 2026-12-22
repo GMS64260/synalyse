@@ -262,7 +262,7 @@ button.key[aria-pressed="false"] i { background: var(--schiste); }
 .btn { background: var(--terre); color: #fff; border: 0; border-radius: 8px; padding: 10px 18px; min-height: 42px; font-weight: 700; justify-self: start; }
 a.btn { display: inline-flex; align-items: center; text-decoration: none; }
 .btn:hover { filter: brightness(1.08); }
-.btn[disabled] { opacity: 0.6; cursor: progress; }
+.btn[disabled], [aria-disabled="true"] { opacity: 0.6; cursor: progress; }
 .btn.quiet { background: none; color: var(--encre); border: 1px solid var(--schiste); font-weight: 600; }
 .error { color: var(--prune); font-size: 14px; min-height: 21px; }
 pre.snippet { background: var(--surface); border: 1px solid var(--schiste); border-radius: var(--rayon); padding: 16px; overflow-x: auto; font-size: 13px; line-height: 1.6; margin: 18px 0 12px; }
@@ -712,7 +712,7 @@ div.rec:hover { background: none; }
 .insight-settings.bare { padding: 0; gap: 10px; }
 .dialog select.field { text-overflow: ellipsis; }
 textarea.field { font: inherit; line-height: 1.5; resize: vertical; padding: 10px 12px; }
-.picks { display: grid; gap: 0; max-height: min(40vh, 340px); overflow-y: auto; overscroll-behavior: contain; border-block: 1px solid var(--schiste); }
+.picks { display: grid; grid-auto-rows: max-content; gap: 0; max-height: min(40vh, 340px); overflow-y: auto; overscroll-behavior: contain; border-block: 1px solid var(--schiste); }
 .picks .check { padding: 9px 2px; }
 .picks .check + .check { border-top: 1px solid var(--schiste); }
 .menu-items .danger { color: var(--prune); }

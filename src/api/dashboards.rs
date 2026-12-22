@@ -751,6 +751,9 @@ pub async fn delete(
         }
     }
     let tx = client.transaction().await?;
+    if share::live(&*tx, Shown::Dashboard(id)).await?.is_some() {
+        share::retain(&*tx, &principal, &access).await?;
+    }
     let gone =
         tx.execute("UPDATE dashboards SET deleted_at = now() WHERE id = $1 AND deleted_at IS NULL", &[&id]).await?;
     if gone == 0 {
@@ -758,8 +761,10 @@ pub async fn delete(
     }
     let before = json!({ "name": row.get::<_, String>(2) });
     audit::record(&*tx, access.audit("dashboard.delete").target("dashboard", id).before(before)).await?;
+    share::cut(&*tx, &access, share::Cut::Gone(Shown::Dashboard(id))).await?;
     let mut insights = Vec::new();
     for (insight, access) in alone {
+        insights::kept(&*tx, &principal, &access, insight).await?;
         let row = tx
             .query_opt(
                 "UPDATE insights i SET deleted_at = now()
@@ -796,8 +801,7 @@ pub async fn delete(
         (status = 200, description = "Les séries, et les bornes que le serveur a retenues.", body = Answer),
         (status = 400, description = "Réglage invalide (`bad_request`).", body = ErrorBody),
         (status = 409, description = "Enregistrée par une version plus récente de Synalyse (`conflict`).", body = ErrorBody),
-        (status = 422, description = "Trop de données à lire en une fois (`too_heavy`).", body = ErrorBody),
-        (status = 503, description = "Trop d'analyses en cours (`unavailable`).", body = ErrorBody),
+        (status = 503, description = "Calcul trop lourd (`too_heavy`), ou trop de calculs à la fois (`unavailable`).", body = ErrorBody),
     ),
     security(("session" = []), ("jeton" = ["read"]), ("jeton" = ["read_personal"]), ("jeton" = ["admin"]))
 )]

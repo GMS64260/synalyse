@@ -593,6 +593,13 @@ pub async fn lines(
     goal: Option<&Goal>,
     labels: Option<&[Vec<String>]>,
 ) -> Result<Drawn, AppError> {
+    if frame.buckets.void.len() == frame.buckets.starts.len() {
+        // Rien n'a commencé : il n'y a rien à lire.
+        let blank = frame.blank(series.math, false);
+        let (labels, lines) =
+            if frame.by.is_empty() { (vec![Vec::new()], vec![blank.clone()]) } else { Default::default() };
+        return Ok(Drawn { labels, lines, rest: None, blank, unread: 0 });
+    }
     if let Some(days) = series.math.window() {
         return rolling(client, scope, frame, series, goal, labels, days).await;
     }

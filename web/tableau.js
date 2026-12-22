@@ -12,7 +12,7 @@ import { shareDialog } from './liens.js';
 import { allNotes, noteBook, readNotes, writeNote } from './notes.js';
 import { safeUrl } from './texte.js';
 import { HEIGHTS, WIDTHS, lane, tileCard } from './tuile.js';
-import { api, count, download, fileName, fr, h, packed, toDay, todayIn, unpacked, validDay } from './ui.js';
+import { api, count, dateField, download, fileName, fr, h, packed, toDay, todayIn, unpacked, validDay } from './ui.js';
 
 /** Calculs demandés à la fois : ce que le serveur accorde à une organisation. */
 const AT_ONCE = 2;
@@ -29,8 +29,9 @@ function tried(text) {
 /** Deux réglages qui disent la même chose donnent le même texte. */
 const settled = ({ period = null, interval = null, filters = [] } = {}) => JSON.stringify([period, interval, filters.map(({ on, key, op, values = [] }) => [on, key, op, values])]);
 
-/** Montre un tableau. `access` : voir tableaux.js ; `editing` : ouvert en modification. */
-export function board(ctx, body, saved, access, { editing = ctx.params.has('modifier') } = {}) {
+/** Montre un tableau. `access` : voir tableaux.js ; `editing` : ouvert en modification ; `seen` : les réglages et le
+ *  groupe qu'on y regardait, quand il se rouvre sans que l'écran change. */
+export function board(ctx, body, saved, access, { editing = ctx.params.has('modifier'), seen = null } = {}) {
   const { project } = ctx;
   const url = urlOf(project.id, saved.id);
   const writable = access.canWrite && !saved.restricted;
@@ -38,9 +39,9 @@ export function board(ctx, body, saved, access, { editing = ctx.params.has('modi
   let { version, name, content } = saved;
   let kept = copyOf(content); // le dernier contenu que le serveur a accepté
   const insights = new Map(saved.insights.map((one) => [one.id, one]));
-  let view = saved.restricted ? null : tried(ctx.params.get('vue'));
+  let view = saved.restricted ? null : seen ? seen.view : tried(ctx.params.get('vue'));
   if (view && settled(view) === settled(content.settings)) view = null;
-  let shownGroup = ctx.params.get('groupe');
+  let shownGroup = seen ? seen.group : ctx.params.get('groupe');
   let printing = false;
   const undo = [];
   const cards = new Map();
@@ -48,6 +49,10 @@ export function board(ctx, body, saved, access, { editing = ctx.params.has('modi
   const goals = new Map();
   const books = new Map(); // les notes, un carnet par site
   const queue = lane(AT_ONCE);
+  /** L'écran s'en va, ou se refait : les calculs qui attendent n'ont plus personne à qui répondre. */
+  const quit = () => { window.removeEventListener('hashchange', left); for (const card of cards.values()) card.stop(); };
+  const left = () => { if (ctx.stale()) quit(); };
+  window.addEventListener('hashchange', left);
 
   const head = h('div', { class: 'insight-head' });
   const bar = h('div', { class: 'board-bar' });
@@ -204,7 +209,7 @@ export function board(ctx, body, saved, access, { editing = ctx.params.has('modi
         access.canWrite ? entry('Ajouter une note…', () => writeNote(bookOf(project.id), { day: todayIn(project.timezone), done: () => mark(project.id) })) : null,
         entry('Toutes les notes', () => allNotes(bookOf(project.id), { day: todayIn(project.timezone), done: () => mark(project.id) })),
         entry('Imprimer, ou enregistrer en PDF', print),
-        access.canShare && !saved.restricted ? entry('Partager…', () => shareDialog({ root: ctx.root, what: { dashboard_id: saved.id }, name, exempt: project.exempt_mode || cited().some((one) => siteOf(one.project_id).exempt_mode), done: (live) => { saved.shared = live; drawHead(); } })) : null,
+        access.canShare && !saved.restricted ? entry('Partager…', () => shareDialog({ root: ctx.root, what: { dashboard_id: saved.id }, name, exempt: project.exempt_mode || cited().some((one) => siteOf(one.project_id).exempt_mode) })) : null,
         access.canWrite ? entry('Dupliquer', duplicate) : null,
         access.sites.some((one) => one.id !== project.id && access.writes(one)) ? entry('Dupliquer pour un autre site…', duplicateFor) : null,
         writable ? entry('Supprimer…', remove, { class: 'danger' }) : null,
@@ -213,7 +218,7 @@ export function board(ctx, body, saved, access, { editing = ctx.params.has('modi
     head.replaceChildren(title, h('div', { class: 'insight-actions' }, actions));
   }
   const button = (key, text, onclick, attrs = {}) => h('button', { class: 'btn quiet', type: 'button', name: key, text, onclick, ...attrs });
-  let quiet = null; let typing = null;
+  let quiet = null;
   /** Une phrase courte, qui s'efface seule. */
   function tell(text) {
     clearTimeout(quiet);
@@ -230,17 +235,13 @@ export function board(ctx, body, saved, access, { editing = ctx.params.has('modi
     const select = (key, label, choices, value, set) => h('label', { class: 'setting' }, h('span', { text: label }), h('select', { class: 'field', name: key, onchange: (event) => set(event.target.value) },
       choices.map(([one, text]) => h('option', { value: one, text, selected: one === value }))));
     const change = (more) => { const next = { ...common(), ...more }; for (const key of Object.keys(next)) if (!next[key] || next[key].length === 0) delete next[key]; setView(next); };
-    const day = (key, label) => h('label', { class: 'setting' }, h('span', { text: label }), h('input', { class: 'field', type: 'date', name: key, value: period[key], onchange: (event) => {
-      const { value } = event.target;
-      if (!validDay(value) || value < '2000') return;
-      // La date se tape chiffre par chiffre : la barre ne se redessine pas sous les doigts.
-      clearTimeout(typing);
-      typing = setTimeout(() => {
-        const next = { ...common().period, [key]: value };
-        if (next.from > next.to) next[key === 'from' ? 'to' : 'from'] = value;
-        change({ period: next });
-      }, 500);
-    } }));
+    const day = (key, label) => h('label', { class: 'setting' }, h('span', { text: label }), dateField({ name: key, value: period[key], min: '2000-01-01', max: '2100-12-31', required: true }, (value) => {
+      if (ctx.stale()) return;
+      const next = { ...common().period, [key]: value };
+      // Une date qui passe l'autre l'entraîne : la période reste toujours lisible.
+      if (next.from > next.to) next[key === 'from' ? 'to' : 'from'] = value;
+      change({ period: next });
+    }));
     const analysed = !saved.restricted && tilesOf(content).some((tile) => tile.insight || tile.closed);
     bar.hidden = !analysed;
     if (!analysed) return bar.replaceChildren();
@@ -374,7 +375,8 @@ export function board(ctx, body, saved, access, { editing = ctx.params.has('modi
     try {
       const now = await api(url);
       if (ctx.stale()) return;
-      board(ctx, body, now, access, { editing });
+      quit();
+      board(ctx, body, now, access, { editing, seen: { view, group: shownGroup } });
       body.querySelector('.board-error').textContent = 'Ce tableau a été modifié ailleurs entre-temps. Voici sa dernière version : refaites votre changement.';
     } catch (error) { ctx.fail(body)(error); }
   }

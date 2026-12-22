@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_postgres::{GenericClient, Row};
@@ -19,7 +19,7 @@ use crate::auth::Principal;
 use crate::authz::{self, Access, On, Permission, Resource, Rights, Shown};
 use crate::error::{AppError, ErrorBody};
 use crate::ingest::clip;
-use crate::share::{self, Board, State as TileState};
+use crate::share::{self, Board, Cut, State as TileState};
 use crate::{AppState, audit, ids};
 
 /// Liens vivants d'un site.
@@ -398,9 +398,19 @@ async fn target(client: &impl GenericClient, project: i64, body: &NewShare) -> R
     Ok(shown)
 }
 
-/// Empreintes acceptées qui valent encore : celles d'analyses modifiées ou retirées s'en vont.
+/// Refuse un dernier jour que le calendrier de l'interface ne connaît pas.
+fn last_day(until: Option<NaiveDate>) -> Result<(), AppError> {
+    match until {
+        Some(day) if !(2000..=2100).contains(&day.year()) => {
+            Err(AppError::bad("Dernier jour attendu entre les années 2000 et 2100."))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Empreintes acceptées qui valent encore, y compris sur les sites que l'appelant ne lit pas.
 fn still(seen: &Seen, approved: &[String]) -> Vec<String> {
-    seen.sensitive(approved).into_iter().filter(|one| one.approved).map(|one| one.seal).collect()
+    seen.board.as_ref().map(|board| board.still(approved)).unwrap_or_default()
 }
 
 #[utoipa::path(
@@ -477,6 +487,7 @@ pub async fn create(
     let access =
         authz::check(&**client, &principal, On::Project(project), Permission::ManageShares, Resource::None).await?;
     let org = access.org_id.ok_or(AppError::NotFound)?;
+    last_day(body.until)?;
     let tx = client.transaction().await?;
     let shown = target(&*tx, project, &body).await?;
     let seen = Seen::load(&*tx, &principal, org, (project, shown)).await?;
@@ -560,6 +571,7 @@ pub async fn update(
     let access =
         authz::check(&**client, &principal, On::Project(project), Permission::ManageShares, Resource::Share(id))
             .await?;
+    last_day(body.until.flatten())?;
     let tx = client.transaction().await?;
     let (mut link, seen) = managed(&*tx, &principal, &access, id).await?;
     let before = link.traced();
@@ -607,10 +619,7 @@ pub async fn delete(
             .await?;
     let tx = client.transaction().await?;
     Link::find(&*tx, &access, id).await?;
-    tx.execute("UPDATE shares SET revoked_at = now() WHERE id = $1", &[&id]).await?;
-    // Coupé pour de bon : ses mots de passe, et ce qu'ils ont ouvert, n'ont plus de raison d'être gardés.
-    tx.execute("DELETE FROM share_passwords WHERE share_id = $1", &[&id]).await?;
-    audit::record(&*tx, access.audit("share.revoke").target("share", id)).await?;
+    share::cut(&*tx, &access, Cut::One(id)).await?;
     tx.commit().await?;
     Ok(Json(json!({ "deleted": id })))
 }

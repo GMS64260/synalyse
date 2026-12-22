@@ -21,7 +21,7 @@ use crate::exempt;
 use crate::report;
 use crate::store::pg::goals::{self, Goal};
 use crate::store::pg::trends::{self, Drawn, Frame, Kept, Line};
-use crate::store::{DayRange, Filters, QueryContext};
+use crate::store::{DayRange, Filters, QueryContext, day_start};
 
 /// Valeurs d'une réponse au plus, période comparée comprise : environ 400 Kio.
 const MAX_POINTS: usize = 40_000;
@@ -217,17 +217,20 @@ impl Plan {
         let asked = interval.or(query.interval().filter(|_| period.is_none()));
         let period = period.unwrap_or(query.period());
         let today = now.with_timezone(&scope.tz).date_naive();
-        let (span, until) = if finished {
-            let last = today - Duration::days(1);
-            let day = DayRange::new(last, last, scope.tz).ok_or_else(|| AppError::bad("Date invalide."))?;
-            (period.span(last), day.end)
-        } else {
-            (period.span(today), now)
-        };
+        let span = if finished { period.finished(today) } else { period.span(today) };
         let whole_days =
             scope.exempt || query.kind() != "trends" || query.series().iter().any(|s| s.math.window().is_some());
         let interval = period::interval(asked, span, whole_days);
-        let reference = query.compare().map(|compare| period.reference(span, interval, compare));
+        // Aucune de ses journées n'est finie : rien ne se lit, pas même ce qui la précède et qui serait aujourd'hui.
+        let early = finished && span.from >= today;
+        let reference = query.compare().filter(|_| !early).map(|compare| period.reference(span, interval, compare));
+        let until = if finished {
+            let day = if early { interval.start_day(span.from) } else { today };
+            let start = day_start(day, scope.tz).ok_or_else(|| AppError::bad("Date invalide."))?;
+            if early { start - Duration::seconds(1) } else { start }
+        } else {
+            now
+        };
         let plan = Self { scope, query, goals, filters, extra, interval, span, reference, now: until, asked: now };
         plan.bounded()?;
         Ok(plan)

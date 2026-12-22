@@ -8,33 +8,44 @@ let opened = 0;
 /**
  * Ouvre une fenêtre. `content` : ses éléments ; `submit`, le texte du bouton qui valide, et `run`, ce qu'il fait : la
  * fenêtre reste ouverte, avec la raison, si `run` échoue ; s'il rend une fonction, elle s'exécute une fois la fenêtre
- * fermée. Sans `submit`, elle ne fait que se fermer.
+ * fermée. Pendant l'envoi, elle ne se ferme pas : « Annuler » n'annulerait rien. Sans `submit`, elle ne fait que se
+ * fermer.
  */
 export function dialog(title, content, { submit = null, run = null, danger = false } = {}) {
   const back = document.activeElement;
   const error = h('p', { class: 'error', role: 'alert' });
   const id = `fenetre-${opened += 1}`;
   const go = submit ? h('button', { class: danger ? 'btn quiet danger' : 'btn', type: 'submit', text: submit }) : null;
-  let after = null;
+  let after = null; let sending = false; let shut = false;
+  const wait = (now) => { sending = now; for (const button of [go, leave]) if (now) button.setAttribute('aria-disabled', 'true'); else button.removeAttribute('aria-disabled'); };
+  const leave = h('button', { class: 'btn quiet', type: 'button', text: submit ? 'Annuler' : 'Fermer', onclick: () => { if (!sending) close(); } });
   const form = h('form', { class: 'form dialog-form', novalidate: true, onsubmit: async (event) => {
     event.preventDefault();
-    if (!run || go.disabled) return;
-    go.disabled = true;
+    if (!run || sending) return;
+    wait(true);
     error.textContent = '';
-    try { after = await run(); close(); } catch (problem) { error.textContent = problem.message; } finally { go.disabled = false; }
+    try {
+      const next = await run();
+      // Fermée malgré tout, par le bouton Retour : ce qui est enregistré se termine quand même.
+      if (shut) next?.(); else { after = next; close(); }
+    } catch (problem) {
+      if (shut) dialog(title, [h('p', { class: 'error', role: 'alert', text: problem.message })]); else error.textContent = problem.message;
+    } finally { wait(false); }
   } },
   h('h2', { id, text: title }), ...content.filter(Boolean), error,
-  h('div', { class: 'row-actions' }, go, h('button', { class: 'btn quiet', type: 'button', text: submit ? 'Annuler' : 'Fermer', onclick: () => close() })));
+  h('div', { class: 'row-actions' }, go, leave));
   const box = h('dialog', { class: 'dialog', 'aria-labelledby': id }, form);
   // Un clic à côté ferme, sauf s'il a commencé dedans : une sélection de texte qui déborde ne perd rien.
   let outside = false;
   box.addEventListener('pointerdown', (event) => { outside = event.target === box; });
-  box.addEventListener('click', (event) => { if (event.target === box && outside) close(); });
+  box.addEventListener('click', (event) => { if (event.target === box && outside && !sending) close(); });
+  box.addEventListener('cancel', (event) => { if (sending) event.preventDefault(); });
   // Changer d'écran, par le bouton Retour, ferme la fenêtre avec lui.
   const left = () => close();
   window.addEventListener('hashchange', left);
   box.addEventListener('close', () => {
     window.removeEventListener('hashchange', left);
+    shut = true;
     box.remove();
     if (back?.isConnected) back.focus();
     after?.();

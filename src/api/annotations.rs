@@ -16,8 +16,9 @@ use super::doc;
 use crate::{
     AppState, audit,
     auth::Principal,
-    authz::{self, On, Permission, Resource},
+    authz::{self, Access, On, Permission, Resource},
     error::{AppError, ErrorBody},
+    share,
 };
 
 const COLUMNS: &str = "a.id, a.insight_id, a.at, a.whole_day, a.text, u.name, a.created_at, a.updated_at";
@@ -119,6 +120,17 @@ fn annotation(principal: &Principal, row: &Row) -> Annotation {
 /// Ce que le journal garde d'une note : sa date et son analyse. Son texte n'y va pas : supprimée, elle doit l'être.
 fn traced(note: &Annotation) -> Value {
     json!({ "date": note.at, "insight": note.insight_id })
+}
+
+/// Retient l'écriture d'une note que montre un lien de partage. `insight` : la seule analyse où elle se lit.
+async fn kept(
+    client: &impl GenericClient,
+    principal: &Principal,
+    access: &Access,
+    insight: Option<i64>,
+) -> Result<(), AppError> {
+    let project = access.project_id.ok_or(AppError::NotFound)?;
+    if share::tells(client, project, insight).await? { share::retain(client, principal, access).await } else { Ok(()) }
 }
 
 async fn read(
@@ -227,6 +239,7 @@ pub async fn create(
             .await?;
     let tx = client.transaction().await?;
     let note = body.checked(&*tx, project).await?;
+    kept(&*tx, &principal, &access, note.insight).await?;
     let author = access.user_id();
     let id: i64 = tx
         .query_one(
@@ -272,6 +285,8 @@ pub async fn update(
     let tx = client.transaction().await?;
     let before = read(&*tx, &principal, project, id).await?;
     let note = body.checked(&*tx, project).await?;
+    kept(&*tx, &principal, &access, before.insight_id).await?;
+    kept(&*tx, &principal, &access, note.insight).await?;
     tx.execute(
         "UPDATE annotations SET insight_id = $2, at = $3, whole_day = $4, text = $5, updated_at = now() WHERE id = $1",
         &[&id, &note.insight, &note.at, &note.whole_day, &note.text],
@@ -314,6 +329,7 @@ pub async fn delete(
         authz::check(&**client, &principal, on, Permission::ManageDefinitions, Resource::Annotation(id)).await?;
     let tx = client.transaction().await?;
     let note = read(&*tx, &principal, project, id).await?;
+    kept(&*tx, &principal, &access, note.insight_id).await?;
     tx.execute("DELETE FROM annotations WHERE id = $1", &[&id]).await?;
     audit::record(&*tx, access.audit("annotation.delete").target("annotation", id).before(traced(&note))).await?;
     tx.commit().await?;

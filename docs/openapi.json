@@ -7075,7 +7075,7 @@
             }
           },
           "422": {
-            "description": "Trop de données à lire en une fois (`too_heavy`).",
+            "description": "Corps JSON de forme inattendue (`invalid_body`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -7095,7 +7095,7 @@
             }
           },
           "503": {
-            "description": "Trop d'analyses en cours (`unavailable`).",
+            "description": "Calcul trop lourd (`too_heavy`), ou trop de calculs à la fois (`unavailable`).",
             "content": {
               "application/json": {
                 "schema": {

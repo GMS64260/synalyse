@@ -35,7 +35,7 @@ use crate::exempt;
 use crate::ingest::clip;
 use crate::insights::{Answer, Plan, Settings};
 use crate::report::{self, Asked};
-use crate::share;
+use crate::share::{self, Cut};
 use crate::store::pg::catalog;
 use crate::store::{Filters, QueryContext};
 
@@ -228,16 +228,21 @@ pub(super) async fn deleted(tx: &Transaction<'_>, access: &Access, id: i64, row:
     let before = json!({ "name": row.get::<_, String>(0), "kind": row.get::<_, String>(1) });
     // Une note de cette seule analyse n'a plus d'endroit où se montrer.
     tx.execute("DELETE FROM annotations WHERE insight_id = $1", &[&id]).await?;
-    audit::record(tx, access.audit("insight.delete").target("insight", id).before(before)).await
+    audit::record(tx, access.audit("insight.delete").target("insight", id).before(before)).await?;
+    share::cut(tx, access, Cut::Gone(Shown::Insight(id))).await
 }
 
 /// Retient ce qui changerait ce que montre un lien de partage, s'il y en a un.
-async fn kept(client: &impl GenericClient, principal: &Principal, access: &Access, id: i64) -> Result<(), AppError> {
-    if share::live(client, Shown::Insight(id)).await?.is_none() {
-        return Ok(());
+pub(super) async fn kept(
+    client: &impl GenericClient,
+    principal: &Principal,
+    access: &Access,
+    id: i64,
+) -> Result<(), AppError> {
+    match share::live(client, Shown::Insight(id)).await? {
+        Some(_) => share::retain(client, principal, access).await,
+        None => Ok(()),
     }
-    let (org, project) = access.org_id.zip(access.project_id).ok_or(AppError::NotFound)?;
-    share::may_change(&authz::rights(client, principal, org, &[project]).await?, [project])
 }
 
 /// Nombre de tableaux de bord qui montrent une analyse.
@@ -589,6 +594,7 @@ pub async fn delete(
         authz::check(&**client, &principal, On::Project(project), Permission::ManageDefinitions, Resource::Insight(id))
             .await?;
     let tx = client.transaction().await?;
+    kept(&*tx, &principal, &access, id).await?;
     let row = tx
         .query_opt(
             "UPDATE insights SET deleted_at = now() WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL

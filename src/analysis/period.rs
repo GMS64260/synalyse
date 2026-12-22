@@ -124,6 +124,12 @@ impl Period {
         }
     }
 
+    /// Ses journées finies : jusqu'à la veille si elle va jusqu'à aujourd'hui. Une période à venir garde son premier jour.
+    pub fn finished(self, today: NaiveDate) -> Span {
+        let span = self.span(today);
+        if span.to < today { span } else { self.span(today - Duration::days(1)) }
+    }
+
     /// Période à laquelle celle-ci se compare. Les pas se répondent un à un : au pas de la semaine ou du mois,
     /// elle recule d'un nombre entier de pas, donc deux semaines entamées le sont du même nombre de jours. Un
     /// mois se compare à un mois, et une année à une année ; toute autre période, à la même durée juste avant.
@@ -233,6 +239,19 @@ mod tests {
         // Une période à dates choisies ne va pas au-delà d'aujourd'hui.
         assert_eq!(Period::Days(span("2026-12-01", "2026-12-31")).span(today), span("2026-12-01", "2026-12-22"));
         assert_eq!(Period::Days(span("2027-01-01", "2027-01-31")).span(today), span("2027-01-01", "2027-01-01"));
+    }
+
+    #[test]
+    fn finished_days_stop_the_day_before() {
+        let on = |today: &str, period: Preset| Period::Named(period).finished(day(today));
+        assert_eq!(on("2026-12-22", Preset::Days7), span("2026-12-15", "2026-12-21"));
+        assert_eq!(on("2026-12-22", Preset::Today), span("2026-12-21", "2026-12-21"));
+        assert_eq!(on("2026-12-22", Preset::Yesterday), span("2026-12-21", "2026-12-21"), "déjà finie");
+        assert_eq!(on("2027-01-01", Preset::LastMonth), span("2026-12-01", "2026-12-31"), "déjà fini");
+        let days = |from: &str, to: &str| Period::Days(span(from, to)).finished(day("2026-12-22"));
+        assert_eq!(days("2026-12-01", "2026-12-20"), span("2026-12-01", "2026-12-20"));
+        assert_eq!(days("2026-12-01", "2026-12-31"), span("2026-12-01", "2026-12-21"));
+        assert_eq!(days("2026-12-22", "2026-12-31"), span("2026-12-22", "2026-12-22"), "rien n'y est fini");
     }
 
     #[test]

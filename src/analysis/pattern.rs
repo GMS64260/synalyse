@@ -113,6 +113,8 @@ impl Size {
                 Self::one(kinds)
             }
             Ast::Group(group) => Self::of(&group.ast, kinds)?,
+            // PostgreSQL refuse de répéter une répétition (`a**`) ou une limite (`^*`) sans parenthèses.
+            Ast::Repetition(one) if matches!(*one.ast, Ast::Repetition(_) | Ast::Assertion(_)) => return None,
             Ast::Repetition(one) => {
                 let (least, most) = match &one.op.kind {
                     RepetitionKind::ZeroOrOne => (0, Some(1)),
@@ -207,7 +209,20 @@ mod tests {
         ] {
             assert_eq!(portable(written).as_deref(), Ok(read));
         }
-        for bad in [r"(a)\1", r"(?i)a", r"(?=a)", r"(?P<n>a)", r"\x41", r"\pL", "[a&&b]", "[[a]b]"] {
+        for bad in [
+            r"(a)\1",
+            r"(?i)a",
+            r"(?=a)",
+            r"(?P<n>a)",
+            r"\x41",
+            r"\pL",
+            "[a&&b]",
+            "[[a]b]",
+            "a**",
+            "a{2}+b",
+            "^*",
+            r"\b+",
+        ] {
             assert!(portable(bad).unwrap_err().contains("pas admise"), "{bad}");
         }
         for bad in ["(", "[a", "a)", "a{3,1}", "[z-a]"] {

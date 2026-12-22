@@ -10,7 +10,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
-use super::{Browser, LiveHit, RawEvent, clip, write_live};
+use super::{Browser, LiveHit, RawEvent, clip, refuses_tracking, write_live};
 use crate::metrics::{self, Rejection};
 use crate::{AppState, error::AppError, referrer};
 
@@ -64,8 +64,7 @@ async fn receive(state: &AppState, peer: SocketAddr, headers: &HeaderMap, fields
         metrics::reject(Rejection::Robot, 1);
         return Ok(());
     }
-    if ["dnt", "sec-gpc"].iter().any(|key| headers.get(*key).is_some_and(|value| value == "1")) {
-        metrics::reject(Rejection::DoNotTrack, 1);
+    if refuses_tracking(headers) {
         return Ok(());
     }
     let Some(site_id) = field(fields, "idsite").and_then(|v| v.parse::<i32>().ok()).filter(|id| *id > 0) else {

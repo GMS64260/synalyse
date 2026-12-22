@@ -17,17 +17,21 @@
 //!   Aucun texte ne peut ainsi faire échouer le lot qui le porte (§ 5.4).
 //! - Le contexte d'une visite (navigateur, système, écran, langue) vient de l'agent et des champs du
 //!   hit, jamais des propriétés de l'événement.
+//! - **Mode sans bandeau** d'un site (`crate::exempt`) : l'empreinte du jour est la seule identité,
+//!   la chaîne de requête de l'adresse n'est pas lue, une action ne garde que ce qui la décrit, la
+//!   langue perd son pays et la largeur de l'écran n'est pas gardée.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use axum::http::{HeaderMap, header};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use chrono_tz::Tz;
 use serde_json::{Map, Value};
 
 use super::{Project, RawEvent, SaltStore, client_ip};
 use crate::error::AppError;
+use crate::exempt;
 use crate::metrics::{self, Rejection};
 use crate::referrer::{self, Acquisition};
 use crate::store::{PAGEVIEW, bridge_name, with_title};
@@ -147,14 +151,17 @@ pub fn fingerprint(salt: &[u8; 32], project_id: i64, ip: IpAddr, user_agent: &st
 /// Identité d'un visiteur du navigateur. L'empreinte anonyme est calculée dans tous les cas :
 /// pour un visiteur identifié, elle sert à retrouver la visite qu'il avait commencée avant de
 /// l'être. Le sel de la veille ne sert que jusqu'à 2 h UTC : une visite commencée avant minuit continue.
+/// En mode sans bandeau, l'identifiant envoyé par la page n'est pas lu.
 pub async fn identify(
     salts: &SaltStore,
     pool: &deadpool_postgres::Pool,
-    project_id: i64,
+    project: &Project,
     browser: &Browser<'_>,
     distinct: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<Identity, AppError> {
+    let project_id = project.id;
+    let distinct = distinct.filter(|_| !project.exempt);
     let salt = salts.today(pool, now).await?;
     let previous = salts.previous(pool, now).await?;
     let anonymous = fingerprint(&salt, project_id, browser.ip, browser.user_agent);
@@ -172,9 +179,13 @@ pub async fn identify(
 
 /// Contexte d'un événement importé par l'API (envoi serveur authentifié) : jamais d'empreinte.
 /// Avec un identifiant d'utilisateur, le visiteur est celui de cet identifiant, comme en direct ;
-/// sans, un identifiant stable tiré de l'identifiant de visiteur fourni.
+/// sans, un identifiant stable tiré de l'identifiant de visiteur fourni. En mode sans bandeau,
+/// l'utilisateur n'est pas lu, et le même visiteur ne se reconnaît pas d'un jour à l'autre : seule une
+/// visite commencée la veille continue après minuit.
+#[allow(clippy::too_many_arguments)]
 pub fn import_context(
     project: Arc<Project>,
+    ts: DateTime<Utc>,
     user: Option<&str>,
     visitor: &str,
     traits: Option<Value>,
@@ -182,23 +193,46 @@ pub fn import_context(
     lang: Option<&str>,
     screen_w: Option<i32>,
 ) -> VisitorContext {
-    let identity = ingest::stable_id(user.map(|u| format!("u:{u}")).as_deref()).map(|d| ingest::canonical(&d));
-    let project_id = project.id;
+    let user = user.filter(|_| !project.exempt).map(|u| format!("u:{u}"));
+    let identity = ingest::stable_id(user.as_deref()).map(|d| ingest::canonical(&d));
+    let (visitor, fallbacks) = match &identity {
+        Some((d, _)) => (ingest::stable_visitor(project.id, d), [None, None]),
+        None if project.exempt => {
+            let day = ts.with_timezone(&project.tz).date_naive();
+            let on = |day: NaiveDate| day_visitor(b"import-visitor", project.id, day, visitor);
+            (on(day), [day.pred_opt().map(on), None])
+        }
+        None => (ingest::stable_visitor(project.id, &format!("import:{visitor}")), [None, None]),
+    };
     VisitorContext {
+        lang: language(&project, lang),
+        screen_w: screen_width(&project, screen_w),
         project,
-        visitor: match &identity {
-            Some((d, _)) => ingest::stable_visitor(project_id, d),
-            None => ingest::stable_visitor(project_id, &format!("import:{visitor}")),
-        },
-        fallbacks: [None, None],
+        visitor,
+        fallbacks,
         identified: identity.is_some(),
         user: identity.is_some(),
         traits: identity.as_ref().and(clean_traits(traits)),
         distinct: identity.map(|(d, _)| d),
         agent,
-        lang: clip_opt(lang, 16),
-        screen_w: screen_w.filter(|w| (1..=20_000).contains(w)),
     }
+}
+
+/// Visiteur d'une seule journée du site : le même identifiant ne relie jamais deux jours. `source`
+/// sépare les imports entre eux.
+pub(super) fn day_visitor(source: &[u8], project_id: i64, day: NaiveDate, visitor: &str) -> i64 {
+    ids::hash_to_id(&[source, &project_id.to_be_bytes(), day.to_string().as_bytes(), visitor.as_bytes()])
+}
+
+/// Langue du navigateur : « fr-CA », ou « fr » en mode sans bandeau.
+pub(super) fn language(project: &Project, lang: Option<&str>) -> Option<String> {
+    let lang = if project.exempt { lang.and_then(|l| l.split(['-', '_']).next()) } else { lang };
+    clip_opt(lang, 16)
+}
+
+/// Largeur de l'écran, en points ; pas en mode sans bandeau.
+pub(super) fn screen_width(project: &Project, width: Option<i32>) -> Option<i32> {
+    width.filter(|w| !project.exempt && (1..=20_000).contains(w))
 }
 
 /// Contexte commun aux événements d'un envoi.
@@ -393,12 +427,17 @@ pub fn build_event(ctx: &VisitorContext, ts: DateTime<Utc>, raw: RawEvent) -> Op
 /// Comme `build_event`, sans compter : vrai en second si des propriétés ont été abandonnées.
 /// L'import compte lui-même, une fois l'appel écrit.
 pub fn build_event_uncounted(ctx: &VisitorContext, ts: DateTime<Utc>, raw: RawEvent) -> Option<(CanonicalEvent, bool)> {
-    let url = referrer::parse_url(&raw.u)?;
+    let mut url = referrer::parse_url(&raw.u)?;
     if !ctx.project.accepts_host(&url.host) {
         return None;
     }
+    let mut sent = raw.p;
+    if ctx.project.exempt {
+        url.query.clear();
+        sent = exempt::essential(sent);
+    }
     let title = clip_opt(raw.ti.as_deref(), 300);
-    let Properties { props, set, dropped } = properties(raw.p, ctx.distinct.as_deref(), title_bytes(title.as_deref()));
+    let Properties { props, set, dropped } = properties(sent, ctx.distinct.as_deref(), title_bytes(title.as_deref()));
     let name = match raw.t.as_deref().unwrap_or("pageview") {
         "pageview" => PAGEVIEW.to_string(),
         "event" => {
@@ -590,6 +629,7 @@ mod tests {
                 domains: domains.iter().map(|d| d.to_string()).collect(),
                 recording: RecordingSettings::default(),
                 excluded: Vec::new(),
+                exempt: false,
             }),
             visitor: 1,
             fallbacks: [None, None],
@@ -660,6 +700,60 @@ mod tests {
         )
         .unwrap();
         assert_eq!((nul.name.as_str(), nul.props), ("ab", Some(serde_json::json!({"k": ""}))), "octets nuls retirés");
+    }
+
+    fn exempt(mut ctx: VisitorContext) -> VisitorContext {
+        Arc::get_mut(&mut ctx.project).expect("projet d'essai").exempt = true;
+        ctx
+    }
+
+    /// Mode sans bandeau : ni campagne, ni identifiant de clic, ni propriété libre, ni fiche.
+    #[test]
+    fn an_exempt_site_keeps_the_page_the_action_and_the_referring_host() {
+        let sent = r#"{"t":"event","n":"Contact","u":"https://demo.test/a?utm_source=lettre&utm_campaign=c&gclid=x","ti":"Titre",
+                       "r":"https://www.google.com/search?q=mot","p":{"label":"Devis","email":"a@b.test","$set":{"nom":"x"}}}"#;
+        let open = build_event(&ctx(&[]), Utc::now(), raw(sent)).unwrap();
+        assert_eq!((open.acquisition.channel, open.acquisition.utm_campaign.as_deref()), (4, Some("c")));
+
+        let event = build_event(&exempt(ctx(&[])), Utc::now(), raw(sent)).unwrap();
+        assert_eq!((event.name.as_str(), event.path.as_str()), ("Contact", "/a"));
+        assert_eq!(event.props, Some(json!({"label": "Devis", "$title": "Titre"})));
+        assert_eq!(event.traits, None);
+        assert_eq!(
+            event.acquisition,
+            Acquisition { channel: 1, referrer_host: Some("google.com".into()), ..Acquisition::default() },
+            "le canal vient du seul hôte de provenance"
+        );
+    }
+
+    /// Un import ne relie pas les jours d'un visiteur d'un site en mode sans bandeau ; une visite
+    /// commencée la veille au soir continue, par l'identité de repli.
+    #[test]
+    fn an_exempt_import_knows_a_visitor_for_one_day() {
+        let project = |exempt: bool| {
+            let mut ctx = ctx(&[]);
+            Arc::get_mut(&mut ctx.project).unwrap().exempt = exempt;
+            ctx.project
+        };
+        let at = |project: &Arc<Project>, ts: &str, user: Option<&str>| {
+            let traits = Some(json!({"offre": "pro"}));
+            let agent = ua::parse("");
+            import_context(project.clone(), ts.parse().unwrap(), user, "v-1", traits, agent, Some("fr-CA"), Some(390))
+        };
+        let (open, closed) = (project(false), project(true));
+        // 22 h 50 et 23 h 10 UTC : la veille et le lendemain, à Paris.
+        let (before, after) = ("2026-12-05T22:50:00Z", "2026-12-05T23:10:00Z");
+        assert_eq!(at(&open, before, None).visitor, at(&open, after, None).visitor);
+        let known = at(&open, before, Some("42"));
+        assert!(known.identified && known.user && known.traits.is_some());
+        assert_eq!((known.lang.as_deref(), known.screen_w), (Some("fr-CA"), Some(390)));
+
+        let (first, next) = (at(&closed, before, Some("42")), at(&closed, after, Some("42")));
+        assert_ne!(first.visitor, next.visitor);
+        assert_eq!(next.fallbacks, [Some(first.visitor), None]);
+        assert!(!next.identified && !next.user && next.traits.is_none() && next.distinct.is_none());
+        assert_eq!((next.lang.as_deref(), next.screen_w), (Some("fr"), None));
+        assert_eq!(first.visitor, at(&closed, before, None).visitor, "l'utilisateur n'est pas lu");
     }
 
     #[test]

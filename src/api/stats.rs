@@ -3,7 +3,8 @@
 //!
 //! Toutes les statistiques partent des visites. Un filtre (canal, appareil, page vue…)
 //! restreint les visites prises en compte, et donc tous les chiffres. Les requêtes vivent
-//! dans `crate::store::pg::audience`.
+//! dans `crate::store::pg::audience`. Un site mesuré sans bandeau n'a ni filtre, ni détail par heure,
+//! et ses répartitions sont arrondies (`crate::exempt`).
 
 use std::collections::HashMap;
 
@@ -24,6 +25,7 @@ use crate::AppState;
 use crate::auth::Principal;
 use crate::authz::{self, On, Permission, Resource};
 use crate::error::{AppError, ErrorBody};
+use crate::exempt;
 use crate::store::pg::audience::{self, Audience, Dimension, Rank, Totals};
 use crate::store::{DayRange, Filters, ProjectScope, QueryContext, day_start};
 
@@ -68,8 +70,7 @@ pub(super) fn period_from_days(from: NaiveDate, to: NaiveDate) -> Result<Period,
     Ok(Period { from, to })
 }
 
-/// Contexte des requêtes d'analyse d'un projet : son fuseau courant et le drapeau réservé du
-/// mode exempté.
+/// Contexte des requêtes d'analyse d'un projet : son fuseau courant et son mode de mesure.
 pub(super) async fn project_scope(client: &impl GenericClient, project_id: i64) -> Result<QueryContext, AppError> {
     let row = client.query_one("SELECT timezone, exempt_mode FROM projects WHERE id = $1", &[&project_id]).await?;
     Ok(query_context(project_id, row.get(0), row.get(1)))
@@ -133,16 +134,20 @@ fn day_points<'a>(days: impl Iterator<Item = (NaiveDate, &'a Totals)>) -> Vec<Da
 }
 
 /// Chiffres d'une période : comptes, taux de rebond et durée moyenne d'une visite.
-fn figures(totals: &Totals) -> Value {
+fn figures(scope: &QueryContext, totals: &Totals) -> Value {
     let mut out = point(totals);
-    out["bounce_rate"] = json!(per_session(totals.bounces as f64, totals));
-    out["avg_session_seconds"] = json!(per_session(totals.seconds, totals));
+    out["bounce_rate"] = json!(per_session(scope, totals.bounces as f64, totals));
+    out["avg_session_seconds"] = json!(per_session(scope, totals.seconds, totals));
     out
 }
 
-/// Moyenne par visite ; zéro sans visite.
-fn per_session(sum: f64, totals: &Totals) -> f64 {
-    if totals.sessions > 0 { sum / totals.sessions as f64 } else { 0.0 }
+/// Moyenne par visite ; zéro sans visite. En mode sans bandeau, rien sous cinq visites : la moyenne
+/// d'une seule en serait la durée.
+fn per_session(scope: &QueryContext, sum: f64, totals: &Totals) -> Option<f64> {
+    if scope.hides(totals.sessions) {
+        return None;
+    }
+    Some(if totals.sessions > 0 { sum / totals.sessions as f64 } else { 0.0 })
 }
 
 /// `GET stats/summary` : totaux de la période et série par jour (ou par heure avec `interval=hour`
@@ -180,9 +185,12 @@ pub async fn summary(
     }
     let mut client = state.pool.get().await?;
     authz::check(&**client, &principal, On::Project(project_id), Permission::ReadAnalytics, Resource::None).await?;
-    let filters = Filters::parse(&query)?;
     let tx = report_transaction(&mut client).await?;
     let scope = project_scope(&*tx, project_id).await?;
+    let filters = scope.filters(&query)?;
+    if hourly && scope.exempt {
+        return Err(exempt::closed("le détail par heure est fermé."));
+    }
     let range = period.range(&scope)?;
 
     // Une journée archivée n'a que ses totaux : ni filtre, ni détail par heure.
@@ -210,7 +218,7 @@ pub async fn summary(
     };
     tx.commit().await?;
 
-    let mut body = figures(&totals);
+    let mut body = figures(&scope, &totals);
     body["from"] = json!(period.from);
     body["to"] = json!(period.to);
     body["archived_days"] = json!(archives);
@@ -248,13 +256,17 @@ pub struct SiteOverview {
     /// comparent strictement. Une journée archivée ne se coupe pas, elle compte entière ; cela n'arrive
     /// que si la période a plus de jours que la conservation des visites détaillées du site.
     partial: bool,
+    /// Le site est mesuré sans bandeau de consentement.
+    exempt_mode: bool,
     current: PeriodFigures,
     previous: PeriodFigures,
     /// Journées de la période qui ont au moins une visite.
     by_day: Vec<DayPoint>,
-    /// Visiteurs actifs dans les cinq dernières minutes.
+    /// Visiteurs actifs dans les cinq dernières minutes ; à la dizaine la plus proche pour un site
+    /// mesuré sans bandeau.
     last_5_minutes: i64,
-    /// Fin de la dernière visite gardée en détail ; null si le site n'en a aucune.
+    /// Fin de la dernière visite gardée en détail ; null si le site n'en a aucune. À l'heure près, par
+    /// défaut, pour un site mesuré sans bandeau.
     last_visit_at: Option<DateTime<Utc>>,
 }
 
@@ -266,8 +278,10 @@ pub struct PeriodFigures {
     pageviews: i64,
     /// Tous les événements, pages vues comprises.
     events: i64,
-    bounce_rate: f64,
-    avg_session_seconds: f64,
+    /// Null sous cinq visites pour un site mesuré sans bandeau.
+    bounce_rate: Option<f64>,
+    /// Null sous cinq visites pour un site mesuré sans bandeau.
+    avg_session_seconds: Option<f64>,
     /// Visiteurs additionnés sur plusieurs journées archivées : un majorant.
     visitors_estimated: bool,
 }
@@ -281,16 +295,16 @@ pub struct DayPoint {
     events: i64,
 }
 
-impl From<&Audience> for PeriodFigures {
-    fn from(read: &Audience) -> Self {
+impl PeriodFigures {
+    fn new(scope: &QueryContext, read: &Audience) -> Self {
         let totals = &read.totals;
         Self {
             visitors: totals.visitors,
             sessions: totals.sessions,
             pageviews: totals.pageviews,
             events: totals.events,
-            bounce_rate: per_session(totals.bounces as f64, totals),
-            avg_session_seconds: per_session(totals.seconds, totals),
+            bounce_rate: per_session(scope, totals.bounces as f64, totals),
+            avg_session_seconds: per_session(scope, totals.seconds, totals),
             visitors_estimated: read.estimated,
         }
     }
@@ -401,18 +415,19 @@ pub async fn overview(
             comparable(&range, before.range(&scope)?, scope.tz, now).ok_or_else(|| AppError::bad("Date invalide."))?;
         let current = audience::whole(&*tx, &scope, &range).await?;
         let previous = audience::whole(&*tx, &scope, &previous).await?;
-        let (last_5_minutes, _) = audience::realtime(&*tx, id).await?;
+        let (last_5_minutes, _) = audience::realtime(&*tx, &scope).await?;
         sites.push(SiteOverview {
             project_id: id,
             name: row.get(1),
             domains: row.get(2),
             timezone,
             partial: now < range.end,
-            current: (&current).into(),
-            previous: (&previous).into(),
+            exempt_mode: scope.exempt,
+            current: PeriodFigures::new(&scope, &current),
+            previous: PeriodFigures::new(&scope, &previous),
             by_day: day_points(current.days.iter().map(|d| (d.day, &d.totals))),
             last_5_minutes,
-            last_visit_at: audience::last_visit(&*tx, id).await?,
+            last_visit_at: audience::last_visit(&*tx, &scope).await?,
         });
     }
     tx.commit().await?;
@@ -440,7 +455,10 @@ fn sites_per_page(period: &Period) -> i64 {
     tag = "audience",
     summary = "Répartition d'audience",
     description = "Répartition des visites selon une dimension, par visiteurs décroissants. `page` et \
-                   `event` comptent des événements ; les autres dimensions, des visites.",
+                   `event` comptent des événements ; les autres dimensions, des visites. Pour un site \
+                   mesuré sans bandeau (`rounded`), les nombres sont arrondis à la dizaine la plus \
+                   proche, les lignes de moins de cinq visiteurs sont réunies dans `others`, et les \
+                   dimensions `channel` et `utm_…` sont fermées (403).",
     params(
         ("project_id" = i64, Path, description = "Identifiant du projet"),
         doc::PeriodParams,
@@ -470,26 +488,37 @@ pub async fn breakdown(
     let limit: i64 = query.get("limit").and_then(|l| l.parse().ok()).unwrap_or(10).clamp(1, 500);
     let mut client = state.pool.get().await?;
     authz::check(&**client, &principal, On::Project(project_id), Permission::ReadAnalytics, Resource::None).await?;
-    let filters = Filters::parse(&query)?;
     let tx = report_transaction(&mut client).await?;
     let scope = project_scope(&*tx, project_id).await?;
+    let filters = scope.filters(&query)?;
     let range = period.range(&scope)?;
-    let rows = audience::breakdown(&*tx, &scope, &range, &filters, dim, limit, Rank::Visitors).await?;
+    let read = audience::breakdown(&*tx, &scope, &range, &filters, dim, limit, Rank::Visitors).await?;
     tx.commit().await?;
-    let rows: Vec<Value> = rows
+    let volume = if dim == Dimension::Page { "pageviews" } else { "count" };
+    let rows: Vec<Value> = read
+        .rows
         .iter()
         .map(|r| {
             let mut row = json!({"label": r.label, "visitors": r.visitors, "sessions": r.sessions});
             if dim.is_session() {
                 row["pageviews"] = json!(r.pageviews);
-                row["bounce_rate"] = json!(if r.sessions > 0 { r.bounces as f64 / r.sessions as f64 } else { 0.0 });
+                row["bounce_rate"] = json!(r.bounce_rate());
             } else {
-                row[if dim == Dimension::Page { "pageviews" } else { "count" }] = json!(r.hits);
+                row[volume] = json!(r.hits);
             }
             row
         })
         .collect();
-    Ok(Json(json!({"dim": name, "rows": rows})))
+    // Une visite compte dans une seule ligne d'une dimension de visite, dans plusieurs pages ou
+    // événements : le reste se donne dans l'unité qui s'additionne.
+    let others = read.others.map(|others| {
+        if dim.is_session() {
+            json!({"labels": others.labels, "sessions": others.sessions})
+        } else {
+            json!({"labels": others.labels, volume: others.hits})
+        }
+    });
+    Ok(Json(json!({"dim": name, "rounded": scope.exempt, "rows": rows, "others": others})))
 }
 
 /// Classement utilisé par les rapports compatibles Matomo, trié par visites ou par déclenchements.
@@ -500,8 +529,8 @@ pub(super) async fn audience_rank(
     dim: Dimension,
     limit: i64,
 ) -> Result<Vec<(String, i64)>, AppError> {
-    let rows = audience::breakdown(client, scope, range, &Filters::default(), dim, limit, Rank::Volume).await?;
-    Ok(rows.into_iter().map(|r| (r.label, if dim.is_session() { r.sessions } else { r.hits })).collect())
+    let read = audience::breakdown(client, scope, range, &Filters::default(), dim, limit, Rank::Volume).await?;
+    Ok(read.rows.into_iter().map(|r| (r.label, if dim.is_session() { r.sessions } else { r.hits })).collect())
 }
 
 /// `GET stats/realtime` : visiteurs actifs sur les cinq et trente dernières minutes.
@@ -511,6 +540,8 @@ pub(super) async fn audience_rank(
     operation_id = "stats_realtime",
     tag = "audience",
     summary = "Visiteurs actifs",
+    description = "Visiteurs dont la visite a été active dans les cinq et trente dernières minutes, à la \
+                   dizaine la plus proche pour un site mesuré sans bandeau (`rounded`).",
     params(("project_id" = i64, Path, description = "Identifiant du projet")),
     responses((status = 200, description = "Visiteurs actifs sur cinq et trente minutes.", body = doc::Realtime)),
     security(("session" = []), ("jeton" = ["read"]), ("jeton" = ["read_personal"]), ("jeton" = ["admin"]))
@@ -522,8 +553,9 @@ pub async fn realtime(
 ) -> Result<Json<Value>, AppError> {
     let client = state.pool.get().await?;
     authz::check(&**client, &principal, On::Project(project_id), Permission::ReadAnalytics, Resource::None).await?;
-    let (five, thirty) = audience::realtime(&**client, project_id).await?;
-    Ok(Json(json!({ "last_5_minutes": five, "last_30_minutes": thirty })))
+    let scope = project_scope(&**client, project_id).await?;
+    let (five, thirty) = audience::realtime(&**client, &scope).await?;
+    Ok(Json(json!({ "last_5_minutes": five, "last_30_minutes": thirty, "rounded": scope.exempt })))
 }
 
 #[cfg(test)]

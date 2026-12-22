@@ -44,6 +44,8 @@ pub struct Project {
     pub recording: RecordingSettings,
     /// Adresses dont les envois publics ne sont pas comptés.
     pub excluded: Vec<exclusion::Network>,
+    /// Mode sans bandeau (`crate::exempt`) : ce qui est gardé d'un envoi est réduit.
+    pub exempt: bool,
 }
 
 impl Project {
@@ -91,7 +93,7 @@ fn plausible_key(key: &str) -> bool {
     !key.is_empty() && key.len() <= KEY_MAX && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-const PROJECT_COLUMNS: &str = "id, timezone, domains, settings";
+const PROJECT_COLUMNS: &str = "id, timezone, domains, settings, exempt_mode";
 
 fn cached<K: std::hash::Hash + Eq>(map: &RwLock<HashMap<K, CachedProject>>, key: &K) -> Option<Option<Arc<Project>>> {
     match map.read().expect("verrou du cache").get(key) {
@@ -143,12 +145,17 @@ fn settle<K: std::hash::Hash + Eq>(
 fn project_of(row: &tokio_postgres::Row) -> Arc<Project> {
     let tz: String = row.get(1);
     let settings: serde_json::Value = row.get(3);
+    let exempt: bool = row.get(4);
+    let mut recording = RecordingSettings::from_settings(&settings);
+    // Le réglage du site reste en base, et reprend effet avec la fin du mode.
+    recording.enabled &= !exempt;
     Arc::new(Project {
         id: row.get(0),
         tz: tz.parse().unwrap_or(chrono_tz::UTC),
         domains: row.get(2),
-        recording: RecordingSettings::from_settings(&settings),
+        recording,
         excluded: exclusion::from_settings(&settings),
+        exempt,
     })
 }
 
@@ -224,6 +231,16 @@ pub(crate) fn stable_id(raw: Option<&str>) -> Option<String> {
     }
     let user = !bare.is_empty() && bare.len() < id.len();
     (user || id.len() >= 8).then_some(id)
+}
+
+/// Vrai si le visiteur refuse tout suivi par un réglage de son navigateur (`DNT`, `Sec-GPC`) : son
+/// envoi n'est ni lu plus loin ni gardé, quels que soient l'entrée et le site.
+pub fn refuses_tracking(headers: &HeaderMap) -> bool {
+    let refuses = ["dnt", "sec-gpc"].iter().any(|key| headers.get(*key).is_some_and(|value| value == "1"));
+    if refuses {
+        metrics::reject(Rejection::DoNotTrack, 1);
+    }
+    refuses
 }
 
 /// Adresse du visiteur, compte tenu des mandataires de confiance.
@@ -370,6 +387,9 @@ async fn collect_inner(state: &AppState, peer: SocketAddr, headers: &HeaderMap, 
         metrics::reject(Rejection::Payload, 1);
         return Err(AppError::bad("Nombre d'événements invalide."));
     }
+    if refuses_tracking(headers) {
+        return Ok(());
+    }
     let Some(browser) = Browser::from_request(headers, peer, state.config.trusted_proxies) else {
         metrics::reject(Rejection::Robot, 1);
         return Ok(());
@@ -395,10 +415,12 @@ async fn write_live(
     let now = Utc::now();
     // Sel du jour introuvable (base arrêtée avant que ce serveur ne l'ait lu) : l'envoi est perdu, et
     // compté.
-    let identity = normalize::identify(&state.salts, &state.pool, project.id, &browser, hit.d.as_deref(), now)
+    let identity = normalize::identify(&state.salts, &state.pool, &project, &browser, hit.d.as_deref(), now)
         .await
         .inspect_err(|_| metrics::lose(metrics::Loss::WriteError, hit.e.len() as u64))?;
     let ctx = VisitorContext {
+        lang: normalize::language(&project, hit.l.as_deref()),
+        screen_w: normalize::screen_width(&project, hit.sw),
         project,
         visitor: identity.visitor,
         fallbacks: identity.fallbacks,
@@ -407,8 +429,6 @@ async fn write_live(
         traits: identity.distinct.as_ref().and(clean_traits(hit.tr)),
         distinct: identity.distinct.map(|(d, _)| d),
         agent: browser.agent,
-        lang: normalize::clip_opt(hit.l.as_deref(), 16),
-        screen_w: hit.sw.filter(|w| (1..=20_000).contains(w)),
     };
     let mut events = Vec::with_capacity(hit.e.len());
     for raw in hit.e {
@@ -439,6 +459,7 @@ mod tests {
             domains: vec![],
             recording: RecordingSettings::from_settings(&serde_json::json!({})),
             excluded: vec![],
+            exempt: false,
         });
         assert!(settle(&map, (&generation, 0), "connu", outage()).is_err(), "jamais lu");
         assert_eq!(settle(&map, (&generation, 0), "connu", Ok(Some(project))).unwrap().unwrap().id, 7);

@@ -22,7 +22,7 @@ use crate::audit;
 use crate::auth::Principal;
 use crate::authz::{self, On, Permission, Resource};
 use crate::error::{AppError, ErrorBody};
-use crate::store::Filters;
+use crate::store::QueryContext;
 use crate::store::pg::product::each_event;
 
 fn funnel_json(row: &Row) -> Value {
@@ -232,7 +232,8 @@ pub async fn delete_funnel(
 }
 
 /// Lit les événements des visites de la période (filtres compris), groupés par visite et
-/// triés par date, et les passe un à un à `each`.
+/// triés par date, et les passe un à un à `each`. Rend le contexte de lecture : le mode du site
+/// décide de la forme du résultat.
 async fn each_hit(
     client: &impl GenericClient,
     project_id: i64,
@@ -240,9 +241,9 @@ async fn each_hit(
     query: &HashMap<String, String>,
     pageviews_only: bool,
     mut each: impl FnMut(&Hit),
-) -> Result<(), AppError> {
-    let filters = Filters::parse(query)?;
+) -> Result<QueryContext, AppError> {
     let scope = project_scope(client, project_id).await?;
+    let filters = scope.filters(query)?;
     let range = period.range(&scope)?;
     each_event(client, &scope, &range, &filters, pageviews_only, |event| {
         let pageview = event.is_pageview();
@@ -254,7 +255,8 @@ async fn each_hit(
             name: (!pageview).then_some(event.name),
         })
     })
-    .await
+    .await?;
+    Ok(scope)
 }
 
 async fn run_funnel(
@@ -265,8 +267,10 @@ async fn run_funnel(
 ) -> Result<Value, AppError> {
     let period = parse_period(query)?;
     let mut calculator = FunnelCalculator::new(steps).map_err(AppError::BadRequest)?;
-    each_hit(client, project_id, &period, query, false, |hit| calculator.push(hit)).await?;
-    let mut report = serde_json::to_value(calculator.finish()).expect("rapport sérialisable");
+    let scope = each_hit(client, project_id, &period, query, false, |hit| calculator.push(hit)).await?;
+    let result = if scope.exempt { calculator.finish_coarse() } else { calculator.finish() };
+    let mut report = serde_json::to_value(result).expect("rapport sérialisable");
+    report["rounded"] = json!(scope.exempt);
     report["from"] = json!(period.from);
     report["to"] = json!(period.to);
     report["definition"] = steps_value(steps);
@@ -386,9 +390,11 @@ pub async fn paths(
     let number = |key: &str, default: usize| query.get(key).and_then(|v| v.parse().ok()).unwrap_or(default);
     let mut calculator = PathCalculator::new(number("depth", 5), number("max_nodes", 6), query.get("start").cloned());
     let tx = report_transaction(&mut client).await?;
-    each_hit(&*tx, project_id, &period, &query, true, |hit| calculator.push(hit.session, hit.path)).await?;
+    let scope = each_hit(&*tx, project_id, &period, &query, true, |hit| calculator.push(hit.session, hit.path)).await?;
     tx.commit().await?;
-    let mut result = serde_json::to_value(calculator.finish()).expect("parcours sérialisables");
+    let result = if scope.exempt { calculator.finish_coarse() } else { calculator.finish() };
+    let mut result = serde_json::to_value(result).expect("parcours sérialisables");
+    result["rounded"] = json!(scope.exempt);
     result["from"] = json!(period.from);
     result["to"] = json!(period.to);
     Ok(Json(result))

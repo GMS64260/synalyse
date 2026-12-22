@@ -12,7 +12,7 @@ PostHog répond au besoin, mais son auto-hébergement demande 16 Go de RAM, Clic
 
 - **Léger d'abord** : tourne sur un petit serveur avec moins de 300 Mo de RAM, base comprise.
 - **Fait pour grandir** : serveur sans état, événements partitionnés, stockage isolé derrière une interface pour accueillir un moteur en colonnes le jour où le volume l'exige.
-- **Sans bandeau par défaut** : la mesure d'audience de base ne pose aucun cookie et ne reconnaît pas un visiteur d'un jour à l'autre. Les fonctions qui demandent un consentement (enregistrements, heatmaps, suivi dans le temps) ne s'activent qu'après acceptation.
+- **Sans bandeau par défaut** : la mesure d'audience de base ne pose aucun cookie, ne reconnaît pas un visiteur d'un jour à l'autre et n'affiche que des listes arrondies à la dizaine. Elle suit les critères de dispense de consentement de la CNIL : voir [Mesurer sans bandeau](docs/sans-bandeau.md), sa fiche d'auto-évaluation comprise. Les fonctions qui demandent un consentement (campagnes, utilisateurs, enregistrements, heatmaps, suivi dans le temps) s'ouvrent site par site.
 - **Vos données chez vous** : aucune dépendance à un service tiers, l'adresse IP n'est jamais stockée.
 - **Code original** : écrit de zéro, sans reprise de Matomo, de PostHog ni de leurs extensions. Seule bibliothèque tierce embarquée dans les pages : [rrweb](https://github.com/rrweb-io/rrweb) (MIT) pour les enregistrements, dans `vendor/`.
 
@@ -174,13 +174,19 @@ Une vulnérabilité se signale en privé, par le bouton **Report a vulnerability
 
 La CI vérifie les dépendances avec `cargo deny` ([deny.toml](deny.toml) : licences compatibles avec l'AGPL, avis RustSec, crates.io pour seule source), à chaque changement et chaque lundi, et publie à chaque exécution leur nomenclature CycloneDX en artefact. Ses actions sont épinglées par empreinte de commit, les images par empreinte ; Dependabot propose les mises à jour chaque semaine. Une étiquette `vX.Y.Z` posée sur un commit de `main` dont la CI est passée publie l'image sur ghcr.io, après approbation dans l'environnement GitHub `publication`, avec une attestation de provenance et sa nomenclature attestée, vérifiables par `gh attestation verify oci://ghcr.io/<dépôt>:<version> --repo <dépôt>`. L'image est attestée, pas signée par une clé de Synalto. Sa nomenclature ne couvre que les crates Rust, pas les paquets Debian de l'image de base.
 
+## Mesurer sans bandeau
+
+Un nouveau site est mesuré sans bandeau de consentement : pages, sites de provenance, appareils, actions et objectifs, sans identifiant, sans campagne et sans croisement. Le réglage se change dans l'interface (**Mesure sans bandeau**) ou par `PATCH /api/v1/projects/<id>` avec `{"exempt_mode": false}` ; les campagnes, les filtres, les utilisateurs, la rétention et les enregistrements s'ouvrent alors, et le consentement des visiteurs devient nécessaire.
+
+[Mesurer sans bandeau](docs/sans-bandeau.md) dit ce que votre site doit faire (informer, permettre le refus), ce qui est gardé et montré, et reprend un à un les critères de l'outil d'auto-évaluation de la CNIL. Synalyse n'a été ni évalué ni validé par la CNIL.
+
 ## Reprendre un site Matomo
 
 Dans les réglages du projet, ouvrez **Compatibilité Matomo**, puis renseignez l’identifiant numérique Matomo et les domaines autorisés. Cette opération demande un droit d’administration du projet. L’API accepte aussi `PATCH /api/v1/projects/<id>` avec `{"matomo_site_id": 3}`. Utilisez `null` pour retirer l’association.
 
 Le pont accepte `GET` et `POST` de formulaire sur `/matomo.php`. Le script `/matomo.js` traite la file `_paq` des traceurs existants. Il mesure les pages, événements, liens sortants, téléchargements et objectifs explicites, sans identifiant persistant. L’URL `index.php?module=CoreAdminHome&action=optOutJS` sert le formulaire d’opposition et reprend le choix Matomo déjà enregistré par le navigateur.
 
-Les intégrations existantes peuvent lire les visites, les pages, les sources, les appareils et les événements avec l’API de rapports compatible. Envoyez un formulaire `POST /index.php` avec `module=API`, `format=JSON` et `token_auth` dans le corps. Le jeton de lecture n’a accès qu’au site Matomo associé à son projet. Si le formulaire de l’intégration exige un jeton alphanumérique, créez-le dans la section **Jetons d'API** des réglages du projet (case « compatible Matomo »), ou avec `POST /api/v1/projects/<id>/tokens` et `{"name":"Rapports Matomo","scope":"read","matomo_compatible":true}`.
+Les intégrations existantes peuvent lire les visites, les pages, les sources, les appareils et les événements avec l’API de rapports compatible. Pour un site mesuré sans bandeau, les listes y sont arrondies à la dizaine et celle des sources est vide. Envoyez un formulaire `POST /index.php` avec `module=API`, `format=JSON` et `token_auth` dans le corps. Le jeton de lecture n’a accès qu’au site Matomo associé à son projet. Si le formulaire de l’intégration exige un jeton alphanumérique, créez-le dans la section **Jetons d'API** des réglages du projet (case « compatible Matomo »), ou avec `POST /api/v1/projects/<id>/tokens` et `{"name":"Rapports Matomo","scope":"read","matomo_compatible":true}`.
 
 Pour importer des visites closes, exécutez `bin/export-matomo.sql` sur une copie de la base MariaDB de Matomo. Le fichier attend le préfixe `matomo_` et les variables `@site_id`, `@from` et `@to`. Les dates sont en UTC et portent sur la fin de la visite, avec `@from` incluse et `@to` exclue.
 
@@ -205,7 +211,7 @@ Associez le même identifiant de site et le même fuseau horaire sur les deux se
 node bin/compare-matomo.mjs 3 2026-11-01 2026-11-21 --sans 2026-11-11
 ```
 
-Les bornes sont incluses. Le rapport compare les visites, les visiteurs uniques (somme des uniques de chaque jour), les pages vues et les actions, en total et par jour, puis les visites par source, les dix premières pages de chaque côté par chemin sans paramètres, et les événements suivis. `--sans` écarte des jours de tous les totaux, séparés par des virgules. `--json` écrit à la place les totaux seuls, sans chemin de page ni nom d’événement : de quoi les archiver. Les jetons sont envoyés uniquement dans le corps des requêtes de rapports.
+Les bornes sont incluses. Le rapport compare les visites, les visiteurs uniques (somme des uniques de chaque jour), les pages vues et les actions, en total et par jour, puis les visites par source, les dix premières pages de chaque côté par chemin sans paramètres, et les événements suivis. `--sans` écarte des jours de tous les totaux, séparés par des virgules. `--json` écrit à la place les totaux seuls, sans chemin de page ni nom d’événement : de quoi les archiver. Si le site est mesuré sans bandeau dans Synalyse, seuls les totaux se comparent : ses listes sont arrondies à la dizaine et ses sources ne sont pas données. Les jetons sont envoyés uniquement dans le corps des requêtes de rapports.
 
 ## Exclure ses propres visites
 
@@ -215,13 +221,13 @@ Un envoi exclu reçoit la même réponse qu’un envoi compté, sur `/i` comme s
 
 ## Conservation des données d’audience
 
-Les visites détaillées sont conservées 395 jours par défaut. Un administrateur peut modifier le délai dans **Réglages → Conservation des données d’audience**, entre 1 et 800 jours. La tâche `retention` agrège les journées arrivées à échéance, puis supprime leurs visites et événements bruts dans la même transaction, événements hors visite compris. Elle conserve les totaux et les répartitions par jour, et supprime les profils restés inactifs au-delà du délai. La commande `synalyse audience archive`, équivalente à `synalyse jobs run --now retention`, déclenche un passage immédiat. Un passage traite au plus 7 journées ou 50 000 lignes supprimées par projet (une journée n'est jamais coupée) : le reste attend le passage suivant, une minute plus tard. Le serveur de rôle `worker` effectue aussi ce passage chaque heure. Une journée n'est archivée qu'une fois toutes ses visites terminées. Après un changement de fuseau du projet, une journée déjà archivée peut recevoir un complément : ses totaux s'ajoutent, et le nombre de visiteurs uniques de cette journée devient une estimation haute.
+Les visites détaillées sont conservées 395 jours par défaut. Un administrateur peut modifier le délai dans **Réglages → Conservation des données d’audience**, entre 1 et 800 jours (760 au plus pour un site mesuré sans bandeau). La tâche `retention` agrège les journées arrivées à échéance, puis supprime leurs visites et événements bruts dans la même transaction, événements hors visite compris. Elle conserve les totaux et les répartitions par jour, et supprime les profils restés inactifs au-delà du délai. La commande `synalyse audience archive`, équivalente à `synalyse jobs run --now retention`, déclenche un passage immédiat. Un passage traite au plus 7 journées ou 50 000 lignes supprimées par projet (une journée n'est jamais coupée) : le reste attend le passage suivant, une minute plus tard. Le serveur de rôle `worker` effectue aussi ce passage chaque heure. Une journée n'est archivée qu'une fois toutes ses visites terminées. Après un changement de fuseau du projet, une journée déjà archivée peut recevoir un complément : ses totaux s'ajoutent, et le nombre de visiteurs uniques de cette journée devient une estimation haute.
 
 Les archives alimentent les rapports d’audience non filtrés et les rapports compatibles Matomo. Les visiteurs uniques sur plusieurs jours sont estimés dès que des archives doivent être combinées. Le détail horaire, les filtres et les analyses de parcours, d’objectifs et de rétention utilisent les visites détaillées encore disponibles. Un jour archivé ne peut plus recevoir d’import détaillé. Si l’historique à reprendre est plus ancien que la durée choisie, prolongez cette durée avant de lancer l’import complet.
 
 ## Utilisateurs et rétention
 
-Par défaut un visiteur est anonyme et n'est pas reconnu le lendemain. Deux appels changent cela :
+Par défaut un visiteur est anonyme et n'est pas reconnu le lendemain. Une fois la **mesure sans bandeau** arrêtée dans les réglages du site, deux appels changent cela :
 
 ```js
 synalyse('identify', '42', { offre: 'pro' }); // utilisateur connecté de votre application, avec ses propriétés
@@ -232,7 +238,7 @@ La visite déjà commencée lui est rattachée. Il apparaît alors dans la secti
 
 ## Enregistrements de session
 
-Coupés par défaut, ils s'activent site par site dans l'interface. Un visiteur n'est enregistré qu'après son accord, que votre site transmet :
+Coupés par défaut, ils s'activent site par site dans l'interface, une fois la **mesure sans bandeau** arrêtée. Un visiteur n'est enregistré qu'après son accord, que votre site transmet :
 
 ```js
 synalyse('consent', true);        // après acceptation dans votre bandeau

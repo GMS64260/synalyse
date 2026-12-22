@@ -93,7 +93,7 @@ async function member(org, from, role, label = 'membre') {
 }
 
 async function project(cookie, org, name = `Projet ${Math.random().toString(36).slice(2, 7)}`, token = undefined) {
-  const res = await call('POST', `/api/v1/orgs/${org}/projects`, { cookie, token, body: { name, timezone: 'Europe/Paris', domains: ['demo.test'] } });
+  const res = await call('POST', `/api/v1/orgs/${org}/projects`, { cookie, token, body: { name, timezone: 'Europe/Paris', domains: ['demo.test'], exempt_mode: false } });
   assert.equal(res.status, 200, JSON.stringify(res.body));
   return res.body;
 }
@@ -501,6 +501,17 @@ test('le support ne voit une organisation que par un accès ouvert, borné, jour
   const person = (await journal(o.cookie, o.org, '&action=support.access')).find((e) => e.target.type === 'visitor');
   assert.deepEqual(person.target, { type: 'visitor', id: '424242' });
   assert.equal(person.after.route, 'GET /api/v1/projects/{project_id}/visitors/{visitor_id}');
+
+  // Site mesuré sans bandeau : même cet accès n'ouvre plus les personnes, et le refus est au journal.
+  const exempt = (value) => call('PATCH', `/api/v1/projects/${p.id}`, { cookie: o.cookie, body: { exempt_mode: value } });
+  assert.equal((await exempt(true)).body.exempt_mode, true);
+  const closed = await call('GET', `/api/v1/projects/${p.id}/visitors`, { cookie: s });
+  assert.equal(closed.status, 403);
+  assert.match(closed.body.error.message, /sans bandeau/);
+  assert.equal((await call('GET', `/api/v1/projects/${p.id}/stats/summary?${RANGE}`, { cookie: s })).status, 200);
+  const [refused] = await journal(o.cookie, o.org, '&action=support.denied');
+  assert.deepEqual([refused.after.permission, refused.after.grant], ['view_people', wide.body.id]);
+  assert.equal((await exempt(false)).body.exempt_mode, false);
 
   // Modifications sur demande : objectifs et entonnoirs, jamais les réglages du site.
   const write = await call('POST', `/api/v1/orgs/${o.org}/support`, { cookie: o.cookie, body: { project_id: p.id, write: true, hours: 1 } });

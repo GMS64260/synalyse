@@ -13,15 +13,23 @@ pub struct GoalReport {
     pub name: String,
     pub kind: String,
     pub value: String,
-    /// Événements qui remplissent l'objectif.
-    pub hits: i64,
-    /// Visites qui l'ont rempli au moins une fois.
-    pub converted: i64,
+    /// Ses conversions ; None en mode sans bandeau quand la période compte moins de cinq visites : on
+    /// saurait ce qu'a fait le visiteur d'un jour creux.
+    pub conversions: Option<Conversions>,
     /// Visites de la période (filtres compris).
     pub sessions: i64,
 }
 
-/// Conversions de chaque objectif actif du projet, triés par nom.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Conversions {
+    /// Événements qui remplissent l'objectif.
+    pub hits: i64,
+    /// Visites qui l'ont rempli au moins une fois.
+    pub converted: i64,
+}
+
+/// Conversions de chaque objectif actif du projet, triés par nom. Des nombres exacts, même en mode
+/// sans bandeau : un objectif est une page ou une action choisie d'avance, sans trait du visiteur.
 pub async fn report(
     client: &impl GenericClient,
     scope: &QueryContext,
@@ -65,8 +73,7 @@ pub async fn report(
             name: r.get(1),
             kind: r.get(2),
             value: r.get(3),
-            hits: r.get(4),
-            converted: r.get(5),
+            conversions: (!scope.hides(r.get(6))).then(|| Conversions { hits: r.get(4), converted: r.get(5) }),
             sessions: r.get(6),
         })
         .collect())

@@ -1,11 +1,12 @@
 //! Mesure d'audience : totaux, séries, ventilations et temps réel, lus sur les visites
 //! détaillées et, sans filtre, complétés par les journées archivées.
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, DurationRound, NaiveDate, Utc};
 use tokio_postgres::GenericClient;
 
 use super::{Sql, session_day, session_where};
 use crate::error::AppError;
+use crate::exempt;
 use crate::store::{DayRange, Filters, PAGEVIEW, QueryContext, custom_sql};
 
 /// Mêmes définitions pour les visites détaillées et les journées archivées.
@@ -223,6 +224,12 @@ impl Dimension {
         matches!(self, Self::Session(..))
     }
 
+    /// Canal ou campagne : la mesure de l'acquisition, que le mode sans bandeau ferme. Le site de
+    /// provenance n'en est pas : il reste, par son seul hôte.
+    fn is_acquisition(self) -> bool {
+        matches!(self, Self::Session("channel" | "utm_source" | "utm_medium" | "utm_campaign", _))
+    }
+
     /// Toutes les dimensions de visite, avec leur expression SQL (agrégats d'archivage).
     pub(crate) fn session_dims() -> &'static [(&'static str, &'static str)] {
         SESSION_DIMS
@@ -251,6 +258,30 @@ pub struct BreakdownRow {
     pub hits: i64,
 }
 
+impl BreakdownRow {
+    /// Part des visites d'une seule page ; sur des nombres arrondis, elle ne dit rien de plus qu'eux.
+    pub fn bounce_rate(&self) -> f64 {
+        if self.sessions > 0 { self.bounces as f64 / self.sessions as f64 } else { 0.0 }
+    }
+}
+
+/// Ce qu'une ventilation arrondie ne détaille pas : les lignes de moins de cinq visiteurs et celles
+/// qui dépassent la limite demandée. Les visiteurs n'y sont pas : une personne compte dans plusieurs
+/// lignes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Others {
+    pub labels: i64,
+    pub sessions: i64,
+    pub hits: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Breakdown {
+    pub rows: Vec<BreakdownRow>,
+    /// En mode sans bandeau seulement.
+    pub others: Option<Others>,
+}
+
 /// Ordre des lignes : par visiteurs pour l'interface, par visites ou par déclenchements pour
 /// les rapports compatibles Matomo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,6 +290,9 @@ pub enum Rank {
     Volume,
 }
 
+/// Ventilation des visites ou des événements de la période. En mode sans bandeau, chaque nombre est
+/// arrondi à la dizaine, les lignes de moins de cinq visiteurs sont réunies (`Others`), et une
+/// dimension d'acquisition est refusée.
 pub async fn breakdown(
     client: &impl GenericClient,
     scope: &QueryContext,
@@ -267,7 +301,10 @@ pub async fn breakdown(
     dim: Dimension,
     limit: i64,
     rank: Rank,
-) -> Result<Vec<BreakdownRow>, AppError> {
+) -> Result<Breakdown, AppError> {
+    if scope.exempt && dim.is_acquisition() {
+        return Err(exempt::closed("les canaux et les campagnes ne sont pas mesurés."));
+    }
     let mut sql = Sql::new();
     let filter = session_where(&mut sql, scope, range, filters);
     let raw = match dim {
@@ -298,8 +335,8 @@ pub async fn breakdown(
         (Rank::Visitors, false) => "visitors DESC, hits DESC, label",
     };
     let limit = sql.bind(limit);
-    sql.text = if !filters.is_empty() {
-        format!("{raw} ORDER BY {sort} LIMIT {limit}")
+    let grouped = if !filters.is_empty() {
+        raw
     } else {
         let (project, from, to, name) =
             (sql.bind(scope.id), sql.bind(range.from), sql.bind(range.to), sql.bind(dim.name().to_string()));
@@ -309,42 +346,81 @@ pub async fn breakdown(
                FROM ({raw} UNION ALL
                      SELECT label, visitors, sessions, pageviews, bounces, hits FROM audience_archive_breakdowns
                       WHERE project_id = {project} AND day BETWEEN {from} AND {to} AND dimension = {name}) parts
-              GROUP BY label ORDER BY {sort} LIMIT {limit}"
+              GROUP BY label"
         )
     };
-    // Seuil d'effectif du contexte (mode exempté, réservé) : appliqué ici, pour toute ventilation.
-    Ok(client
-        .query(&sql.text, &sql.refs())
-        .await?
-        .iter()
-        .map(|r| BreakdownRow {
-            label: r.get(0),
-            visitors: r.get(1),
-            sessions: r.get(2),
-            pageviews: r.get(3),
-            bounces: r.get(4),
-            hits: r.get(5),
-        })
-        .filter(|row| !scope.hides(row.visitors))
-        .collect())
+    let row = |r: &tokio_postgres::Row| BreakdownRow {
+        label: r.get(0),
+        visitors: r.get(1),
+        sessions: r.get(2),
+        pageviews: r.get(3),
+        bounces: r.get(4),
+        hits: r.get(5),
+    };
+    if !scope.exempt {
+        sql.text = format!("{grouped} ORDER BY {sort} LIMIT {limit}");
+        let rows = client.query(&sql.text, &sql.refs()).await?.iter().map(row).collect();
+        return Ok(Breakdown { rows, others: None });
+    }
+    // Les lignes à taire passent en dernier : la première rendue porte toujours les totaux.
+    sql.text = format!(
+        "SELECT label, visitors, sessions, pageviews, bounces, hits, COUNT(*) OVER () AS labels,
+                (SUM(sessions) OVER ())::bigint AS all_sessions, (SUM(hits) OVER ())::bigint AS all_hits
+           FROM ({grouped}) listed ORDER BY visitors < {}, {sort} LIMIT {limit}",
+        exempt::MIN_COUNT
+    );
+    let read = client.query(&sql.text, &sql.refs()).await?;
+    let all = read.first().map_or((0, 0, 0), |r| (r.get(6), r.get(7), r.get(8)));
+    Ok(coarse(read.iter().map(row).collect(), all, rank))
+}
+
+/// Ventilation du mode sans bandeau, d'après ses lignes exactes et leurs totaux (libellés, visites,
+/// déclenchements). L'ordre des lignes est refait sur les nombres arrondis : l'ordre exact dirait
+/// laquelle de deux lignes égales est la plus grande.
+fn coarse(exact: Vec<BreakdownRow>, all: (i64, i64, i64), rank: Rank) -> Breakdown {
+    let mut left = Others { labels: all.0, sessions: all.1, hits: all.2 };
+    let mut rows = Vec::with_capacity(exact.len());
+    for row in exact.into_iter().filter(|row| row.visitors >= exempt::MIN_COUNT) {
+        left.labels -= 1;
+        left.sessions -= row.sessions;
+        left.hits -= row.hits;
+        rows.push(BreakdownRow {
+            visitors: exempt::rounded(row.visitors),
+            sessions: exempt::rounded(row.sessions),
+            pageviews: exempt::rounded(row.pageviews),
+            bounces: exempt::rounded(row.bounces),
+            hits: exempt::rounded(row.hits),
+            label: row.label,
+        });
+    }
+    let key = |row: &BreakdownRow| match rank {
+        Rank::Visitors => (row.visitors, row.sessions, row.hits),
+        Rank::Volume => (row.hits, row.sessions, row.visitors),
+    };
+    rows.sort_by(|a, b| key(b).cmp(&key(a)).then_with(|| a.label.cmp(&b.label)));
+    let others =
+        Others { labels: left.labels, sessions: exempt::rounded(left.sessions), hits: exempt::rounded(left.hits) };
+    Breakdown { rows, others: Some(others) }
 }
 
 /// Fin de la visite la plus récente gardée en détail : le dernier signe de vie du site. Une visite
 /// dure au plus 24 h : la dernière à finir a commencé au plus un jour avant la dernière à commencer.
-pub async fn last_visit(client: &impl GenericClient, project: i64) -> Result<Option<DateTime<Utc>>, AppError> {
-    Ok(client
+/// En mode sans bandeau, l'heure seule : elle suffit à voir qu'une mesure s'est tue.
+pub async fn last_visit(client: &impl GenericClient, scope: &QueryContext) -> Result<Option<DateTime<Utc>>, AppError> {
+    let last: Option<DateTime<Utc>> = client
         .query_one(
             "SELECT MAX(last_at) FROM sessions
               WHERE project_id = $1
                 AND anchor_at >= (SELECT MAX(anchor_at) FROM sessions WHERE project_id = $1) - interval '25 hours'",
-            &[&project],
+            &[&scope.id],
         )
         .await?
-        .get(0))
+        .get(0);
+    Ok(if scope.exempt { last.and_then(|at| at.duration_trunc(chrono::Duration::hours(1)).ok()) } else { last })
 }
 
-/// Visiteurs actifs sur les cinq et trente dernières minutes.
-pub async fn realtime(client: &impl GenericClient, project: i64) -> Result<(i64, i64), AppError> {
+/// Visiteurs actifs sur les cinq et trente dernières minutes, à la dizaine en mode sans bandeau.
+pub async fn realtime(client: &impl GenericClient, scope: &QueryContext) -> Result<(i64, i64), AppError> {
     let row = client
         .query_one(
             "SELECT COUNT(DISTINCT actor_id) FILTER (WHERE last_at >= now() - interval '5 minutes'),
@@ -352,8 +428,45 @@ pub async fn realtime(client: &impl GenericClient, project: i64) -> Result<(i64,
                FROM sessions
               WHERE project_id = $1 AND anchor_at >= now() - interval '25 hours'
                 AND last_at >= now() - interval '30 minutes'",
-            &[&project],
+            &[&scope.id],
         )
         .await?;
-    Ok((row.get(0), row.get(1)))
+    Ok((scope.rounded(row.get(0)), scope.rounded(row.get(1))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(label: &str, visitors: i64, sessions: i64, hits: i64) -> BreakdownRow {
+        BreakdownRow { label: label.into(), visitors, sessions, pageviews: 0, bounces: sessions / 4, hits }
+    }
+
+    #[test]
+    fn only_acquisition_dimensions_are_closed() {
+        for (name, _) in SESSION_DIMS {
+            let closed = name.starts_with("utm_") || *name == "channel";
+            assert_eq!(Dimension::parse(name).unwrap().is_acquisition(), closed, "{name}");
+        }
+        assert!(!Dimension::Page.is_acquisition() && !Dimension::Event.is_acquisition());
+    }
+
+    /// Mode sans bandeau : tout est à la dizaine, les petites lignes sont réunies avec ce qui dépasse la
+    /// limite, et deux lignes devenues égales se suivent par ordre alphabétique.
+    #[test]
+    fn coarse_lines_never_show_a_small_count() {
+        // Sept libellés en tout : les cinq lignes lues, plus deux au-delà de la limite.
+        let exact = vec![row("/z", 41, 52, 90), row("/b", 14, 16, 33), row("/a", 12, 14, 31), row("/peu", 4, 9, 80)];
+        let read = coarse(exact, (7, 100, 250), Rank::Visitors);
+        let shown: Vec<_> = read.rows.iter().map(|r| (r.label.as_str(), r.visitors, r.sessions, r.hits)).collect();
+        assert_eq!(shown, [("/z", 40, 50, 90), ("/b", 10, 20, 30), ("/a", 10, 10, 30)]);
+        assert_eq!(read.rows.iter().map(BreakdownRow::bounce_rate).collect::<Vec<_>>(), [0.2, 0.0, 0.0], "10 sur 50");
+        // 100 − 52 − 16 − 14 = 18 visites et 250 − 90 − 33 − 31 = 96 déclenchements.
+        assert_eq!(read.others, Some(Others { labels: 4, sessions: 20, hits: 100 }));
+
+        let equal = coarse(vec![row("/b", 13, 13, 0), row("/a", 12, 12, 0)], (2, 25, 0), Rank::Visitors);
+        assert_eq!(equal.rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), ["/a", "/b"]);
+        assert_eq!(equal.others, Some(Others { labels: 0, sessions: 0, hits: 0 }));
+        assert_eq!(coarse(Vec::new(), (0, 0, 0), Rank::Volume).rows, []);
+    }
 }

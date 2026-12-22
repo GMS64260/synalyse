@@ -7,6 +7,7 @@ use serde_json::Value;
 use tokio_postgres::GenericClient;
 
 use crate::error::AppError;
+use crate::exempt;
 use crate::store::{DayRange, QueryContext};
 
 /// Nombre de visites détaillées de chaque acteur demandé. Une visite archivée n'est plus comptée.
@@ -159,11 +160,15 @@ pub async fn feed(
 }
 
 /// Jours d'activité (jour local de chaque visite identifiée) des personnes arrivées pendant la période.
+/// Suivre les mêmes personnes d'une semaine à l'autre est fermé en mode sans bandeau.
 pub async fn retention_activity(
     client: &impl GenericClient,
     scope: &QueryContext,
     range: &DayRange,
 ) -> Result<Vec<(i64, NaiveDate)>, AppError> {
+    if scope.exempt {
+        return Err(exempt::closed("la rétention, qui suit une même personne dans le temps, est fermée."));
+    }
     Ok(client
         .query(
             "SELECT DISTINCT s.actor_id, (s.anchor_at AT TIME ZONE $5)::date FROM sessions s

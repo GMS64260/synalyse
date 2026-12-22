@@ -126,5 +126,5 @@ test('paramètres invalides et tentative d\'injection', async () => {
   assert.equal(inj.status, 200);
   assert.equal(inj.body.sessions, 0, 'la valeur est liée, jamais interprétée');
   const rt = await get('realtime');
-  assert.deepEqual(rt.body, { last_5_minutes: 0, last_30_minutes: 0 });
+  assert.deepEqual(rt.body, { last_5_minutes: 0, last_30_minutes: 0, rounded: false });
 });

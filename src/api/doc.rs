@@ -296,6 +296,7 @@ pub struct PeriodParams {
 }
 
 /// Filtres cumulables sur les visites. Une valeur vide d'un filtre texte désigne « non renseigné ».
+/// Un site mesuré sans bandeau n'en admet aucun (403).
 #[derive(IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct FilterParams {
@@ -506,6 +507,9 @@ pub struct Project {
     matomo_site_id: Option<i32>,
     /// Conservation des visites détaillées, en jours (1 à 800).
     audience_retention_days: i32,
+    /// Mesure sans bandeau de consentement : données réduites, chiffres arrondis, ni filtre, ni canal, ni
+    /// personne, ni enregistrement (`docs/sans-bandeau.md` du dépôt).
+    exempt_mode: bool,
     /// Adresses et réseaux dont les envois publics ne sont pas comptés ; null dans une liste, et pour
     /// qui n'administre pas le projet.
     excluded_ips: Option<Vec<String>>,
@@ -603,8 +607,10 @@ pub struct Summary {
     archive_excluded: bool,
     /// Visiteurs additionnés sur plusieurs journées archivées : un majorant.
     visitors_estimated: bool,
-    bounce_rate: f64,
-    avg_session_seconds: f64,
+    /// Null sous cinq visites pour un site mesuré sans bandeau.
+    bounce_rate: Option<f64>,
+    /// Null sous cinq visites pour un site mesuré sans bandeau.
+    avg_session_seconds: Option<f64>,
     /// Série par jour (sans `interval=hour`).
     by_day: Option<Vec<DayPoint>>,
     /// Série par heure (`interval=hour`, une seule journée).
@@ -624,7 +630,22 @@ pub struct HourPoint {
 #[derive(ToSchema)]
 pub struct Breakdown {
     dim: String,
+    /// Site mesuré sans bandeau : nombres à la dizaine la plus proche, taux de rebond calculé sur eux.
+    rounded: bool,
     rows: Vec<BreakdownRow>,
+    /// Ce que les lignes ne montrent pas ; null si `rounded` est faux.
+    others: Option<BreakdownOthers>,
+}
+
+/// Lignes de moins de cinq visiteurs, et celles qui dépassent `limit`. Dimensions de visite :
+/// `sessions` ; `page` : `pageviews` ; `event` : `count`.
+#[derive(ToSchema)]
+pub struct BreakdownOthers {
+    /// Nombre de lignes réunies.
+    labels: i64,
+    sessions: Option<i64>,
+    pageviews: Option<i64>,
+    count: Option<i64>,
 }
 
 /// Ligne d'une répartition. Dimensions de visite : `pageviews` et `bounce_rate` ; `page` :
@@ -643,6 +664,8 @@ pub struct BreakdownRow {
 pub struct Realtime {
     last_5_minutes: i64,
     last_30_minutes: i64,
+    /// Site mesuré sans bandeau : nombres à la dizaine la plus proche.
+    rounded: bool,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -675,13 +698,14 @@ pub struct GoalReportRow {
     name: String,
     kind: String,
     value: String,
-    /// Événements qui remplissent l'objectif.
-    hits: i64,
+    /// Événements qui remplissent l'objectif. Null, comme les deux nombres qui en dépendent, si la
+    /// période compte moins de cinq visites pour un site mesuré sans bandeau.
+    hits: Option<i64>,
     /// Visites qui l'ont rempli au moins une fois.
-    converted_sessions: i64,
+    converted_sessions: Option<i64>,
     /// Visites de la période (filtres compris).
     sessions: i64,
-    rate: f64,
+    rate: Option<f64>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -706,6 +730,9 @@ pub struct FunnelList {
 pub struct FunnelReport {
     #[serde(flatten)]
     result: FunnelResult,
+    /// Site mesuré sans bandeau : nombres à la dizaine la plus proche, taux calculés sur eux, rien sous
+    /// cinq visites.
+    rounded: bool,
     from: NaiveDate,
     to: NaiveDate,
     definition: Vec<StepDef>,
@@ -719,6 +746,9 @@ pub struct FunnelReport {
 pub struct PathsReport {
     #[serde(flatten)]
     result: PathsResult,
+    /// Site mesuré sans bandeau : nombres à la dizaine la plus proche, pages de moins de cinq visites
+    /// réunies avec les autres.
+    rounded: bool,
     from: NaiveDate,
     to: NaiveDate,
 }

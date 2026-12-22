@@ -16,6 +16,7 @@ use deadpool_postgres::Transaction;
 use serde_json::Value;
 
 use crate::error::AppError;
+use crate::exempt;
 use crate::ids::Uuid;
 
 pub const PAGEVIEW: &str = "$pageview";
@@ -78,31 +79,38 @@ pub struct ProjectScope {
 /// événements des entonnoirs et parcours, rétention) le reçoivent, et lisent le projet par lui
 /// (`Deref`).
 ///
-/// `exempt_mode` et `min_count` sont réservés au mode exempté de consentement : lus et portés
-/// dès maintenant, ils n'ont encore aucun effet. Le seuil d'effectif s'applique dans le stockage
-/// (`hides`, dans `audience::breakdown` aujourd'hui), sans changer la signature des lectures.
+/// Il porte aussi le mode sans bandeau du site (`crate::exempt`), que ces fonctions appliquent
+/// elles-mêmes : une route ne peut pas l'oublier.
 #[derive(Debug, Clone, Copy)]
 pub struct QueryContext {
     pub scope: ProjectScope,
-    /// Drapeau du projet (`projects.exempt_mode`) : réservé, sans effet.
-    #[allow(dead_code, reason = "réservé au mode exempté (architecture § 4.3), lu par un lot à venir")]
-    pub exempt_mode: bool,
-    /// Effectif minimal d'une ligne de résultat : réservé, toujours absent.
-    pub min_count: Option<u32>,
+    /// Mode sans bandeau (`projects.exempt_mode`).
+    pub exempt: bool,
 }
 
 impl QueryContext {
-    pub fn new(scope: ProjectScope, exempt_mode: bool) -> Self {
-        // Le seuil du mode exempté n'est pas encore défini : aucun, quel que soit le drapeau.
-        Self { scope, exempt_mode, min_count: None }
+    pub fn new(scope: ProjectScope, exempt: bool) -> Self {
+        Self { scope, exempt }
     }
-}
 
-impl QueryContext {
-    /// Une ligne d'effectif `count` est-elle masquée ? Jamais tant que `min_count` est absent :
-    /// c'est ici que le seuil s'appliquera.
+    /// Filtres demandés par une requête HTTP. Le mode sans bandeau n'en admet aucun : croiser deux
+    /// critères peut isoler un visiteur.
+    pub fn filters(&self, query: &HashMap<String, String>) -> Result<Filters, AppError> {
+        let filters = Filters::parse(query)?;
+        if self.exempt && !filters.is_empty() {
+            return Err(exempt::closed("les filtres sont fermés, un croisement pourrait isoler un visiteur."));
+        }
+        Ok(filters)
+    }
+
+    /// Un effectif trop petit pour être montré, en mode sans bandeau.
     pub fn hides(&self, count: i64) -> bool {
-        self.min_count.is_some_and(|min| count < i64::from(min))
+        self.exempt && count < exempt::MIN_COUNT
+    }
+
+    /// Un effectif tel qu'il se montre : à la dizaine en mode sans bandeau.
+    pub fn rounded(&self, count: i64) -> i64 {
+        if self.exempt { exempt::rounded(count) } else { count }
     }
 }
 
@@ -220,8 +228,8 @@ pub struct Filters {
 }
 
 impl Filters {
-    /// Lit les filtres des paramètres d'une requête HTTP.
-    pub fn parse(query: &HashMap<String, String>) -> Result<Self, AppError> {
+    /// Lit les filtres des paramètres d'une requête HTTP, par `QueryContext::filters` seulement.
+    fn parse(query: &HashMap<String, String>) -> Result<Self, AppError> {
         let mut filters = Self::default();
         for (param, dim) in TextDim::ALL {
             if let Some(value) = query.get(param) {
@@ -389,16 +397,22 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// Le contexte porte le mode sans bandeau : aucun filtre, effectifs arrondis, petits effectifs tus.
     #[test]
-    fn the_query_context_reserves_a_threshold_without_effect() {
+    fn the_query_context_carries_the_exempt_mode() {
         let scope = ProjectScope { id: 7, tz: chrono_tz::Europe::Paris };
-        let exempt = QueryContext::new(scope, true);
-        assert!(exempt.exempt_mode);
-        assert_eq!(exempt.min_count, None, "aucun seuil tant que le mode exempté n'est pas défini");
-        assert!(!exempt.hides(0) && !exempt.hides(1));
+        let (open, exempt) = (QueryContext::new(scope, false), QueryContext::new(scope, true));
         assert_eq!(exempt.id, 7, "le projet se lit à travers le contexte");
-        let future = QueryContext { min_count: Some(5), ..exempt };
-        assert!(future.hides(4) && !future.hides(5));
+        assert!(!open.hides(0) && exempt.hides(4) && !exempt.hides(5));
+        assert_eq!((open.rounded(7), exempt.rounded(7)), (7, 10));
+
+        let query = |key: &str, value: &str| HashMap::from([(key.to_string(), value.to_string())]);
+        assert!(exempt.filters(&query("from", "2026-12-01")).unwrap().is_empty());
+        for (key, value) in [("browser", "Firefox"), ("device", "1"), ("page", "/tarifs"), ("lang", "")] {
+            assert!(!open.filters(&query(key, value)).unwrap().is_empty(), "{key}");
+            assert!(matches!(exempt.filters(&query(key, value)), Err(AppError::Closed(_))), "{key}");
+        }
+        assert!(matches!(exempt.filters(&query("device", "x")), Err(AppError::BadRequest(_))));
     }
 
     #[test]

@@ -2810,7 +2810,7 @@
           "audience"
         ],
         "summary": "Répartition d'audience",
-        "description": "Répartition des visites selon une dimension, par visiteurs décroissants. `page` et `event` comptent des événements ; les autres dimensions, des visites.",
+        "description": "Répartition des visites selon une dimension, par visiteurs décroissants. `page` et `event` comptent des événements ; les autres dimensions, des visites. Pour un site mesuré sans bandeau (`rounded`), les nombres sont arrondis à la dizaine la plus proche, les lignes de moins de cinq visiteurs sont réunies dans `others`, et les dimensions `channel` et `utm_…` sont fermées (403).",
         "operationId": "stats_breakdown",
         "parameters": [
           {
@@ -3058,6 +3058,7 @@
           "audience"
         ],
         "summary": "Visiteurs actifs",
+        "description": "Visiteurs dont la visite a été active dans les cinq et trente dernières minutes, à la dizaine la plus proche pour un site mesuré sans bandeau (`rounded`).",
         "operationId": "stats_realtime",
         "parameters": [
           {
@@ -6462,17 +6463,68 @@
         "type": "object",
         "required": [
           "dim",
+          "rounded",
           "rows"
         ],
         "properties": {
           "dim": {
             "type": "string"
           },
+          "rounded": {
+            "type": "boolean",
+            "description": "Site mesuré sans bandeau : nombres à la dizaine la plus proche, taux de rebond calculé sur eux."
+          },
           "rows": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/BreakdownRow"
             }
+          },
+          "others": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BreakdownOthers",
+                "description": "Ce que les lignes ne montrent pas ; null si `rounded` est faux."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "BreakdownOthers": {
+        "type": "object",
+        "description": "Lignes de moins de cinq visiteurs, et celles qui dépassent `limit`. Dimensions de visite :\n`sessions` ; `page` : `pageviews` ; `event` : `count`.",
+        "required": [
+          "labels"
+        ],
+        "properties": {
+          "labels": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Nombre de lignes réunies."
+          },
+          "sessions": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "pageviews": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
           }
         }
       },
@@ -6866,11 +6918,16 @@
           {
             "type": "object",
             "required": [
+              "rounded",
               "from",
               "to",
               "definition"
             ],
             "properties": {
+              "rounded": {
+                "type": "boolean",
+                "description": "Site mesuré sans bandeau : nombres à la dizaine la plus proche, taux calculés sur eux, rien sous\ncinq visites."
+              },
               "from": {
                 "type": "string",
                 "format": "date"
@@ -7012,10 +7069,7 @@
           "name",
           "kind",
           "value",
-          "hits",
-          "converted_sessions",
-          "sessions",
-          "rate"
+          "sessions"
         ],
         "properties": {
           "id": {
@@ -7032,12 +7086,18 @@
             "type": "string"
           },
           "hits": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "int64",
-            "description": "Événements qui remplissent l'objectif."
+            "description": "Événements qui remplissent l'objectif. Null, comme les deux nombres qui en dépendent, si la\npériode compte moins de cinq visites pour un site mesuré sans bandeau."
           },
           "converted_sessions": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "int64",
             "description": "Visites qui l'ont rempli au moins une fois."
           },
@@ -7047,7 +7107,10 @@
             "description": "Visites de la période (filtres compris)."
           },
           "rate": {
-            "type": "number",
+            "type": [
+              "number",
+              "null"
+            ],
             "format": "double"
           }
         }
@@ -7565,6 +7628,11 @@
               "type": "string"
             },
             "description": "Domaines autorisés à envoyer des événements (50 au plus)."
+          },
+          "exempt_mode": {
+            "type": "boolean",
+            "description": "Mesure sans bandeau de consentement ; vrai par défaut. Faux : les visiteurs sont consultés avant\ntoute mesure qui ne tient pas les critères de l'exemption (`docs/sans-bandeau.md` du dépôt).",
+            "default": true
           }
         }
       },
@@ -7797,10 +7865,15 @@
           {
             "type": "object",
             "required": [
+              "rounded",
               "from",
               "to"
             ],
             "properties": {
+              "rounded": {
+                "type": "boolean",
+                "description": "Site mesuré sans bandeau : nombres à la dizaine la plus proche, pages de moins de cinq visites\nréunies avec les autres."
+              },
               "from": {
                 "type": "string",
                 "format": "date"
@@ -7858,8 +7931,6 @@
           "sessions",
           "pageviews",
           "events",
-          "bounce_rate",
-          "avg_session_seconds",
           "visitors_estimated"
         ],
         "properties": {
@@ -7881,12 +7952,20 @@
             "description": "Tous les événements, pages vues comprises."
           },
           "bounce_rate": {
-            "type": "number",
-            "format": "double"
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Null sous cinq visites pour un site mesuré sans bandeau."
           },
           "avg_session_seconds": {
-            "type": "number",
-            "format": "double"
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Null sous cinq visites pour un site mesuré sans bandeau."
           },
           "visitors_estimated": {
             "type": "boolean",
@@ -7905,7 +7984,8 @@
           "domains",
           "created_at",
           "recording",
-          "audience_retention_days"
+          "audience_retention_days",
+          "exempt_mode"
         ],
         "properties": {
           "id": {
@@ -7960,6 +8040,10 @@
             "type": "integer",
             "format": "int32",
             "description": "Conservation des visites détaillées, en jours (1 à 800)."
+          },
+          "exempt_mode": {
+            "type": "boolean",
+            "description": "Mesure sans bandeau de consentement : données réduites, chiffres arrondis, ni filtre, ni canal, ni\npersonne, ni enregistrement (`docs/sans-bandeau.md` du dépôt)."
           },
           "excluded_ips": {
             "type": [
@@ -8047,7 +8131,14 @@
               "null"
             ],
             "format": "int32",
-            "description": "Conservation des visites détaillées, de 1 à 800 jours."
+            "description": "Conservation des visites détaillées, de 1 à 800 jours ; 760 au plus en mode sans bandeau."
+          },
+          "exempt_mode": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Mesure sans bandeau de consentement (`docs/sans-bandeau.md` du dépôt). Vrai : aucun identifiant,\naucune campagne ni aucune propriété libre n'est plus gardé, et ce qui a été reçu avant ne se lit\nplus que selon ces règles. Faux : tout ce qui est gardé redevient lisible."
           },
           "excluded_ips": {
             "type": [
@@ -8138,7 +8229,8 @@
         "type": "object",
         "required": [
           "last_5_minutes",
-          "last_30_minutes"
+          "last_30_minutes",
+          "rounded"
         ],
         "properties": {
           "last_5_minutes": {
@@ -8148,6 +8240,10 @@
           "last_30_minutes": {
             "type": "integer",
             "format": "int64"
+          },
+          "rounded": {
+            "type": "boolean",
+            "description": "Site mesuré sans bandeau : nombres à la dizaine la plus proche."
           }
         }
       },
@@ -8589,6 +8685,7 @@
           "domains",
           "timezone",
           "partial",
+          "exempt_mode",
           "current",
           "previous",
           "by_day",
@@ -8615,6 +8712,10 @@
             "type": "boolean",
             "description": "La période n'est pas finie dans le fuseau du site : `previous` ne compte alors que les visites\ncommencées avant le même jour et la même heure de la période précédente. Une telle visite compte\nentière, avec ses pages et sa durée d'après cette heure : seuls `sessions` et `visitors` se\ncomparent strictement. Une journée archivée ne se coupe pas, elle compte entière ; cela n'arrive\nque si la période a plus de jours que la conservation des visites détaillées du site."
           },
+          "exempt_mode": {
+            "type": "boolean",
+            "description": "Le site est mesuré sans bandeau de consentement."
+          },
           "current": {
             "$ref": "#/components/schemas/PeriodFigures"
           },
@@ -8631,7 +8732,7 @@
           "last_5_minutes": {
             "type": "integer",
             "format": "int64",
-            "description": "Visiteurs actifs dans les cinq dernières minutes."
+            "description": "Visiteurs actifs dans les cinq dernières minutes ; à la dizaine la plus proche pour un site\nmesuré sans bandeau."
           },
           "last_visit_at": {
             "type": [
@@ -8639,7 +8740,7 @@
               "null"
             ],
             "format": "date-time",
-            "description": "Fin de la dernière visite gardée en détail ; null si le site n'en a aucune."
+            "description": "Fin de la dernière visite gardée en détail ; null si le site n'en a aucune. À l'heure près, par\ndéfaut, pour un site mesuré sans bandeau."
           }
         }
       },
@@ -8828,7 +8929,8 @@
             "type": "array",
             "items": {
               "type": "string"
-            }
+            },
+            "description": "Visites qui ont abandonné là, en exemple ; aucune pour un site mesuré sans bandeau."
           }
         }
       },
@@ -8843,9 +8945,7 @@
           "events",
           "archived_days",
           "archive_excluded",
-          "visitors_estimated",
-          "bounce_rate",
-          "avg_session_seconds"
+          "visitors_estimated"
         ],
         "properties": {
           "from": {
@@ -8887,12 +8987,20 @@
             "description": "Visiteurs additionnés sur plusieurs journées archivées : un majorant."
           },
           "bounce_rate": {
-            "type": "number",
-            "format": "double"
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Null sous cinq visites pour un site mesuré sans bandeau."
           },
           "avg_session_seconds": {
-            "type": "number",
-            "format": "double"
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Null sous cinq visites pour un site mesuré sans bandeau."
           },
           "by_day": {
             "type": [
@@ -9162,7 +9270,8 @@
           "id",
           "org_id",
           "name",
-          "timezone"
+          "timezone",
+          "exempt_mode"
         ],
         "properties": {
           "id": {
@@ -9178,6 +9287,10 @@
           },
           "timezone": {
             "type": "string"
+          },
+          "exempt_mode": {
+            "type": "boolean",
+            "description": "Site mesuré sans bandeau de consentement."
           },
           "role": {
             "oneOf": [

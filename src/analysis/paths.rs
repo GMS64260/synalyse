@@ -9,6 +9,8 @@ use std::collections::HashMap;
 
 use serde::Serialize;
 
+use crate::exempt;
+
 pub const OTHERS: &str = "__autres__";
 pub const EXIT: &str = "__sortie__";
 
@@ -113,7 +115,35 @@ impl PathCalculator {
 
     pub fn finish(mut self) -> PathsResult {
         self.close_session();
+        self.result(0)
+    }
 
+    /// Résultat du mode sans bandeau : les pages de moins de cinq visites rejoignent les autres, et les
+    /// nombres sont à la dizaine. Le total de la période reste exact.
+    pub fn finish_coarse(mut self) -> PathsResult {
+        self.close_session();
+        let mut result = self.result(exempt::MIN_COUNT.unsigned_abs());
+        result.matched = exempt::rounded_u64(result.matched);
+        for level in &mut result.levels {
+            for node in level.iter_mut() {
+                node.sessions = exempt::rounded_u64(node.sessions);
+            }
+            level.retain(|node| node.sessions > 0);
+            // L'ordre exact dirait laquelle de deux pages devenues égales est la plus vue ; les autres
+            // restent en dernier.
+            level.sort_by_cached_key(|n| (n.label == OTHERS, std::cmp::Reverse(n.sessions), n.label.clone()));
+        }
+        result.levels.retain(|level| !level.is_empty());
+        for link in &mut result.links {
+            link.sessions = exempt::rounded_u64(link.sessions);
+        }
+        result.links.retain(|link| link.sessions > 0);
+        sort_links(&mut result.links);
+        result
+    }
+
+    /// `min` : visites qu'il faut à une page pour être nommée.
+    fn result(self, min: u64) -> PathsResult {
         // Par niveau : garder les pages les plus vues, regrouper le reste.
         let mut kept: Vec<Vec<String>> = Vec::new();
         let mut levels = Vec::new();
@@ -123,7 +153,8 @@ impl PathCalculator {
             }
             let mut sorted: Vec<(&String, &u64)> = counts.iter().collect();
             sorted.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
-            let top = &sorted[..sorted.len().min(self.max_nodes)];
+            let named = sorted.iter().take(self.max_nodes).take_while(|(_, n)| **n >= min).count();
+            let top = &sorted[..named];
             let rest: u64 = sorted[top.len()..].iter().map(|(_, n)| **n).sum();
             let mut level: Vec<Node> =
                 top.iter().map(|(label, n)| Node { label: (*label).clone(), sessions: **n }).collect();
@@ -148,15 +179,20 @@ impl PathCalculator {
         }
         let mut links: Vec<Link> =
             merged.into_iter().map(|((level, from, to), sessions)| Link { level, from, to, sessions }).collect();
-        links.sort_by(|a, b| {
-            a.level
-                .cmp(&b.level)
-                .then(b.sessions.cmp(&a.sessions))
-                .then_with(|| a.from.cmp(&b.from))
-                .then_with(|| a.to.cmp(&b.to))
-        });
+        sort_links(&mut links);
         PathsResult { sessions_in_period: self.sessions, matched: self.matched, levels, links }
     }
+}
+
+/// Par niveau, du plus fréquent au plus rare, puis par chemin.
+fn sort_links(links: &mut [Link]) {
+    links.sort_by(|a, b| {
+        a.level
+            .cmp(&b.level)
+            .then(b.sessions.cmp(&a.sessions))
+            .then_with(|| a.from.cmp(&b.from))
+            .then_with(|| a.to.cmp(&b.to))
+    });
 }
 
 #[cfg(test)]
@@ -220,6 +256,41 @@ mod tests {
         );
         assert_eq!(r.links, vec![link(0, "/", "/a", 2), link(0, "/", OTHERS, 2), link(0, "/", "/b", 1)]);
         assert_eq!(r.levels[1].iter().map(|n| n.sessions).sum::<u64>(), 5);
+    }
+
+    /// Mode sans bandeau : une page de moins de cinq visites n'est pas nommée, et aucun nombre n'est exact.
+    #[test]
+    fn a_coarse_result_names_no_rare_page() {
+        let mut calc = PathCalculator::new(3, 5, None);
+        // 27 visites : 14 vont de / à /a, 7 de / à /b, 4 de / à /c, 2 de / à /d puis /e.
+        for session in 1..=27 {
+            let pages: &[&str] = match session {
+                1..=14 => &["/", "/a"],
+                15..=21 => &["/", "/b"],
+                22..=25 => &["/", "/c"],
+                _ => &["/", "/d", "/e"],
+            };
+            pages.iter().for_each(|page| calc.push(session, page));
+        }
+        let r = calc.finish_coarse();
+        assert_eq!((r.sessions_in_period, r.matched), (27, 30), "le total de la période reste exact");
+        let node = |label: &str, sessions| Node { label: label.into(), sessions };
+        assert_eq!(
+            r.levels,
+            [vec![node("/", 30)], vec![node("/a", 10), node("/b", 10), node(OTHERS, 10)]],
+            "/c et /d sont réunies ; le niveau de /e, deux visites, disparaît"
+        );
+        assert_eq!(
+            r.links,
+            [
+                link(0, "/", "/a", 10),
+                link(0, "/", "/b", 10),
+                link(0, "/", OTHERS, 10),
+                link(1, "/a", EXIT, 10),
+                link(1, "/b", EXIT, 10),
+            ],
+            "les quatre sorties depuis /c valent zéro"
+        );
     }
 
     #[test]

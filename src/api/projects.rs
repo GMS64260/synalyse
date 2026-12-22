@@ -21,6 +21,7 @@ use crate::audit;
 use crate::auth::{self, Principal, Scope, Target};
 use crate::authz::{self, Access, On, Permission, Resource, Role};
 use crate::error::{AppError, ErrorBody};
+use crate::exempt;
 use crate::ids;
 use crate::ingest::exclusion::{self, Network};
 use crate::ingest::{self, RawEvent};
@@ -28,8 +29,8 @@ use crate::metrics;
 use crate::recording::{RecordingPatch, RecordingSettings};
 use crate::ua;
 
-const PROJECT_COLUMNS: &str =
-    "id, org_id, name, public_key, timezone, domains, created_at, settings, matomo_site_id, audience_retention_days";
+const PROJECT_COLUMNS: &str = "id, org_id, name, public_key, timezone, domains, created_at, settings, matomo_site_id, \
+                               audience_retention_days, exempt_mode";
 
 /// Projet tel que le rend l'API. `admin` : l'appelant administre le projet, et voit donc ses
 /// adresses exclues (celles de l'équipe) ; null pour les autres.
@@ -48,6 +49,7 @@ fn project_json(state: &AppState, row: &Row, admin: bool) -> Value {
         "recording": RecordingSettings::from_settings(&settings),
         "matomo_site_id": row.get::<_, Option<i32>>(8),
         "audience_retention_days": row.get::<_, i32>(9),
+        "exempt_mode": row.get::<_, bool>(10),
         "excluded_ips": admin.then(excluded),
     })
 }
@@ -196,6 +198,16 @@ pub struct NewProject {
     /// Domaines autorisés à envoyer des événements (50 au plus).
     #[serde(default)]
     domains: Vec<String>,
+    /// Mesure sans bandeau de consentement ; vrai par défaut. Faux : les visiteurs sont consultés avant
+    /// toute mesure qui ne tient pas les critères de l'exemption (`docs/sans-bandeau.md` du dépôt).
+    #[serde(default = "enabled")]
+    #[schema(default = true)]
+    exempt_mode: bool,
+}
+
+/// Un nouveau site mesure sans bandeau : les autres finalités se choisissent, elles ne se subissent pas.
+fn enabled() -> bool {
+    true
 }
 
 #[utoipa::path(
@@ -229,10 +241,10 @@ pub async fn create(
     let row = tx
         .query_one(
             &format!(
-                "INSERT INTO projects (org_id, name, public_key, timezone, domains) VALUES ($1, $2, $3, $4, $5)
-                 RETURNING {PROJECT_COLUMNS}"
+                "INSERT INTO projects (org_id, name, public_key, timezone, domains, exempt_mode)
+                 VALUES ($1, $2, $3, $4, $5, $6) RETURNING {PROJECT_COLUMNS}"
             ),
-            &[&org_id, &name, &ids::random_public_key(), &timezone, &domains],
+            &[&org_id, &name, &ids::random_public_key(), &timezone, &domains, &body.exempt_mode],
         )
         .await?;
     let id: i64 = row.get(0);
@@ -240,7 +252,7 @@ pub async fn create(
         .audit("project.create")
         .project(Some(id))
         .target("project", id)
-        .after(json!({ "name": name, "timezone": timezone, "domains": domains }));
+        .after(json!({ "name": name, "timezone": timezone, "domains": domains, "exempt_mode": body.exempt_mode }));
     audit::record(&*tx, entry).await?;
     tx.commit().await?;
     Ok(Json(project_json(&state, &row, true)))
@@ -291,9 +303,14 @@ pub struct ProjectPatch {
     #[serde(default, deserialize_with = "matomo_site_id_patch")]
     #[schema(value_type = Option<i32>)]
     matomo_site_id: Option<Option<i32>>,
-    /// Conservation des visites détaillées, de 1 à 800 jours.
+    /// Conservation des visites détaillées, de 1 à 800 jours ; 760 au plus en mode sans bandeau.
     #[serde(default)]
     audience_retention_days: Option<i32>,
+    /// Mesure sans bandeau de consentement (`docs/sans-bandeau.md` du dépôt). Vrai : aucun identifiant,
+    /// aucune campagne ni aucune propriété libre n'est plus gardé, et ce qui a été reçu avant ne se lit
+    /// plus que selon ces règles. Faux : tout ce qui est gardé redevient lisible.
+    #[serde(default)]
+    exempt_mode: Option<bool>,
     /// Adresses IP et réseaux dont les envois publics ne sont pas comptés : postes de l'équipe,
     /// contrôles de disponibilité (50 au plus ; « 203.0.113.7 », « 2001:db8:1:2::/64 »). La liste
     /// remplace la précédente. L'import n'est pas concerné.
@@ -348,6 +365,13 @@ pub async fn update(
     let before = tx
         .query_one(&format!("SELECT {PROJECT_COLUMNS} FROM projects WHERE id = $1 FOR UPDATE"), &[&project_id])
         .await?;
+    if body.exempt_mode.unwrap_or_else(|| before.get(10))
+        && body.audience_retention_days.unwrap_or_else(|| before.get(9)) > exempt::MAX_RETENTION_DAYS
+    {
+        return Err(AppError::bad(
+            "Sans bandeau de consentement, les visites détaillées se gardent 760 jours (25 mois) au plus.",
+        ));
+    }
     let mut settings = serde_json::Map::new();
     if let Some(patch) = &body.recording {
         let merged = RecordingSettings::from_settings(&before.get::<_, Value>(7)).patched(patch);
@@ -363,7 +387,8 @@ pub async fn update(
                         domains = COALESCE($4, domains),
                         settings = settings || $5::jsonb,
                         matomo_site_id = CASE WHEN $6 THEN $7 ELSE matomo_site_id END,
-                        audience_retention_days = COALESCE($8, audience_retention_days)
+                        audience_retention_days = COALESCE($8, audience_retention_days),
+                        exempt_mode = COALESCE($9, exempt_mode)
                   WHERE id = $1 RETURNING {PROJECT_COLUMNS}"
             ),
             &[
@@ -375,6 +400,7 @@ pub async fn update(
                 &body.matomo_site_id.is_some(),
                 &matomo_site_id,
                 &body.audience_retention_days,
+                &body.exempt_mode,
             ],
         )
         .await
@@ -815,7 +841,9 @@ async fn import_inner(
     let row = async {
         let client = state.pool.get().await?;
         authz::check(&**client, principal, On::Project(project_id), Permission::Ingest, Resource::None).await?;
-        let row = client.query_one("SELECT timezone, domains FROM projects WHERE id = $1", &[&project_id]).await?;
+        let row = client
+            .query_one("SELECT timezone, domains, exempt_mode FROM projects WHERE id = $1", &[&project_id])
+            .await?;
         Ok::<_, AppError>(row)
     }
     .await;
@@ -871,6 +899,7 @@ async fn import_inner(
         domains: row.get(1),
         recording: RecordingSettings::default(),
         excluded: Vec::new(),
+        exempt: row.get(2),
     });
 
     // Dates plausibles seulement : un mois absent est demandé à la tâche « partitions », et un
@@ -914,6 +943,7 @@ async fn import_inner(
         let (p, props_dropped) = raw_object(item.p);
         let ctx = ingest::normalize::import_context(
             project.clone(),
+            ts,
             item.user.as_deref(),
             &item.visitor,
             traits,

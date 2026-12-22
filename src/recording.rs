@@ -539,8 +539,8 @@ fn refusal(e: AppError) -> Response {
     e.into_response()
 }
 
-/// Contrôles sans lecture du corps : robot, identifiant d'enregistrement, clé du site, réglage,
-/// adresse exclue. None : le navigateur doit s'arrêter.
+/// Contrôles sans lecture du corps : robot, refus du suivi, identifiant d'enregistrement, clé du
+/// site, réglage, adresse exclue. None : le navigateur doit s'arrêter.
 async fn check(
     state: &AppState,
     peer: SocketAddr,
@@ -548,7 +548,7 @@ async fn check(
     options: &WireOptions,
 ) -> Result<Option<std::sync::Arc<crate::ingest::Project>>, AppError> {
     let user_agent = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
-    if ua::parse(user_agent).bot {
+    if ua::parse(user_agent).bot || ingest::refuses_tracking(headers) {
         return Ok(None);
     }
     if !valid_id(&options.rid) {

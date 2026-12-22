@@ -151,7 +151,10 @@ async function main() {
   const totals = Object.fromEntries(MEASURES.map(([name]) => [name, {
     matomo: sum(days.map((day) => daily[day][name].matomo)), synalyse: sum(days.map((day) => daily[day][name].synalyse)),
   }]));
-  const channels = pairs(reference.channels, candidate.channels);
+  // Un site mesuré sans bandeau ne donne pas ses sources : « non fourni », pas zéro.
+  const sourced = candidate.channels.size > 0 || !totals.visites.synalyse;
+  const channels = pairs(reference.channels, candidate.channels)
+    .map(([key, { matomo, synalyse }]) => [key, { matomo, synalyse: sourced ? synalyse : null }]);
 
   // Totaux seulement : ni chemin de page, ni nom d’événement.
   if (options.values.json) {
@@ -169,7 +172,8 @@ async function main() {
 
   console.log('Visites par source');
   const visits = { matomo: sum(channels.map(([, v]) => v.matomo)), synalyse: sum(channels.map(([, v]) => v.synalyse)) };
-  console.table(channels.map(([key, value]) => {
+  if (!sourced) console.log('Synalyse ne les donne pas : site mesuré sans bandeau. Ses pages et événements sont arrondis à la dizaine ; seuls les totaux se comparent.');
+  else console.table(channels.map(([key, value]) => {
     const share = (side) => (visits[side] ? value[side] / visits[side] : 0);
     return {
       source: CHANNELS[key] ?? key, Matomo: value.matomo, Synalyse: value.synalyse, écart: value.synalyse - value.matomo,

@@ -1,4 +1,6 @@
-//! Sous-ensemble de l’API de rapports Matomo utilisé par les intégrations existantes.
+//! Sous-ensemble de l’API de rapports Matomo utilisé par les intégrations existantes. Un site mesuré
+//! sans bandeau (`crate::exempt`) y rend les mêmes nombres que dans l'API : listes arrondies, sources
+//! vides, durées et rebonds nuls sous cinq visites.
 
 use std::collections::HashMap;
 
@@ -28,7 +30,7 @@ pub async fn report(State(state): State<AppState>, Form(params): Form<HashMap<St
             let message = match &error {
                 AppError::Unauthorized => "Jeton d’authentification invalide.",
                 AppError::NotFound | AppError::Forbidden => "Ce jeton n’a pas accès à ce rapport.",
-                AppError::BadRequest(reason) => reason,
+                AppError::BadRequest(reason) | AppError::Closed(reason) => reason,
                 _ => "Rapport momentanément indisponible.",
             };
             let json = Json(json!({"result": "error", "message": message}));
@@ -121,6 +123,10 @@ async fn read(state: &AppState, params: &HashMap<String, String>) -> Result<Valu
         "Events.getAction" => ("custom_event", "nb_events"),
         _ => return Err(AppError::bad("Méthode de rapport indisponible.")),
     };
+    // Une liste vide, que les intégrations savent lire, plutôt qu'une erreur.
+    if scope.exempt && dimension == "channel" {
+        return Ok(json!([]));
+    }
     let dim = Dimension::parse(dimension).ok_or_else(|| AppError::Internal(format!("dimension {dimension}")))?;
     // Pages et événements joignent les événements aux visites : transaction des rapports.
     let tx = super::stats::report_transaction(&mut client).await?;
@@ -233,13 +239,15 @@ impl Totals {
 
     /// `one_day` : ces totaux sont ceux d'une seule journée. Comme Matomo, `nb_uniq_visitors` n'est
     /// rendu que là : la somme des visiteurs de plusieurs jours compterait deux fois qui revient.
-    fn json(&self, pages_only: bool, one_day: bool) -> Value {
+    fn json(&self, scope: &QueryContext, pages_only: bool, one_day: bool) -> Value {
         if pages_only {
             return json!({"nb_pageviews": self.pageviews});
         }
+        let average = if self.visits > 0 { self.seconds / self.visits as f64 } else { 0.0 };
+        let shown = !scope.hides(self.visits);
         let mut totals = json!({"nb_visits": self.visits, "nb_actions": self.actions, "nb_pageviews": self.pageviews,
-            "bounce_count": self.bounces, "sum_visit_length": self.seconds,
-            "avg_time_on_site": if self.visits > 0 { self.seconds / self.visits as f64 } else { 0.0 }});
+            "bounce_count": shown.then_some(self.bounces), "sum_visit_length": shown.then_some(self.seconds),
+            "avg_time_on_site": shown.then_some(average)});
         if one_day {
             totals["nb_uniq_visitors"] = json!(self.visitors);
         }
@@ -271,7 +279,7 @@ async fn summary(
             if !values.contains_key(&key) {
                 values.insert(
                     key.clone(),
-                    grouped.get(&key).map(|total| total.json(pages_only, one_day)).unwrap_or_else(|| json!([])),
+                    grouped.get(&key).map_or_else(|| json!([]), |total| total.json(scope, pages_only, one_day)),
                 );
             }
         }
@@ -281,7 +289,7 @@ async fn summary(
     for row in &rows {
         total.add(row);
     }
-    Ok(total.json(pages_only, one_day))
+    Ok(total.json(scope, pages_only, one_day))
 }
 
 #[cfg(test)]
@@ -296,12 +304,16 @@ mod tests {
             totals: audience::Totals { sessions: 3, visitors, ..Default::default() },
             archived: false,
         };
+        let scope = |exempt| QueryContext::new(ProjectScope { id: 1, tz: chrono_tz::UTC }, exempt);
         let mut total = Totals::default();
         total.add(&day(2));
-        assert_eq!(total.json(false, true)["nb_uniq_visitors"], 2);
+        assert_eq!(total.json(&scope(false), false, true)["nb_uniq_visitors"], 2);
+        assert_eq!(total.json(&scope(false), false, true)["bounce_count"], 0);
+        assert!(total.json(&scope(true), false, true)["bounce_count"].is_null(), "trois visites, sans bandeau");
         total.add(&day(2));
-        assert!(total.json(false, false).get("nb_uniq_visitors").is_none());
-        assert_eq!(total.json(false, false)["nb_visits"], 6);
+        assert!(total.json(&scope(false), false, false).get("nb_uniq_visitors").is_none());
+        assert_eq!(total.json(&scope(true), false, false)["nb_visits"], 6);
+        assert_eq!(total.json(&scope(true), false, false)["bounce_count"], 0);
     }
 
     #[test]

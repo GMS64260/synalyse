@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::exempt;
 use crate::store::legacy_name;
 
 pub const MIN_STEPS: usize = 2;
@@ -166,6 +167,7 @@ pub struct StepResult {
     pub median_seconds_from_previous: Option<u64>,
     /// Où sont allées les visites qui ont abandonné après cette étape.
     pub next_after_drop: Vec<NextPage>,
+    /// Visites qui ont abandonné là, en exemple ; aucune pour un site mesuré sans bandeau.
     pub dropped_sessions: Vec<String>,
 }
 
@@ -262,9 +264,48 @@ impl FunnelCalculator {
 
     pub fn finish(mut self) -> FunnelResult {
         self.close_session();
+        self.result()
+    }
+
+    /// Résultat du mode sans bandeau : aucune visite nommée, les nombres à la dizaine, les taux
+    /// calculés sur eux, et rien de ce qui repose sur moins de cinq visites. Le total de la période
+    /// reste exact.
+    pub fn finish_coarse(mut self) -> FunnelResult {
+        self.close_session();
+        let enough = |count: u64| count >= exempt::MIN_COUNT.unsigned_abs();
+        for tally in &mut self.tallies {
+            tally.sample.clear();
+            tally.next.retain(|_, sessions| enough(*sessions));
+            if !enough(tally.exits) {
+                tally.exits = 0;
+            }
+            if !enough(tally.gaps.len() as u64) {
+                tally.gaps.clear();
+            }
+        }
+        let mut result = self.result();
+        result.entered = exempt::rounded_u64(result.entered);
+        result.converted = exempt::rounded_u64(result.converted);
+        result.conversion_rate = ratio(result.converted, result.entered);
+        let mut previous = None;
+        for step in &mut result.steps {
+            step.sessions = exempt::rounded_u64(step.sessions);
+            step.dropped = exempt::rounded_u64(step.dropped);
+            step.rate_from_start = ratio(step.sessions, result.entered);
+            step.rate_from_previous = previous.map_or(1.0, |before| ratio(step.sessions, before));
+            previous = Some(step.sessions);
+            for next in &mut step.next_after_drop {
+                next.sessions = exempt::rounded_u64(next.sessions);
+            }
+            // L'ordre exact dirait laquelle de deux pages devenues égales est la plus fréquente.
+            step.next_after_drop.sort_by(|a, b| b.sessions.cmp(&a.sessions).then_with(|| a.path.cmp(&b.path)));
+        }
+        result
+    }
+
+    fn result(self) -> FunnelResult {
         let entered = self.tallies.first().map_or(0, |t| t.reached);
         let converted = self.tallies.last().map_or(0, |t| t.reached);
-        let ratio = |a: u64, b: u64| if b > 0 { a as f64 / b as f64 } else { 0.0 };
         let reached: Vec<u64> = self.tallies.iter().map(|t| t.reached).collect();
         let steps = self
             .tallies
@@ -300,6 +341,10 @@ impl FunnelCalculator {
             steps,
         }
     }
+}
+
+fn ratio(of: u64, among: u64) -> f64 {
+    if among > 0 { of as f64 / among as f64 } else { 0.0 }
 }
 
 fn median(values: &mut [u64]) -> Option<u64> {
@@ -380,6 +425,42 @@ mod tests {
         );
         assert_eq!(r.steps[1].next_after_drop, vec![NextPage { exit: false, path: "/produits".into(), sessions: 1 }]);
         assert_eq!(r.steps[0].dropped_sessions, vec!["2", "3"]);
+    }
+
+    /// Mode sans bandeau : ni visite nommée, ni nombre exact, ni rien sous cinq visites.
+    #[test]
+    fn a_coarse_result_hides_small_counts_and_names_no_session() {
+        let defs = [
+            step(StepKind::Page, MatchOp::Equals, "/"),
+            step(StepKind::Page, MatchOp::Equals, "/devis"),
+            step(StepKind::Event, MatchOp::Equals, "Envoi"),
+        ];
+        let mut calc = FunnelCalculator::new(&defs).unwrap();
+        // 23 visites : 12 vont au devis en une minute, dont 3 l'envoient ; sur les 11 autres, 6 partent
+        // vers /blog, 2 vers /contact et 3 quittent le site.
+        for session in 1..=23 {
+            calc.push(&page(session, 0, "/"));
+            match session {
+                1..=12 => calc.push(&page(session, 60, "/devis")),
+                13..=18 => calc.push(&page(session, 5, "/blog")),
+                19..=20 => calc.push(&page(session, 5, "/contact")),
+                _ => {}
+            }
+            if session <= 3 {
+                calc.push(&event(session, 90, "Envoi"));
+            }
+        }
+        let r = calc.finish_coarse();
+        assert_eq!((r.sessions_in_period, r.entered, r.converted), (23, 20, 0), "le total de la période reste exact");
+        assert_eq!(r.conversion_rate, 0.0, "3 sur 23 ne se dit pas");
+        assert_eq!(r.steps.iter().map(|s| (s.sessions, s.dropped)).collect::<Vec<_>>(), [(20, 10), (10, 10), (0, 0)]);
+        assert_eq!((r.steps[1].rate_from_start, r.steps[1].rate_from_previous), (0.5, 0.5));
+        assert_eq!((r.steps[2].rate_from_start, r.steps[2].rate_from_previous), (0.0, 0.0));
+        assert_eq!(r.steps[1].median_seconds_from_previous, Some(60));
+        assert_eq!(r.steps[2].median_seconds_from_previous, None, "trois durées seulement");
+        let blog = NextPage { exit: false, path: "/blog".into(), sessions: 10 };
+        assert_eq!(r.steps[0].next_after_drop, [blog], "2 vers /contact et 3 sorties sont tues");
+        assert!(r.steps.iter().all(|s| s.dropped_sessions.is_empty()));
     }
 
     #[test]

@@ -4,6 +4,7 @@
 const app = document.getElementById('app');
 const nf = new Intl.NumberFormat('fr-FR');
 const pf = new Intl.NumberFormat('fr-FR', { style: 'percent', maximumFractionDigits: 1 });
+const whole = new Intl.NumberFormat('fr-FR', { style: 'percent', maximumFractionDigits: 0 });
 
 const CHANNELS = { 0: 'Accès direct', 1: 'Moteurs de recherche', 2: 'Réseaux sociaux', 3: 'Sites référents', 4: 'Campagnes', 5: 'Assistants IA' };
 const DEVICES = { 0: 'Inconnu', 1: 'Ordinateur', 2: 'Mobile', 3: 'Tablette' };
@@ -29,6 +30,10 @@ const PANELS = [
   { title: 'Appareils', tabs: [['device', 'Type'], ['browser', 'Navigateur'], ['os', 'Système']] },
   { title: 'Événements', tabs: [['event', 'Événements']] },
 ];
+// Site mesuré sans bandeau de consentement (docs/sans-bandeau.md) : ce que l'API n'ouvre pas ne s'affiche pas.
+const EXEMPT_CLOSED = { tabs: ['channel', 'utm_campaign'], sections: ['retention', 'utilisateurs', 'enregistrements'] };
+const GUIDE = 'https://github.com/GMS64260/synalyse/blob/main/docs/sans-bandeau.md';
+const ROUNDED = 'Site mesuré sans bandeau de consentement : les nombres sont arrondis à la dizaine, zéro veut dire moins de cinq.';
 const FILTER_NAMES = {
   page: 'Page', entry: 'Entrée', exit: 'Sortie', channel: 'Canal', referrer: 'Site référent', utm_campaign: 'Campagne',
   utm_source: 'Source', utm_medium: 'Support', device: 'Appareil', browser: 'Navigateur', os: 'Système', lang: 'Langue',
@@ -210,6 +215,7 @@ function renderNewProject(first = false) {
   const error = h('p', { class: 'error', role: 'alert' });
   const button = h('button', { class: 'btn', type: 'submit', text: 'Ajouter le site' });
   const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Europe/Paris';
+  const exempt = exemptChoice(true);
   const form = h('form', { class: 'form', onsubmit: async (event) => {
     event.preventDefault();
     button.disabled = true;
@@ -218,6 +224,7 @@ function renderNewProject(first = false) {
     try {
       const project = await api(`/api/v1/orgs/${data.get('org')}/projects`, { method: 'POST', body: {
         name: data.get('name'), timezone: data.get('timezone'), domains: [data.get('domain')].filter(Boolean),
+        exempt_mode: exempt.box.checked,
       } });
       me = await api('/api/v1/me');
       go(`p/${project.id}/installation`);
@@ -234,10 +241,18 @@ function renderNewProject(first = false) {
     h('small', { text: 'Seules les pages de ce domaine et de ses sous-domaines seront comptées. Laissez vide pour tout accepter.' })),
   h('label', {}, 'Fuseau horaire', h('input', { class: 'field', name: 'timezone', value: zone, required: true, spellcheck: 'false', autocomplete: 'off' }),
     h('small', { text: 'Une journée de statistiques commence à minuit dans ce fuseau.' })),
+  exempt.label,
   error,
   h('div', { class: 'row-actions' }, button, first ? null : h('a', { class: 'btn quiet', href: '#', text: 'Annuler' })));
   mount(h('div', { class: 'screen' }, brand(), h('h1', { text: first ? 'Ajoutez votre premier site' : 'Ajouter un site' }),
     h('p', { class: 'lead', text: 'Synalyse vous donnera ensuite la ligne de code à poser sur vos pages.' }), form));
+}
+
+/** Case « sans bandeau », la même à la création d'un site et dans ses réglages. */
+function exemptChoice(checked) {
+  const box = h('input', { type: 'checkbox', name: 'exempt_mode', checked });
+  return { box, label: h('label', { class: 'check' }, box, h('span', {}, 'Mesurer sans bandeau de consentement',
+    h('small', { text: 'Pages, sites de provenance, appareils et objectifs, sans identifiant ni campagne. Les listes sont arrondies à la dizaine. Décochez pour suivre les campagnes, les utilisateurs ou les enregistrements : le consentement des visiteurs est alors nécessaire.' }))) };
 }
 
 async function renderInstall(summary) {
@@ -263,9 +278,13 @@ async function renderInstall(summary) {
     h('pre', { class: 'snippet', tabindex: '0', translate: 'no' }, h('code', { text: code })),
     h('div', { class: 'row-actions' }, copy, h('a', { class: 'btn', href: `#p/${project.id}`, text: 'Voir les statistiques' })),
     h('ol', { class: 'steps' },
-      h('li', {}, h('strong', { text: 'Aucun bandeau de cookies à ajouter. ' }), "Par défaut, Synalyse ne dépose rien dans le navigateur et ne reconnaît pas un visiteur d'un jour à l'autre."),
+      project.exempt_mode
+        ? h('li', {}, h('strong', { text: 'Aucun bandeau à ajouter pour cette mesure. ' }), "Synalyse ne dépose rien dans le navigateur et ne reconnaît pas un visiteur d'un jour à l'autre. Présentez la mesure dans votre politique de confidentialité : ",
+          h('a', { href: GUIDE, target: '_blank', rel: 'noreferrer', text: 'un texte et une case de refus sont prêts à copier' }), '.')
+        : h('li', {}, h('strong', { text: 'Demander le consentement. ' }), "Ce site n'est pas réglé pour une mesure sans bandeau : ne chargez ce code qu'une fois le visiteur d'accord."),
       h('li', {}, h('strong', { text: 'Mesurer une action. ' }), "Appelez synalyse('event', 'Inscription') au moment où elle se produit."),
       h('li', {}, h('strong', { text: "Permettre l'opposition. " }), "Reliez un bouton de votre politique de confidentialité à synalyse('optout').")),
+    canAdmin ? exemptSettings(project) : null,
     canAdmin ? exclusionSettings(project) : null,
     canAdmin ? matomoSettings(project) : null,
     canAdmin ? audienceSettings(project) : null,
@@ -376,6 +395,31 @@ function tokenSettings(owner, everySite = false) {
     form);
 }
 
+function exemptSettings(project) {
+  let current = project.exempt_mode;
+  const title = () => `Mesure sans bandeau : ${current ? 'oui' : 'non'}`;
+  const summary = h('summary', { text: title() });
+  const { box, label } = exemptChoice(current);
+  const result = h('p', { class: 'hint', role: 'status' });
+  const save = h('button', { class: 'btn', type: 'submit', text: 'Enregistrer le mode de mesure' });
+  return h('details', { class: 'slab settings' }, summary,
+    h('form', { class: 'form', onsubmit: async (event) => {
+      event.preventDefault();
+      if (current && !box.checked && !confirm('Quitter la mesure sans bandeau ? Il faudra le consentement de vos visiteurs avant de les mesurer.')) return;
+      save.disabled = true;
+      result.textContent = '';
+      try {
+        current = (await api(`/api/v1/projects/${project.id}`, { method: 'PATCH', body: { exempt_mode: box.checked } })).exempt_mode;
+        me = await api('/api/v1/me');
+        summary.textContent = title();
+        result.textContent = current ? 'Mesure sans bandeau activée.' : 'Mesure sans bandeau arrêtée : demandez le consentement de vos visiteurs.';
+      } catch (error) { result.textContent = error.message; }
+      finally { save.disabled = false; }
+    } }, label,
+    h('p', { class: 'hint flush', text: 'Le réglage vaut aussi pour la lecture de ce qui a déjà été reçu. Rien n’est effacé : ce qui est fermé redevient lisible si vous quittez ce mode.' }),
+    result, save));
+}
+
 function exclusionSettings(project) {
   const title = (list) => list.length ? `Adresses exclues : ${count(list.length, 'adresse', 'adresses')}` : 'Adresses exclues';
   const current = project.excluded_ips ?? [];
@@ -467,7 +511,7 @@ const SHARED_PARAMS = ['period', 'from', 'to', ...Object.keys(FILTER_NAMES)];
 function shell(project, params, section, { dated = true, filtered = dated, title: heading = null } = {}) {
   const token = ++renderToken;
   const period = resolvePeriod(params, project.timezone);
-  const filters = Object.keys(FILTER_NAMES).filter((key) => params.has(key)).map((key) => [key, params.get(key)]);
+  const filters = Object.keys(FILTER_NAMES).filter((key) => params.has(key) && !project.exempt_mode).map((key) => [key, params.get(key)]);
   const root = `/api/v1/projects/${project.id}`;
   const filterQuery = filters.map(([k, v]) => `&${k}=${encodeURIComponent(v)}`).join('');
   const range = (from = period.from, to = period.to) => `from=${from}&to=${to}${filterQuery}`;
@@ -510,7 +554,8 @@ function shell(project, params, section, { dated = true, filtered = dated, title
       } }))));
   // État et Journal, à droite des analyses, pour qui administre l'organisation du site.
   // Un accès du support sans les personnes ne montre pas leurs sections, qu'il ne peut pas ouvrir.
-  const hidden = project.support && !project.support.personal_data ? ['utilisateurs', 'enregistrements'] : [];
+  const hidden = project.exempt_mode ? EXEMPT_CLOSED.sections
+    : project.support && !project.support.personal_data ? ['utilisateurs', 'enregistrements'] : [];
   const sections = [...SECTIONS.filter(([name]) => !hidden.includes(name)), ...(administered(project) ? ADMIN_SECTIONS : [])];
   const nav = h('nav', { class: 'sections', 'aria-label': 'Sections' }, sections.map(([name, label]) => {
     const query = shared().toString();
@@ -534,7 +579,8 @@ function shell(project, params, section, { dated = true, filtered = dated, title
     if (stale()) return;
     const n = data.last_5_minutes;
     live.classList.toggle('on', n > 0);
-    live.lastChild.replaceChildren(h('b', { text: nf.format(n) }), n > 1 ? ' visiteurs en ce moment' : ' visiteur en ce moment');
+    if (data.rounded && !n) return live.lastChild.replaceChildren('Moins de cinq visiteurs en ce moment');
+    live.lastChild.replaceChildren(data.rounded ? 'Environ ' : '', h('b', { text: nf.format(n) }), n > 1 ? ' visiteurs en ce moment' : ' visiteur en ce moment');
   }).catch(() => {});
   const show = (...nodes) => {
     const title = heading || `${[...SECTIONS, ...ADMIN_SECTIONS].find(([name]) => name === section)[1]} de ${project.name}`;
@@ -557,6 +603,8 @@ function renderDashboard(project, params) {
   const { period, href, stale, fail, range } = ctx;
   const base = `${ctx.root}/stats`;
   const metric = METRICS.some((m) => m.chart && m.key === params.get('metric')) ? params.get('metric') : 'visitors';
+  const exempt = project.exempt_mode;
+  const hourly = period.hourly && !exempt;
 
   // Dalle : chiffres clés et courbe
   const metricEls = METRICS.map((m) => {
@@ -572,7 +620,8 @@ function renderDashboard(project, params) {
   const slab = h('section', { class: 'slab', 'aria-label': 'Chiffres clés' }, h('div', { class: 'metrics' }, metricEls.map((m) => m.el)), chart);
 
   // Panneaux
-  const panels = PANELS.map((panel) => {
+  const shown = PANELS.map((panel) => ({ ...panel, tabs: panel.tabs.filter(([dim]) => !exempt || !EXEMPT_CLOSED.tabs.includes(dim)) }));
+  const panels = shown.map((panel) => {
     const stateKey = 'tab_' + panel.tabs[0][0];
     const active = panel.tabs.find(([dim]) => dim === params.get(stateKey)) || panel.tabs[0];
     const body = h('div', {}, h('p', { class: 'empty', text: 'Chargement…' }));
@@ -581,10 +630,11 @@ function renderDashboard(project, params) {
     return { dim: active[0], body, el: h('section', { class: 'slab panel' }, h('header', {}, h('h2', { text: panel.title }), tabs), body) };
   });
 
-  ctx.show(archiveNotice, slab, h('div', { class: 'panels' }, panels.map((p) => p.el)));
+  ctx.show(archiveNotice, slab, h('div', { class: 'panels' }, panels.map((p) => p.el)), exempt ? h('p', { class: 'hint',
+    text: 'Site mesuré sans bandeau de consentement : les listes sont arrondies à la dizaine, et les lignes de moins de cinq visiteurs réunies dans « Autres ». Les chiffres clés sont exacts.' }) : null);
 
   // Chiffres clés : période demandée et période précédente de même longueur.
-  const interval = period.hourly ? '&interval=hour' : '';
+  const interval = hourly ? '&interval=hour' : '';
   Promise.all([api(`${base}/summary?${range(period.from, period.to)}${interval}`), api(`${base}/summary?${range(period.prevFrom, period.prevTo)}${interval}`)])
     .then(([current, previous]) => {
       if (stale()) return;
@@ -596,9 +646,12 @@ function renderDashboard(project, params) {
       }
       for (const m of metricEls) {
         const format = m.format || ((v) => nf.format(v));
-        m.value.textContent = (m.key === 'visitors' && current.visitors_estimated ? '≈ ' : '') + format(current[m.key]);
+        // Sans bandeau, une moyenne n'est pas donnée sous cinq visites.
+        const known = current[m.key] !== null;
+        m.value.textContent = known ? (m.key === 'visitors' && current.visitors_estimated ? '≈ ' : '') + format(current[m.key]) : '–';
+        m.value.title = known ? '' : 'Moins de cinq visites : la moyenne n’est pas donnée';
         const before = previous[m.key];
-        if (before > 0 && current.sessions > 0) {
+        if (known && before > 0 && current.sessions > 0) {
           const change = (current[m.key] - before) / before;
           const good = m.lowerIsBetter ? change < 0 : change > 0;
           m.delta.textContent = `${change > 0 ? '+' : change < 0 ? '−' : ''}${pf.format(Math.abs(change))}`;
@@ -608,7 +661,11 @@ function renderDashboard(project, params) {
           m.delta.textContent = '';
         }
       }
-      drawChart(chart, seriesOf(current, period, metric, period.from), seriesOf(previous, period, metric, period.prevFrom), METRICS.find((m) => m.key === metric).label, current.sessions === 0);
+      if (period.hourly && !hourly && current.sessions) {
+        chart.replaceChildren(h('p', { class: 'empty', text: 'Sans bandeau de consentement, une journée ne se détaille pas par heure. Choisissez une période plus longue pour voir la courbe.' }));
+      } else {
+        drawChart(chart, seriesOf(current, period, metric, period.from), seriesOf(previous, period, metric, period.prevFrom), METRICS.find((m) => m.key === metric).label, current.sessions === 0);
+      }
       for (const panel of panels) loadPanel(panel, current.visitors);
     })
     .catch(fail(chart));
@@ -617,22 +674,25 @@ function renderDashboard(project, params) {
     api(`${base}/breakdown?dim=${panel.dim}&limit=9&${range()}`)
       .then((data) => {
         if (stale()) return;
+        const rest = data.others?.labels ?? 0;
         if (!data.rows.length) {
-          return panel.body.replaceChildren(h('p', { class: 'empty', text: panel.dim === 'event' ? "Aucun événement sur cette période. Envoyez-en avec synalyse('event', 'Nom')." : 'Aucune donnée sur cette période.' }));
+          const none = panel.dim === 'event' ? "Aucun événement sur cette période. Envoyez-en avec synalyse('event', 'Nom')." : 'Aucune donnée sur cette période.';
+          return panel.body.replaceChildren(h('p', { class: 'empty', text: rest ? 'Moins de cinq visiteurs par ligne : choisissez une période plus longue.' : none }));
         }
         const max = Math.max(...data.rows.map((r) => r.visitors));
-        const canFilter = panel.dim in FILTER_NAMES;
+        const canFilter = panel.dim in FILTER_NAMES && !data.rounded;
         panel.body.replaceChildren(h('ul', { class: 'rows' },
           h('li', { class: 'head' }, h('span', { text: '' }), h('span', { text: 'Visiteurs' })),
           data.rows.map((row) => {
             const content = [h('span', { class: 'name' }, displayLabel(panel.dim, row.label)), h('span', { class: 'num', text: nf.format(row.visitors) }),
-              h('span', { class: 'pct', text: totalVisitors ? pf.format(row.visitors / totalVisitors) : '' })];
+              data.rounded ? null : h('span', { class: 'pct', text: totalVisitors ? pf.format(row.visitors / totalVisitors) : '' })];
             const el = canFilter
               ? h('a', { class: 'row', href: href({ [panel.dim]: row.label }), title: 'Filtrer sur cette valeur' }, content)
               : h('div', { class: 'row' }, content);
             el.style.setProperty('--part', `${(row.visitors / max) * 100}%`);
             return h('li', {}, el);
-          })));
+          }),
+          rest ? h('li', {}, h('div', { class: 'row' }, h('span', { class: 'name', text: `Autres : ${count(rest, 'ligne', 'lignes')}` }))) : null));
       })
       .catch(fail(panel.body));
   }
@@ -757,14 +817,17 @@ async function renderGoals(project, params) {
       h('h2', { class: 'blank-title', text: 'Aucun objectif' }),
       h('p', { text: 'Comptez les visites qui atteignent une page, déclenchent un événement ou réalisent un objectif Matomo.' }), add));
     const metric = (label, value) => h('div', {}, h('dt', { text: label }), h('dd', { text: value }));
+    // Sans bandeau, un objectif n'est pas donné quand la période compte moins de cinq visites.
+    const known = (goal) => goal.hits !== null;
     body.replaceChildren(...(add ? [h('div', { class: 'toolbar' }, add)] : []),
       h('ul', { class: 'slab goal-list' }, goals.map((goal) => h('li', {},
         h('div', { class: 'goal-rule' },
           canWrite ? h('a', { href: ctx.href({ edit: String(goal.id) }), text: goal.name }) : h('strong', { text: goal.name }),
           h('p', { text: `${GOAL_RULES[goal.kind][0]} · ${goal.value}` })),
-        h('dl', { class: 'goal-numbers' }, metric('Déclenchements', nf.format(goal.hits)),
-          metric('Visites converties', `${nf.format(goal.converted_sessions)} / ${nf.format(goal.sessions)}`),
-          metric('Taux', goal.sessions ? pf.format(goal.rate) : '—'))))));
+        h('dl', { class: 'goal-numbers' }, metric('Déclenchements', known(goal) ? nf.format(goal.hits) : '—'),
+          metric('Visites converties', `${known(goal) ? nf.format(goal.converted_sessions) : '—'} / ${nf.format(goal.sessions)}`),
+          metric('Taux', goal.sessions && known(goal) ? pf.format(goal.rate) : '—'))))),
+      ...(goals.every(known) ? [] : [h('p', { class: 'hint', text: 'Moins de cinq visites sur cette période : sans bandeau de consentement, les conversions ne sont pas données.' })]));
   } catch (error) { ctx.fail(body)(error); }
 }
 
@@ -857,10 +920,14 @@ async function renderFunnels(project, params) {
 
 function funnelReport(data) {
   if (!data.entered) {
-    return h('section', { class: 'slab blank' }, h('p', { text: data.sessions_in_period
-      ? `Aucune des ${nf.format(data.sessions_in_period)} visites de la période n'a franchi la première étape. Vérifiez son motif.`
-      : 'Aucune visite sur cette période.' }));
+    const all = data.sessions_in_period;
+    return h('section', { class: 'slab blank' }, h('p', { text: !all ? 'Aucune visite sur cette période.'
+      : !data.rounded ? `Aucune des ${nf.format(all)} visites de la période n'a franchi la première étape. Vérifiez son motif.`
+        : all < 5 ? 'Moins de cinq visites sur cette période : choisissez-en une plus longue.'
+          : `Moins de cinq visites sur ${nf.format(all)} ont franchi la première étape. Vérifiez son motif, ou choisissez une période plus longue.` }));
   }
+  // Une part de nombres arrondis n'a pas de décimale à montrer.
+  const share = data.rounded ? whole : pf;
   const steps = data.steps.map((step, i) => {
     const bar = h('div', { class: 'funnel-bar' }, h('i'));
     bar.firstChild.style.width = `${Math.max(0.5, step.rate_from_start * 100)}%`;
@@ -870,22 +937,23 @@ function funnelReport(data) {
       lost.style.width = `${(data.steps[i - 1].rate_from_start - step.rate_from_start) * 100}%`;
       bar.append(lost);
     }
+    const next = step.next_after_drop.map((n) => n.exit ? `${nf.format(n.sessions)} quittent le site` : `${nf.format(n.sessions)} vont sur ${n.path}`).join(', ');
     const drop = step.dropped > 0 ? h('p', { class: 'funnel-drop' },
       h('strong', { text: `${nf.format(step.dropped)} ${step.dropped > 1 ? 'abandons' : 'abandon'}` }),
-      ` (${pf.format(step.dropped / step.sessions)}) après cette étape : `,
-      step.next_after_drop.map((n) => n.exit ? `${nf.format(n.sessions)} quittent le site` : `${nf.format(n.sessions)} vont sur ${n.path}`).join(', '), '.') : null;
+      ` (${share.format(step.dropped / step.sessions)}) après cette étape`, next ? ` : ${next}` : '', '.') : null;
     return h('li', { class: 'funnel-step' },
       h('div', { class: 'funnel-head' },
         h('span', { class: 'funnel-name' }, h('span', { class: 'funnel-index', text: String(i + 1) }), step.name),
         h('span', { class: 'funnel-figures' }, h('strong', { text: nf.format(step.sessions) }), step.sessions > 1 ? ' visites' : ' visite',
-          i > 0 ? h('span', { text: ` · ${pf.format(step.rate_from_previous)} de l'étape précédente` }) : null,
+          i > 0 ? h('span', { text: ` · ${share.format(step.rate_from_previous)} de l'étape précédente` }) : null,
           i > 0 && step.median_seconds_from_previous !== null ? h('span', { text: ` · ${duration(step.median_seconds_from_previous)} en médiane` }) : null)),
       bar, drop);
   });
   return h('section', { class: 'slab funnel' },
-    h('p', { class: 'funnel-summary' }, h('strong', { text: pf.format(data.conversion_rate) }),
+    h('p', { class: 'funnel-summary' }, h('strong', { text: share.format(data.conversion_rate) }),
       ` des visites entrées dans l'entonnoir vont au bout : ${nf.format(data.converted)} sur ${nf.format(data.entered)}.`),
-    h('ol', { class: 'funnel-steps' }, steps));
+    h('ol', { class: 'funnel-steps' }, steps),
+    data.rounded ? h('p', { class: 'hint', text: `${ROUNDED} Les taux se calculent sur ces nombres.` }) : null);
 }
 
 async function funnelEditor(ctx, body, funnels, existing) {
@@ -982,11 +1050,14 @@ async function renderPaths(project, params) {
   api(`${ctx.root}/paths?depth=${depth}&max_nodes=6&start=${encodeURIComponent(start)}&${ctx.range()}`).then((data) => {
     if (ctx.stale()) return;
     if (!data.matched) {
-      return diagram.replaceChildren(h('p', { class: 'empty', text: start ? `Aucune visite n'est passée par ${start} sur cette période.` : 'Aucune visite sur cette période.' }));
+      const few = data.rounded && data.sessions_in_period > 0;
+      return diagram.replaceChildren(h('p', { class: 'empty', text: few ? `Moins de cinq visites${start ? ` sont passées par ${start}` : ''} sur cette période.`
+        : start ? `Aucune visite n'est passée par ${start} sur cette période.` : 'Aucune visite sur cette période.' }));
     }
-    note.textContent = start
+    note.textContent = (start
       ? `${nf.format(data.matched)} visites sur ${nf.format(data.sessions_in_period)} sont passées par ${start}. Cliquez sur une page pour repartir de là.`
-      : `${nf.format(data.matched)} visites. L'épaisseur d'un lien est proportionnelle au nombre de visites ; cliquez sur une page pour repartir de là.`;
+      : `${nf.format(data.matched)} visites. L'épaisseur d'un lien est proportionnelle au nombre de visites ; cliquez sur une page pour repartir de là.`)
+      + (data.rounded ? ` ${ROUNDED}` : '');
     drawPaths(diagram, data, (label) => ctx.update({ start: label }));
   }).catch(ctx.fail(diagram));
 }
@@ -1613,6 +1684,7 @@ const IP_MODES = [['full', 'Adresse complète'], ['truncated', 'Adresse tronqué
 const TOKEN_SCOPES = { read: 'lecture des analyses', read_personal: 'analyses, personnes et enregistrements', ingest: 'import', admin: 'administration' };
 const AUDIT_FIELDS = {
   name: 'Nom', domains: 'Domaines', timezone: 'Fuseau horaire', matomo_site_id: 'Site Matomo', audience_retention_days: 'Conservation des visites (jours)',
+  exempt_mode: 'Mesure sans bandeau',
   'recording.enabled': 'Enregistrements', 'recording.sample': 'Part enregistrée (%)', 'recording.retention_days': 'Garde des enregistrements (jours)',
   'recording.mask_text': 'Texte masqué', 'recording.max_mb': 'Plafond de stockage (Mo)',
   'excluded_ips.count': 'Adresses exclues', 'excluded_ips.changed': 'Liste des adresses exclues modifiée',

@@ -40,11 +40,13 @@ export async function login(email = 'dev@synalyse.test', password = PASSWORD) {
   return res.headers.get('set-cookie').split(';')[0];
 }
 
-/** Crée un projet neuf dans l'organisation du compte : chaque test travaille sur ses propres données. */
-export async function newProject(cookie, { name = `Essai ${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, timezone = 'Europe/Paris', domains = ['demo.test'] } = {}) {
+/** Crée un projet neuf dans l'organisation du compte : chaque test travaille sur ses propres données.
+ *  Un site mesure sans bandeau par défaut ; les tests ont besoin de tout le reste (`exempt` à vrai :
+ *  tests/sans-bandeau.test.mjs). */
+export async function newProject(cookie, { name = `Essai ${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, timezone = 'Europe/Paris', domains = ['demo.test'], exempt = false } = {}) {
   const me = await call('GET', `${API}/me`, { cookie });
   const org = me.body.organizations[0].id;
-  const res = await call('POST', `${API}/orgs/${org}/projects`, { cookie, body: { name, timezone, domains } });
+  const res = await call('POST', `${API}/orgs/${org}/projects`, { cookie, body: { name, timezone, domains, exempt_mode: exempt } });
   if (res.status !== 200) throw new Error(`création de projet refusée : ${res.status} ${JSON.stringify(res.body)}`);
   return res.body;
 }

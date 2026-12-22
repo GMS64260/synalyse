@@ -37,7 +37,7 @@ Deux façons, décrites dans la description comme les schémas de sécurité `se
 synalyse admin token --org 1 --name tableau-de-bord > jeton   # portée read par défaut (--scope)
 ```
 
-Il liste les projets (`GET /api/v1/orgs/{org_id}/projects`), sauf avec la portée `ingest`, et avec la portée `admin` en crée (`POST`, même adresse). `GET /api/v1/orgs/{org_id}/overview?from=…&to=…` rend d'un coup l'audience de chacun : la période, la précédente de même durée, la série par jour, les visiteurs actifs et la fin de la dernière visite, qui trahit une mesure muette. Tant que la période n'est pas finie (`partial`), la précédente ne compte que les visites commencées avant le même jour et la même heure : une matinée se compare à une matinée. Une visite commencée avant cette heure compte entière, avec ses pages et sa durée d'après : seuls `sessions` et `visitors` se comparent strictement. Une journée archivée ne se coupe pas non plus ; cela n'arrive que si la période a plus de jours que la conservation des visites détaillées du site. Le jeton n'est pas accepté par les rapports compatibles Matomo, qui demandent le jeton d'un projet.
+Il liste les projets (`GET /api/v1/orgs/{org_id}/projects`), sauf avec la portée `ingest`, et avec la portée `admin` en crée (`POST`, même adresse). `GET /api/v1/orgs/{org_id}/overview?from=…&to=…` rend d'un coup l'audience de chacun : la période, la précédente de même durée, la série par jour, les visiteurs actifs, la fin de la dernière visite, qui trahit une mesure muette, et le mode de mesure du site (`exempt_mode`). Tant que la période n'est pas finie (`partial`), la précédente ne compte que les visites commencées avant le même jour et la même heure : une matinée se compare à une matinée. Une visite commencée avant cette heure compte entière, avec ses pages et sa durée d'après : seuls `sessions` et `visitors` se comparent strictement. Une journée archivée ne se coupe pas non plus ; cela n'arrive que si la période a plus de jours que la conservation des visites détaillées du site. Le jeton n'est pas accepté par les rapports compatibles Matomo, qui demandent le jeton d'un projet.
 
 Un jeton n'ouvre jamais le compte, les réglages de l'organisation (journal d'audit, accès du support, état du service, jetons d'organisation) ni les rôles des membres : ces opérations demandent une session. Chaque opération de la description liste les exigences de sécurité qui l'ouvrent : ce sont des alternatives.
 
@@ -55,7 +55,7 @@ Le `code` est stable : un client décide d'après lui (ou d'après le statut HTT
 |---|---|---|
 | 400 | `bad_request` | Requête invalide : paramètre manquant ou hors bornes, valeur refusée, curseur illisible, JSON mal formé. |
 | 401 | `unauthorized` | Ni session ni jeton valide. |
-| 403 | `forbidden` | La ressource est visible, mais la permission manque (rôle, portée du jeton). |
+| 403 | `forbidden` | La ressource est visible, mais la permission manque (rôle, portée du jeton), ou le site est mesuré sans bandeau et cette analyse y est fermée (voir ci-dessous) : le message dit lequel des deux. |
 | 404 | `not_found` | Ressource inconnue, ou hors de portée de l'appelant (une organisation dont il n'est pas membre répond 404, pas 403). |
 | 405 | `method_not_allowed` | Méthode non permise sur cette adresse ; l'en-tête `Allow` donne les autres. |
 | 408 | `request_timeout` | Corps de requête reçu trop lentement (connexion lente ou interrompue) : renvoyez-le. |
@@ -69,6 +69,18 @@ Le `code` est stable : un client décide d'après lui (ou d'après le statut HTT
 | 503 | `unavailable` | Service momentanément indisponible : partition du mois en cours de création pendant un import, serveur saturé (budget d'octets en vol plein), import déjà en cours, trop de connexions en cours de vérification. `Retry-After` dit quand réessayer. |
 
 Un code nouveau n'apparaît qu'avec un statut nouveau ; un client qui reçoit un code qu'il ne connaît pas se fie au statut HTTP.
+
+## Site mesuré sans bandeau
+
+Un site créé sans rien préciser est mesuré sans bandeau de consentement : `exempt_mode` vaut `true` dans le projet, dans `GET /api/v1/me` et dans l'aperçu de l'organisation. `PATCH /api/v1/projects/{project_id}` le change. Ce que ce mode garde et pourquoi : [Mesurer sans bandeau](sans-bandeau.md). Dans l'API, quel que soit l'appelant :
+
+- **Fermé (`403`)** : tout filtre sur un rapport, les dimensions `channel` et `utm_…`, `interval=hour`, la rétention, les personnes et les enregistrements. Un enregistrement déjà pris reste supprimable.
+- **Arrondi** : `rounded` vaut `true` dans les répartitions, le temps réel, les entonnoirs et les parcours. Leurs nombres sont à la dizaine la plus proche, et leurs taux se calculent sur ces nombres. Une répartition réunit ses lignes de moins de cinq visiteurs, et celles qui dépassent `limit`, dans `others` : `labels` les compte, puis vient le nombre qui s'additionne, `sessions`, `pageviews` ou `count` selon la dimension.
+- **Exact** : les totaux d'une période, la série par jour, et les objectifs.
+- **`null` sous cinq visites** : `bounce_rate` et `avg_session_seconds`, et pour un objectif `hits`, `converted_sessions` et `rate`. Un client l'affiche comme « non donné », pas comme zéro.
+- **À l'heure près** : `last_visit_at`.
+- **Refusé à l'écriture (`400`)** : une conservation de plus de 760 jours.
+- **Rapports compatibles Matomo** : mêmes règles ; `Referrers.getReferrerType` rend une liste vide.
 
 ## Pagination
 

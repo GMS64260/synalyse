@@ -10,6 +10,7 @@ mod body;
 mod config;
 mod db;
 mod error;
+mod exempt;
 mod ids;
 mod ingest;
 mod jobs;

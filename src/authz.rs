@@ -20,6 +20,9 @@
 //!
 //! Un projet inconnu, d'une autre organisation ou fermé à l'utilisateur donne la même réponse
 //! (404) : son existence ne fuit pas. Un droit manquant sur un projet visible donne 403.
+//!
+//! Un site mesuré sans bandeau (`crate::exempt`) n'ouvre à personne ses personnes ni ses
+//! enregistrements, quel que soit le droit de l'appelant : 403, avec la raison.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,6 +38,7 @@ use utoipa::ToSchema;
 use crate::audit;
 use crate::auth::{Principal, Scope, Target};
 use crate::error::AppError;
+use crate::exempt;
 
 /// Catalogue des permissions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -117,6 +121,11 @@ impl Permission {
             Self::ManageSupport => "manage_support",
             Self::ViewStatus => "view_status",
         }
+    }
+
+    /// Lecture qui montre une personne à la fois : le mode sans bandeau d'un site la ferme.
+    fn shows_people(self) -> bool {
+        matches!(self, Self::ViewPeople | Self::ViewRecordings)
     }
 
     fn level(self) -> Level {
@@ -396,16 +405,22 @@ async fn decide(
             if matches!(target, Target::Project(own) if *own != project) {
                 return Err(AppError::NotFound);
             }
-            let org: i64 = client
-                .query_opt("SELECT org_id FROM projects WHERE id = $1 AND archived_at IS NULL", &[&project])
+            let row = client
+                .query_opt(
+                    "SELECT org_id, exempt_mode FROM projects WHERE id = $1 AND archived_at IS NULL",
+                    &[&project],
+                )
                 .await?
-                .ok_or(AppError::NotFound)?
-                .get(0);
+                .ok_or(AppError::NotFound)?;
+            let org: i64 = row.get(0);
             if matches!(target, Target::Org(own) if *own != org) {
                 return Err(AppError::NotFound);
             }
             if !token_allows(*scope, permission) {
                 return Err(AppError::Forbidden);
+            }
+            if row.get(1) && permission.shows_people() {
+                return Err(people_closed());
             }
             Ok(Access { org_id: Some(org), project_id: Some(project), actor: Actor::Token(*id), role: None })
         }
@@ -423,7 +438,7 @@ async fn decide(
         (Principal::User { id, staff }, On::Project(project)) => {
             let row = client
                 .query_opt(
-                    "SELECT p.org_id, m.role, pm.role FROM projects p
+                    "SELECT p.org_id, m.role, pm.role, p.exempt_mode FROM projects p
                        LEFT JOIN memberships m ON m.org_id = p.org_id AND m.user_id = $2
                        LEFT JOIN project_memberships pm ON pm.project_id = p.id AND pm.user_id = $2
                       WHERE p.id = $1 AND p.archived_at IS NULL",
@@ -434,8 +449,9 @@ async fn decide(
             let org: i64 = row.get(0);
             let org_role = row.get::<_, Option<&str>>(1).and_then(Role::parse);
             let project_role = row.get::<_, Option<&str>>(2).and_then(Role::parse);
+            let closed = row.get(3) && permission.shows_people();
             let Some(org_role) = org_role else {
-                return support(client, *id, *staff, org, project, permission, resource).await;
+                return support(client, *id, *staff, org, project, permission, closed, resource).await;
             };
             let role = Role::on_project(org_role, project_role);
             if role == Role::None {
@@ -444,9 +460,16 @@ async fn decide(
             if !role.allows(permission) {
                 return Err(AppError::Forbidden);
             }
+            if closed {
+                return Err(people_closed());
+            }
             Ok(Access { org_id: Some(org), project_id: Some(project), actor: Actor::User(*id), role: Some(role) })
         }
     }
+}
+
+fn people_closed() -> AppError {
+    exempt::closed("ni les personnes ni les enregistrements ne se consultent.")
 }
 
 /// Fenêtre de regroupement des consultations identiques du support au journal.
@@ -457,7 +480,9 @@ fn route() -> String {
     crate::request::current().map(|r| format!("{} {}", r.method, r.route.as_deref().unwrap_or("?"))).unwrap_or_default()
 }
 
-/// Accès d'un compte du support à un projet d'une organisation dont il n'est pas membre.
+/// Accès d'un compte du support à un projet d'une organisation dont il n'est pas membre. `closed` :
+/// le mode sans bandeau du site ferme cette lecture, quel que soit l'accès ouvert.
+#[allow(clippy::too_many_arguments)]
 async fn support(
     client: &impl GenericClient,
     user: i64,
@@ -465,6 +490,7 @@ async fn support(
     org: i64,
     project: i64,
     permission: Permission,
+    closed: bool,
     resource: Resource<'_>,
 ) -> Result<Access, AppError> {
     if !staff {
@@ -493,7 +519,7 @@ async fn support(
         return Err(AppError::NotFound);
     };
     let actor = Actor::Support { user, grant: first.id };
-    let granted = grants.iter().find(|g| g.allows(permission));
+    let granted = grants.iter().find(|g| !closed && g.allows(permission));
     let access = Access {
         org_id: Some(org),
         project_id: Some(project),
@@ -519,7 +545,7 @@ async fn support(
         audit::record(client, entry).await?;
     }
     if granted.is_none() {
-        return Err(AppError::Forbidden);
+        return Err(if closed { people_closed() } else { AppError::Forbidden });
     }
     Ok(access)
 }
@@ -532,6 +558,8 @@ pub struct Visible {
     pub org_id: i64,
     pub name: String,
     pub timezone: String,
+    /// Site mesuré sans bandeau de consentement.
+    pub exempt_mode: bool,
     /// Rôle effectif ; null pour un projet ouvert par l'accès du support.
     pub role: Option<Role>,
     /// Accès du support qui ouvre ce projet, pour un compte du support.
@@ -553,7 +581,7 @@ pub struct SupportAccess {
 pub async fn visible_projects(client: &impl GenericClient, user: i64, staff: bool) -> Result<Vec<Visible>, AppError> {
     let mut projects: Vec<Visible> = client
         .query(
-            "SELECT p.id, p.org_id, p.name, p.timezone, m.role, pm.role FROM projects p
+            "SELECT p.id, p.org_id, p.name, p.timezone, m.role, pm.role, p.exempt_mode FROM projects p
                JOIN memberships m ON m.org_id = p.org_id AND m.user_id = $1
                LEFT JOIN project_memberships pm ON pm.project_id = p.id AND pm.user_id = $1
               WHERE p.archived_at IS NULL ORDER BY p.name, p.id",
@@ -569,6 +597,7 @@ pub async fn visible_projects(client: &impl GenericClient, user: i64, staff: boo
                 org_id: r.get(1),
                 name: r.get(2),
                 timezone: r.get(3),
+                exempt_mode: r.get(6),
                 role: Some(role),
                 support: None,
             })
@@ -577,7 +606,8 @@ pub async fn visible_projects(client: &impl GenericClient, user: i64, staff: boo
     if staff {
         let rows = client
             .query(
-                "SELECT p.id, p.org_id, p.name, p.timezone, max(g.expires_at), bool_or(g.write), bool_or(g.personal_data)
+                "SELECT p.id, p.org_id, p.name, p.timezone, max(g.expires_at), bool_or(g.write), bool_or(g.personal_data),
+                        p.exempt_mode
                    FROM support_grants g
                    JOIN projects p ON p.org_id = g.org_id AND (g.project_id IS NULL OR g.project_id = p.id)
                   WHERE g.closed_at IS NULL AND g.expires_at > now() AND p.archived_at IS NULL
@@ -591,6 +621,7 @@ pub async fn visible_projects(client: &impl GenericClient, user: i64, staff: boo
             org_id: r.get(1),
             name: r.get(2),
             timezone: r.get(3),
+            exempt_mode: r.get(7),
             role: None,
             support: Some(SupportAccess { until: r.get(4), write: r.get(5), personal_data: r.get(6) }),
         }));

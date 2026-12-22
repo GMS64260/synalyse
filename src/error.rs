@@ -18,7 +18,8 @@ pub enum ErrorCode {
     BadRequest,
     /// 401 : ni session ni jeton valide.
     Unauthorized,
-    /// 403 : la ressource est visible, mais la permission manque (rôle, portée du jeton).
+    /// 403 : la ressource est visible, mais la permission manque (rôle, portée du jeton), ou le
+    /// site est mesuré sans bandeau et ne rend pas cette lecture.
     Forbidden,
     /// 404 : ressource inconnue, ou d'une organisation à laquelle l'appelant n'a pas accès.
     NotFound,
@@ -156,6 +157,8 @@ pub enum AppError {
     BadRequest(String),
     Unauthorized,
     Forbidden,
+    /// Lecture que le mode sans bandeau du site ferme à tous (`crate::exempt`) : le message dit laquelle.
+    Closed(String),
     NotFound,
     TooManyRequests,
     Conflict(String),
@@ -194,7 +197,7 @@ impl AppError {
         match self {
             Self::BadRequest(_) => ErrorCode::BadRequest,
             Self::Unauthorized => ErrorCode::Unauthorized,
-            Self::Forbidden => ErrorCode::Forbidden,
+            Self::Forbidden | Self::Closed(_) => ErrorCode::Forbidden,
             Self::NotFound => ErrorCode::NotFound,
             Self::TooManyRequests => ErrorCode::TooManyRequests,
             Self::Conflict(_) => ErrorCode::Conflict,
@@ -212,6 +215,7 @@ impl std::fmt::Display for AppError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::BadRequest(m)
+            | Self::Closed(m)
             | Self::Conflict(m)
             | Self::Gone(m)
             | Self::Internal(m)
@@ -232,9 +236,12 @@ impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let code = self.code();
         match self {
-            Self::BadRequest(m) | Self::Conflict(m) | Self::Gone(m) | Self::InvalidBody(m) | Self::TooLarge(m) => {
-                error_response(code, m)
-            }
+            Self::BadRequest(m)
+            | Self::Closed(m)
+            | Self::Conflict(m)
+            | Self::Gone(m)
+            | Self::InvalidBody(m)
+            | Self::TooLarge(m) => error_response(code, m),
             Self::Unavailable { message, retry_after } => {
                 let mut response = error_response(code, message);
                 response.headers_mut().insert(header::RETRY_AFTER, retry_after.into());

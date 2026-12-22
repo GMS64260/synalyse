@@ -157,6 +157,10 @@ async function admis(key, diff, ctx) {
     const visitors = await ctx.visitors(key.split(' ')[0], path[0]);
     return visitors > 0 && diff.after === visitors ? 'visiteurs uniques de la journée, comme dans le résumé' : null;
   }
+  // 5. Mode sans bandeau : deux champs de plus, qui disent ici que rien n'est arrondi. Un site d'avant n'y est pas.
+  if (path.length === 1 && diff.before === undefined && ((last === 'rounded' && diff.after === false) || (last === 'others' && diff.after === null))) {
+    return 'champ ajouté : rien n’est arrondi';
+  }
   return null;
 }
 
@@ -229,7 +233,7 @@ async function comparer() {
       const problems = eventRows(before.body, after.body);
       for (const p of problems) console.log(`✗ ${key} : ${p}`);
       unexplained += problems.length;
-      if (!problems.length && JSON.stringify(before.body) !== JSON.stringify(after.body)) {
+      if (!problems.length && JSON.stringify(before.body.rows) !== JSON.stringify(after.body.rows)) {
         explained++;
         console.log(`≈ ${key} : noms réservés partagés entre « X » et « $X »`);
       }

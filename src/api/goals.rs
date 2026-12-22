@@ -17,7 +17,7 @@ use crate::{
     authz::{self, On, Permission, Resource},
     error::{AppError, ErrorBody},
     ingest::clip,
-    store::{Filters, pg::goals},
+    store::pg::goals,
 };
 
 const COLUMNS: &str = "id, name, kind, value";
@@ -255,21 +255,21 @@ pub async fn report(
     let mut client = state.pool.get().await?;
     authz::check(&**client, &principal, On::Project(project), Permission::ReadAnalytics, Resource::None).await?;
     let period = parse_period(&query)?;
-    let filters = Filters::parse(&query)?;
     let tx = report_transaction(&mut client).await?;
     let scope = project_scope(&*tx, project).await?;
+    let filters = scope.filters(&query)?;
     let range = period.range(&scope)?;
     let reports = goals::report(&*tx, &scope, &range, &filters).await?;
     tx.commit().await?;
     let goals: Vec<Value> = reports
         .into_iter()
         .map(|g| {
-            let rate = if g.sessions > 0 { g.converted as f64 / g.sessions as f64 } else { 0.0 };
+            let rate = |converted: i64| if g.sessions > 0 { converted as f64 / g.sessions as f64 } else { 0.0 };
             let mut value = json!(Goal { id: g.id, rule: Rule { name: g.name, kind: g.kind, value: g.value } });
-            value["hits"] = json!(g.hits);
-            value["converted_sessions"] = json!(g.converted);
+            value["hits"] = json!(g.conversions.map(|c| c.hits));
+            value["converted_sessions"] = json!(g.conversions.map(|c| c.converted));
             value["sessions"] = json!(g.sessions);
-            value["rate"] = json!(rate);
+            value["rate"] = json!(g.conversions.map(|c| rate(c.converted)));
             value
         })
         .collect();

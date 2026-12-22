@@ -37,7 +37,7 @@ async function run(args, input) {
 async function project(cookie, name, { timezone, site, retention }) {
   const me = await call('GET', `${API}/me`, { cookie });
   const org = me.body.organizations[0].id;
-  const created = await call('POST', `${API}/orgs/${org}/projects`, { cookie, body: { name, timezone, domains: ['demo.test'] } });
+  const created = await call('POST', `${API}/orgs/${org}/projects`, { cookie, body: { name, timezone, domains: ['demo.test'], exempt_mode: false } });
   assert.equal(created.status, 200);
   const patch = {};
   if (site) patch.matomo_site_id = site;

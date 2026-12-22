@@ -19,7 +19,7 @@ use super::{Project, clip, normalize};
 use crate::jobs::retention::sealed_days;
 use crate::store::pg::{partitions, write};
 use crate::store::{EventRow, EventStore, NewSession, PAGEVIEW, PreparedBatch, SessionDelta, bridge_name, with_title};
-use crate::{db, error::AppError, ids, referrer};
+use crate::{db, error::AppError, exempt, ids, referrer};
 
 const MAX_LINE: u64 = 4 << 20;
 /// Attente des partitions demandées : la tâche regarde les demandes toutes les dix secondes.
@@ -69,7 +69,8 @@ pub async fn run(pool: &Pool, project_id: i64) -> Result<(), String> {
     let mut db = pool.get().await.map_err(|e| e.to_string())?;
     let row = db
         .query_opt(
-            "SELECT matomo_site_id, timezone, domains FROM projects WHERE id = $1 AND archived_at IS NULL",
+            "SELECT matomo_site_id, timezone, domains, exempt_mode FROM projects
+              WHERE id = $1 AND archived_at IS NULL",
             &[&project_id],
         )
         .await
@@ -83,6 +84,7 @@ pub async fn run(pool: &Pool, project_id: i64) -> Result<(), String> {
         domains: row.get(2),
         recording: Default::default(),
         excluded: Vec::new(),
+        exempt: row.get(3),
     };
     if project.domains.is_empty() {
         return Err("renseigner les domaines autorisés du projet avant l’import".into());
@@ -211,7 +213,7 @@ async fn save(
         }
         hits.push((hit.time, raw, url));
     }
-    let Some(entry) = entry else {
+    let Some(mut entry) = entry else {
         totals.skipped += 1;
         totals.skipped_hits += visit.expected;
         return Ok(());
@@ -226,14 +228,14 @@ async fn save(
     let session_id = -ids::hash_to_id(&[b"matomo-visit", &visit.site.to_be_bytes(), &visit.id.to_be_bytes()]);
     let visit_id = visit.id.to_string();
     // Un visiteur historique reste anonyme. Le même identifiant ne relie jamais deux jours.
-    let visitor_id = ids::hash_to_id(&[
-        b"matomo-visitor",
-        &project.id.to_be_bytes(),
-        day.to_string().as_bytes(),
-        visit.visitor.as_deref().filter(|id| !id.is_empty()).unwrap_or(&visit_id).as_bytes(),
-    ]);
+    let visitor = visit.visitor.as_deref().filter(|id| !id.is_empty()).unwrap_or(&visit_id);
+    let visitor_id = normalize::day_visitor(b"matomo-visitor", project.id, day, visitor);
+    // En mode sans bandeau, ni campagne ni pays : mêmes règles qu'en direct.
+    if project.exempt {
+        entry.query.clear();
+    }
     let mut acq = referrer::classify(&entry, visit.referrer.as_deref());
-    if visit.referrer_type == Some(6) {
+    if visit.referrer_type == Some(6) && !project.exempt {
         acq.channel = referrer::CHANNEL_CAMPAIGN;
         acq.utm_campaign = acq.utm_campaign.or_else(|| visit.campaign.as_deref().map(|name| clip(name, 200)));
     }
@@ -268,8 +270,9 @@ async fn save(
         // d'abord, titre compris dans le plafond, puis le pont Matomo sur les propriétés gardées.
         // Un titre vide n'est pas écrit, comme en direct (`clip_opt`).
         let title = normalize::clip_opt(hit.ti.as_deref(), 300);
+        let sent = if project.exempt { exempt::essential(hit.p) } else { hit.p };
         let normalize::Properties { props, dropped, .. } =
-            normalize::properties(hit.p, None, normalize::title_bytes(title.as_deref()));
+            normalize::properties(sent, None, normalize::title_bytes(title.as_deref()));
         if dropped {
             crate::metrics::reject(crate::metrics::Rejection::Properties, 1);
         }
@@ -326,9 +329,9 @@ async fn save(
         device,
         browser: browser.into(),
         os: os.into(),
-        lang: visit.language.map(|value| clip(&value, 16)),
+        lang: normalize::language(project, visit.language.as_deref()),
         screen_w: None,
-        country: visit.country.map(|value| clip(&value, 2)),
+        country: visit.country.filter(|_| !project.exempt).map(|value| clip(&value, 2)),
     };
     let pageviews = counts.pageviews;
     for attempt in 1..=WRITE_ATTEMPTS {

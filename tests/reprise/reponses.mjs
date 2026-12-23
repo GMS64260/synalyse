@@ -161,6 +161,11 @@ async function admis(key, diff, ctx) {
   if (path.length === 1 && diff.before === undefined && ((last === 'rounded' && diff.after === false) || (last === 'others' && diff.after === null))) {
     return 'champ ajouté : rien n’est arrondi';
   }
+  // 6. La fiche d'une personne donne ses identifiants : elle en a au moins un.
+  if (key.includes(' visitor ') && path.length === 1 && diff.before === undefined
+    && ((last === 'identifiers' && diff.after.length > 0) || (last === 'identifiers_count' && diff.after > 0))) {
+    return 'champ ajouté : les identifiants de la personne';
+  }
   return null;
 }
 

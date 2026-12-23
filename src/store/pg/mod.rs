@@ -3,6 +3,7 @@
 pub mod archive;
 pub mod audience;
 pub mod catalog;
+pub mod cohorts;
 pub mod erase;
 pub mod goals;
 pub mod journeys;

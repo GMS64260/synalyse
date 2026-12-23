@@ -10,7 +10,7 @@ import { siteShares } from './liens.js';
 import { noteBook, noteLinks, readNotes } from './notes.js';
 import { renderDashboards } from './tableaux.js';
 import {
-  addDays, api, change, count, cut, dateRange, dayLabel, daysBetween, duration, h, longDay, nf, pf, share, stepLabel, svg, todayIn, validDay,
+  addDays, api, change, count, cut, dateRange, dayLabel, daysBetween, duration, h, nf, pf, share, stepLabel, svg, todayIn, validDay,
 } from './ui.js';
 
 const app = document.getElementById('app');
@@ -120,7 +120,7 @@ function render() {
   if (route.sub === 'objectifs') return renderGoals(project, route.params);
   if (route.sub === 'parcours') return renderPaths(project, route.params);
   if (route.sub === 'enregistrements') return renderRecordings(project, route.params);
-  if (route.sub === 'retention') return renderRetention(project, route.params);
+  if (route.sub === 'retention') return renderAnalyses(shell(project, route.params, 'retention', { dated: false }), accessTo(project), 'retention');
   if (route.sub === 'utilisateurs') return renderPeople(project, route.params);
   if (route.sub === 'etat') return renderStatus(project, route.params);
   if (route.sub === 'journal') return renderJournal(project, route.params);
@@ -971,66 +971,6 @@ function drawPaths(container, data, onPick) {
   container.replaceChildren(root);
 }
 
-// ——— Rétention ———
-
-const RETENTION_UNITS = { day: ['Jour', 'Jour', 'le lendemain'], week: ['Semaine', 'Sem.', 'la semaine suivante'], month: ['Mois', 'Mois', 'le mois suivant'] };
-const monthLabel = new Intl.DateTimeFormat('fr-FR', { month: 'long', year: 'numeric', timeZone: 'UTC' });
-
-async function renderRetention(project, params) {
-  const ctx = shell(project, params, 'retention', { filtered: false });
-  const unit = params.get('unit') in RETENTION_UNITS ? params.get('unit') : 'week';
-  const unitSelect = h('select', { class: 'field', 'aria-label': 'Regrouper par', onchange: (e) => ctx.update({ unit: e.target.value === 'week' ? null : e.target.value }) },
-    Object.entries(RETENTION_UNITS).map(([key, [label]]) => h('option', { value: key, text: `Par ${label.toLowerCase()}`, selected: key === unit })));
-  const body = h('div', {}, h('p', { class: 'empty', text: 'Calcul…' }));
-  ctx.show(h('div', { class: 'toolbar' }, unitSelect), body);
-  try {
-    const data = await api(`${ctx.root}/retention?from=${ctx.period.from}&to=${ctx.period.to}&unit=${unit}`);
-    if (ctx.stale()) return;
-    body.replaceChildren(...retentionTable(data, unit).filter(Boolean));
-  } catch (error) {
-    ctx.fail(body)(error);
-  }
-}
-
-function retentionTable(data, unit) {
-  const [, short, next] = RETENTION_UNITS[unit];
-  if (!data.visitors) {
-    return [h('section', { class: 'slab blank' },
-      h('h2', { class: 'blank-title', text: 'Aucun visiteur reconnu n\'est arrivé sur cette période' }),
-      h('p', { text: 'La rétention suit les visiteurs que le site reconnaît d\'une visite à l\'autre : ceux qui ont donné leur accord (synalyse(\'consent\', true)) et les utilisateurs connectés (synalyse(\'identify\', identifiant)). Les autres visiteurs sont anonymes d\'un jour à l\'autre et ne peuvent pas y figurer.' }))];
-  }
-  const cohortLabel = (start) => (unit === 'month' ? monthLabel.format(new Date(start + 'T00:00:00Z')) : unit === 'week' ? `Semaine du ${dayLabel(start)}` : dayLabel(start, longDay));
-  const columns = Math.max(...data.cohorts.map((c) => c.values.length)) - 1;
-  // Part de ceux qui reviennent à la période suivante, sur les cohortes pour lesquelles elle a commencé.
-  const judged = data.cohorts.filter((c) => c.size > 0 && c.values.length > 1);
-  const base = judged.reduce((sum, c) => sum + c.size, 0);
-  const back = judged.reduce((sum, c) => sum + c.values[1], 0);
-  const head = h('tr', {}, h('th', { scope: 'col', text: 'Première visite' }), h('th', { scope: 'col', class: 'num', text: 'Visiteurs' }),
-    Array.from({ length: columns }, (_, i) => h('th', { scope: 'col', class: 'num', text: `${short} ${i + 1}` })));
-  const rows = data.cohorts.map((cohort) => h('tr', {},
-    h('th', { scope: 'row', text: cohortLabel(cohort.start) }),
-    h('td', { class: 'num', text: nf.format(cohort.size) }),
-    Array.from({ length: columns }, (_, i) => {
-      const value = cohort.values[i + 1];
-      if (value === undefined) return h('td', { class: 'cell pending', 'aria-label': 'Pas encore écoulé' });
-      const share = cohort.size ? value / cohort.size : 0;
-      const cell = h('td', { class: 'cell', text: cohort.size ? pf.format(share) : '–', title: `${nf.format(value)} sur ${nf.format(cohort.size)}` });
-      cell.style.setProperty('--part', String(share));
-      if (share > 0.55) cell.classList.add('strong');
-      return cell;
-    })));
-  return [
-    h('section', { class: 'slab funnel' },
-      h('p', { class: 'funnel-summary' }, base
-        ? [h('strong', { text: pf.format(back / base) }), `des visiteurs reconnus reviennent ${next}.`]
-        : `${nf.format(data.visitors)} ${data.visitors > 1 ? 'visiteurs reconnus sont arrivés' : 'visiteur reconnu est arrivé'} ; la période suivante n'a pas encore commencé.`)),
-    h('section', { class: 'slab retention' }, columns > 0
-      ? h('table', {}, h('caption', { class: 'sr-only', text: 'Part des visiteurs de chaque cohorte revenus, période après période' }), h('thead', {}, head), h('tbody', {}, rows))
-      : h('table', {}, h('thead', {}, head), h('tbody', {}, rows))),
-    h('p', { class: 'hint', text: 'Chaque ligne suit les visiteurs reconnus arrivés pendant la période indiquée. Une case donne la part d\'entre eux revenue ensuite ; les cases vides ne sont pas encore écoulées. Les visiteurs anonymes n\'y figurent pas.' }),
-  ];
-}
-
 // ——— Utilisateurs ———
 
 const visitorName = (visitor) => visitor.user || `Visiteur ${visitor.id.slice(-6)}`;
@@ -1474,6 +1414,7 @@ function diskLine(label, disk, path) {
     meter(1 - free, tone === 'ok' ? '' : tone));
 }
 
+const monthLabel = new Intl.DateTimeFormat('fr-FR', { month: 'long', year: 'numeric', timeZone: 'UTC' });
 function storagePanel(s) {
   const partitions = h('div', {}, h('dt', { text: 'Partitions' }), h('dd', {}, s.partitions.map((p) => h('span', { class: 'store-line' },
     stateMark(p.present ? 'ok' : p.current ? 'bad' : 'warn', `${capitalize(monthLabel.format(new Date(p.month + 'T00:00:00Z')))} : ${p.present ? 'prête' : 'absente'}`)))));

@@ -13,5 +13,6 @@ pub mod journey;
 pub mod paths;
 pub mod pattern;
 pub mod period;
+pub mod retention;
 pub mod spread;
 pub mod steps;

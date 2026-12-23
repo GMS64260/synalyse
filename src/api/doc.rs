@@ -146,7 +146,7 @@ pub const PREFIX: &str = "/api/v1";
         (name = "jetons", description = "Jetons d'API d'un projet, ou de tous ceux d'une organisation."),
         (name = "audience", description = "Mesure d'audience : résumés, répartitions, temps réel."),
         (name = "objectifs", description = "Objectifs et leurs conversions."),
-        (name = "analyses", description = "Tendances, assiduité et cycle de vie : enregistrées ou calculées à la volée."),
+        (name = "analyses", description = "Tendances, entonnoirs, rétention, assiduité et cycle de vie : enregistrés ou calculés à la volée."),
         (name = "tableaux de bord", description = "Tableaux d'analyses, de textes et de liens."),
         (name = "notes", description = "Notes datées, montrées sous les graphiques."),
         (name = "partage", description = "Liens qui montrent un tableau ou une analyse sans compte."),

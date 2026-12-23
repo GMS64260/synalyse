@@ -3,11 +3,14 @@
 
 import { briefText, chartOf, figures, legendText } from './answer.js';
 import { rulesText, timed } from './entonnoir.js';
+import { retentionTable } from './retention.js';
 import { cut, h, nf, save, share, svg } from './ui.js';
 
 const WIDTH = 960;
 const PLOT = 380;
 const PAD = 32;
+/** Lignes et pas d'une grille de rétention, au plus : au-delà, ses cases ne se liraient plus. */
+const GRID = { rows: 26, steps: 14 };
 /** Deux points par point : lisible une fois agrandie, ou imprimée. */
 const SCALE = 2;
 const FONT = 'Manrope, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif';
@@ -84,7 +87,39 @@ export async function saveImage(view, { name, site, file }) {
     y += 16;
 
     const ranking = drawn?.matches('.ranking') || drawn?.querySelector(':scope > .ranking');
-    if (big || !drawn) {
+    if (view.retention && !drawn) {
+      const table = retentionTable(view).querySelector('table');
+      const [head, ...lines] = table.rows;
+      const steps = Math.min(GRID.steps, head.cells.length - 2);
+      const [first, second] = [150, 90];
+      const wide = (inner - first - second) / steps;
+      const seen = (cell) => [...cell.childNodes].filter((node) => !node.classList?.contains('sr-only')).map((node) => node.textContent).join('');
+      const middle = (n) => PAD + first + second + wide * (n + 0.5);
+      y += 14;
+      write(seen(head.cells[0]), PAD, 13, { color: '--granit' });
+      write(seen(head.cells[1]), PAD + first + second - 14, 13, { color: '--granit', anchor: 'end' });
+      for (let n = 0; n < steps; n += 1) write(wrap(seen(head.cells[n + 2]), wide - 2, 12, 400, 1)[0], middle(n), 12, { color: '--granit', anchor: 'middle' });
+      y += 10;
+      for (const line of lines.slice(0, GRID.rows)) {
+        const strong = line.classList.contains('mean-row') ? 700 : 400;
+        const top = y;
+        for (let n = 0; n < steps; n += 1) {
+          const cell = line.cells[n + 2];
+          if (!cell || cell.classList.contains('pending')) continue;
+          const running = cell.classList.contains('running');
+          const box = { x: middle(n) - wide / 2 + 1.5, y: top, width: wide - 3, height: 27, rx: 4 };
+          if (running) root.append(svg('rect', { ...box, fill: 'none', stroke: ink('--schiste') }));
+          else root.append(svg('rect', { ...box, fill: ink('--neve') }), svg('rect', { ...box, fill: ink('--serie'), 'fill-opacity': Number.parseFloat(cell.style.getPropertyValue('--fond')) / 100 || 0 }));
+          y = top + 18;
+          write(seen(cell), middle(n), Math.min(13, wide / 3.4), { weight: strong, anchor: 'middle', color: running ? '--granit' : '--encre' });
+        }
+        y = top + 18;
+        write(wrap(seen(line.cells[0]), first - 10, 13, 600, 1)[0], PAD, 13, { weight: 600 });
+        write(seen(line.cells[1]), PAD + first + second - 14, 13, { weight: strong, anchor: 'end' });
+        y = top + (strong === 700 ? 36 : 30);
+      }
+      if (lines.length > GRID.rows || head.cells.length - 2 > steps) { y += 14; write('La suite est dans le fichier CSV.', PAD, 13, { color: '--granit' }); }
+    } else if (big || !drawn) {
       // Un chiffre par série, côte à côte : ceux de l'écran, ou ceux qui accompagnent un tableau.
       const cells = [...(big ? drawn : figures(view, { large: true })).querySelectorAll('dt')];
       const across = Math.min(3, cells.length);

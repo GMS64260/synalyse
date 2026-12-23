@@ -409,15 +409,29 @@ pre.snippet { background: var(--surface); border: 1px solid var(--schiste); bord
 }
 
 /* ——— Rétention : plus la case est pleine, plus la cohorte est revenue ——— */
-.retention { overflow-x: auto; padding: 8px; margin-top: 16px; }
+.retention { padding: 8px; }
 .retention table { border-collapse: separate; border-spacing: 3px; width: 100%; font-size: 14px; }
 .retention th, .retention td { padding: 8px 10px; white-space: nowrap; text-align: left; font-weight: 400; }
 .retention thead th { color: var(--granit); font-size: 13px; }
+.retention thead th.step { text-align: center; }
 .retention tbody th { font-weight: 600; position: sticky; left: 0; background: var(--surface); }
 .retention .num { text-align: right; }
-.retention .cell { text-align: center; min-width: 62px; border-radius: 5px; background: color-mix(in srgb, var(--serie) calc(var(--part, 0) * 92%), var(--neve)); }
-.retention .cell.strong { color: var(--surface); }
+.retention .cell { text-align: center; min-width: 56px; padding-inline: 4px; border-radius: 5px; background: color-mix(in srgb, var(--serie) var(--fond, 0%), var(--neve)); }
 .retention .cell.pending { background: none; }
+.retention .cell.running { background: none; color: var(--granit); box-shadow: inset 0 0 0 1px var(--schiste); }
+.retention .mean-row > * { font-weight: 700; padding-bottom: 14px; }
+.retention tbody th > span { display: inline-flex; align-items: baseline; gap: 8px; }
+.cohort-choice { max-width: 320px; margin: 14px 18px 4px; }
+@media (max-width: 560px) {
+  .retention table { font-size: 13px; border-spacing: 2px; }
+  .retention th, .retention td { padding: 7px 6px; }
+  .retention .cell { min-width: 48px; }
+}
+.tile :not(.funnel) > .funnel-summary { padding: 0 16px; }
+.tile .retention { padding: 0 8px; }
+.tile .retention table { font-size: 13px; border-spacing: 2px; }
+.tile .retention th, .tile .retention td { padding: 6px; }
+.tile .retention .cell { min-width: 46px; }
 
 /* ——— Utilisateurs ——— */
 .rec.person { grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1.2fr) minmax(0, 1.1fr); }
@@ -610,8 +624,10 @@ div.rec:hover { background: none; }
 .figures.large { padding: 40px 28px 44px; gap: 32px 56px; }
 .figures.large .value { font-size: clamp(38px, 6vw, 60px); }
 .figures.large .delta { font-size: 15px; }
+.outcome > .funnel-summary { padding: 16px 20px 4px; }
 .outcome > .hint.pad { padding: 4px 20px 14px; }
-.table-scroll { overflow-x: auto; border-top: 1px solid var(--schiste); }
+/* `relative` : un texte réservé aux lecteurs d'écran resterait hors du cadre et élargirait la page. */
+.table-scroll { position: relative; overflow-x: auto; border-top: 1px solid var(--schiste); }
 .figures-table { border-collapse: collapse; width: 100%; font-size: 14px; }
 .figures-table th, .figures-table td { padding: 9px 12px; text-align: right; white-space: nowrap; font-weight: 400; }
 .figures-table th:first-child { text-align: left; padding-left: 20px; }

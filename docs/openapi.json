@@ -4142,7 +4142,7 @@
           {
             "name": "kind",
             "in": "query",
-            "description": "Celles d'un type : `trends`, `stickiness`, `lifecycle` ou `funnel`.",
+            "description": "Celles d'un type : `trends`, `stickiness`, `lifecycle`, `funnel` ou `retention`.",
             "required": false,
             "schema": {
               "type": "string"
@@ -11171,7 +11171,7 @@
         "properties": {
           "kind": {
             "type": "string",
-            "description": "`trends`, `stickiness`, `lifecycle` ou `funnel`."
+            "description": "`trends`, `stickiness`, `lifecycle`, `funnel` ou `retention`."
           },
           "from": {
             "type": "string",
@@ -11191,7 +11191,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Début de chaque pas : `2026-12-01`, ou `2026-12-01T13:00` au pas de l'heure. Pour l'assiduité, le nombre\nde pas : `1`, `2`, `3`…"
+            "description": "Début de chaque pas : `2026-12-01`, ou `2026-12-01T13:00` au pas de l'heure. Pour l'assiduité, le nombre\nde pas : `1`, `2`, `3`… Pour une rétention, le nombre de pas depuis le départ, `0` compris."
           },
           "incomplete": {
             "type": "array",
@@ -11217,13 +11217,24 @@
             "items": {
               "$ref": "#/components/schemas/AnswerLine"
             },
-            "description": "Une courbe par série, puis par formule, et par valeur de la répartition. Pour un entonnoir, son taux\nd'aboutissement (`rate`), en pour cent ; un pas n'en a pas sous cinq entrées."
+            "description": "Une courbe par série, puis par formule, et par valeur de la répartition. Pour un entonnoir, son taux\nd'aboutissement (`rate`), en pour cent ; un pas n'en a pas sous cinq entrées. Pour une rétention, la part moyenne\nde ceux qui reviennent (`rate`), en pour cent ; `total` est celle du pas qui suit le départ."
           },
           "funnel": {
             "oneOf": [
               {
                 "$ref": "#/components/schemas/FunnelAnswer",
                 "description": "Ce que compte un entonnoir ; null pour une autre analyse."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "retention": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RetentionAnswer",
+                "description": "Ce que compte une rétention ; null pour une autre analyse."
               },
               {
                 "type": "null"
@@ -11276,7 +11287,7 @@
         "properties": {
           "id": {
             "type": "string",
-            "description": "Lettre de la série, `F1` à `F9` d'une formule, étape du cycle de vie (`new`, `returning`, `back`, `gone`), ou\n`rate` pour un entonnoir."
+            "description": "Lettre de la série, `F1` à `F9` d'une formule, étape du cycle de vie (`new`, `returning`, `back`, `gone`), ou\n`rate` pour un entonnoir ou une rétention."
           },
           "labels": {
             "type": "array",
@@ -13618,9 +13629,102 @@
                 }
               }
             ]
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/InsightRetention"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "retention"
+                    ]
+                  }
+                }
+              }
+            ]
           }
         ],
         "description": "Analyse d'un site. `kind` dit laquelle."
+      },
+      "InsightRetention": {
+        "type": "object",
+        "description": "Rétention : combien de personnes reconnues reviennent 1, 2, 3… pas après leur départ.",
+        "required": [
+          "series"
+        ],
+        "properties": {
+          "series": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Series"
+            },
+            "description": "Le geste de départ, puis celui qui compte comme un retour. Sans le second, toute nouvelle visite est un retour.\n`math` et `property` n'y ont pas de sens."
+          },
+          "start": {
+            "$ref": "#/components/schemas/RetentionStart"
+          },
+          "cumulative": {
+            "type": "boolean",
+            "description": "Compte à chaque pas qui revient à ce pas ou à un suivant, jusqu'au dernier montré. Une cohorte n'entre dans la\nmoyenne qu'une fois ce dernier pas fini."
+          },
+          "against": {
+            "$ref": "#/components/schemas/RetentionAgainst"
+          },
+          "average": {
+            "$ref": "#/components/schemas/RetentionAverage"
+          },
+          "interval": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Interval",
+                "description": "Le jour, la semaine (par défaut) ou le mois. Il fait partie de la question : lire une autre période ne le change\npas."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "steps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Pas suivis après le départ, 31 au plus. Par défaut 14 jours, 8 semaines ou 12 mois.",
+            "minimum": 0
+          },
+          "where": {
+            "$ref": "#/components/schemas/Where",
+            "description": "Conditions sur la visite du départ. Une condition de page ou d'événement est remplie dès qu'un de ses événements\nla remplit ; négative, si aucun ne la contredit."
+          },
+          "breakdown": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/InsightBreakdown",
+                "description": "Valeurs lues au départ."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "period": {
+            "$ref": "#/components/schemas/Period",
+            "description": "Quand ont lieu les départs. Les retours se lisent aussi après elle."
+          },
+          "look": {
+            "$ref": "#/components/schemas/RetentionLook"
+          }
+        },
+        "additionalProperties": false
       },
       "InsightSummary": {
         "type": "object",
@@ -15252,6 +15356,159 @@
           }
         }
       },
+      "RetentionAgainst": {
+        "type": "string",
+        "description": "À quoi se rapporte la part de ceux qui reviennent.",
+        "enum": [
+          "start",
+          "previous"
+        ]
+      },
+      "RetentionAnswer": {
+        "type": "object",
+        "description": "Ce que compte une rétention.",
+        "required": [
+          "cohorts",
+          "done",
+          "lines",
+          "unknown_visitors"
+        ],
+        "properties": {
+          "cohorts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Début du pas de chaque cohorte."
+          },
+          "done": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "description": "Combien de cases de chaque cohorte sont finies, celle du départ comprise. Les suivantes sont en cours, ou\n`null` si leur pas n'a pas commencé. La moyenne ne compte que les cases finies."
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RetentionLine"
+            },
+            "description": "L'ensemble d'abord, puis une ligne par valeur de la répartition et une pour le reste."
+          },
+          "unknown_visitors": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Anonymes qui ont fait le départ, laissés de côté : seules les personnes reconnues se suivent d'une visite à\nl'autre.",
+            "minimum": 0
+          }
+        }
+      },
+      "RetentionAverage": {
+        "type": "string",
+        "enum": [
+          "weighted",
+          "simple"
+        ]
+      },
+      "RetentionChart": {
+        "type": "string",
+        "enum": [
+          "table",
+          "line",
+          "number"
+        ]
+      },
+      "RetentionLine": {
+        "type": "object",
+        "required": [
+          "labels",
+          "rest",
+          "sizes",
+          "returned",
+          "rates"
+        ],
+        "properties": {
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Valeur de chaque critère de la répartition ; vide pour l'ensemble et pour le reste."
+          },
+          "rest": {
+            "type": "boolean"
+          },
+          "sizes": {
+            "type": "array",
+            "items": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64",
+              "minimum": 0
+            },
+            "description": "Combien de personnes compte chaque cohorte ; null si son détail est effacé, ou d'avant la mesure."
+          },
+          "returned": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "minimum": 0
+              }
+            },
+            "description": "Pour chaque cohorte, combien reviennent à chaque pas. Le premier est celui du départ : qui revient après lui,\navant le pas suivant."
+          },
+          "rates": {
+            "type": "array",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            },
+            "description": "Part moyenne de ceux qui reviennent à chaque pas, en pour cent, sur les cases finies ; null s'il n'y en a aucune."
+          }
+        }
+      },
+      "RetentionLook": {
+        "type": "object",
+        "description": "Affichage : sans effet sur le calcul.",
+        "properties": {
+          "chart": {
+            "$ref": "#/components/schemas/RetentionChart"
+          },
+          "targets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Target"
+            },
+            "description": "Seuils dessinés sur la courbe, en pour cent ; cinq au plus."
+          },
+          "values": {
+            "type": "boolean",
+            "description": "Écrit les valeurs sur la courbe."
+          }
+        },
+        "additionalProperties": false
+      },
+      "RetentionStart": {
+        "type": "string",
+        "description": "Quel départ compte.",
+        "enum": [
+          "first_in_period",
+          "first_ever",
+          "recurring"
+        ]
+      },
       "RetentionTable": {
         "type": "object",
         "description": "Tableau de rétention : une cohorte par période d'arrivée.",
@@ -15751,6 +16008,17 @@
               {
                 "$ref": "#/components/schemas/FunnelAnswer",
                 "description": "Sans les valeurs, les durées et les tranches qui ne portent que sur moins de cinq visites ou personnes."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "retention": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RetentionAnswer",
+                "description": "Sans les cohortes de moins de cinq personnes, dont l'effectif est alors null. Dans une répartition, d'autres\nvaleurs peuvent l'être aussi, quel que soit leur effectif : une soustraction rendrait la petite."
               },
               {
                 "type": "null"
@@ -17122,7 +17390,7 @@
     },
     {
       "name": "analyses",
-      "description": "Tendances, assiduité et cycle de vie : enregistrées ou calculées à la volée."
+      "description": "Tendances, entonnoirs, rétention, assiduité et cycle de vie : enregistrés ou calculés à la volée."
     },
     {
       "name": "tableaux de bord",

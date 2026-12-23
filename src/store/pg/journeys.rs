@@ -87,7 +87,7 @@ pub(super) fn open(funnel: &Funnel, extra: &[Condition]) -> Result<(), AppError>
 }
 
 /// Vrai si une condition se lit sur un événement, avant de connaître sa visite.
-fn early(one: &Condition) -> bool {
+pub(super) fn early(one: &Condition) -> bool {
     matches!(one.on, On::Event | On::Page)
 }
 
@@ -109,12 +109,13 @@ fn on_visit(scan: &mut Scan<'_>, one: &Condition, bounds: &str) -> Result<String
     Ok(format!("{not}EXISTS (SELECT 1 FROM events e WHERE {bounds} AND e.session_id = s.id AND {clause})"))
 }
 
-/// Visites où l'on peut entrer, quand la période ne suffit pas à le dire.
-fn entries(scan: &mut Scan<'_>, scope: &QueryContext, bounds: &str) -> Result<Option<String>, AppError> {
+/// Visites où l'on peut entrer, quand la période ne suffit pas à le dire. `bounds` : les événements à lire.
+pub(super) fn entries(scan: &mut Scan<'_>, scope: &QueryContext, bounds: &str) -> Result<Option<String>, AppError> {
     let frame = scan.frame;
     if frame.conditions.is_empty() && frame.extra.is_empty() && frame.filters.is_empty() {
         return Ok(None);
     }
+    let read = std::mem::take(&mut scan.person);
     let mut clauses = vec![session_where(&mut scan.sql, scope, &frame.range, frame.filters)];
     let word = |matching: Matching| if matching == Matching::Any { " OR " } else { " AND " };
     let mut groups = Vec::new();
@@ -128,9 +129,9 @@ fn entries(scan: &mut Scan<'_>, scope: &QueryContext, bounds: &str) -> Result<Op
     for one in frame.extra {
         clauses.push(on_visit(scan, one, bounds)?);
     }
-    // Ces fiches ne servent qu'ici : la lecture des événements joint les siennes.
+    // Ces fiches ne servent qu'ici : le reste de la lecture joint les siennes.
     let people = scan.people();
-    scan.person.clear();
+    scan.person = read;
     Ok(Some(format!("SELECT s.id FROM sessions s{people} WHERE {}", clauses.join(" AND "))))
 }
 

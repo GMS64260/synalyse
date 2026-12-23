@@ -35,13 +35,21 @@ const CLOSED = {
 
 /** Séries d'une analyse partagée qui ne comptent qu'une partie des visites : le lien le dit, sans dire laquelle. Sans
  *  ordre, les lignes d'un entonnoir comptent des étapes faites : l'étape se nomme elle-même. */
-const partial = (insight, view) => (view.funnel ? view.draft.series.map((one, i) => [one, view.draft.order === 'any' ? stepName(one, view.goals) : view.funnel.names[i]]).filter(([one]) => insight.partial?.includes(one.id)).map(([, name]) => name) : [...new Set(view.lines.filter((line) => insight.partial?.includes(line.id)).map((line) => line.name))]);
+function partial(insight, view) {
+  const some = (id) => insight.partial?.includes(id);
+  const { series, order } = view.draft;
+  if (view.retention) return ['le départ', 'le retour'].filter((_, i) => series[i] && some(series[i].id));
+  const names = view.funnel ? series.map((one, i) => [one.id, order === 'any' ? stepName(one, view.goals) : view.funnel.names[i]]) : view.lines.map((line) => [line.id, line.name]);
+  return [...new Set(names.filter(([id]) => some(id)).map(([, name]) => `« ${name} »`))];
+}
 
 /** Ce que des conditions laissent de côté, dit en une phrase ; vide sans condition. */
 function scope({ query, filtered, ...insight }, filters, view) {
-  const some = partial(insight, view).map((name) => `« ${name} »`).join(', ');
+  const some = partial(insight, view).join(view.retention ? ' et ' : ', ');
+  // Un cycle de vie n'a qu'une série, dont ses lignes ne portent pas le nom.
+  if (view.lifecycle && insight.partial?.length) return 'Une partie des visites seulement.';
   if (filtered) return `Une partie des visites seulement${some ? `, et moins encore pour ${some}` : ''}.`;
-  if (some) return view.lines.length === 1 && !view.funnel ? 'Une partie des visites seulement.' : `Une partie des visites seulement pour ${some}.`;
+  if (some) return view.lines.length === 1 && !view.funnel && !view.retention ? 'Une partie des visites seulement.' : `Une partie des visites seulement pour ${some}.`;
   const groups = query.where?.groups ?? [];
   const all = [...groups.flatMap((group) => group.filters), ...filters];
   if (!all.length) return '';
@@ -200,7 +208,7 @@ export function tileCard({ ask, queue, goalsOf, marksOf, open, href, done, lost 
   };
   card.csv = () => csvOf(card.view);
   /** Vrai si elle montre un graphique, dont on peut faire une image. */
-  card.drawn = () => Boolean(card.view) && !emptiness(card.view) && card.view.look.chart !== 'table';
+  card.drawn = () => Boolean(card.view) && !emptiness(card.view) && (card.view.look.chart !== 'table' || Boolean(card.view.retention));
   card.sentence = () => sentence(card.view);
   card.busy = () => Boolean(request);
   card.pending = () => Boolean(wanted && wanted !== asked);

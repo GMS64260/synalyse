@@ -39,7 +39,7 @@ Un tableau tient dans 48 Kio, et une analyse n'y est jamais recopiée : la modif
 
 `settings` vaut pour toutes les analyses du tableau, `own` pour une seule tuile. Rien de tout cela ne modifie l'analyse.
 
-- **Période** : celle de la tuile, sinon celle du tableau, sinon celle de l'analyse. Remplacée sans `interval`, elle prend le découpage qui donne une courbe lisible.
+- **Période** : celle de la tuile, sinon celle du tableau, sinon celle de l'analyse. Remplacée sans `interval`, elle prend le découpage qui donne une courbe lisible. Une rétention garde toujours le sien, qui fait partie de sa question : `interval` y est sans effet.
 - **Conditions** : dix au plus de chaque côté, **toutes exigées, en plus** de celles de l'analyse, même si celle-ci se contente d'une condition parmi plusieurs. Une condition de la tuile remplace celle du tableau qui porte sur la même propriété ; `alone` laisse de côté toutes celles du tableau.
 - Sur un site [mesuré sans bandeau](sans-bandeau.md), une condition ferme la tuile (`403`) : elle ne montre jamais un nombre qui n'en tiendrait pas compte.
 

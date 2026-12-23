@@ -11,18 +11,19 @@ Une analyse répond à une question sur un site : combien de commandes par semai
 | `POST …/insights/next?step=B` | Où vont ensuite ceux qui s'arrêtent à une étape d'un [entonnoir](#entonnoirs) |
 | `GET …/insights/catalog/events`, `…/properties`, `…/values` | Noms d'événements, de propriétés et valeurs que le site a envoyés, pour construire une définition |
 
-## Quatre sortes d'analyse
+## Cinq sortes d'analyse
 
 `kind` dit laquelle :
 
 - **`trends`**, tendances : une à dix séries dans le temps, leur valeur sur la période, et des formules entre elles ;
 - **`stickiness`**, assiduité : combien de personnes ont fait un événement pendant un, deux, trois… pas de la période ;
 - **`lifecycle`**, cycle de vie : à chaque pas, les personnes nouvelles (`new`), présentes aussi au pas d'avant (`returning`), revenues après une absence (`back`), et parties (`gone`, présentes au pas d'avant et plus à celui-ci). Une seule série ;
-- **`funnel`**, entonnoir : combien franchissent une suite d'étapes, et où les autres s'arrêtent ([plus bas](#entonnoirs)).
+- **`funnel`**, entonnoir : combien franchissent une suite d'étapes, et où les autres s'arrêtent ([plus bas](#entonnoirs)) ;
+- **`retention`**, rétention : parmi ceux qui viennent une première fois, combien reviennent un, deux, trois… pas plus tard ([plus bas](#rétention)).
 
 `GET …/insights?kind=funnel` ne liste qu'une sorte.
 
-L'assiduité, le cycle de vie et les actifs glissants (`active_7d`, `active_30d`) ne comptent que des **personnes reconnues**, celles que le site a nommées par `identify`. L'empreinte d'un visiteur anonyme change chaque jour : il y compterait comme un nouveau venu à chaque visite.
+L'assiduité, le cycle de vie, la rétention et les actifs glissants (`active_7d`, `active_30d`) ne comptent que des **personnes reconnues**, celles que le site a nommées par `identify`. L'empreinte d'un visiteur anonyme change chaque jour : il y compterait comme un nouveau venu à chaque visite.
 
 ## Une définition complète
 
@@ -94,7 +95,7 @@ Quatre opérations, des parenthèses, des nombres et les lettres des séries : `
 
 `period` est un nom (`today`, `yesterday`, `7d`, `14d`, `30d`, `90d`, `month`, `last_month`, `12m`, `year`) ou deux dates, trois ans au plus. À la lecture, `period`, ou `from` et `to`, remplacent la période de la définition, et les filtres des autres rapports (`browser`, `page`…) s'ajoutent à ses conditions.
 
-Sans `interval`, le serveur choisit : l'heure pour un jour, le jour jusqu'à un mois, la semaine jusqu'à six mois, puis le mois. Un entonnoir prend des pas plus larges, un taux demandant du monde : le jour jusqu'à quatorze jours, la semaine jusqu'à quatre-vingt-douze, puis le mois ; jamais l'heure, qui devient le jour. `incomplete` donne les pas entamés.
+Sans `interval`, le serveur choisit : l'heure pour un jour, le jour jusqu'à un mois, la semaine jusqu'à six mois, puis le mois. Un entonnoir prend des pas plus larges, un taux demandant du monde : le jour jusqu'à quatorze jours, la semaine jusqu'à quatre-vingt-douze, puis le mois ; jamais l'heure, qui devient le jour. Une rétention garde le sien. `incomplete` donne les pas entamés.
 
 `compare` ajoute la période d'avant (`previous`) ou la même un an plus tôt (`year`). Les pas se répondent un à un : un mois se compare à un mois, des semaines entières à des semaines entières. Une période en cours se compare à la précédente **arrêtée à la même heure** (`until`). Une journée archivée ne se coupe pas : si la comparaison devait s'arrêter au milieu d'une telle journée, son total est `null`.
 
@@ -142,6 +143,40 @@ Deux événements du même instant, fréquents après un import à la seconde, s
 
 Sans que le nom le dise, une adresse comparée en partie ne regarde plus les majuscules, comme toutes les conditions d'analyse.
 
+## Rétention
+
+```json
+{
+  "kind": "retention",
+  "series": [
+    { "id": "A", "events": ["Commande"] },
+    { "id": "B", "events": ["Commande"] }
+  ],
+  "start": "first_ever", "interval": "month", "steps": 12,
+  "breakdown": { "by": [{ "on": "session", "key": "channel" }], "limit": 5 },
+  "period": "12m"
+}
+```
+
+La première série est le **départ**, la seconde le **retour**, chacune avec ses conditions et sans calcul. Sans la seconde, toute nouvelle visite est un retour.
+
+- **`start`** dit quel départ compte : le premier de la période (`first_in_period`, par défaut), le premier de toujours s'il a lieu pendant la période (`first_ever`), ou tous (`recurring` : une personne est dans la cohorte de chaque pas où elle part).
+- **`interval`** : le jour, la semaine (par défaut) ou le mois. Il fait partie de la question : lire une autre période ne le change pas. **`steps`**, les pas suivis après le départ : 14 jours, 8 semaines ou 12 mois si rien n'est dit, 31 au plus. Ils se lisent aussi après la période.
+- **`cumulative`** compte à chaque pas qui revient à ce pas ou plus tard, jusqu'au dernier montré.
+- **`against`** rapporte ceux qui reviennent à toute la cohorte (`start`), ou à ceux qui sont revenus au pas d'avant (`previous`).
+- **`average`** : chaque personne pèse autant (`weighted`), ou chaque cohorte (`simple`).
+- **Les conditions de l'analyse** (`where`) choisissent la visite du départ, comme dans un entonnoir ; celles du retour se mettent sur sa série. Avec `first_in_period` et `recurring`, elles se vérifient avant de choisir le départ ; avec `first_ever`, après : le premier de toujours reste le même, et ne compte que s'il les remplit.
+
+**La réponse.** `retention.cohorts` donne le début de chaque cohorte, une par pas de la période, prise en pas entiers : la première commence avec le sien, et la dernière va au bout du sien, ou jusqu'à aujourd'hui. Dans `retention.lines`, l'ensemble vient d'abord, puis une ligne par valeur de la répartition, lue au départ, et le reste. `sizes` donne l'effectif de chaque cohorte, et `returned` ceux qui reviennent, pas après pas. La première case est le pas du départ lui-même : ceux qui font le retour après lui, avant le pas suivant.
+
+**Une case est finie quand son pas l'est.** `done` dit combien de cases de chaque cohorte le sont ; les suivantes sont en cours, ou `null` si leur pas n'a pas commencé. La moyenne (`rates`, en pour cent) ne compte que les cases finies : une semaine à peine commencée la ferait baisser. Un cumul attend la fin du dernier pas montré, puisque chaque retour peut encore l'augmenter.
+
+**Qui est suivi.** Les personnes reconnues seulement ; `unknown_visitors` compte les anonymes qui ont fait le départ. Un geste compte au pas où commence sa visite, et un retour a toujours lieu après le départ, à l'instant près. « Toute nouvelle visite » en demande une autre, même quand ses conditions portent sur une page ou un événement : continuer la même n'est pas revenir. Une page vue, un événement ou un objectif, eux, peuvent suivre le départ dans la même visite.
+
+**Le premier de toujours** se cherche dans ce que le site garde encore. Quand le départ est n'importe quelle visite, il est écrit sur la fiche de chacun, et reste juste après l'effacement du détail. Pour un geste précis, qui l'a fait avant `detail_from` passe pour nouveau.
+
+La route `/retention` reste servie, inchangée ; l'interface ne montre que les analyses.
+
 ## Ce que disent les nombres
 
 - **Une visite compte au moment où elle commence**, avec tout ce qu'elle contient. Une commande passée à 0 h 05 dans une visite commencée à 23 h 50 est donc rangée la veille, comme dans l'audience et les objectifs : les trois rapports donnent le même nombre.
@@ -171,7 +206,7 @@ Une définition qui lit une valeur choisie par le site (propriété d'événemen
 
 Restent ouverts : les tendances sur tout le site, des événements, une page ou un objectif, comptées en nombre de fois, en visiteurs ou en visites, avec les formules et la comparaison ; et les entonnoirs par visite, dans l'ordre, dont chaque étape est une page, un événement ou un objectif. Le pas le plus fin est le jour, et la période comparée est lue entière. Une série y compte un seul événement : réuni aux pages vues, un événement rare se devinerait à l'arrondi de leur somme. Une formule additionne ce que chacune montre déjà.
 
-Sont fermés (`403`) : les conditions, les répartitions, les autres calculs, l'assiduité, le cycle de vie, et, dans un entonnoir, le suivi d'une personne, le délai, les autres ordres, les exclusions, les durées entre deux étapes choisies et « Où vont-ils ensuite ? » ; et le catalogue des propriétés et des valeurs. Une telle définition ne se calcule pas et ne s'enregistre pas.
+Sont fermés (`403`) : les conditions, les répartitions, les autres calculs, l'assiduité, le cycle de vie, la rétention, et, dans un entonnoir, le suivi d'une personne, le délai, les autres ordres, les exclusions, les durées entre deux étapes choisies et « Où vont-ils ensuite ? » ; et le catalogue des propriétés et des valeurs. Une telle définition ne se calcule pas et ne s'enregistre pas.
 
 Les nombres sont à la dizaine, et nuls sous cinq visiteurs, sauf ceux que l'audience montre aussi exacts : visites, visiteurs et pages vues de tout le site. Le nombre total d'événements est fait des pages vues, exactes, et des autres tels que leur liste les montre. Voir [Mesurer sans bandeau](sans-bandeau.md).
 

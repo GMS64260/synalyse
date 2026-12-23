@@ -31,6 +31,22 @@ export function funnelsFor({ pages, events, goals, exempt }) {
   ].filter(Boolean);
 }
 
+/** Rétentions que le site peut montrer : [titre, ce qu'elle montre, définition]. */
+export function retentionsFor({ events, goals }) {
+  const retention = (series, more) => ({ kind: 'retention', series: series.map((one, i) => ({ id: LETTERS[i], ...one })), start: 'first_ever', ...more });
+  const event = (pattern) => events.find((name) => !name.startsWith('$') && pattern.test(name));
+  const [order, joined] = [event(/commande|achat|paiement|order|purchase|payment/i), event(/inscription|compte cr|sign.?up|register/i)];
+  const [weekly, monthly] = [{ interval: 'week', period: '90d' }, { interval: 'month', period: '12m' }];
+  return [
+    ['Qui revient, semaine après semaine', 'La part des nouveaux venus de chaque semaine qui reviennent ensuite.', retention([{}], weekly)],
+    ['Qui revient le lendemain', 'La même chose jour par jour, sur deux semaines.', retention([{}], { interval: 'day', period: '30d' })],
+    order ? ['Qui rachète, mois après mois', `La part de ceux qui refont « ${order} » après leur première fois.`, retention([{ events: [order] }, { events: [order] }], monthly)] : null,
+    joined ? ['Après l’inscription', `La part de ceux qui reviennent après « ${joined} ».`, retention([{ events: [joined] }], weekly)] : null,
+    goals.length ? [`Après « ${goals[0].name} »`, 'La part de ceux qui reviennent après avoir atteint cet objectif.', retention([{ goal: goals[0].id }], weekly)] : null,
+    ['Par canal d’arrivée', 'D’où viennent ceux qui restent.', retention([{}], { ...weekly, breakdown: { by: [{ on: 'session', key: 'channel' }], limit: 5 } })],
+  ].filter(Boolean);
+}
+
 /** Modèles : [titre, ce qu'il montre, tableau prêt à créer]. Ils ne proposent que ce que le site peut montrer. */
 export function modelsOf(project, goals, { sites = [], writes = () => false, org = '' } = {}) {
   const exempt = project.exempt_mode;

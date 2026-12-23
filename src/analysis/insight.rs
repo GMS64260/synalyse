@@ -22,6 +22,7 @@ use super::formula::Formula;
 use super::interval::Interval;
 use super::pattern;
 use super::period::{Compare, Period};
+use super::retention::Retention;
 use super::steps::Funnel;
 
 pub const MAX_SERIES: usize = 10;
@@ -49,6 +50,7 @@ pub enum Query {
     Stickiness(Stickiness),
     Lifecycle(Lifecycle),
     Funnel(Funnel),
+    Retention(Retention),
 }
 
 /// Tendances : des séries dans le temps, leur valeur sur la période, et des formules entre elles.
@@ -811,6 +813,7 @@ impl Query {
                 })
             }
             Self::Funnel(one) => Self::Funnel(one.checked()?),
+            Self::Retention(one) => Self::Retention(one.checked()?),
         };
         patterns_fit(query.conditions())?;
         Ok(query)
@@ -823,6 +826,7 @@ impl Query {
             Self::Stickiness(_) => "stickiness",
             Self::Lifecycle(_) => "lifecycle",
             Self::Funnel(_) => "funnel",
+            Self::Retention(_) => "retention",
         }
     }
 
@@ -833,6 +837,7 @@ impl Query {
             Self::Stickiness(one) => &one.series,
             Self::Lifecycle(one) => &one.series,
             Self::Funnel(one) => &one.series,
+            Self::Retention(one) => &one.series,
         }
     }
 
@@ -841,7 +846,7 @@ impl Query {
     pub fn counted(&self) -> impl Iterator<Item = &Series> {
         let exclude = match self {
             Self::Funnel(one) => &one.exclude[..],
-            Self::Trends(_) | Self::Stickiness(_) | Self::Lifecycle(_) => &[],
+            Self::Trends(_) | Self::Stickiness(_) | Self::Lifecycle(_) | Self::Retention(_) => &[],
         };
         self.series().iter().chain(exclude.iter().map(|one| &one.what))
     }
@@ -858,6 +863,7 @@ impl Query {
             Self::Stickiness(one) => &one.conditions,
             Self::Lifecycle(one) => &one.conditions,
             Self::Funnel(one) => &one.conditions,
+            Self::Retention(one) => &one.conditions,
         }
     }
 
@@ -867,6 +873,7 @@ impl Query {
             Self::Stickiness(one) => one.period,
             Self::Lifecycle(one) => one.period,
             Self::Funnel(one) => one.period,
+            Self::Retention(one) => one.period,
         }
     }
 
@@ -877,6 +884,7 @@ impl Query {
             Self::Stickiness(one) => one.interval,
             Self::Lifecycle(one) => one.interval,
             Self::Funnel(one) => one.interval,
+            Self::Retention(one) => one.interval,
         }
     }
 
@@ -884,7 +892,7 @@ impl Query {
         match self {
             Self::Trends(one) => one.compare,
             Self::Funnel(one) => one.compare,
-            Self::Stickiness(_) | Self::Lifecycle(_) => None,
+            Self::Stickiness(_) | Self::Lifecycle(_) | Self::Retention(_) => None,
         }
     }
 
@@ -893,6 +901,7 @@ impl Query {
         let breakdown = match self {
             Self::Trends(one) => &one.breakdown,
             Self::Funnel(one) => &one.breakdown,
+            Self::Retention(one) => &one.breakdown,
             Self::Stickiness(_) | Self::Lifecycle(_) => &None,
         };
         breakdown.as_ref().map_or((&[], 0), |breakdown| (&breakdown.by, breakdown.limit))
@@ -901,7 +910,7 @@ impl Query {
     pub fn formulas(&self) -> &[FormulaDef] {
         match self {
             Self::Trends(one) => &one.formulas,
-            Self::Stickiness(_) | Self::Lifecycle(_) | Self::Funnel(_) => &[],
+            Self::Stickiness(_) | Self::Lifecycle(_) | Self::Funnel(_) | Self::Retention(_) => &[],
         }
     }
 
@@ -991,6 +1000,31 @@ impl Query {
                 timing,
                 interval,
                 compare,
+                period,
+                look,
+            }),
+            Self::Retention(Retention {
+                series,
+                start,
+                cumulative,
+                against,
+                average,
+                interval,
+                steps,
+                conditions: _,
+                breakdown,
+                period,
+                look,
+            }) => Self::Retention(Retention {
+                series: bare(series),
+                start,
+                cumulative,
+                against,
+                average,
+                interval,
+                steps,
+                conditions: open(),
+                breakdown,
                 period,
                 look,
             }),

@@ -2,7 +2,7 @@
 
 Mesure d'audience et analyse produit auto-hébergées : tendances, entonnoirs, parcours, rétention et enregistrements de session. Un binaire Rust et un PostgreSQL, là où les plateformes équivalentes demandent une quarantaine de conteneurs.
 
-> Projet jeune : la mesure d'audience, les [analyses](docs/analyses.md) (tendances, entonnoirs, assiduité, cycle de vie), les [tableaux de bord](docs/tableaux.md) et leur [partage](docs/partage.md), les entonnoirs, les parcours, la rétention, les fiches d'utilisateurs et les enregistrements de session fonctionnent, le reste de la feuille de route est à venir. Les versions publiées et leurs notes sont dans les [releases](https://github.com/GMS64260/synalyse/releases).
+> Projet jeune : la mesure d'audience, les [analyses](docs/analyses.md) (tendances, entonnoirs, rétention, assiduité, cycle de vie), les [tableaux de bord](docs/tableaux.md) et leur [partage](docs/partage.md), les entonnoirs, les parcours, la rétention, les fiches d'utilisateurs et les enregistrements de session fonctionnent, le reste de la feuille de route est à venir. Les versions publiées et leurs notes sont dans les [releases](https://github.com/GMS64260/synalyse/releases).
 
 ## Pourquoi
 

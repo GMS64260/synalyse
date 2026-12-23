@@ -20,18 +20,24 @@ function lasted(seconds) {
   return hours % 24 ? `${Math.floor(hours / 24)} j ${hours % 24} h` : count(hours / 24, ...UNITS.day);
 }
 
+const filled = (one) => (one.filters ?? []).filter((filter) => filter.key);
+/** Les conditions d'une étape, entre parenthèses ; vide s'il n'y en a pas. */
+export function conditionsOf(one) {
+  const filters = filled(one);
+  return filters.length ? ` (${filters.length > 1 ? count(filters.length, 'condition', 'conditions') : conditionText(filters[0])})` : '';
+}
+
 /** Nom d'une étape : celui qu'on lui a donné, sinon ce qui la valide. `partial` : un lien de partage la dit limitée par
  *  des conditions, sans dire lesquelles. */
 export function stepName(one, goals = []) {
   if (one.label) return one.label;
-  const filters = (one.filters ?? []).filter((filter) => filter.key);
+  const filters = filled(one);
   const pages = one.what === 'event' && one.events?.length === 1 && one.events[0] === '$pageview';
   const what = one.what === 'page' ? one.page || 'Page à choisir'
     : pages ? (filters.length ? 'Page' : one.partial ? 'Certaines pages' : 'N’importe quelle page')
       : one.what === 'event' ? (one.events ?? []).filter(Boolean).map(eventLabel).join(' ou ') || 'Événement à choisir'
         : one.what === 'goal' ? goals.find((goal) => String(goal.id) === String(one.goal))?.name ?? (one.goal ? 'Objectif supprimé' : 'Objectif à choisir') : one.partial ? 'Certaines actions' : 'N’importe quelle action';
-  if (!filters.length) return what;
-  return `${what} (${filters.length > 1 ? count(filters.length, 'condition', 'conditions') : conditionText(filters[0])})`;
+  return `${what}${conditionsOf(one)}`;
 }
 
 /** Ce qu'il faut pour montrer un entonnoir. `lines` : celles de `viewOf`, qui ont leur nom et leur couleur. */

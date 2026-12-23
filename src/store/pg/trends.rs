@@ -164,6 +164,11 @@ impl<'a> Scan<'a> {
         Self { scope, frame, sql: Sql::new(), events, visits, read, person }
     }
 
+    /// Une autre lecture vide, dont les paramètres suivent ceux de celle-ci : les deux tiennent dans une requête.
+    pub(super) fn next(self) -> Self {
+        Self { sql: self.sql, ..Self::bare(self.scope, self.frame) }
+    }
+
     /// Lecture de ce que vise une série, avec toutes ses conditions. `goal` : son objectif, déjà lu.
     fn new(
         scope: &'a QueryContext,
@@ -172,30 +177,12 @@ impl<'a> Scan<'a> {
         series: &Series,
         goal: Option<&Goal>,
     ) -> Result<Self, AppError> {
-        let mut scan = Scan::bare(scope, frame);
-        let alone = |on: On| matches!(on, On::Session | On::Person);
-        let conditions = frame.conditions.groups.iter().flat_map(|group| &group.filters).chain(&series.filters);
-        let conditions = conditions.chain(frame.extra);
+        let mut common = frame.conditions.groups.iter().flat_map(|group| &group.filters).chain(frame.extra);
         let on_visits = visit_count(series).is_some()
             && !series.math.on_property()
-            && frame.by.iter().all(|one| alone(one.on))
-            && conditions.clone().all(|one| alone(one.on));
-        let filter = session_where(&mut scan.sql, scope, range, frame.filters);
-        scan.visits.push(filter);
-        if on_visits {
-            if visit_count(series) == Some("s.pageviews") {
-                scan.visits.push("s.pageviews > 0".into());
-            }
-        } else {
-            let target = scan.target(series, goal)?;
-            let bounds = format!(
-                "e.project_id = {} AND e.ts >= {} AND e.ts < {} AND {target}",
-                scan.sql.bind(scope.id),
-                scan.sql.bind(range.start),
-                scan.sql.bind(range.events_end()),
-            );
-            scan.events = Some(vec![bounds]);
-        }
+            && beside(series, frame.by)
+            && common.all(|one| alone(one.on));
+        let mut scan = Scan::bare(scope, frame).aimed(range, series, goal, on_visits, frame.filters)?;
         // Des conditions toutes à remplir se vérifient une par une, chacune au plus tôt.
         for one in series.filters.iter().chain(frame.extra) {
             scan.require(&[(std::slice::from_ref(one), Matching::All)], Matching::All)?;
@@ -216,6 +203,56 @@ impl<'a> Scan<'a> {
             }
         }
         Ok(scan)
+    }
+
+    /// Lecture de ce que vise une série, avec ses seules conditions : ni celles de l'analyse, ni les filtres. `by` : la
+    /// répartition qui s'y lira. Chaque geste y a son instant : une page vue n'a pas celui de sa visite.
+    pub(super) fn own(
+        self,
+        range: &DayRange,
+        series: &Series,
+        goal: Option<&Goal>,
+        by: &[Property],
+    ) -> Result<Self, AppError> {
+        let on_visits = series.what() == What::Everything && beside(series, by);
+        let mut scan = self.aimed(range, series, goal, on_visits, &Filters::default())?;
+        for one in &series.filters {
+            scan.require(&[(std::slice::from_ref(one), Matching::All)], Matching::All)?;
+        }
+        Ok(scan)
+    }
+
+    /// Les visites de `range`, avec les événements que vise la série si les visites ne suffisent pas (`on_visits`).
+    fn aimed(
+        mut self,
+        range: &DayRange,
+        series: &Series,
+        goal: Option<&Goal>,
+        on_visits: bool,
+        filters: &Filters,
+    ) -> Result<Self, AppError> {
+        let filter = session_where(&mut self.sql, self.scope, range, filters);
+        self.visits.push(filter);
+        if on_visits {
+            if visit_count(series) == Some("s.pageviews") {
+                self.visits.push("s.pageviews > 0".into());
+            }
+        } else {
+            let target = self.target(series, goal)?;
+            let bounds = format!(
+                "e.project_id = {} AND e.ts >= {} AND e.ts < {} AND {target}",
+                self.sql.bind(self.scope.id),
+                self.sql.bind(range.start),
+                self.sql.bind(range.events_end()),
+            );
+            self.events = Some(vec![bounds]);
+        }
+        Ok(self)
+    }
+
+    /// Vrai si la lecture passe par les événements.
+    pub(super) fn on_events(&self) -> bool {
+        self.events.is_some()
     }
 
     /// Ce que vise la série, sur l'événement `e`.
@@ -349,7 +386,7 @@ impl<'a> Scan<'a> {
     }
 
     /// `FROM … WHERE …`, une fois toutes les expressions écrites.
-    fn source(&mut self) -> String {
+    pub(super) fn source(&mut self) -> String {
         let mut out = match &self.events {
             Some(events) => format!(
                 "(SELECT e.session_id{} FROM events e WHERE {} OFFSET 0) e JOIN sessions s ON s.id = e.session_id",
@@ -378,6 +415,16 @@ impl<'a> Scan<'a> {
 /// Textes à lire d'avance, nommés `x0`, `x1`…
 pub(super) fn columns(list: &[String]) -> String {
     list.iter().enumerate().map(|(rank, text)| format!(", {text} AS x{rank}")).collect()
+}
+
+/// Vrai si une propriété se lit sans les événements.
+fn alone(on: On) -> bool {
+    matches!(on, On::Session | On::Person)
+}
+
+/// Vrai si les conditions d'une série et la répartition `by` se lisent sans les événements.
+fn beside(series: &Series, by: &[Property]) -> bool {
+    by.iter().all(|one| alone(one.on)) && series.filters.iter().all(|one| alone(one.on))
 }
 
 /// Colonne d'une visite qui compte déjà ce que vise la série : tous ses événements, ou ses pages vues.
@@ -413,8 +460,8 @@ pub fn open(scope: &QueryContext, query: &insight::Query, extra: &[Condition]) -
     match query {
         insight::Query::Trends(_) => {}
         insight::Query::Funnel(funnel) => return journeys::open(funnel, extra),
-        insight::Query::Stickiness(_) | insight::Query::Lifecycle(_) => {
-            return refused("l'assiduité et le cycle de vie suivent des personnes d'un jour à l'autre.");
+        insight::Query::Stickiness(_) | insight::Query::Lifecycle(_) | insight::Query::Retention(_) => {
+            return refused("l'assiduité, la rétention et le cycle de vie suivent des personnes d'un jour à l'autre.");
         }
     }
     if query.conditions().chain(extra).next().is_some() || !query.split().0.is_empty() {
@@ -906,12 +953,13 @@ pub async fn lifecycle(
         let (project, first, last) = (scan.sql.bind(scope.id), scan.sql.bind(day(first)), scan.sql.bind(last));
         let unit = interval.name();
         let next = format!("(at + interval '1 {unit}')::date");
-        // `first_day` vient des seuls événements reconnus : une visite commencée anonyme à 23 h 50 et reconnue
+        let tz = scan.sql.bind(scope.tz.name().to_string());
+        // `first_seen` vient des seuls événements reconnus : une visite commencée anonyme à 23 h 50 et reconnue
         // après minuit est active la veille de ce jour. D'où `>=` : personne n'est actif avant son premier jour
-        // autrement.
+        // autrement. `first_day` ne suit pas le site qui change de fuseau.
         scan.sql.text = format!(
             "WITH active AS (SELECT DISTINCT s.actor_id AS who, ({step})::date AS at FROM {source}),
-                  seen AS (SELECT a.who, a.at, date_trunc('{unit}', b.first_day::timestamp)::date AS born,
+                  seen AS (SELECT a.who, a.at, date_trunc('{unit}', b.first_seen AT TIME ZONE {tz}::text)::date AS born,
                                   LAG(a.at) OVER w AS earlier, LEAD(a.at) OVER w AS later
                              FROM active a LEFT JOIN persons b ON b.project_id = {project} AND b.id = a.who
                            WINDOW w AS (PARTITION BY a.who ORDER BY a.at))

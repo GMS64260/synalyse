@@ -549,6 +549,8 @@ export function board(ctx, body, saved, access, { editing = ctx.params.has('modi
     const day = (key, ago) => h('input', { class: 'field', type: 'date', name: key, value: custom ? own.period[key] : toDay(new Date(Date.now() - ago * 86_400_000)) });
     const from = day('from', 29); const to = day('to', 0);
     const days = h('div', { class: 'pair' }, labelled('Du', from), labelled('Au', to));
+    // Celui d'une rétention fait partie de sa question : aucun réglage ne le change.
+    const paced = mine?.query?.kind !== 'retention';
     const interval = choice('decoupage', INTERVALS, own.interval ?? '');
     const spell = () => { days.hidden = period.value !== 'custom'; };
     period.addEventListener('change', spell);
@@ -559,7 +561,7 @@ export function board(ctx, body, saved, access, { editing = ctx.params.has('modi
     dialog('Réglages de la tuile', [
       h('div', { class: 'pair' }, labelled('Largeur', width), labelled('Hauteur', height)),
       group ? labelled('Groupe', group) : null,
-      ...(mine ? [labelled('Période de cette tuile', period), days, labelled('Découpage', interval)] : []),
+      ...(mine ? [labelled('Période de cette tuile', period), days, paced ? labelled('Découpage', interval) : null] : []),
       ...(editor ? [h('div', { class: 'dialog-part' }, h('h3', { text: 'Conditions de cette tuile' }), editor.box)] : []),
       mine && (own.alone || content.settings?.filters?.length) ? h('label', { class: 'check' }, alone, h('span', { text: 'Ne pas appliquer les conditions du tableau à cette tuile' })) : null,
     ], { submit: 'Appliquer', run: () => {
@@ -568,7 +570,7 @@ export function board(ctx, body, saved, access, { editing = ctx.params.has('modi
         const filters = editor ? editor.read() : own.filters ?? [];
         if (period.value === 'custom' && !(validDay(from.value) && validDay(to.value) && from.value <= to.value)) throw new Error('Donnez deux dates, la première avant la seconde.');
         const span = period.value === 'custom' ? { from: from.value, to: to.value } : period.value;
-        next.own = { ...(span ? { period: span } : {}), ...(interval.value ? { interval: interval.value } : {}), ...(filters.length ? { filters } : {}), ...(alone.checked ? { alone: true } : {}) };
+        next.own = { ...(span ? { period: span } : {}), ...(paced && interval.value ? { interval: interval.value } : {}), ...(filters.length ? { filters } : {}), ...(alone.checked ? { alone: true } : {}) };
       }
       const target = group ? Number(group.value) : at;
       return () => commit((one) => {

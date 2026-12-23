@@ -5,6 +5,7 @@
 //! passe par ici ; les tableaux de bord et les alertes le feront aussi, pour qu'un même calcul ait une seule
 //! réponse.
 
+use std::cmp::Reverse;
 use std::collections::HashSet;
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
@@ -17,11 +18,13 @@ use crate::analysis::insight::{self, Condition, Query, What, letters};
 use crate::analysis::interval::{Buckets, Interval};
 use crate::analysis::journey::{self, Outcome};
 use crate::analysis::period::{self, Period, Span};
+use crate::analysis::retention::{self, Grid, Retention, Table};
 use crate::analysis::spread::Bin;
 use crate::analysis::steps::{Across, Attribution, Funnel, FunnelChart, Order, Window};
 use crate::error::AppError;
 use crate::exempt;
 use crate::report;
+use crate::store::pg::cohorts::{self, Cohorts};
 use crate::store::pg::goals::{self, Goal};
 use crate::store::pg::journeys::{self, Next, Reading};
 use crate::store::pg::trends::{self, Drawn, Frame, Kept, Line};
@@ -71,7 +74,7 @@ pub struct Settings {
 /// Réponse d'une analyse.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct Answer {
-    /// `trends`, `stickiness`, `lifecycle` ou `funnel`.
+    /// `trends`, `stickiness`, `lifecycle`, `funnel` ou `retention`.
     kind: &'static str,
     /// Premier et dernier jour lus, dans le fuseau du site.
     from: NaiveDate,
@@ -79,17 +82,20 @@ pub struct Answer {
     /// Pas retenu : celui de la définition, ou celui que le serveur a choisi.
     interval: Interval,
     /// Début de chaque pas : `2026-12-01`, ou `2026-12-01T13:00` au pas de l'heure. Pour l'assiduité, le nombre
-    /// de pas : `1`, `2`, `3`…
+    /// de pas : `1`, `2`, `3`… Pour une rétention, le nombre de pas depuis le départ, `0` compris.
     axis: Vec<String>,
     /// Rangs des pas entamés : coupés par la période, par le début de la mesure, ou en cours.
     incomplete: Vec<usize>,
     /// Période à laquelle celle-ci se compare.
     compared: Option<Compared>,
     /// Une courbe par série, puis par formule, et par valeur de la répartition. Pour un entonnoir, son taux
-    /// d'aboutissement (`rate`), en pour cent ; un pas n'en a pas sous cinq entrées.
+    /// d'aboutissement (`rate`), en pour cent ; un pas n'en a pas sous cinq entrées. Pour une rétention, la part moyenne
+    /// de ceux qui reviennent (`rate`), en pour cent ; `total` est celle du pas qui suit le départ.
     lines: Vec<AnswerLine>,
     /// Ce que compte un entonnoir ; null pour une autre analyse.
     funnel: Option<FunnelAnswer>,
+    /// Ce que compte une rétention ; null pour une autre analyse.
+    retention: Option<RetentionAnswer>,
     /// Événements laissés de côté : leur propriété à calculer est donnée, mais n'est pas un nombre.
     unread: Vec<Unread>,
     /// Site mesuré sans bandeau : hors totaux du site, les nombres sont à la dizaine la plus proche, et nuls sous
@@ -117,7 +123,7 @@ pub struct Compared {
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct AnswerLine {
     /// Lettre de la série, `F1` à `F9` d'une formule, étape du cycle de vie (`new`, `returning`, `back`, `gone`), ou
-    /// `rate` pour un entonnoir.
+    /// `rate` pour un entonnoir ou une rétention.
     id: String,
     /// Valeur de chaque critère de la répartition ; vide sans répartition. Un critère non renseigné vaut `""`.
     labels: Vec<String>,
@@ -255,6 +261,102 @@ impl FunnelLine {
     }
 }
 
+/// Ce que compte une rétention.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct RetentionAnswer {
+    /// Début du pas de chaque cohorte.
+    cohorts: Vec<String>,
+    /// Combien de cases de chaque cohorte sont finies, celle du départ comprise. Les suivantes sont en cours, ou
+    /// `null` si leur pas n'a pas commencé. La moyenne ne compte que les cases finies.
+    done: Vec<usize>,
+    /// L'ensemble d'abord, puis une ligne par valeur de la répartition et une pour le reste.
+    lines: Vec<RetentionLine>,
+    /// Anonymes qui ont fait le départ, laissés de côté : seules les personnes reconnues se suivent d'une visite à
+    /// l'autre.
+    unknown_visitors: u64,
+    #[serde(skip)]
+    query: Retention,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct RetentionLine {
+    /// Valeur de chaque critère de la répartition ; vide pour l'ensemble et pour le reste.
+    labels: Vec<String>,
+    rest: bool,
+    /// Combien de personnes compte chaque cohorte ; null si son détail est effacé, ou d'avant la mesure.
+    sizes: Vec<Option<u64>>,
+    /// Pour chaque cohorte, combien reviennent à chaque pas. Le premier est celui du départ : qui revient après lui,
+    /// avant le pas suivant.
+    returned: Vec<Vec<Option<u64>>>,
+    /// Part moyenne de ceux qui reviennent à chaque pas, en pour cent, sur les cases finies ; null s'il n'y en a aucune.
+    rates: Vec<Option<f64>>,
+}
+
+impl RetentionAnswer {
+    /// Ce qui en sort par un lien de partage : aucune cohorte de moins de cinq personnes, ni ce qui la ferait retrouver.
+    /// Les moyennes et l'ordre des valeurs se refont sans elles.
+    fn shared(mut self) -> Self {
+        let few = exempt::MIN_COUNT.unsigned_abs();
+        for cohort in 0..self.cohorts.len() {
+            let size = |line: &RetentionLine| line.sizes[cohort].unwrap_or_default();
+            let (whole, values) = self.lines.split_at_mut(1);
+            let (mut small, mut others): (Vec<_>, Vec<_>) =
+                values.iter_mut().filter(|line| size(line) > 0).partition(|line| size(line) < few);
+            // Une valeur tue se retrouverait en ôtant les autres de l'ensemble : une autre au moins se tait avec elle,
+            // jusqu'à réunir assez de monde pour que plusieurs partages restent possibles. Leur nom les désigne :
+            // choisies d'après leur effectif, elles le borneraient.
+            others.sort_by(|a, b| (a.rest, &a.labels).cmp(&(b.rest, &b.labels)));
+            let alone = small.len();
+            while alone > 0
+                && (small.len() == alone || small.iter().map(|line| size(line)).sum::<u64>() < few + small.len() as u64)
+            {
+                let Some(one) = others.pop() else { break };
+                small.push(one);
+            }
+            // Autant de personnes que de valeurs tues : chacune en compte une, et l'ensemble le dirait.
+            let single = small.len().max(1) as u64;
+            small.extend(whole.iter_mut().filter(|line| (1..few).contains(&size(line)) || size(line) == single));
+            for line in small {
+                line.sizes[cohort] = None;
+                line.returned[cohort].fill(None);
+            }
+        }
+        // Une valeur dont rien ne se montre ne dit pas non plus son nom.
+        let shown = |line: &RetentionLine| line.sizes.iter().flatten().any(|size| *size > 0);
+        self.lines.retain(|line| line.labels.is_empty() && !line.rest || shown(line));
+        // De la plus grande à la plus petite, d'après ce qui se lit : leur ordre d'avant comparerait ce qui se tait.
+        self.lines[1..].sort_by_cached_key(|line| {
+            (line.rest, Reverse(line.sizes.iter().flatten().sum::<u64>()), line.labels.clone())
+        });
+        self.rated()
+    }
+
+    /// Avec la moyenne de chaque ligne.
+    fn rated(mut self) -> Self {
+        for line in &mut self.lines {
+            line.rates = retention::averages(&self.query, &line.sizes, &line.returned, &self.done);
+        }
+        self
+    }
+
+    /// Part moyenne de ceux qui reviennent : une courbe par valeur, ou une seule.
+    fn rates(&self) -> Vec<AnswerLine> {
+        let split = self.lines.len() > 1;
+        let shown = self.lines.iter().filter(|line| !split || line.rest || !line.labels.is_empty());
+        let rate = |line: &RetentionLine| AnswerLine {
+            id: "rate".into(),
+            labels: line.labels.clone(),
+            rest: line.rest,
+            adds: false,
+            estimated: false,
+            total: line.rates.get(1).copied().flatten(),
+            values: line.rates.clone(),
+            previous: None,
+        };
+        shown.map(rate).collect()
+    }
+}
+
 /// Réponse d'une analyse à qui suit un lien de partage. Ses champs sont cités un par un : ce qui s'ajoute à
 /// [`Answer`] ne sort pas sans qu'on en décide ici.
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -269,6 +371,9 @@ pub struct SharedAnswer {
     lines: Vec<AnswerLine>,
     /// Sans les valeurs, les durées et les tranches qui ne portent que sur moins de cinq visites ou personnes.
     funnel: Option<FunnelAnswer>,
+    /// Sans les cohortes de moins de cinq personnes, dont l'effectif est alors null. Dans une répartition, d'autres
+    /// valeurs peuvent l'être aussi, quel que soit leur effectif : une soustraction rendrait la petite.
+    retention: Option<RetentionAnswer>,
     rounded: bool,
     measured_from: Option<NaiveDate>,
     detail_from: Option<NaiveDate>,
@@ -287,6 +392,7 @@ impl From<Answer> for SharedAnswer {
             compared,
             mut lines,
             funnel,
+            retention,
             unread: _,
             rounded,
             measured_from,
@@ -296,6 +402,10 @@ impl From<Answer> for SharedAnswer {
         let funnel = funnel.map(FunnelAnswer::shared);
         if let Some(funnel) = &funnel {
             lines.retain(|line| funnel.shows(line));
+        }
+        let retention = retention.map(RetentionAnswer::shared);
+        if let Some(retention) = &retention {
+            lines = retention.rates();
         }
         Self {
             kind,
@@ -307,6 +417,7 @@ impl From<Answer> for SharedAnswer {
             compared,
             lines,
             funnel,
+            retention,
             rounded,
             measured_from,
             detail_from,
@@ -333,6 +444,7 @@ impl Plan {
                     let name = match &query {
                         Query::Funnel(funnel) if rank < funnel.series.len() => format!("Étape {} : ", rank + 1),
                         Query::Funnel(_) => "Exclusion : ".into(),
+                        Query::Retention(_) => if rank == 0 { "Départ : " } else { "Retour : " }.into(),
                         _ if query.series().len() > 1 => format!("Série {} : ", series.id),
                         _ => String::new(),
                     };
@@ -349,6 +461,8 @@ impl Plan {
             scope.exempt || query.kind() != "trends" || query.series().iter().any(|s| s.math.window().is_some());
         let interval = match &query {
             Query::Funnel(_) => period::wide_interval(asked, span),
+            // Le pas y est la question posée : une autre période ne le change pas.
+            Query::Retention(one) => one.interval.unwrap_or(Interval::Week),
             _ => period::interval(asked, span, whole_days),
         };
         // Aucune de ses journées n'est finie : rien ne se lit, pas même ce qui la précède et qui serait aujourd'hui.
@@ -372,17 +486,27 @@ impl Plan {
         // Un entonnoir donne trois nombres par pas : qui entre, qui aboutit, et le taux.
         let drawn = match &self.query {
             Query::Funnel(_) => 3,
+            Query::Retention(_) => 1,
             _ => self.query.series().len() + self.query.formulas().len(),
         };
-        let lines = drawn * if by.is_empty() { 1 } else { limit as usize + 1 };
+        // Les valeurs et le reste ; une rétention y ajoute l'ensemble.
+        let more = 1 + usize::from(matches!(self.query, Query::Retention(_)));
+        let lines = drawn * if by.is_empty() { 1 } else { limit as usize + more };
         let values = match &self.query {
             Query::Funnel(funnel) if funnel.attribution == Attribution::Every => limit as usize + 2,
             _ => 1,
         };
-        let steps = self.buckets(self.span).starts.len() * if self.reference.is_some() { 2 } else { 1 };
+        let width = match &self.query {
+            Query::Retention(one) => one.columns() + 1,
+            _ if self.reference.is_some() => 2,
+            _ => 1,
+        };
+        let steps = self.buckets(self.span).starts.len() * width;
         if lines * steps > MAX_POINTS || self.paths() * values > MAX_PATHS {
             return Err(AppError::TooHeavy(
-                "Trop de points à calculer : passez à la semaine ou au mois, ou montrez moins de valeurs.".into(),
+                "Trop de points à calculer : passez à la semaine ou au mois, raccourcissez la période ou montrez moins \
+                 de valeurs."
+                    .into(),
             ));
         }
         Ok(())
@@ -428,6 +552,7 @@ impl Plan {
     pub fn settled(&self) -> bool {
         let end = |range: DayRange| match &self.query {
             Query::Funnel(funnel) => journeys::horizon(range.end, funnel),
+            Query::Retention(one) => cohorts::horizon(&self.grid(one, Vec::new()), &self.scope).unwrap_or(range.end),
             _ => range.end,
         };
         self.range(self.span).is_ok_and(|range| self.now >= end(range))
@@ -455,6 +580,7 @@ impl Plan {
             Query::Stickiness(_) => self.stickiness(client, kept).await,
             Query::Lifecycle(_) => self.lifecycle(client, kept).await,
             Query::Funnel(funnel) => self.funnel(client, funnel, kept).await,
+            Query::Retention(retention) => self.retention(client, retention, kept).await,
         }
     }
 
@@ -481,6 +607,7 @@ impl Plan {
             compared: None,
             lines: Vec::new(),
             funnel: None,
+            retention: None,
             unread: Vec::new(),
             rounded: self.scope.exempt,
             measured_from: frame.kept.measured_from,
@@ -767,6 +894,69 @@ impl Plan {
     }
 }
 
+impl Plan {
+    /// Des pas entiers : la première cohorte commence avec le sien, et la dernière va au bout du sien, sans dépasser le
+    /// jour de la lecture.
+    fn whole(&self) -> Span {
+        let start = self.interval.start(self.span.to.and_time(chrono::NaiveTime::MIN));
+        let last = (self.interval.next(start) - Duration::days(1)).date();
+        let read = (self.now - Duration::seconds(1)).with_timezone(&self.scope.tz).date_naive();
+        Span { from: self.interval.start_day(self.span.from), to: last.min(read).max(self.span.to) }
+    }
+
+    /// Les cohortes de la période, et les pas qui les suivent. `unknown` : celles dont on ne sait rien.
+    fn grid(&self, retention: &Retention, unknown: Vec<bool>) -> Grid {
+        let span = self.whole();
+        let last = self.interval.start(span.to.and_time(chrono::NaiveTime::MIN));
+        let reach = (0..retention.columns()).fold(last, |at, _| self.interval.next(at));
+        let to = (self.interval.next(reach) - Duration::days(1)).date();
+        Grid::new(self.buckets(Span { to, ..span }), unknown, retention)
+    }
+
+    async fn retention(
+        &self,
+        client: &impl GenericClient,
+        retention: &Retention,
+        kept: Kept,
+    ) -> Result<Answer, AppError> {
+        let span = self.whole();
+        let frame = self.frame(self.range(span)?, self.buckets(span), kept);
+        let grid = self.grid(retention, frame.unknown(false));
+        let read = cohorts::read(client, &self.scope, &frame, &grid, retention, &self.goals, self.now).await?;
+        let Cohorts { labels, values, rest, unknown } = read;
+        let mut whole = rest.clone();
+        values.iter().for_each(|one| whole.add(one));
+        let line = |labels: Vec<String>, rest: bool, table: &Table| RetentionLine {
+            labels,
+            rest,
+            sizes: table.known_sizes(&grid),
+            returned: table.known_cells(&grid),
+            rates: Vec::new(),
+        };
+        let mut lines = vec![line(Vec::new(), false, &whole)];
+        if !frame.by.is_empty() {
+            lines.extend(labels.into_iter().zip(&values).map(|(labels, table)| line(labels, false, table)));
+            if !rest.is_empty() {
+                lines.push(line(Vec::new(), true, &rest));
+            }
+        }
+        let found = RetentionAnswer {
+            cohorts: frame.buckets.labels(),
+            done: grid.done(),
+            lines,
+            unknown_visitors: unknown,
+            query: retention.clone(),
+        }
+        .rated();
+        let mut answer = self.answer(&frame);
+        answer.axis = (0..=retention.columns()).map(|steps| steps.to_string()).collect();
+        answer.incomplete = Vec::new();
+        answer.lines = found.rates();
+        answer.retention = Some(found);
+        Ok(answer)
+    }
+}
+
 /// Une ligne d'un entonnoir.
 #[derive(Clone, Copy)]
 enum Rank {
@@ -850,5 +1040,78 @@ fn single(id: &str, line: Line) -> AnswerLine {
         values: line.values,
         total: line.total,
         previous: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use serde_json::json;
+
+    use super::*;
+
+    /// Chaque valeur citée, et son effectif s'il se montre.
+    type Read = Vec<(String, Option<u64>)>;
+
+    /// Deux cohortes : la première a les effectifs donnés, la seconde montre assez de monde pour que chaque valeur soit
+    /// citée. Les valeurs arrivent de la plus grande à la plus petite, comme de la base ; la dernière est le reste.
+    fn shared(sizes: &[u64]) -> Read {
+        let line = |labels: Vec<String>, rest: bool, size: u64, other: u64| RetentionLine {
+            labels,
+            rest,
+            sizes: vec![Some(size), Some(other)],
+            returned: vec![vec![Some(0); 2]; 2],
+            rates: Vec::new(),
+        };
+        let last = sizes.len() - 1;
+        let mut values: Vec<RetentionLine> = sizes
+            .iter()
+            .enumerate()
+            .map(|(i, size)| {
+                if i == last {
+                    line(vec![], true, *size, 9)
+                } else {
+                    line(vec![["m", "a", "z", "b"][i].into()], false, *size, 9)
+                }
+            })
+            .collect();
+        values[..last].sort_by_key(|line| Reverse(line.sizes[0]));
+        values.insert(0, line(vec![], false, sizes.iter().sum(), 9 * sizes.len() as u64));
+        let query = json!({"series": [{}], "interval": "day", "steps": 1});
+        let answer = RetentionAnswer {
+            cohorts: vec!["2026-01-01".into(), "2026-01-02".into()],
+            done: vec![2, 2],
+            lines: values,
+            unknown_visitors: 0,
+            query: serde_json::from_value(query).unwrap(),
+        };
+        let name = |line: &RetentionLine| if line.rest { "reste".into() } else { line.labels.join("") };
+        answer.shared().lines.iter().map(|line| (name(line), line.sizes[0])).collect()
+    }
+
+    #[test]
+    fn a_hidden_cohort_cannot_be_worked_out() {
+        // Tout ce qui donne la même réponse, puis ce que chaque effectif tu peut y valoir.
+        let mut same: BTreeMap<Read, Vec<[u64; 4]>> = BTreeMap::new();
+        for n in 0..12_u64.pow(4) {
+            let sizes = [n % 12, n / 12 % 12, n / 144 % 12, n / 1728];
+            same.entry(shared(&sizes)).or_default().push(sizes);
+        }
+        for (answer, cases) in same {
+            // Au-delà de douze personnes tues, l'énumération n'est plus complète.
+            let read = answer[1..].iter().filter_map(|(_, size)| *size).sum::<u64>();
+            if answer[0].1.is_none_or(|whole| whole - read > 12) {
+                continue;
+            }
+            assert!(answer.iter().all(|(_, size)| size.is_none_or(|size| size == 0 || size >= 5)), "{answer:?}");
+            for (i, name) in ["m", "a", "z", "reste"].into_iter().enumerate() {
+                let hidden = answer.iter().any(|(one, size)| one == name && size.is_none());
+                let possible: BTreeSet<u64> = cases.iter().map(|sizes| sizes[i]).collect();
+                assert!(!hidden || possible.len() > 1, "{answer:?} : {name} vaut {possible:?}");
+            }
+        }
+        assert_eq!(shared(&[1, 1, 1, 1, 1])[0].1, None);
+        assert_eq!(shared(&[1, 1, 1, 1, 2])[0].1, Some(6));
     }
 }

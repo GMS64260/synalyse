@@ -7,6 +7,7 @@ Un lien de partage montre un [tableau de bord](tableaux.md) ou une [analyse](ana
 - **Le nom, les textes, les liens et les graphiques**, avec la période et le découpage choisis par vous. Pour une analyse, la page n'en montre qu'une.
 - **Pas les conditions** : une analyse filtrée dit seulement qu'elle compte « une partie des visites ». Son nom, lui, se lit : nommez-la en conséquence.
 - **Pas ce qui peut nommer quelqu'un**, sans un accord ([plus bas](#ce-qui-demande-un-accord)).
+- **Pas les petits groupes d'une rétention** : une cohorte de moins de cinq personnes n'y a pas de nombre. Dans une répartition, d'autres valeurs se taisent parfois avec elle, sans quoi une soustraction la donnerait.
 - **Pas les notes datées**, sauf si vous cochez « Montrer les notes datées » : leur date et leur texte, jamais leur auteur.
 
 La page suit vos modifications : elle montre le tableau tel qu'il est au moment où on l'ouvre. Laissée ouverte, elle refait ses chiffres toutes les demi-heures ; si le serveur ne répond pas, elle garde les derniers, le dit, et réessaie.

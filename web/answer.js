@@ -4,6 +4,7 @@
 import { PARTLY, axisNumber, shareChart, timeChart } from './chart.js';
 import { datedColumns, durationsChart, funnelCsv, funnelNotes, funnelOf, funnelSentence, funnelSilence, rulesText, stepName, stepsChart, stepsTable } from './entonnoir.js';
 import { FILTER_NAMES, displayLabel, eventLabel } from './labels.js';
+import { retentionCsv, retentionHeadline, retentionNotes, retentionOf, retentionRules, retentionSentence, retentionSilence, retentionTable, returnTime, returns, stepsAfter } from './retention.js';
 import { change, count, csv, dayLabel, duration, fr, h, longYear, nf, share, stepLabel } from './ui.js';
 
 /** Courbes d'un graphique : au-delà, les couleurs ne se distinguent plus, et le tableau prend le relais. */
@@ -95,19 +96,22 @@ const GRADUATIONS = { percent: (value) => `${axisNumber(value)} %`, euro: (value
  */
 export function viewOf(answer, draft, goals) {
   const funnel = answer.kind === 'funnel';
+  const retention = answer.kind === 'retention';
   // Sans bandeau, un entonnoir n'a pas de durées à montrer, même enregistré avec elles.
-  const look = funnel ? { ...draft.look, format: 'percent', ...(answer.rounded && draft.look.chart === 'durations' ? { chart: 'steps' } : {}) } : draft.look;
+  const look = funnel || retention ? { ...draft.look, format: 'percent', ...(funnel && answer.rounded && draft.look.chart === 'durations' ? { chart: 'steps' } : {}) } : draft.look;
   const lifecycle = answer.kind === 'lifecycle';
   const split = draft.by.length > 0;
   // Une formule se nomme F1 à F9 : « F » seul est la sixième série.
   const formulas = answer.kind === 'trends' && answer.lines.some((line) => /^F\d$/.test(line.id));
   const many = new Set(answer.lines.map((line) => line.id)).size > 1;
 
-  const lines = answer.lines.map((line) => {
+  const read = retention && !returns(draft) ? answer.lines.map((line) => ({ ...line, values: line.values.slice(1) })) : answer.lines;
+  const lines = read.map((line) => {
     const series = draft.series.find((one) => one.id === line.id);
     const formula = draft.formulas.find((one) => one.id === line.id);
-    const base = funnel ? 'Vont au bout' : lifecycle ? STAGES[line.id][0] : formula ? formula.label || formula.expr : seriesName(series, goals, answer.kind);
-    const label = line.rest ? 'Autres' : line.labels.map((text, i) => displayLabel(draft.by[i].on === 'session' ? draft.by[i].key : '', text)).join(' · ');
+    const base = funnel ? 'Vont au bout' : retention ? (look.chart === 'number' ? `Reviennent ${returnTime(answer, draft)}` : 'Reviennent') : lifecycle ? STAGES[line.id][0] : formula ? formula.label || formula.expr : seriesName(series, goals, answer.kind);
+    // Un lien de partage peut taire toutes les valeurs d'une rétention : il ne reste que l'ensemble.
+    const label = line.rest ? 'Autres' : !line.labels.length ? 'Ensemble' : line.labels.map((text, i) => displayLabel(draft.by[i].on === 'session' ? draft.by[i].key : '', text)).join(' · ');
     const name = !split ? base : many ? `${base} : ${label}` : label;
     const format = funnel && answer.rounded ? (value) => share(value / 100, true) : formatter(look, !formulas || Boolean(formula));
     // Sans bandeau, un zéro arrondi veut dire « moins de cinq visiteurs » ; seuls ces totaux-là sont exacts.
@@ -147,10 +151,11 @@ export function viewOf(answer, draft, goals) {
   let next = 0;
   for (const line of main) line.color = lifecycle ? STAGES[line.id][1] : line.rest ? 0 : largest.has(line) ? (next += 1) : null;
 
-  const steps = answer.kind === 'stickiness'
+  const steps = retention ? stepsAfter(answer, draft) : answer.kind === 'stickiness'
     ? answer.axis.map((n) => ({ short: n, long: `${count(Number(n), ...STEP_NAMES[answer.interval])} de présence`, incomplete: false }))
     : answer.axis.map((start, i) => ({ ...stepLabel(start, answer.interval), incomplete: answer.incomplete.includes(i) }));
   const view = { answer, draft, look, lines, main, drawn: main.filter((line) => line.color !== null), steps, lifecycle, split };
+  if (retention) return { ...view, goals, retention: retentionOf(answer, draft, lines) };
   return funnel ? { ...view, goals, funnel: funnelOf(answer, draft, goals, lines) } : view;
 }
 
@@ -174,6 +179,7 @@ const figureOf = (line, figure) => (figure === 'average' ? line.say(line.average
 
 /** Chiffres clés : un par série, tant qu'ils tiennent sur une rangée. */
 export function figures(view, { large = false } = {}) {
+  if (!large && view.retention) return retentionHeadline(view);
   if (!large && (view.funnel || view.split || view.lifecycle || view.answer.kind === 'stickiness' || view.lines.length > FIGURES)) return null;
   const figure = large ? view.look.figure ?? 'total' : 'total';
   const shown = large ? view.drawn : view.lines;
@@ -191,7 +197,7 @@ export const smooths = (view) => view.answer.kind === 'trends' && view.answer.in
 
 /** Notes rangées par pas de l'axe : [{ step, notes }]. */
 export function placed({ kind, axis, interval }, notes) {
-  if (kind === 'stickiness') return [];
+  if (kind === 'stickiness' || kind === 'retention') return [];
   const steps = new Map();
   for (const note of notes.toReversed()) {
     const size = interval === 'hour' ? 13 : 10;
@@ -245,7 +251,7 @@ function ranking(items) {
 const swatch = (line) => (line.color === null || line.color === undefined ? null : h('i', { class: `swatch c${line.color}` }));
 
 /** Montre la suite d'un tableau. Son bouton peut disparaître : le clavier reprend à la première ligne ajoutée. */
-function further(body, fill) {
+export function further(body, fill) {
   const from = body.children.length;
   fill();
   const first = body.children[from]?.firstChild;
@@ -256,6 +262,7 @@ function further(body, fill) {
 /** Une ligne par série : total, moyenne, période d'avant, écart. */
 export function summaryTable(view) {
   if (view.funnel) return stepsTable(view);
+  if (view.retention) return retentionTable(view);
   const { answer, lines } = view;
   const people = answer.kind === 'stickiness';
   const average = !people && answer.axis.length > 1;
@@ -285,6 +292,8 @@ export function summaryTable(view) {
 
 /** Valeur de chaque date, construites à l'ouverture : une longue période répartie en cinquante valeurs pèse lourd. */
 export function detailTable(view) {
+  // Les cohortes disent déjà tout.
+  if (view.retention) return null;
   const { steps, answer } = view;
   const lines = view.funnel ? datedColumns(view) : view.lines;
   const shown = lines.slice(0, COLUMNS);
@@ -312,6 +321,7 @@ export function detailTable(view) {
 /** Le détail complet, pour un tableur. Un nombre tu s'y dit comme à l'écran : zéro voudrait dire « rien ». */
 export function csvOf(view) {
   if (view.funnel) return funnelCsv(view);
+  if (view.retention) return retentionCsv(view);
   const { answer, lines } = view;
   const before = lines.filter((line) => line.previous);
   const cell = (line, value) => (value === 0 && !line.exact ? line.say(0) : value);
@@ -324,10 +334,14 @@ export function csvOf(view) {
 export function sentence(view) {
   const { answer, lines } = view;
   if (view.funnel) return fr(`Résultat ${periodText(answer.from, answer.to)}. ${funnelSentence(view)}`);
+  if (view.retention) return fr(`Résultat ${periodText(answer.from, answer.to)}. ${retentionSentence(view)}`);
   const read = lines.slice(0, 3).map((line) => `${line.name} : ${total(line)}${line.gap ? ` (${line.gap.text})` : ''}`);
   const rest = lines.length > 3 ? `, et ${count(lines.length - 3, 'autre série', 'autres séries')} dans le tableau` : '';
   return fr(`Résultat ${periodText(answer.from, answer.to)}. ${read.join(' ; ')}${rest}.`);
 }
+
+/** Ce que disent les chiffres d'une rétention répartie, dont chacun ne porte que le nom de sa valeur. */
+const shareSaid = ({ look, split, answer, draft }) => (look.chart === 'number' && split ? `Part de ceux qui reviennent ${returnTime(answer, draft)}. ` : '');
 
 /** Période, découpage et comparaison d'une réponse. */
 export function legendText(view) {
@@ -335,6 +349,7 @@ export function legendText(view) {
   const { compared } = answer;
   const dated = !view.funnel || view.look.chart === 'line';
   const text = `${periodText(answer.from, answer.to)}${dated ? `, ${PER_STEP[answer.interval]}` : ''}${view.funnel ? `. ${rulesText(view).slice(0, -1)}` : ''}`;
+  if (view.retention) return fr(`${shareSaid(view)}Départs ${text}. ${retentionRules(view)}`);
   const until = compared?.until ? ', à la même heure' : '';
   if (answer.kind === 'stickiness') {
     const three = `3 ${STEP_NAMES[answer.interval][1]}`;
@@ -347,6 +362,7 @@ export function legendText(view) {
 export function briefText(view) {
   const { answer, draft, look, lifecycle } = view;
   if (answer.kind === 'stickiness') return legendText(view);
+  if (view.retention) return `${shareSaid(view)}Départs ${periodText(answer.from, answer.to)}, ${PER_STEP[answer.interval]}.`;
   const whole = !lifecycle && ['number', 'totals', 'shares', 'table', 'steps', 'durations'].includes(look.chart);
   const text = `${periodText(answer.from, answer.to)}${whole ? '' : `, ${PER_STEP[answer.interval]}`}`;
   return `${text[0].toUpperCase()}${text.slice(1)}.${answer.compared && look.chart !== 'durations' ? ` Écart avec ${draft.compare === 'year' ? 'l’année' : 'la période'} d’avant.` : ''}`;
@@ -366,6 +382,7 @@ export function notes(view) {
   const { answer, draft, lines } = view;
   const out = unknowns(view);
   if (view.funnel) return [...out, ...funnelNotes(view).map(fr)];
+  if (view.retention) return [...out, ...retentionNotes(view).map(fr)];
   if (replaced(view)) out.push(`Ces nombres ne s’additionnent pas : une courbe remplace l’affichage « ${SUMS.find(([key]) => key === view.look.chart)[1]} ».`);
   if (lines.some((line) => line.formula && !known(line.total) && line.values.some(known))) out.push('Le calcul n’a pas de total : ses séries ne sont pas connues sur les mêmes jours.');
   if (answer.compared && lines.some((line) => known(line.total) && line.previous && !known(line.previous.total))) out.push('Écart non calculé : la période d’avant n’est pas entièrement connue.');
@@ -394,13 +411,15 @@ export function emptiness(view) {
 function silence(view) {
   const { answer, draft, lines } = view;
   if (!answer.measured_from) return { text: 'Ce site n’a encore rien envoyé.', actions: ['install'] };
-  if (view.funnel ? !funnelSilence(view) : lines.some((line) => line.total || line.values.some(Boolean))) return null;
+  if (view.retention ? !retentionSilence(view) : view.funnel ? !funnelSilence(view) : lines.some((line) => line.total || line.values.some(Boolean))) return null;
+  if (view.retention && retentionSilence(view).hushed) return retentionSilence(view);
   // Rien n'est connu, ce qui ne veut pas dire que rien n'a eu lieu.
   const missing = unknowns(view);
-  // D'un entonnoir, ce sont les entrées qui le disent : sans aucune, un taux est toujours inconnu.
-  const asked = view.funnel ? [view.funnel.whole.entered] : lines.map((line) => [line.total, ...line.values]);
+  // D'un entonnoir ou d'une rétention, ce sont les entrées qui le disent : sans aucune, un taux est toujours inconnu.
+  const asked = view.funnel ? [view.funnel.whole.entered] : view.retention ? [view.retention.whole.sizes] : lines.map((line) => [line.total, ...line.values]);
   if (missing.length && !asked.flat().some(known)) return { text: missing.join(' '), actions: ['days', 'year'] };
   if (view.funnel) return funnelSilence(view);
+  if (view.retention) return retentionSilence(view);
   const people = answer.kind !== 'trends' || draft.series.every((one) => one.math.startsWith('active_'));
   if (people) {
     return { brief: 'Aucune personne reconnue sur cette période.', text: 'Aucune personne reconnue sur cette période. Cette analyse suit les visiteurs qui ont donné leur accord (synalyse(\'consent\', true)) et les utilisateurs connectés (synalyse(\'identify\', identifiant)) ; les autres sont anonymes d’un jour à l’autre.', actions: ['year'] };

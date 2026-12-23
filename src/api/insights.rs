@@ -422,7 +422,7 @@ fn described(scope: &QueryContext) -> Result<(), AppError> {
     params(
         ("project_id" = i64, Path, description = "Identifiant du projet"),
         ("q" = Option<String>, Query, description = "Celles dont le nom contient ce texte."),
-        ("kind" = Option<String>, Query, description = "Celles d'un type : `trends`, `stickiness`, `lifecycle` ou `funnel`."),
+        ("kind" = Option<String>, Query, description = "Celles d'un type : `trends`, `stickiness`, `lifecycle`, `funnel` ou `retention`."),
         ("limit" = Option<i64>, Query, description = "Analyses par page, de 1 à 200 (50 par défaut)."),
         ("cursor" = Option<String>, Query, description = "`next_cursor` de la page précédente."),
     ),

@@ -422,7 +422,7 @@ test('une visite datée de deux ans s\'importe, par l\'API comme par l\'export M
   const other = dayIn('UTC', new Date(Date.now() - 731 * DAY));
   const at = (time) => `${other}T${time}Z`;
   const visit = (id, visitor) => JSON.stringify({
-    site, id, visitor, first: at('10:00:00'), last: at('10:01:00'), entry: 'https://demo.test/matomo', expected: 2,
+    site, id, visitor, first: at('10:00:00'), last: at('10:01:00'), entry: 'https://demo.test/matomo', expected: 2, country: 'fr',
     hits: [
       { time: at('10:00:00'), url: 'https://demo.test/matomo', action_name: 'Matomo' },
       { time: at('10:01:00'), url: 'https://demo.test/matomo/suite', action_name: 'Suite' },
@@ -440,6 +440,7 @@ test('une visite datée de deux ans s\'importe, par l\'API comme par l\'export M
   assert.equal(done.code, 0, done.stderr);
   assert.match(done.stdout, /Visites importées : 1, déjà présentes : 0, ignorées : 0/);
   assert.match(done.stdout, /Pages vues : 2, actions importées : 2/);
+  assert.equal(await sql(`SELECT country FROM sessions WHERE project_id = ${project.id} AND entry_path = '/matomo'`), 'FR', 'écrit comme celui d\'une visite mesurée ici');
   const again = await cli(['matomo', 'import', String(project.id)], { input: visit(1, 'v1') });
   assert.match(again.stdout, /Visites importées : 0, déjà présentes : 1, ignorées : 0/);
   assert.equal(await sql(`SELECT count(*) FROM matomo_imported_visits WHERE project_id = ${project.id}`), '1');

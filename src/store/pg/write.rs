@@ -149,13 +149,16 @@ pub async fn insert_sessions(tx: &Transaction<'_>, sessions: &[&NewSession]) -> 
             "INSERT INTO sessions (project_id, anchor_at, id, actor_id, identified, started_at, last_at, pageviews,
                                    actions, events, entry_host, entry_path, entry_at, exit_path, exit_at, channel,
                                    referrer_host, utm_source, utm_medium, utm_campaign, device, browser, os, lang,
-                                   screen_w, country)
-             SELECT p, an, i, a, idf, st, la, pv, ac, ev, eh, ep, st, xp, xa, ch, rh, us, um, uc, dv, br, os, lg, sw, co
+                                   screen_w, country, region, city)
+             SELECT p, an, i, a, idf, st, la, pv, ac, ev, eh, ep, st, xp, xa, ch, rh, us, um, uc, dv, br, os, lg, sw, co,
+                    rg, ci
                FROM unnest($1::bigint[], $2::timestamptz[], $3::bigint[], $4::bigint[], $5::bool[], $6::timestamptz[],
                            $7::timestamptz[], $8::int[], $9::int[], $10::int[], $11::text[], $12::text[], $13::text[],
                            $14::timestamptz[], $15::smallint[], $16::text[], $17::text[], $18::text[], $19::text[],
-                           $20::smallint[], $21::text[], $22::text[], $23::text[], $24::int[], $25::text[])
-                 AS r(p, an, i, a, idf, st, la, pv, ac, ev, eh, ep, xp, xa, ch, rh, us, um, uc, dv, br, os, lg, sw, co)",
+                           $20::smallint[], $21::text[], $22::text[], $23::text[], $24::int[], $25::text[],
+                           $26::text[], $27::text[])
+                 AS r(p, an, i, a, idf, st, la, pv, ac, ev, eh, ep, xp, xa, ch, rh, us, um, uc, dv, br, os, lg, sw, co,
+                      rg, ci)",
         )
         .await?;
     tx.execute(
@@ -186,6 +189,8 @@ pub async fn insert_sessions(tx: &Transaction<'_>, sessions: &[&NewSession]) -> 
             &text!(lang),
             &copied!(screen_w),
             &text!(country),
+            &text!(region),
+            &text!(city),
         ],
     )
     .await?;

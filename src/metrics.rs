@@ -263,6 +263,13 @@ pub fn event_bytes(event: &CanonicalEvent) -> usize {
         + text(&acq.utm_source)
         + text(&acq.utm_medium)
         + text(&acq.utm_campaign)
+        // Partagé par les événements d'un envoi, compté pour chacun.
+        + event.place.as_deref().map_or(0, |place| {
+            chunk(std::mem::size_of_val(place) + 2 * std::mem::size_of::<usize>())
+                + chunk(place.country.capacity())
+                + text(&place.region)
+                + text(&place.city)
+        })
         + event.props.as_ref().map_or(0, json_bytes)
         + event.before.as_ref().map_or(0, |text| chunk(text.len()))
         + event.change.as_deref().map_or(0, |change| {

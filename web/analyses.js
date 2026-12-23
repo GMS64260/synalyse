@@ -4,12 +4,13 @@
 import {
   PER_STEP, STEP_NAMES, SUMS, addsUp, chartOf, csvOf, detailTable, drawnAs, emptiness, figures, legendText, notes, sentence, seriesName, smooths, summaryTable, viewOf, weekly,
 } from './answer.js';
+import { placesFrom } from './carte.js';
 import { giveBack } from './chart.js';
 import { addToBoard } from './ajout.js';
 import { nextText, stepName } from './entonnoir.js';
 import { FORMS, formPoint, formed, rangeName, spreads } from './formes.js';
 import { contrastDialog } from './contraste.js';
-import { ANY_ORDER, BINS, KIND_NAMES, bareFunnel, binnable, blankStage, fewestSteps, stageQuery, LETTERS, NUMBERS, attributionOf, blankCondition, blankSeries, blankStep, canonical, draftOf, marksOf, onProperty, proposed, queryOf, titleOf, usualWindow, wavers } from './definition.js';
+import { ANY_ORDER, BINS, KIND_NAMES, bareFunnel, binnable, blankStage, fewestSteps, mappable, showsPlaces, stageQuery, LETTERS, NUMBERS, attributionOf, blankCondition, blankSeries, blankStep, canonical, draftOf, marksOf, onProperty, proposed, queryOf, titleOf, usualWindow, wavers } from './definition.js';
 import { entry, menu } from './dialogue.js';
 import { SESSION_KEYS, catalogue, conditionFields, formFields, suggestions } from './fields.js';
 import { saveImage } from './image.js';
@@ -30,7 +31,7 @@ const COUNTS = [['sessions', 'Visites'], ['visitors', 'Visiteurs'], ['total', 'N
 const SPREAD_COUNTS = [['sessions', 'Nombre de fois par visite'], ['per_visitor', 'Nombre de fois par personne reconnue'], ['avg', 'Valeurs d’une propriété']];
 const PEOPLE_COUNTS = [['per_visitor', 'Moyenne par visiteur'], ['first_ever', 'Personnes, la toute première fois'], ['active_7d', 'Utilisateurs actifs sur 7 jours'], ['active_30d', 'Utilisateurs actifs sur 30 jours']];
 const COMPARES = [['', 'Rien'], ['previous', 'La période d’avant'], ['year', 'Un an plus tôt']];
-const CHARTS = [['line', 'Courbe'], ['bars', 'Barres'], ['number', 'Chiffre'], ['totals', 'Classement'], ['slope', 'Pente, du début à la fin'], ['table', 'Tableau']];
+const CHARTS = [['line', 'Courbe'], ['bars', 'Barres'], ['number', 'Chiffre'], ['totals', 'Classement'], ['slope', 'Pente, du début à la fin'], ['map', 'Carte du monde'], ['table', 'Tableau']];
 const FUNNEL_CHARTS = [['steps', 'Étapes'], ['line', 'Évolution du taux'], ['durations', 'Durées'], ['number', 'Chiffre'], ['table', 'Tableau']];
 const RETENTION_CHARTS = [['table', 'Cohortes'], ['line', 'Courbe'], ['number', 'Chiffre']];
 const PATHS_CHARTS = [['flow', 'Diagramme'], ['table', 'Tableau']];
@@ -43,6 +44,8 @@ const ACROSS_CHOICES = [['visit', 'Une même visite'], ['visitor', 'Une personne
 const ORDERS = [['loose', 'Dans l’ordre'], ['strict', 'À la suite, sans rien entre deux'], ['any', 'Dans n’importe quel ordre']];
 const WINDOW_UNITS = [['minute', 'minutes'], ['hour', 'heures'], ['day', 'jours']];
 const LIMITS = { steps: 12, anyOrder: ANY_ORDER, exclude: 5, series: 10, formulas: 5, conditions: 30, criteria: 3, values: 20, targets: 5, rules: 20 };
+/** Pays qu'une carte demande : autant que le serveur en rend. */
+const MAPPED = 50;
 const GUIDE = 'https://github.com/GMS64260/synalyse/blob/main/docs/sans-bandeau.md';
 /** Jours d'une période, au plus (src/analysis/period.rs : trois ans). */
 const LONGEST = 1096;
@@ -536,6 +539,7 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
         contrast ? h('button', { class: 'btn quiet', type: 'button', name: 'distinguer', text: 'Qu’est-ce qui distingue ceux qui vont au bout ?', onclick: contrast }) : null) : null,
       table, detailTable(view),
       read.length ? h('ul', { class: 'notes' }, read.map((text) => h('li', { text }))) : null,
+      showsPlaces(draft) && ctx.geoip ? placesFrom(ctx.geoip) : null,
       h('p', { class: 'hint pad' }, `Calculé à ${new Intl.DateTimeFormat('fr-FR', { hour: '2-digit', minute: '2-digit' }).format(new Date(answer.computed_at))}. `,
         h('button', { class: 'link', type: 'button', name: 'refaire', text: 'Refaire le calcul', onclick: () => compute(true) }), dated ? noteLinks(book, { day, insight: saved?.id, done: remark }) : null),
     );
@@ -607,7 +611,7 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
     const form = formed(draft);
     const people = draft.kind !== 'trends' || draft.series.some((one) => one.math.startsWith('active_'));
     const steps = INTERVALS.filter(([key]) => (key !== 'hour' || (!exempt && !people)) && (key || !retention));
-    const charts = funnel ? FUNNEL_CHARTS.filter(([key]) => key !== 'durations' || !exempt) : retention ? RETENTION_CHARTS : paths ? PATHS_CHARTS : draft.kind === 'trends' ? [...CHARTS, ['Qui additionnent', SUMS], ...(exempt ? [] : [['D’une seule série', FORMS]])] : CHARTS.filter(([key]) => ['line', 'bars', 'table'].includes(key));
+    const charts = funnel ? FUNNEL_CHARTS.filter(([key]) => key !== 'durations' || !exempt) : retention ? RETENTION_CHARTS : paths ? PATHS_CHARTS : draft.kind === 'trends' ? [...CHARTS.filter(([key]) => key !== 'map' || !exempt), ['Qui additionnent', SUMS], ...(exempt ? [] : [['D’une seule série', FORMS]])] : CHARTS.filter(([key]) => ['line', 'bars', 'table'].includes(key));
     const days = custom ? dateRange(draft.period, (next) => {
       if (ctx.stale()) return;
       draft.period = next;
@@ -635,7 +639,7 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
   function axial() {
     if (formed(draft)) return draft.shape === 'box';
     const { chart } = draft.look;
-    return ['funnel', 'retention', 'paths'].includes(draft.kind) ? chart === 'line' : !['number', 'totals', 'shares', 'table', 'slope'].includes(chart);
+    return ['funnel', 'retention', 'paths'].includes(draft.kind) ? chart === 'line' : !['number', 'totals', 'shares', 'map', 'table', 'slope'].includes(chart);
   }
 
   /** Change d'affichage. Les heures, l'étendue et la répartition des valeurs changent aussi ce qui se calcule. */
@@ -644,6 +648,7 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
     const form = FORMS.some(([key]) => key === value);
     draft.shape = form ? value : 'series';
     if (!form) draft.look.chart = value;
+    if (value === 'map' && !mappable(draft)) Object.assign(draft, { by: [{ on: 'session', key: 'country' }], limit: MAPPED, bins: null });
     const [one] = draft.series;
     const allowed = (math) => (value === 'hours' ? COUNTS.some(([key]) => key === math) : !form || SPREAD_COUNTS.some(([key]) => key === math));
     // Ce que comptait la série avant qu'un affichage lui en fasse compter autre chose lui revient d'abord : passer par un
@@ -1034,7 +1039,7 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
         look.chart === 'number' && !form && !funnel && !retention ? pick('look.figure', 'Chiffre montré', [['total', 'Total de la période'], ['average', `Moyenne ${PER_STEP[answer?.interval ?? (draft.interval || 'day')]}`], ['last', 'Dernière valeur']], look.figure ?? 'total', (value) => { look.figure = value; }) : null,
         trends && !form ? pick('look.smooth', 'Lisser la courbe', [['', 'Non'], [7, 'Sur 7 jours'], [28, 'Sur 28 jours']], look.smooth ?? '', (value) => { look.smooth = value ? Number(value) : null; }) : null,
         (trends && !form) || lifecycle ? h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'look.weekdays', checked: Boolean(look.weekdays), onchange: (event) => { look.weekdays = event.target.checked; touched('look.weekdays'); } }), h('span', { text: 'Masquer les samedis et les dimanches' })) : null,
-        (form ? draft.shape !== 'histogram' : ['number', 'totals', 'shares', 'table', 'steps', 'durations', 'flow', 'slope'].includes(look.chart)) ? null : h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'look.values', checked: Boolean(look.values), onchange: (event) => { look.values = event.target.checked; touched('look.values'); } }), h('span', { text: 'Écrire les valeurs sur le graphique' })),
+        (form ? draft.shape !== 'histogram' : ['number', 'totals', 'shares', 'table', 'steps', 'durations', 'flow', 'slope', 'map'].includes(look.chart)) ? null : h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'look.values', checked: Boolean(look.values), onchange: (event) => { look.values = event.target.checked; touched('look.values'); } }), h('span', { text: 'Écrire les valeurs sur le graphique' })),
         look.targets.length && trends && plotted ? h('p', { class: 'hint flush untraced', text: 'Cet affichage ne trace pas les repères ; ils reviennent avec les courbes et les barres.' }) : null,
         !marked && !(trends && plotted) ? null : h('ul', { class: 'conditions' }, look.targets.map((target, i) => h('li', { class: 'condition' },
           type(`repere.${i}.nom`, 'Nom du repère', target.label, (value) => { target.label = value; }, { about: ` ${i + 1}`, bare: true, maxlength: 100, placeholder: 'Objectif…' }),
@@ -1137,7 +1142,7 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
           }, { name: 'lien' }),
           access.canShare && saved && !changed ? entry('Partager…', () => shareDialog({ root, what: { insight_id: saved.id }, name: saved.name, exempt }), { name: 'partager' }) : null,
           view && !emptiness(view) && (view.look.chart !== 'table' || view.retention) ? entry('Télécharger l’image (PNG)', async () => {
-            try { await saveImage(view, { name: name.trim() || titleOf(source, goals), site: ctx.project.name, file }); } catch (error) { notice.textContent = error.message; }
+            try { await saveImage(view, { name: name.trim() || titleOf(source, goals), site: ctx.project.name, file, geoip: ctx.geoip }); } catch (error) { notice.textContent = error.message; }
           }, { name: 'image' }) : null,
           view ? entry('Télécharger (CSV)', () => download(`${file}.csv`, csvOf(view)), { name: 'csv' }) : null,
           canWrite && saved && !changed ? entry('Ajouter à un tableau…', () => addToBoard(access, ctx.project, saved, (board) => {

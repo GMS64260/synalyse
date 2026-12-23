@@ -57,6 +57,7 @@ pub const MIGRATIONS: &[Migration] = &[
     sql(21, "partage", include_str!("../../migrations/0021_partage.sql")),
     sql(22, "entonnoirs", include_str!("../../migrations/0022_entonnoirs.sql")),
     sql(23, "personnes", include_str!("../../migrations/0023_personnes.sql")),
+    sql(24, "lieux", include_str!("../../migrations/0024_lieux.sql")),
 ];
 
 /// Verrou consultatif : un seul processus migre à la fois.
@@ -456,7 +457,7 @@ mod tests {
     #[test]
     fn versions_are_ordered_and_only_0009_is_heavy() {
         let versions: Vec<i32> = MIGRATIONS.iter().map(|m| m.version).collect();
-        assert_eq!(versions, (1..=23).collect::<Vec<_>>());
+        assert_eq!(versions, (1..=24).collect::<Vec<_>>());
         let heavy: Vec<i32> = MIGRATIONS.iter().filter(|m| m.heavy).map(|m| m.version).collect();
         assert_eq!(heavy, [9]);
         assert!(matches!(MIGRATIONS[8].step, Step::Rust(_)));
@@ -466,25 +467,25 @@ mod tests {
     fn schema_status_and_messages() {
         assert_eq!(status_of(None), Status::Empty);
         let old: Vec<(i32, bool)> = (1..=8).map(|v| (v, true)).collect();
-        assert_eq!(status_of(Some(&old)), Status::Behind { versions: (9..=23).collect(), heavy: true });
+        assert_eq!(status_of(Some(&old)), Status::Behind { versions: (9..=24).collect(), heavy: true });
         let message = refusal(&status_of(Some(&old))).unwrap();
         assert!(message.contains("synalyse migrate") && message.contains("lourde"), "{message}");
         let mut started = old.clone();
         started.push((9, false));
         assert_eq!(
             status_of(Some(&started)),
-            Status::Behind { versions: (9..=23).collect(), heavy: true },
+            Status::Behind { versions: (9..=24).collect(), heavy: true },
             "0009 interrompue"
         );
         let mut nine = old.clone();
         nine.push((9, true));
         assert_eq!(
             status_of(Some(&nine)),
-            Status::Behind { versions: (10..=23).collect(), heavy: false },
-            "0010 à 0023 sont légères"
+            Status::Behind { versions: (10..=24).collect(), heavy: false },
+            "0010 à 0024 sont légères"
         );
         let mut done = nine.clone();
-        done.extend((10..=23).map(|version| (version, true)));
+        done.extend((10..=24).map(|version| (version, true)));
         assert_eq!(status_of(Some(&done)), Status::UpToDate);
         assert_eq!(refusal(&Status::UpToDate), None);
         let light = refusal(&Status::Behind { versions: vec![10], heavy: false }).unwrap();

@@ -252,7 +252,7 @@ pub enum On {
     /// Page où il a eu lieu : `path`, `host`, `title`.
     Page,
     /// Sa visite : `channel`, `referrer`, `utm_source`, `utm_medium`, `utm_campaign`, `device`, `browser`,
-    /// `os`, `lang`, `entry`, `exit`.
+    /// `os`, `lang`, `country` (`FR`), `region` et `city` (`Pau, FR`), `entry`, `exit`.
     Session,
     /// Propriété de la personne.
     Person,
@@ -389,6 +389,8 @@ pub enum Chart {
     Shares,
     /// Du premier au dernier pas entier de la période, une pente par courbe.
     Slope,
+    /// Carte du monde, d'une tendance répartie par pays.
+    Map,
     Table,
 }
 
@@ -459,7 +461,7 @@ impl Where {
 }
 
 /// Traits d'une visite et d'une page qu'une condition ou une ventilation peut lire.
-pub const SESSION_KEYS: [&str; 11] = [
+pub const SESSION_KEYS: [&str; 14] = [
     "channel",
     "referrer",
     "utm_source",
@@ -469,10 +471,16 @@ pub const SESSION_KEYS: [&str; 11] = [
     "browser",
     "os",
     "lang",
+    "country",
+    "region",
+    "city",
     "entry",
     "exit",
 ];
 pub const PAGE_KEYS: [&str; 3] = ["path", "host", "title"];
+
+/// Traits qui disent où était le visiteur.
+pub const PLACE_KEYS: [&str; 3] = ["country", "region", "city"];
 
 /// Texte saisi : sans caractère de contrôle ni espace autour, None s'il ne reste rien.
 fn tidy(text: &str) -> Option<String> {
@@ -495,7 +503,9 @@ impl Property {
     /// partage sans autre accord.
     pub fn common(&self) -> bool {
         match self.on {
-            On::Session => matches!(self.key.as_str(), "channel" | "device" | "browser" | "os" | "lang" | "referrer"),
+            On::Session => {
+                matches!(self.key.as_str(), "channel" | "device" | "browser" | "os" | "lang" | "referrer" | "country")
+            }
             On::Page => self.key == "host",
             On::Event | On::Person => false,
         }
@@ -532,6 +542,9 @@ fn spoken(on: On, key: &str) -> &str {
         (On::Session, "browser") => "Navigateur",
         (On::Session, "os") => "Système",
         (On::Session, "lang") => "Langue",
+        (On::Session, "country") => "Pays",
+        (On::Session, "region") => "Région",
+        (On::Session, "city") => "Ville",
         (On::Session, "entry") => "Page d'entrée",
         (On::Session, "exit") => "Page de sortie",
         _ => key,
@@ -595,8 +608,21 @@ impl Condition {
                 return Err(named("valeur inconnue"));
             }
         }
+        // Un pays est un code de deux lettres, toujours en capitales.
+        let country = (on, key.as_str()) == (On::Session, "country");
+        if country {
+            if !matches!(self.op, Op::Is | Op::IsNot | Op::Set | Op::NotSet) {
+                return Err(named("choisissez dans la liste"));
+            }
+            let code = |value: &String| value.len() == 2 && value.bytes().all(|b| b.is_ascii_alphabetic());
+            // Une valeur vide dit « non renseigné ».
+            if !self.values.iter().all(|value| value.is_empty() || code(value)) {
+                return Err(named("un code de deux lettres est attendu"));
+            }
+        }
         // Une date se compare comme un texte : elle s'écrit donc toujours de la même façon.
         let values = match self.op {
+            _ if country => self.values.iter().map(|value| value.to_ascii_uppercase()).collect(),
             Op::Before | Op::After => date(first).into_iter().collect(),
             _ => self.values,
         };
@@ -1019,6 +1045,11 @@ impl Query {
         breakdown.as_ref().map_or((&[], 0), |breakdown| (&breakdown.by, breakdown.limit))
     }
 
+    /// Vrai si elle se répartit par pays, région ou ville.
+    pub fn shows_places(&self) -> bool {
+        self.split().0.iter().any(|by| by.on == On::Session && PLACE_KEYS.contains(&by.key.as_str()))
+    }
+
     /// Tranches demandées à la répartition.
     pub fn bins(&self) -> Option<u8> {
         match self {
@@ -1353,9 +1384,12 @@ mod tests {
             "tous ses zéros"
         );
         assert_eq!(read(cond("event", "prix", "between", json!(["1,5", "20"]))).values, ["1,5", "20"]);
+        assert_eq!(read(cond("session", "country", "is", json!(["fr", "BE"]))).values, ["FR", "BE"]);
+        assert_eq!(read(cond("session", "country", "is_not", json!(["fr", ""]))).values, ["FR", ""]);
+        assert_eq!(read(cond("session", "city", "contains", json!(["Saint-"]))).values, ["Saint-"]);
         for (bad, why) in [
             (cond("event", "", "set", json!([])), "propriété connue"),
-            (cond("session", "country", "set", json!([])), "propriété connue"),
+            (cond("session", "continent", "set", json!([])), "propriété connue"),
             (cond("page", "query", "set", json!([])), "propriété connue"),
             (cond("event", "a", "is", json!([])), "de une à vingt valeurs"),
             (cond("event", "a", "set", json!(["x"])), "aucune valeur"),
@@ -1369,6 +1403,8 @@ mod tests {
             (cond("session", "device", "contains", json!(["1"])), "choisissez dans la liste"),
             (cond("session", "channel", "is", json!(["direct"])), "valeur inconnue"),
             (cond("session", "device", "is", json!(["01"])), "valeur inconnue"),
+            (cond("session", "country", "contains", json!(["F"])), "choisissez dans la liste"),
+            (cond("session", "country", "is", json!(["France"])), "un code de deux lettres"),
         ] {
             let said = refused(bad.clone());
             assert!(said.contains(why), "{bad} : {said}");

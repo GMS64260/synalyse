@@ -16,6 +16,7 @@ use serde::Deserialize;
 
 use super::matomo::{self, Fields};
 use super::{Project, clip, normalize};
+use crate::geoip::Place;
 use crate::jobs::retention::sealed_days;
 use crate::store::pg::{partitions, write};
 use crate::store::{EventRow, EventStore, NewSession, PreparedBatch, SessionDelta};
@@ -332,7 +333,13 @@ async fn save(
         os: os.into(),
         lang: normalize::language(project, visit.language.as_deref()),
         screen_w: None,
-        country: visit.country.filter(|_| !project.exempt).map(|value| clip(&value, 2)),
+        country: visit
+            .country
+            .filter(|_| !project.exempt)
+            .and_then(|code| Place::new(&code, None, None))
+            .map(|p| p.country),
+        region: None,
+        city: None,
     };
     let pageviews = counts.pageviews;
     for attempt in 1..=WRITE_ATTEMPTS {

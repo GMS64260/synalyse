@@ -101,6 +101,10 @@ export function draftOf(query) {
   };
 }
 
+/** Vrai si elle est répartie par pays, et par rien d'autre : une carte peut la montrer. */
+export const mappable = ({ kind, by, shape }) => kind === 'trends' && ['series', undefined].includes(shape) && by.length === 1 && by[0].on === 'session' && by[0].key === 'country';
+/** Vrai si elle montre des lieux : la base dont ils viennent se nomme alors à côté. */
+export const showsPlaces = ({ by }) => by.some((one) => one.on === 'session' && ['country', 'region', 'city'].includes(one.key));
 /** Vrai si une répartition peut ranger des nombres en tranches : une seule propriété, d'un événement ou d'une personne. */
 export const binnable = ({ by }) => by.length === 1 && ['event', 'person'].includes(by[0].on);
 

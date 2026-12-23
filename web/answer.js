@@ -1,7 +1,9 @@
 // Réponse d'une analyse : ses noms, son graphique, son tableau et son fichier. L'éditeur s'en sert, et tout écran
 // qui montrera une analyse enregistrée fera de même : un même calcul se lit partout pareil.
 
+import { worldMap } from './carte.js';
 import { PARTLY, axisNumber, shareChart, slopeChart, timeChart } from './chart.js';
+import { mappable } from './definition.js';
 import { datedColumns, durationsChart, funnelCsv, funnelNotes, funnelOf, funnelSentence, funnelSilence, rulesText, stepName, stepsChart, stepsTable } from './entonnoir.js';
 import { boxDetail, formChart, formCsv, formEmpty, formHeadline, formHushed, formNotes, formOf, formRules, formSentence, formTable, formed, rangeOf, rangeText, spreads } from './formes.js';
 import { FILTER_NAMES, displayLabel, eventLabel } from './labels.js';
@@ -172,13 +174,15 @@ export function viewOf(answer, draft, goals) {
   const main = formulas ? lines.filter((line) => line.formula) : lines;
   const ranked = main.filter((line) => !line.rest);
   const largest = new Set(ranked.toSorted((a, b) => (b.total ?? 0) - (a.total ?? 0)).slice(0, DRAWN));
+  // Sur une carte, un pays se reconnaît à sa place : pas de couleur à lui.
+  const map = look.chart === 'map' && mappable(draft);
   let next = 0;
-  for (const line of main) line.color = lifecycle ? STAGES[line.id][1] : line.rest ? 0 : largest.has(line) ? (next += 1) : null;
+  for (const line of main) line.color = map ? null : lifecycle ? STAGES[line.id][1] : line.rest ? 0 : largest.has(line) ? (next += 1) : null;
 
   const steps = retention ? stepsAfter(answer, draft) : answer.kind === 'stickiness'
     ? answer.axis.map((n) => ({ short: n, long: `${count(Number(n), ...STEP_NAMES[answer.interval])} de présence`, incomplete: false }))
     : answer.axis.map((start, i) => ({ ...stepLabel(start, answer.interval), incomplete: answer.incomplete.includes(i) }));
-  const view = { answer, draft, look, lines, main, drawn: main.filter((line) => line.color !== null), steps, lifecycle, split };
+  const view = { answer, draft, look, lines, main, drawn: main.filter((line) => line.color !== null), steps, lifecycle, split, map };
   if (answer.week || answer.boxes || answer.histogram) {
     const form = formOf(answer, draft, goals, lines, (most, full) => formatter(look, true, most, full));
     lines.forEach((line, i) => { line.say = form.boxes?.rows[i].say ?? form.say; });
@@ -251,7 +255,7 @@ function slopeEnds(view) {
 }
 
 /** L'affichage vraiment dessiné : une courbe remplace celui qu'une réponse ne permet pas. */
-export const drawnAs = (view) => (view.lifecycle ? 'stacked' : replaced(view) || (view.look.chart === 'slope' && !slopeEnds(view)) ? 'line' : view.look.chart);
+export const drawnAs = (view) => (view.lifecycle ? 'stacked' : view.look.chart === 'map' ? (view.map ? 'map' : 'totals') : replaced(view) || (view.look.chart === 'slope' && !slopeEnds(view)) ? 'line' : view.look.chart);
 
 /** Notes rangées par pas de l'axe : [{ step, notes }]. */
 export function placed({ kind, axis, interval }, notes) {
@@ -271,6 +275,7 @@ export function placed({ kind, axis, interval }, notes) {
 export function chartOf(view, label, more = {}) {
   const { answer, look, lifecycle, drawn } = view;
   if (view.form) return formChart(view, { ...more, label, axis: GRADUATIONS[look.format] ?? axisNumber, goals: view.form.boxes ? look.targets.filter((target) => Number.isFinite(target.value)) : [] });
+  if (view.map) return mapChart(view, label, more);
   const chart = drawnAs(view);
   if (chart === 'steps') return stepsChart(view, more);
   if (chart === 'flow') return flowChart(view, { ...more, label });
@@ -310,6 +315,18 @@ export function chartOf(view, label, more = {}) {
     say: (value, { line }) => line.say(value),
     series: drawn.map((line) => ({ line, name: line.name, color: line.color, values: only(shape(line.values, line)), previous: compare && line.previous ? only(past(shape(line.previous.values, line))) : null })),
     previousLabel: view.draft.compare === 'year' ? 'Un an plus tôt' : 'Période d’avant',
+  });
+}
+
+/** Les pays de la première série, ou du premier calcul : une carte n'en montre qu'une. */
+const mapped = ({ main }) => main.filter((line) => line.id === main[0].id && !line.rest && line.labels[0]);
+function mapChart(view, label, { height, named, pick }) {
+  const lines = mapped(view);
+  const format = lines[0]?.format ?? nf.format;
+  return worldMap({
+    label, height, named, say: format,
+    items: lines.map((line) => ({ code: line.labels[0], value: line.total ?? 0, text: total(line), more: line.gap?.text, line })),
+    pick: pick ? (code) => pick(null, lines.find((line) => line.labels[0] === code)) : null,
   });
 }
 
@@ -433,7 +450,7 @@ export function legendText(view) {
   if (view.paths) return fr(`${pathsRules(view)}, ${periodText(answer.from, answer.to)}.`);
   if (view.form) return fr(formRules(view));
   const { compared } = answer;
-  const dated = !view.funnel || view.look.chart === 'line';
+  const dated = !view.map && (!view.funnel || view.look.chart === 'line');
   const text = `${periodText(answer.from, answer.to)}${dated ? `, ${PER_STEP[answer.interval]}` : ''}${view.funnel ? `. ${rulesText(view).slice(0, -1)}` : ''}`;
   if (view.retention) return fr(`${shareSaid(view)}Départs ${text}. ${retentionRules(view)}`);
   const until = compared?.until ? ', à la même heure' : '';
@@ -450,7 +467,7 @@ export function briefText(view) {
   if (answer.kind === 'stickiness' || view.paths) return legendText(view);
   if (view.form) return fr(`${capital(periodText(answer.from, answer.to))}${view.form.week ? ', à l’heure du site' : view.form.boxes ? `, ${PER_STEP[answer.interval]}` : ''}.`);
   if (view.retention) return `${shareSaid(view)}Départs ${periodText(answer.from, answer.to)}, ${PER_STEP[answer.interval]}.`;
-  const whole = !lifecycle && ['number', 'totals', 'shares', 'table', 'steps', 'durations'].includes(look.chart);
+  const whole = !lifecycle && ['number', 'totals', 'shares', 'map', 'table', 'steps', 'durations'].includes(look.chart);
   const text = `${periodText(answer.from, answer.to)}${whole ? '' : `, ${PER_STEP[answer.interval]}`}`;
   return `${text[0].toUpperCase()}${text.slice(1)}.${answer.compared && look.chart !== 'durations' ? ` Écart avec ${draft.compare === 'year' ? 'l’année' : 'la période'} d’avant.` : ''}`;
 }
@@ -476,6 +493,13 @@ export function notes(view, table = true) {
     const [now, before] = [answer.axis, answer.compared?.axis ?? []].map((days) => days.some((day) => day && resting(day)));
     if (now || before) out.push(`Les samedis et les dimanches${now ? '' : ' de la période d’avant'} ne sont pas dessinés${now && before ? ', ceux de la période d’avant non plus' : ''} ; les totaux les comptent.`);
   }
+  if (view.map) {
+    const shown = mapped(view);
+    if (new Set(view.main.map((line) => line.id)).size > 1) out.push(`La carte ne montre que ${view.main[0].formula ? 'le premier calcul' : 'la première série'}${table ? ' ; les autres sont dans le tableau' : ''}.`);
+    const rest = view.main.some((line) => line.rest && line.id === view.main[0].id && line.total !== 0);
+    if (!shown.length) out.push(`Aucun de ces nombres n’a de pays connu${rest ? ' : montrez plus de valeurs pour voir les autres' : ''}.`);
+    else if (rest) out.push(`La carte montre ${shown.length > 1 ? `les ${nf.format(shown.length)} premiers pays` : 'le premier pays'}${table ? ' ; les autres sont réunis dans le tableau' : ''}.`);
+  } else if (view.look.chart === 'map') out.push('Une carte demande une répartition par pays, sans autre critère : un classement la remplace.');
   if (view.look.chart === 'slope') {
     const ends = slopeEnds(view);
     out.push(ends ? 'La pente va du premier au dernier pas entier, sans montrer ce qui se passe entre les deux.' : 'Une pente demande une valeur au premier et au dernier pas entiers : une courbe la remplace.');
@@ -494,7 +518,7 @@ export function notes(view, table = true) {
   }
   const visitors = draft.kind === 'trends' && draft.series.some((one) => ['visitors', 'per_visitor'].includes(one.math));
   if (visitors && answer.from !== answer.to) out.push('Sans accord ni compte, une même personne compte une fois par jour.');
-  const left = view.main.length - view.drawn.length;
+  const left = view.map ? 0 : view.main.length - view.drawn.length;
   if (left > 0) out.push(`Le graphique montre les ${DRAWN} plus grandes séries ; ${undrawn(left, table)}.`);
   if (view.look.smooth && smooths(view)) out.push(`Courbe lissée : chaque point est la moyenne de ${view.look.smooth} jours.`);
   if (answer.rounded) out.push('Site mesuré sans bandeau : les visites, les visiteurs et les pages vues de tout le site sont exacts ; les autres nombres sont à la dizaine.');

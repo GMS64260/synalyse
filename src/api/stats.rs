@@ -458,12 +458,15 @@ fn sites_per_page(period: &Period) -> i64 {
                    `event` comptent des événements ; les autres dimensions, des visites. Pour un site \
                    mesuré sans bandeau (`rounded`), les nombres sont arrondis à la dizaine la plus \
                    proche, les lignes de moins de cinq visiteurs sont réunies dans `others`, et les \
-                   dimensions `channel` et `utm_…` sont fermées (403).",
+                   dimensions `channel`, `utm_…`, `country`, `region` et `city` sont fermées (403). Un \
+                   pays est un code de deux lettres (`FR`) ; une région ou une ville porte celui du sien \
+                   (`Pau, FR`).",
     params(
         ("project_id" = i64, Path, description = "Identifiant du projet"),
         doc::PeriodParams,
         ("dim" = String, Query, description = "Dimension : `channel`, `referrer`, `utm_source`, `utm_medium`, \
-                                               `utm_campaign`, `device`, `browser`, `os`, `lang`, `entry`, \
+                                               `utm_campaign`, `device`, `browser`, `os`, `lang`, `country`, \
+                                               `region`, `city`, `entry`, \
                                                `exit`, `page` ou `event`."),
         ("limit" = Option<i64>, Query, description = "Lignes rendues, de 1 à 500 (10 par défaut)."),
         doc::FilterParams,

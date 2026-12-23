@@ -158,6 +158,11 @@ pub fn day_start(day: NaiveDate, tz: Tz) -> Option<DateTime<Utc>> {
     None
 }
 
+/// Région et ville d'une visite `s`, suivies du code de leur pays (« Valencia, ES ») : le même nom sert dans plusieurs
+/// pays. NULL sans l'une ou l'autre.
+const REGION: &str = "(s.region || ', ' || s.country)";
+const CITY: &str = "(s.city || ', ' || s.country)";
+
 /// Dimension texte d'une visite, utilisable comme filtre ou comme ventilation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextDim {
@@ -168,12 +173,15 @@ pub enum TextDim {
     Browser,
     Os,
     Lang,
+    Country,
+    Region,
+    City,
     Entry,
     Exit,
 }
 
 impl TextDim {
-    pub const ALL: [(&'static str, Self); 9] = [
+    pub const ALL: [(&'static str, Self); 12] = [
         ("referrer", Self::Referrer),
         ("utm_source", Self::UtmSource),
         ("utm_medium", Self::UtmMedium),
@@ -181,21 +189,28 @@ impl TextDim {
         ("browser", Self::Browser),
         ("os", Self::Os),
         ("lang", Self::Lang),
+        ("country", Self::Country),
+        ("region", Self::Region),
+        ("city", Self::City),
         ("entry", Self::Entry),
         ("exit", Self::Exit),
     ];
 
-    pub fn column(self) -> &'static str {
+    /// Sa valeur, sur une visite `s`.
+    pub fn expression(self) -> &'static str {
         match self {
-            Self::Referrer => "referrer_host",
-            Self::UtmSource => "utm_source",
-            Self::UtmMedium => "utm_medium",
-            Self::UtmCampaign => "utm_campaign",
-            Self::Browser => "browser",
-            Self::Os => "os",
-            Self::Lang => "lang",
-            Self::Entry => "entry_path",
-            Self::Exit => "exit_path",
+            Self::Referrer => "s.referrer_host",
+            Self::UtmSource => "s.utm_source",
+            Self::UtmMedium => "s.utm_medium",
+            Self::UtmCampaign => "s.utm_campaign",
+            Self::Browser => "s.browser",
+            Self::Os => "s.os",
+            Self::Lang => "s.lang",
+            Self::Country => "s.country",
+            Self::Region => REGION,
+            Self::City => CITY,
+            Self::Entry => "s.entry_path",
+            Self::Exit => "s.exit_path",
         }
     }
 }
@@ -233,7 +248,8 @@ impl Filters {
         let mut filters = Self::default();
         for (param, dim) in TextDim::ALL {
             if let Some(value) = query.get(param) {
-                filters.text.push((dim, value.clone()));
+                let code = dim == TextDim::Country;
+                filters.text.push((dim, if code { value.to_ascii_uppercase() } else { value.clone() }));
             }
         }
         for (param, dim) in IntDim::ALL {
@@ -307,7 +323,10 @@ pub struct NewSession {
     pub os: String,
     pub lang: Option<String>,
     pub screen_w: Option<i32>,
+    /// Code à deux lettres, en capitales.
     pub country: Option<String>,
+    pub region: Option<String>,
+    pub city: Option<String>,
 }
 
 impl NewSession {
@@ -502,6 +521,8 @@ mod tests {
             lang: None,
             screen_w: None,
             country: None,
+            region: None,
+            city: None,
         };
         let mut d = SessionDelta::default();
         d.add(t(0), "Ajout", "/");

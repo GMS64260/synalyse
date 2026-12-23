@@ -22,6 +22,7 @@ use crate::auth::{self, Principal, Scope, Target};
 use crate::authz::{self, Access, On, Permission, Resource, Role};
 use crate::error::{AppError, ErrorBody};
 use crate::exempt;
+use crate::geoip::Place;
 use crate::ids;
 use crate::ingest::exclusion::{self, Network};
 use crate::ingest::{self, RawEvent};
@@ -51,6 +52,7 @@ fn project_json(state: &AppState, row: &Row, admin: bool) -> Value {
         "matomo_site_id": row.get::<_, Option<i32>>(8),
         "audience_retention_days": row.get::<_, i32>(9),
         "exempt_mode": row.get::<_, bool>(10),
+        "geoip": state.geoip.credit(),
         "excluded_ips": admin.then(excluded),
     })
 }
@@ -681,6 +683,14 @@ pub struct ImportEvent<'a> {
     lang: Option<String>,
     #[serde(default)]
     screen_w: Option<i32>,
+    /// Pays de la visite, en deux lettres (`FR`), si vous le connaissez : l'import ne reçoit pas d'adresse IP.
+    #[serde(default)]
+    country: Option<String>,
+    /// Région et ville, gardées avec un pays seulement.
+    #[serde(default)]
+    region: Option<String>,
+    #[serde(default)]
+    city: Option<String>,
     /// Identifiant de l'événement (UUID), pour un import qui a les siens ; sinon un identifiant
     /// déterministe est calculé. Rejouer un import ne double pas ses événements.
     #[serde(default)]
@@ -998,6 +1008,7 @@ async fn import_inner(
             agent,
             item.lang.as_deref(),
             item.screen_w,
+            item.country.as_deref().and_then(|code| Place::new(code, item.region.as_deref(), item.city.as_deref())),
         );
         let raw = RawEvent { t: item.t, n: item.n, u: item.u, r: item.r, ti: item.ti, p, o: item.o };
         let Some((mut event, cleaned_away)) = ingest::normalize::build_event_uncounted(&ctx, ts, raw) else {

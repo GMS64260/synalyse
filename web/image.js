@@ -2,6 +2,8 @@
 // long parcours, et en clair : ni l'écran, ni son thème, ni ce qu'on y a masqué n'y changent rien.
 
 import { briefText, chartOf, figures, legendText } from './answer.js';
+import { placesSaid } from './carte.js';
+import { showsPlaces } from './definition.js';
 import { rulesText, timed } from './entonnoir.js';
 import { SHORT_DAYS, hourNumber, shade } from './formes.js';
 import { PITCH, cutKeys, flowLayout, flowShapes, labelOf, levelName, pathsSaid } from './parcours.js';
@@ -17,7 +19,7 @@ const GRID = { rows: 26, steps: 14 };
 const SCALE = 2;
 const FONT = 'Manrope, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif';
 /** Ce que la feuille de style donne aux traits : une image n'en a pas, il faut l'écrire sur chacun. */
-const STYLES = ['fill', 'fill-opacity', 'fill-rule', 'stroke', 'stroke-width', 'stroke-dasharray', 'stroke-linecap', 'stroke-linejoin', 'opacity', 'font-size', 'font-weight', 'paint-order', 'visibility'];
+const STYLES = ['fill', 'fill-opacity', 'fill-rule', 'stroke', 'stroke-width', 'stroke-dasharray', 'stroke-linecap', 'stroke-linejoin', 'opacity', 'font-size', 'font-weight', 'paint-order', 'visibility', 'vector-effect'];
 
 const ruler = document.createElement('canvas').getContext('2d');
 // L'image est dessinée au double : des largeurs arrondies à l'écran y seraient trop courtes.
@@ -60,8 +62,9 @@ async function ready(host) {
   throw new Error('Le graphique n’a pas pu être dessiné.');
 }
 
-/** Enregistre l'image de ce que montre `view`, sous le nom `name`. `site` : son site, `file` : le nom du fichier. */
-export async function saveImage(view, { name, site, file }) {
+/** Enregistre l'image de ce que montre `view`, sous le nom `name`. `site` : son site, `file` : le nom du fichier, `geoip` : la
+ *  base de localisation, nommée sous des lieux. */
+export async function saveImage(view, { name, site, file, geoip }) {
   const host = h('div', { class: 'paper', 'aria-hidden': 'true' });
   host.inert = true;
   document.body.append(host);
@@ -233,6 +236,7 @@ export async function saveImage(view, { name, site, file }) {
       const plot = await ready(host);
       const keys = [...drawn.querySelectorAll('.key')];
       const shares = drawn.classList.contains('shares');
+      const map = drawn.classList.contains('world');
       const copy = plot.cloneNode(true);
       const from = [plot, ...plot.querySelectorAll('*')];
       [copy, ...copy.querySelectorAll('*')].forEach((el, i) => {
@@ -245,7 +249,23 @@ export async function saveImage(view, { name, site, file }) {
         const color = before ? ink('--granit') : ink(`--${[...key.classList].find((one) => /^c\d$/.test(one))}`);
         root.append(before ? svg('line', { x1: x, x2: x + 16, y1: y - 5, y2: y - 5, stroke: color, 'stroke-width': 2, 'stroke-dasharray': '4 3' }) : svg('rect', { x, y: y - 10, width: 11, height: 11, rx: 3, fill: color }));
       };
-      if (shares) {
+      if (map) {
+        const [, , wide, high] = plot.getAttribute('viewBox').split(' ').map(Number);
+        const tall = (inner * high) / wide;
+        // Ces traits gardent leur épaisseur, que l'image double : elle les écrit doubles.
+        for (const el of copy.querySelectorAll('[stroke-width]')) el.setAttribute('stroke-width', `${Number.parseFloat(el.getAttribute('stroke-width')) * SCALE}px`);
+        for (const [key, value] of Object.entries({ x: PAD, y, width: inner, height: tall })) copy.setAttribute(key, value);
+        root.append(copy);
+        y += tall + 26;
+        let x = PAD;
+        for (const level of drawn.querySelectorAll('.levels li')) {
+          const size = widthOf(level.textContent, 13) + 44;
+          if (x > PAD && x + size > WIDTH - PAD) { x = PAD; y += 20; }
+          root.append(svg('rect', { x, y: y - 10, width: 16, height: 11, rx: 3, fill: getComputedStyle(level.firstChild).backgroundColor }));
+          write(level.textContent, x + 23, 13);
+          x += size;
+        }
+      } else if (shares) {
         const above = y;
         for (const [key, value] of Object.entries({ x: PAD, y, width: 280, height: 280 })) copy.setAttribute(key, value);
         root.append(copy);
@@ -278,6 +298,7 @@ export async function saveImage(view, { name, site, file }) {
         y += (PLOT * inner) / wide;
       }
     }
+    if (geoip && showsPlaces(view.draft)) { y += 26; write(placesSaid(geoip), PAD, 12, { color: '--granit' }); }
     y += PAD;
     const height = Math.ceil(y);
     for (const [key, value] of Object.entries({ viewBox: `0 0 ${WIDTH} ${height}`, width: WIDTH * SCALE, height: height * SCALE })) root.setAttribute(key, value);

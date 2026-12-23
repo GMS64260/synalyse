@@ -81,7 +81,7 @@ Un calcul sur une propriété ne lit que les nombres, y compris écrits en texte
 
 ### Conditions
 
-Une condition lit une propriété de l'événement (`event`), de sa page (`page` : `path`, `host`, `title`), de sa visite (`session` : `channel`, `referrer`, `utm_source`, `utm_medium`, `utm_campaign`, `device`, `browser`, `os`, `lang`, `entry`, `exit`) ou de la personne (`person`). Celles d'une série (`filters`) s'appliquent toutes ; celles de l'analyse (`where`) se rangent en groupes, réunis par `all` ou `any`. Trente au plus en tout.
+Une condition lit une propriété de l'événement (`event`), de sa page (`page` : `path`, `host`, `title`), de sa visite (`session` : `channel`, `referrer`, `utm_source`, `utm_medium`, `utm_campaign`, `device`, `browser`, `os`, `lang`, `country`, `region`, `city`, `entry`, `exit`) ou de la personne (`person`). Celles d'une série (`filters`) s'appliquent toutes ; celles de l'analyse (`where`) se rangent en groupes, réunis par `all` ou `any`. Trente au plus en tout.
 
 - `is` et `is_not` comparent à l'identique, à une valeur ou à plusieurs ; la valeur vide désigne « non renseigné ». Les autres comparaisons ne regardent pas la casse.
 - Une comparaison négative retient aussi ce qui n'a pas la propriété : « `plan` n'est pas `essai` » garde les événements sans `plan`.
@@ -112,7 +112,7 @@ Une tendance donne une valeur par pas. `shape` lui fait montrer autre chose d'un
 
 ### Affichage
 
-`look` ne change que le dessin, jamais les nombres : `chart` (`line`, `bars`, `area`, `stacked`, `cumulative`, `number`, `totals`, `shares`, `slope`, `table`), l'unité, les repères, le lissage. `slope` relie d'un trait le premier au dernier pas entier de la période. `weekdays` ne dessine ni les samedis ni les dimanches, au pas du jour ; les totaux les comptent toujours.
+`look` ne change que le dessin, jamais les nombres : `chart` (`line`, `bars`, `area`, `stacked`, `cumulative`, `number`, `totals`, `shares`, `slope`, `map`, `table`), l'unité, les repères, le lissage. `map` dessine une carte du monde : elle demande une répartition par `country`, sans autre critère, et ne montre que la première série ([les lieux](localisation.md)). `slope` relie d'un trait le premier au dernier pas entier de la période. `weekdays` ne dessine ni les samedis ni les dimanches, au pas du jour ; les totaux les comptent toujours.
 
 ### Formules
 
@@ -166,7 +166,7 @@ Deux événements du même instant, fréquents après un import à la seconde, s
     POST /api/v1/projects/{id}/insights/contrast
     { "query": { "kind": "funnel", "series": [{ "page": "/panier" }, { "events": ["Commande"] }] }, "among": "actions" }
 
-- **`among`** dit ce qu'on compare : les pages vues et les événements faits en chemin (`actions`, par défaut), la visite où l'on entre (`visit` : canal, campagne, appareil, langue, page d'entrée…), les propriétés des personnes reconnues (`person`), ou celles d'un événement fait en chemin (`event`, que nomme le champ `event`).
+- **`among`** dit ce qu'on compare : les pages vues et les événements faits en chemin (`actions`, par défaut), la visite où l'on entre (`visit` : canal, campagne, appareil, langue, pays, page d'entrée…), les propriétés des personnes reconnues (`person`), ou celles d'un événement fait en chemin (`event`, que nomme le champ `event`).
 - **« En chemin »** va de l'entrée à la dernière étape ; pour qui s'arrête avant, à la fin de sa visite ou de son délai (`window`). Avec un délai, ceux qui ne l'ont pas encore eu en entier ne se comparent pas, même déjà au bout : on ne connaîtrait d'eux que les plus rapides. `recent` les compte. Une page que tout le monde voit en partant y paraît donc plus fréquente chez ceux qui s'arrêtent. Ce qui remplit une étape de l'entonnoir ne se compare pas.
 - **Chaque ligne** donne combien l'ont, parmi les `done` qui vont au bout et les `lost` qui s'arrêtent. Les cinquante plus grands écarts sont rendus, au plus. Quand deux valeurs d'un trait de la visite ou de la personne se partagent tout le monde, une seule est rendue : l'autre est son reste.
 - **Seuls sortent les écarts d'au moins deux points que le hasard ne donnerait pas une fois sur mille** (test exact de Fisher). Quand on compare plus de cinquante choses, le seuil se resserre : moins d'une lecture sur vingt en montre une par erreur. `compared` dit combien l'ont été : les deux mille plus courantes, vues chez dix visites ou personnes au moins. Sous dix d'un côté, rien ne se compare.

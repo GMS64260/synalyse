@@ -2780,6 +2780,33 @@
             }
           },
           {
+            "name": "country",
+            "in": "query",
+            "description": "Code du pays, à deux lettres (`FR`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "region",
+            "in": "query",
+            "description": "Région, suivie du code de son pays (`Bretagne, FR`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "city",
+            "in": "query",
+            "description": "Ville, suivie du code de son pays (`Pau, FR`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "entry",
             "in": "query",
             "description": "Chemin de la page d'entrée.",
@@ -2897,7 +2924,7 @@
           "audience"
         ],
         "summary": "Répartition d'audience",
-        "description": "Répartition des visites selon une dimension, par visiteurs décroissants. `page` et `event` comptent des événements ; les autres dimensions, des visites. Pour un site mesuré sans bandeau (`rounded`), les nombres sont arrondis à la dizaine la plus proche, les lignes de moins de cinq visiteurs sont réunies dans `others`, et les dimensions `channel` et `utm_…` sont fermées (403).",
+        "description": "Répartition des visites selon une dimension, par visiteurs décroissants. `page` et `event` comptent des événements ; les autres dimensions, des visites. Pour un site mesuré sans bandeau (`rounded`), les nombres sont arrondis à la dizaine la plus proche, les lignes de moins de cinq visiteurs sont réunies dans `others`, et les dimensions `channel`, `utm_…`, `country`, `region` et `city` sont fermées (403). Un pays est un code de deux lettres (`FR`) ; une région ou une ville porte celui du sien (`Pau, FR`).",
         "operationId": "stats_breakdown",
         "parameters": [
           {
@@ -2933,7 +2960,7 @@
           {
             "name": "dim",
             "in": "query",
-            "description": "Dimension : `channel`, `referrer`, `utm_source`, `utm_medium`, `utm_campaign`, `device`, `browser`, `os`, `lang`, `entry`, `exit`, `page` ou `event`.",
+            "description": "Dimension : `channel`, `referrer`, `utm_source`, `utm_medium`, `utm_campaign`, `device`, `browser`, `os`, `lang`, `country`, `region`, `city`, `entry`, `exit`, `page` ou `event`.",
             "required": true,
             "schema": {
               "type": "string"
@@ -3022,6 +3049,33 @@
             "name": "lang",
             "in": "query",
             "description": "Langue du navigateur.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "country",
+            "in": "query",
+            "description": "Code du pays, à deux lettres (`FR`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "region",
+            "in": "query",
+            "description": "Région, suivie du code de son pays (`Bretagne, FR`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "city",
+            "in": "query",
+            "description": "Ville, suivie du code de son pays (`Pau, FR`).",
             "required": false,
             "schema": {
               "type": "string"
@@ -3741,6 +3795,33 @@
             "name": "lang",
             "in": "query",
             "description": "Langue du navigateur.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "country",
+            "in": "query",
+            "description": "Code du pays, à deux lettres (`FR`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "region",
+            "in": "query",
+            "description": "Région, suivie du code de son pays (`Bretagne, FR`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "city",
+            "in": "query",
+            "description": "Ville, suivie du code de son pays (`Pau, FR`).",
             "required": false,
             "schema": {
               "type": "string"
@@ -4946,6 +5027,33 @@
             }
           },
           {
+            "name": "country",
+            "in": "query",
+            "description": "Code du pays, à deux lettres (`FR`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "region",
+            "in": "query",
+            "description": "Région, suivie du code de son pays (`Bretagne, FR`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "city",
+            "in": "query",
+            "description": "Ville, suivie du code de son pays (`Pau, FR`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "entry",
             "in": "query",
             "description": "Chemin de la page d'entrée.",
@@ -5207,6 +5315,33 @@
             "name": "lang",
             "in": "query",
             "description": "Langue du navigateur.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "country",
+            "in": "query",
+            "description": "Code du pays, à deux lettres (`FR`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "region",
+            "in": "query",
+            "description": "Région, suivie du code de son pays (`Bretagne, FR`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "city",
+            "in": "query",
+            "description": "Ville, suivie du code de son pays (`Pau, FR`).",
             "required": false,
             "schema": {
               "type": "string"
@@ -5523,6 +5658,33 @@
             "name": "lang",
             "in": "query",
             "description": "Langue du navigateur.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "country",
+            "in": "query",
+            "description": "Code du pays, à deux lettres (`FR`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "region",
+            "in": "query",
+            "description": "Région, suivie du code de son pays (`Bretagne, FR`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "city",
+            "in": "query",
+            "description": "Ville, suivie du code de son pays (`Pau, FR`).",
             "required": false,
             "schema": {
               "type": "string"
@@ -5855,6 +6017,33 @@
             }
           },
           {
+            "name": "country",
+            "in": "query",
+            "description": "Code du pays, à deux lettres (`FR`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "region",
+            "in": "query",
+            "description": "Région, suivie du code de son pays (`Bretagne, FR`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "city",
+            "in": "query",
+            "description": "Ville, suivie du code de son pays (`Pau, FR`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "entry",
             "in": "query",
             "description": "Chemin de la page d'entrée.",
@@ -6151,6 +6340,33 @@
             "name": "lang",
             "in": "query",
             "description": "Langue du navigateur.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "country",
+            "in": "query",
+            "description": "Code du pays, à deux lettres (`FR`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "region",
+            "in": "query",
+            "description": "Région, suivie du code de son pays (`Bretagne, FR`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "city",
+            "in": "query",
+            "description": "Ville, suivie du code de son pays (`Pau, FR`).",
             "required": false,
             "schema": {
               "type": "string"
@@ -9764,6 +9980,33 @@
             }
           },
           {
+            "name": "country",
+            "in": "query",
+            "description": "Code du pays, à deux lettres (`FR`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "region",
+            "in": "query",
+            "description": "Région, suivie du code de son pays (`Bretagne, FR`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "city",
+            "in": "query",
+            "description": "Ville, suivie du code de son pays (`Pau, FR`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "entry",
             "in": "query",
             "description": "Chemin de la page d'entrée.",
@@ -10306,6 +10549,33 @@
             }
           },
           {
+            "name": "country",
+            "in": "query",
+            "description": "Code du pays, à deux lettres (`FR`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "region",
+            "in": "query",
+            "description": "Région, suivie du code de son pays (`Bretagne, FR`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "city",
+            "in": "query",
+            "description": "Ville, suivie du code de son pays (`Pau, FR`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "entry",
             "in": "query",
             "description": "Chemin de la page d'entrée.",
@@ -10557,6 +10827,33 @@
             "name": "lang",
             "in": "query",
             "description": "Langue du navigateur.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "country",
+            "in": "query",
+            "description": "Code du pays, à deux lettres (`FR`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "region",
+            "in": "query",
+            "description": "Région, suivie du code de son pays (`Bretagne, FR`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "city",
+            "in": "query",
+            "description": "Ville, suivie du code de son pays (`Pau, FR`).",
             "required": false,
             "schema": {
               "type": "string"
@@ -13197,6 +13494,7 @@
           "totals",
           "shares",
           "slope",
+          "map",
           "table"
         ]
       },
@@ -14655,6 +14953,26 @@
           "day"
         ]
       },
+      "GeoipCredit": {
+        "type": "object",
+        "description": "Ce que l'interface dit de la base sous une liste de lieux.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Éditeur de la base, ou à défaut le type qu'elle se donne."
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Site de l'éditeur : la licence de DB-IP Lite demande un lien, celle de GeoLite2 une mention."
+          }
+        }
+      },
       "Goal": {
         "type": "object",
         "required": [
@@ -14980,6 +15298,26 @@
               "null"
             ],
             "format": "int32"
+          },
+          "country": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pays de la visite, en deux lettres (`FR`), si vous le connaissez : l'import ne reçoit pas d'adresse IP."
+          },
+          "region": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Région et ville, gardées avec un pays seulement."
+          },
+          "city": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "uuid": {
             "type": [
@@ -15967,6 +16305,17 @@
             "items": {
               "$ref": "#/components/schemas/VisibleProject"
             }
+          },
+          "geoip": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GeoipCredit",
+                "description": "Base qui donne le pays, la région et la ville des visites, ou null si le serveur n'en a pas."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -17145,6 +17494,17 @@
             "type": "boolean",
             "description": "Mesure sans bandeau de consentement : données réduites, chiffres arrondis, ni filtre, ni canal, ni\npersonne, ni enregistrement (`docs/sans-bandeau.md` du dépôt)."
           },
+          "geoip": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GeoipCredit",
+                "description": "Base qui donne le pays, la région et la ville des visites, ou null si le serveur n'en a pas."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "excluded_ips": {
             "type": [
               "array",
@@ -17449,6 +17809,25 @@
           },
           "os": {
             "type": "string"
+          },
+          "country": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Code du pays, à deux lettres."
+          },
+          "region": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "city": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -18476,6 +18855,17 @@
             "items": {
               "$ref": "#/components/schemas/SharedGroup"
             }
+          },
+          "geoip": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GeoipCredit",
+                "description": "Base qui donne le pays, la région et la ville des visites, si une analyse les montre."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },

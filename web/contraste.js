@@ -2,6 +2,7 @@
 // (docs/analyses.md). Le serveur ne rend que les écarts que le hasard ne donnerait pas ; ici, on les met en phrases.
 
 import { propertyName } from './answer.js';
+import { placesFrom } from './carte.js';
 import { dialog } from './dialogue.js';
 import { displayLabel, eventLabel } from './labels.js';
 import { api, count, fr, h, nf, share } from './ui.js';
@@ -51,6 +52,8 @@ export function contrastDialog(ctx, query, { unit, people, events, split }) {
   const more = h('button', { class: 'link', type: 'button', hidden: true, onclick: () => { const from = shown; shown += SHOWN; draw(); list.children[from]?.querySelector('button')?.focus(); } });
   const note = h('p', { class: 'hint', hidden: true, text: fr('Un écart montre où regarder, il ne dit pas la cause. Seuls ceux que le hasard ne donnerait pas une fois sur mille sont là.') });
 
+  const credit = h('div', { class: 'contrast-credit' });
+
   /** Compare ce qui est choisi. Les événements du site ne se lisent que si l'on en veut un ; `wanted` : lequel. */
   async function follow(wanted = null) {
     which.hidden = among.value !== 'event';
@@ -87,6 +90,7 @@ export function contrastDialog(ctx, query, { unit, people, events, split }) {
     more.hidden = lines.length <= shown;
     more.textContent = `Afficher ${count(Math.min(lines.length - shown, SHOWN), 'écart', 'écarts')} de plus`;
     note.hidden = !lines.length;
+    credit.replaceChildren(...[lines.some((line) => line.on === 'session' && ['country', 'region', 'city'].includes(line.key)) ? placesFrom(ctx.geoip) : null].filter(Boolean));
   }
   async function load() {
     request?.abort();
@@ -95,6 +99,7 @@ export function contrastDialog(ctx, query, { unit, people, events, split }) {
     said.textContent = 'Calcul…';
     said.classList.add('waiting');
     list.replaceChildren();
+    credit.replaceChildren();
     more.hidden = note.hidden = true;
     shown = SHOWN;
     if (asked === 'event' && !event.value) { said.classList.remove('waiting'); said.textContent = 'Ce site n’a encore envoyé aucun événement.'; return; }
@@ -107,7 +112,7 @@ export function contrastDialog(ctx, query, { unit, people, events, split }) {
       said.textContent = error.message;
     } finally { if (request === mine) { request = null; said.classList.remove('waiting'); } }
   }
-  const { box } = dialog('Qu’est-ce qui distingue ceux qui vont au bout ?', [h('div', { class: 'crowd-choices' }, h('label', { class: 'setting' }, h('span', { text: 'Comparer' }), among), which), said, list, more, note]);
+  const { box } = dialog('Qu’est-ce qui distingue ceux qui vont au bout ?', [h('div', { class: 'crowd-choices' }, h('label', { class: 'setting' }, h('span', { text: 'Comparer' }), among), which), said, list, more, note, credit]);
   box.classList.add('wide');
   box.addEventListener('close', () => request?.abort());
   load();

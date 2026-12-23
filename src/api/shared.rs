@@ -53,6 +53,8 @@ pub struct SharedBoard {
     /// Montre un groupe à la fois, par onglets.
     tabs: bool,
     groups: Vec<SharedGroup>,
+    /// Base qui donne le pays, la région et la ville des visites, si une analyse les montre.
+    geoip: Option<crate::geoip::Credit>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -263,7 +265,10 @@ pub async fn get(
             &[&link.id],
         )
         .await?;
-    let board = SharedBoard { name: board.name, tabs: board.content.tabs, groups };
+    let tiles = || groups.iter().flat_map(|group: &SharedGroup| &group.tiles);
+    let places = tiles().filter_map(|tile| tile.insight.as_ref()).any(|insight| insight.query.shows_places());
+    let geoip = if places { state.geoip.credit() } else { None };
+    let board = SharedBoard { name: board.name, tabs: board.content.tabs, groups, geoip };
     Ok(private(Json(SharedPage { locked: false, board: Some(board) })))
 }
 

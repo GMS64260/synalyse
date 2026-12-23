@@ -3,7 +3,8 @@
 // la fois.
 
 import { LIMITS, boardPicker, fresh, tilesOf, urlOf } from './ajout.js';
-import { blankCondition, citesGoal, conditionOf, conditionText, conditions, fitsExempt } from './definition.js';
+import { placesFrom } from './carte.js';
+import { blankCondition, citesGoal, conditionOf, conditionText, conditions, fitsExempt, showsPlaces } from './definition.js';
 import { dialog, entry, menu } from './dialogue.js';
 import { catalogue, conditionFields, formFields, suggestions } from './fields.js';
 import { saveImage } from './image.js';
@@ -135,7 +136,7 @@ export function board(ctx, body, saved, access, { editing = ctx.params.has('modi
         h('a', { href: `#p/${card.insight.project_id}/analyses?id=${card.insight.id}`, text: 'Ouvrir l’analyse' }),
         card.drawn() ? entry('Télécharger l’image (PNG)', async () => {
           const { name: called, project: site } = card.insight;
-          try { await saveImage(card.view, { name: called, site, file: fileName(called) || 'analyse' }); } catch (error) { tell(error.message); }
+          try { await saveImage(card.view, { name: called, site, file: fileName(called) || 'analyse', geoip: ctx.geoip }); } catch (error) { tell(error.message); }
         }) : null,
         card.view ? entry('Télécharger (CSV)', () => download(`${fileName(card.insight.name) || 'analyse'}.csv`, card.csv())) : null,
         entry('Refaire le calcul', async () => { await card.load(true); if (card.view) announce(card.sentence()); }),
@@ -280,6 +281,7 @@ export function board(ctx, body, saved, access, { editing = ctx.params.has('modi
     if (silent) silence.replaceChildren(several() ? 'Ces sites n’ont encore rien envoyé. ' : 'Ce site n’a encore rien envoyé. ', h('a', { href: `#p/${project.id}/installation`, text: 'Vérifier le code de suivi' }));
     foot.replaceChildren(...[
       notes.size && !silent ? h('ul', { class: 'notes' }, [...notes].map(([text, names]) => h('li', { text: names.length < shown.length ? fr(`${text} (${[...new Set(names)].slice(0, 3).map((one) => `« ${one} »`).join(', ')}${new Set(names).size > 3 ? '…' : ''})`) : text }))) : null,
+      shown.some((card) => showsPlaces(card.view.draft)) ? placesFrom(ctx.geoip) : null,
       oldest ? h('p', { class: 'hint', text: `Calculé à ${new Intl.DateTimeFormat('fr-FR', { hour: '2-digit', minute: '2-digit' }).format(new Date(oldest))}${shown.length > 1 ? ', pour la tuile la plus ancienne' : ''}.` }) : null,
     ].filter(Boolean));
   }

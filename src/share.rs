@@ -343,7 +343,13 @@ mod tests {
     #[test]
     fn what_may_name_someone_waits_for_an_administrator() {
         let by = |on: &str, key: &str| json!({ "kind": "trends", "series": [{}], "breakdown": { "by": [{ "on": on, "key": key }] } });
-        for (on, key) in [("session", "channel"), ("session", "device"), ("session", "referrer"), ("page", "host")] {
+        for (on, key) in [
+            ("session", "channel"),
+            ("session", "device"),
+            ("session", "referrer"),
+            ("session", "country"),
+            ("page", "host"),
+        ] {
             assert_eq!(state(by(on, key), json!({}), &[]), State::Open, "{on}.{key}");
         }
         for (on, key) in [
@@ -351,6 +357,8 @@ mod tests {
             ("page", "title"),
             ("session", "entry"),
             ("session", "utm_campaign"),
+            ("session", "region"),
+            ("session", "city"),
             ("event", "ville"),
             ("person", "email"),
         ] {

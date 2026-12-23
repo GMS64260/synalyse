@@ -3,6 +3,7 @@
 
 import { goalAnalysis, renderAnalyses } from './analyses.js';
 import { periodText, propertyName } from './answer.js';
+import { placesFrom, worldMap } from './carte.js';
 import { giveBack, timeChart } from './chart.js';
 import { KIND_NAMES } from './definition.js';
 import { menu } from './dialogue.js';
@@ -29,10 +30,14 @@ const PANELS = [
   { title: 'Provenance', tabs: [['channel', 'Canaux'], ['referrer', 'Sites'], ['utm_campaign', 'Campagnes']] },
   { title: 'Appareils', tabs: [['device', 'Type'], ['browser', 'Navigateur'], ['os', 'Système']] },
   { title: 'Événements', tabs: [['event', 'Événements']] },
+  { title: 'Lieux', wide: true, tabs: [['country', 'Pays'], ['region', 'Régions'], ['city', 'Villes']] },
 ];
 // Site mesuré sans bandeau de consentement (docs/sans-bandeau.md) : ce que l'API n'ouvre pas ne s'affiche pas.
-const EXEMPT_CLOSED = { tabs: ['channel', 'utm_campaign'], sections: ['retention', 'utilisateurs', 'enregistrements'] };
+const EXEMPT_CLOSED = { tabs: ['channel', 'utm_campaign', 'country', 'region', 'city'], sections: ['retention', 'utilisateurs', 'enregistrements'] };
 const GUIDE = 'https://github.com/GMS64260/synalyse/blob/main/docs/sans-bandeau.md';
+/** Jours au-delà desquels une base de localisation est ancienne, comme l'alerte du serveur (src/status.rs). */
+const PLACES_OLD = 120;
+const PLACES_GUIDE = 'https://github.com/GMS64260/synalyse/blob/main/docs/localisation.md';
 
 // Le signe de Synalyse : une courbe en S qui monte vers un point, la mesure.
 function logoMark() {
@@ -606,7 +611,7 @@ function shell(project, params, section, { dated = true, filtered = dated, title
     refreshLive();
     liveTimer = setInterval(() => document.visibilityState === 'visible' && refreshLive(), 30000);
   };
-  return { project, params, period, root, range, update, href, stale, fail, show };
+  return { project, geoip: me.geoip, params, period, root, range, update, href, stale, fail, show };
 }
 
 // ——— Audience ———
@@ -634,14 +639,17 @@ function renderDashboard(project, params) {
   const slab = h('section', { class: 'slab', 'aria-label': 'Chiffres clés' }, h('div', { class: 'metrics' }, metricEls.map((m) => m.el)), chart);
 
   // Panneaux
-  const shown = PANELS.map((panel) => ({ ...panel, tabs: panel.tabs.filter(([dim]) => !exempt || !EXEMPT_CLOSED.tabs.includes(dim)) }));
+  const shown = PANELS.map((panel) => ({ ...panel, tabs: panel.tabs.filter(([dim]) => !exempt || !EXEMPT_CLOSED.tabs.includes(dim)) })).filter((panel) => panel.tabs.length);
   const panels = shown.map((panel) => {
     const stateKey = 'tab_' + panel.tabs[0][0];
     const active = panel.tabs.find(([dim]) => dim === params.get(stateKey)) || panel.tabs[0];
     const body = h('div', {}, h('p', { class: 'empty', text: 'Chargement…' }));
     const tabs = panel.tabs.length > 1 ? h('div', { class: 'tabs' }, panel.tabs.map(([dim, label]) =>
       h('a', { href: href({ [stateKey]: dim }), 'aria-current': dim === active[0] ? 'true' : null, text: label }))) : null;
-    return { dim: active[0], body, el: h('section', { class: 'slab panel' }, h('header', {}, h('h2', { text: panel.title }), tabs), body) };
+    const el = h('section', { class: panel.wide ? 'slab panel wide' : 'slab panel' }, h('header', {}, h('h2', { text: panel.title }), tabs), body);
+    // Sans base de localisation, ce panneau n'a d'intérêt que pour qui peut en installer une, ou s'il y a des lieux importés.
+    el.hidden = Boolean(panel.wide) && !me.geoip;
+    return { dim: active[0], body, el, load: panel.wide ? loadPlaces : loadPanel };
   });
 
   ctx.show(archiveNotice, slab, h('div', { class: 'panels' }, panels.map((p) => p.el)), exempt ? h('p', { class: 'hint',
@@ -677,7 +685,7 @@ function renderDashboard(project, params) {
         chart.replaceChildren(h('p', { class: 'empty', text: 'Sans bandeau de consentement, une journée ne se détaille pas par heure. Choisissez une période plus longue pour voir la courbe.' }));
       } else if (current.sessions) drawCurve(current, previous).catch(fail(chart));
       else chart.replaceChildren(h('p', { class: 'empty', text: "Aucune visite sur cette période. Si le site vient d'être ajouté, vérifiez que le code est bien posé sur vos pages." }));
-      for (const panel of panels) loadPanel(panel, current.visitors);
+      for (const panel of panels) panel.load(panel, current.visitors);
     })
     .catch(async (error) => {
       // Le mode du site a pu changer depuis l'ouverture de l'interface : l'écran se refait selon ses règles.
@@ -716,24 +724,67 @@ function renderDashboard(project, params) {
         const { labels = 0, ...volume } = data.others ?? {};
         const rest = labels || Object.values(volume).some(Boolean)
           ? `Moins de cinq visiteurs : ${labels ? `environ ${nf.format(labels)}` : 'quelques'} lignes` : null;
-        const max = Math.max(...data.rows.map((r) => r.visitors));
-        const canFilter = panel.dim in FILTER_NAMES && !data.rounded;
-        panel.body.replaceChildren(h('ul', { class: 'rows' },
-          h('li', { class: 'head' }, h('span', { text: '' }), h('span', { text: 'Visiteurs' })),
-          data.rows.map((row) => {
-            const content = [h('span', { class: 'name' }, displayLabel(panel.dim, row.label)), h('span', { class: 'num', text: nf.format(row.visitors) }),
-              data.rounded ? null : h('span', { class: 'pct', text: totalVisitors ? pf.format(row.visitors / totalVisitors) : '' })];
-            const el = canFilter
-              ? h('a', { class: 'row', href: href({ [panel.dim]: row.label }), title: 'Filtrer sur cette valeur' }, content)
-              : h('div', { class: 'row' }, content);
-            el.style.setProperty('--part', `${(row.visitors / max) * 100}%`);
-            return h('li', {}, el);
-          }),
-          rest ? h('li', {}, h('div', { class: 'row' }, h('span', { class: 'name', text: rest }))) : null));
+        panel.body.replaceChildren(rowsOf(panel.dim, data, totalVisitors, rest));
       })
       .catch(fail(panel.body));
   }
+
+  /** Les lignes d'un panneau, chacune sur sa barre ; un clic filtre dessus. */
+  function rowsOf(dim, data, totalVisitors, rest = null) {
+    const max = Math.max(...data.rows.map((r) => r.visitors));
+    const canFilter = dim in FILTER_NAMES && !data.rounded;
+    return h('ul', { class: 'rows' },
+      h('li', { class: 'head' }, h('span', { text: '' }), h('span', { text: 'Visiteurs' })),
+      data.rows.map((row) => {
+        const content = [h('span', { class: 'name' }, displayLabel(dim, row.label)), h('span', { class: 'num', text: nf.format(row.visitors) }),
+          data.rounded ? null : h('span', { class: 'pct', text: totalVisitors ? pf.format(row.visitors / totalVisitors) : '' })];
+        const el = canFilter
+          ? h('a', { class: 'row', href: href({ [dim]: row.label }), title: 'Filtrer sur cette valeur' }, content)
+          : h('div', { class: 'row' }, content);
+        el.style.setProperty('--part', `${(row.visitors / max) * 100}%`);
+        return h('li', {}, el);
+      }),
+      rest ? h('li', {}, h('div', { class: 'row' }, h('span', { class: 'name', text: rest }))) : null);
+  }
+
+  /** Les lieux : la carte dit toujours les pays, la liste ce que dit l'onglet. */
+  async function loadPlaces(panel, totalVisitors) {
+    const read = (dim, limit) => api(`${base}/breakdown?dim=${dim}&limit=${limit}&${range()}`);
+    try {
+      const [countries, list] = await Promise.all([read('country', 250), panel.dim === 'country' ? null : read(panel.dim, 9)]);
+      if (stale()) return;
+      const known = countries.rows.filter((row) => row.label);
+      if (!known.length) {
+        panel.el.hidden = !me.geoip && !administered(project);
+        const why = me.geoip ? 'Aucun lieu connu sur cette période : seules les visites reçues depuis l’installation de la base en ont un.'
+          : 'Pour savoir de quels pays, régions et villes viennent les visites, installez une base de localisation sur votre serveur. ';
+        return panel.body.replaceChildren(h('p', { class: 'empty' }, why, me.geoip ? null : h('a', { href: PLACES_GUIDE, target: '_blank', rel: 'noreferrer', text: 'Comment faire' })));
+      }
+      panel.el.hidden = false;
+      const part = (row) => (totalVisitors ? pf.format(row.visitors / totalVisitors) : null);
+      const map = worldMap({ label: 'Visiteurs par pays', none: 'Aucun visiteur',
+        items: known.map((row) => ({ code: row.label, value: row.visitors, text: count(row.visitors, 'visiteur', 'visiteurs'), more: part(row) })),
+        pick: (code) => { location.hash = href({ country: code }); } });
+      const { rows } = countries;
+      const short = () => rowsOf(panel.dim, list ?? { ...countries, rows: rows.slice(0, SHOWN_PLACES) }, totalVisitors);
+      // Tous les pays sont déjà là : la carte, seule, ne les dirait qu'à la souris.
+      const more = list || rows.length <= SHOWN_PLACES ? null : h('button', { class: 'link', type: 'button', text: `Afficher les ${nf.format(rows.length)} pays`,
+        onclick: () => {
+          const all = rowsOf(panel.dim, countries, totalVisitors);
+          side.replaceChildren(all);
+          all.children[SHOWN_PLACES + 1]?.querySelector('a')?.focus();
+        } });
+      const side = h('div', { class: 'places-list' }, short(), more);
+      panel.body.replaceChildren(h('div', { class: 'places' }, map, side), ...[placesFrom(me.geoip)].filter(Boolean));
+    } catch (error) {
+      if (!me.geoip) return;
+      fail(panel.body)(error);
+    }
+  }
 }
+
+/** Pays, régions ou villes listés d'abord sous la carte de l'audience. */
+const SHOWN_PLACES = 9;
 
 /** Jours, ou heures, de la courbe d'audience. */
 const audienceAxis = ({ hourly, from, to }) => Array.from({ length: hourly ? 24 : daysBetween(from, to) + 1 },
@@ -1265,9 +1316,17 @@ function storagePanel(s) {
     : s.disk?.total_bytes ? [diskLine('', s.disk, s.disk.path)] : [];
   const disk = h('div', {}, h('dt', { text: several ? 'Disques des données' : 'Disque des données' }),
     h('dd', {}, lines.length ? lines : stateMark('idle', 'Illisible')));
+  // Chaque serveur a sa base de localisation ; tous sans base, il n'y a rien à dire.
+  const bases = s.servers.filter((srv) => !srv.stale && srv.roles.includes('ingest')).map((srv) => ({ name: srv.name, base: srv.stats?.geoip }));
+  const places = !bases.some(({ base }) => base) ? null : h('div', {}, h('dt', { text: 'Localisation des visites' }), h('dd', {}, bases.map(({ name, base }) => {
+    const old = base && Date.now() - new Date(base.built_at) > PLACES_OLD * 86_400_000;
+    const text = base ? `Base ${old ? 'ancienne, ' : ''}de ${monthLabel.format(new Date(base.built_at))}` : 'Pas de base';
+    return h('span', { class: 'store-line' }, stateMark(base && !old ? 'ok' : 'warn', `${bases.length > 1 ? `${name} : ` : ''}${bases.length > 1 ? text.toLowerCase() : text}`),
+      base ? h('small', { translate: 'no', text: base.base }) : null);
+  })));
   const size = s.database_size_bytes == null ? null
     : h('div', {}, h('dt', { text: 'Base de données' }), h('dd', {}, h('b', { text: gigabytes(s.database_size_bytes) }), h('small', { text: 'index et tables partitionnées compris' })));
-  return h('section', { class: 'slab' }, h('dl', { class: 'store' }, partitions, backup, disk, size));
+  return h('section', { class: 'slab' }, h('dl', { class: 'store' }, partitions, backup, disk, size, places));
 }
 
 // ——— Journal d'audit ———

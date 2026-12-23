@@ -65,6 +65,9 @@ pub struct SessionSummary {
     pub device: i16,
     pub browser: String,
     pub os: String,
+    pub country: Option<String>,
+    pub region: Option<String>,
+    pub city: Option<String>,
 }
 
 /// Dernières visites d'une personne, de la plus récemment active à la plus ancienne. Les visites
@@ -79,7 +82,7 @@ pub async fn recent_sessions(
     Ok(client
         .query(
             "SELECT id, started_at, last_at, COALESCE(entry_path, ''), COALESCE(exit_path, ''), pageviews, events,
-                    channel, referrer_host, device, browser, os
+                    channel, referrer_host, device, browser, os, country, region, city
                FROM (SELECT * FROM sessions WHERE project_id = $1 AND actor_id = $2
                       ORDER BY anchor_at DESC LIMIT $3) recent
               ORDER BY last_at DESC",
@@ -100,6 +103,9 @@ pub async fn recent_sessions(
             device: s.get(9),
             browser: s.get(10),
             os: s.get(11),
+            country: s.get(12),
+            region: s.get(13),
+            city: s.get(14),
         })
         .collect())
 }

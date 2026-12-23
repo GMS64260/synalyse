@@ -2,6 +2,7 @@
 // navigateur, sauf le laissez-passer reçu contre un mot de passe : il évite de le retaper pendant une journée.
 
 import { placed } from './answer.js';
+import { placesFrom } from './carte.js';
 import { readNotes } from './notes.js';
 import { lane, tileCard } from './tuile.js';
 import { api, fr, h } from './ui.js';
@@ -98,6 +99,7 @@ function board(content) {
     const oldest = cards.filter(late).map((card) => card.answer.computed_at).toSorted()[0];
     foot.replaceChildren(...[
       all.length ? h('ul', { class: 'notes' }, all.map((text) => h('li', { text }))) : null,
+      placesFrom(content.geoip),
       oldest ? h('p', { class: 'hint', role: 'status', text: fr(`La mise à jour n’a pas abouti : des chiffres datent du ${instant.format(new Date(oldest))}. Elle se refera seule.`) }) : null,
     ].filter(Boolean));
   };

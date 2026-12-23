@@ -307,6 +307,10 @@ const SESSION_DIMS: &[(&str, &str)] = &[
     ("browser", "s.browser"),
     ("os", "s.os"),
     ("lang", "COALESCE(s.lang, '')"),
+    ("country", "COALESCE(s.country, '')"),
+    // Comme `store::REGION` et `store::CITY`.
+    ("region", "COALESCE(s.region || ', ' || s.country, '')"),
+    ("city", "COALESCE(s.city || ', ' || s.country, '')"),
     ("entry", "s.entry_path"),
     ("exit", "s.exit_path"),
 ];
@@ -334,16 +338,19 @@ impl Dimension {
         matches!(self, Self::Session(..))
     }
 
-    /// Canal ou campagne : la mesure de l'acquisition, que le mode sans bandeau ferme. Le site de
-    /// provenance n'en est pas : il reste, par son seul hôte.
-    fn is_acquisition(self) -> bool {
-        matches!(self, Self::Session("channel" | "utm_source" | "utm_medium" | "utm_campaign", _))
+    /// Ce que le mode sans bandeau ferme : canal et campagne, qui mesurent l'acquisition, et le lieu, qu'il ne garde
+    /// pas. Le site de provenance n'en est pas : il reste, par son seul hôte.
+    fn is_closed(self) -> bool {
+        matches!(
+            self,
+            Self::Session("channel" | "utm_source" | "utm_medium" | "utm_campaign" | "country" | "region" | "city", _)
+        )
     }
 
     /// Dimensions de visite d'un site, avec leur expression SQL (agrégats d'archivage) : celles que son
     /// mode montre.
     pub(crate) fn session_dims(exempt: bool) -> impl Iterator<Item = (&'static str, &'static str)> {
-        SESSION_DIMS.iter().copied().filter(move |(name, expr)| !exempt || !Self::Session(name, expr).is_acquisition())
+        SESSION_DIMS.iter().copied().filter(move |(name, expr)| !exempt || !Self::Session(name, expr).is_closed())
     }
 
     /// Libellé et prédicat d'une dimension d'événement, sur `e`.
@@ -401,8 +408,8 @@ pub enum Rank {
 }
 
 /// Ventilation des visites ou des événements de la période. En mode sans bandeau, chaque nombre est
-/// arrondi à la dizaine, les lignes de moins de cinq visiteurs sont réunies (`Others`), et une
-/// dimension d'acquisition est refusée.
+/// arrondi à la dizaine, les lignes de moins de cinq visiteurs sont réunies (`Others`), et les canaux, les
+/// campagnes et les lieux sont refusés.
 pub async fn breakdown(
     client: &impl GenericClient,
     scope: &QueryContext,
@@ -412,8 +419,8 @@ pub async fn breakdown(
     limit: i64,
     rank: Rank,
 ) -> Result<Breakdown, AppError> {
-    if scope.exempt && dim.is_acquisition() {
-        return Err(exempt::closed("les canaux et les campagnes ne sont pas montrés."));
+    if scope.exempt && dim.is_closed() {
+        return Err(exempt::closed("les canaux, les campagnes et les lieux ne sont pas montrés."));
     }
     let mut sql = Sql::new();
     let filter = session_where(&mut sql, scope, range, filters);
@@ -558,12 +565,23 @@ mod tests {
     }
 
     #[test]
-    fn only_acquisition_dimensions_are_closed() {
+    fn only_acquisition_and_places_are_closed() {
         for (name, _) in SESSION_DIMS {
-            let closed = name.starts_with("utm_") || *name == "channel";
-            assert_eq!(Dimension::parse(name).unwrap().is_acquisition(), closed, "{name}");
+            let closed = name.starts_with("utm_") || ["channel", "country", "region", "city"].contains(name);
+            assert_eq!(Dimension::parse(name).unwrap().is_closed(), closed, "{name}");
         }
-        assert!(!Dimension::Page.is_acquisition() && !Dimension::Event.is_acquisition());
+        assert!(!Dimension::Page.is_closed() && !Dimension::Event.is_closed());
+    }
+
+    /// Une ligne de la répartition doit se retrouver par son filtre.
+    #[test]
+    fn a_filter_reads_what_a_breakdown_shows() {
+        for (name, dim) in crate::store::TextDim::ALL {
+            let shown = SESSION_DIMS.iter().find(|(known, _)| *known == name).map(|(_, read)| *read).unwrap();
+            let read = dim.expression();
+            let read = read.strip_prefix('(').and_then(|text| text.strip_suffix(')')).unwrap_or(read);
+            assert!([read.to_string(), format!("COALESCE({read}, '')")].contains(&shown.to_string()), "{name}");
+        }
     }
 
     /// Mode sans bandeau : le total ne compte que les événements que leur liste montre.

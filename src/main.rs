@@ -11,6 +11,7 @@ mod config;
 mod db;
 mod error;
 mod exempt;
+mod geoip;
 mod ids;
 mod ingest;
 mod insights;
@@ -59,6 +60,8 @@ pub struct AppState {
     pub readiness: Arc<status::ReadyCache>,
     /// Places des analyses et réponses gardées.
     pub reports: Arc<report::Reports>,
+    /// Base de localisation, s'il y en a une.
+    pub geoip: Arc<geoip::Geoip>,
 }
 
 /// Connexions servies à la fois sur l'écoute interne de /metrics.
@@ -107,6 +110,13 @@ const USAGE: &str = "Usage :
                                         l'organisation, présents et à venir ; sa valeur est la seule
                                         chose écrite sur la sortie standard. Portée read par défaut
                                         (ou read_personal, ingest, erase, admin)
+  synalyse geoip install                 installe la base de localisation lue sur l'entrée standard, au format
+                                        MaxMind DB (.mmdb), compressée par gzip ou non : DB-IP Lite,
+                                        GeoLite2… Elle remplace la précédente dans SYNALYSE_DATA_DIR, et
+                                        les serveurs l'ouvrent en quelques secondes. Rien n'est téléchargé
+  synalyse geoip status                  dit quelle base est installée, et de quand elle date
+  synalyse geoip lookup <adresse IP>     montre le lieu qu'elle donne à une adresse
+  synalyse geoip remove                  la retire ; les lieux des visites déjà reçues restent
   synalyse openapi                      écrit la description OpenAPI de l'API (docs/openapi.json)
 
 Configuration (variables d'environnement) :
@@ -131,7 +141,8 @@ Configuration (variables d'environnement) :
   SYNALYSE_LOG_FORMAT       text (par défaut) ou json : une ligne JSON par événement de journal
   SYNALYSE_BASE_URL         adresse publique du service
   SYNALYSE_TRUSTED_PROXIES  nombre de mandataires de confiance devant le service (0 par défaut)
-  SYNALYSE_DATA_DIR         dossier des enregistrements de session, ./data par défaut
+  SYNALYSE_DATA_DIR         dossier des enregistrements de session et de la base de localisation,
+                            ./data par défaut
   SYNALYSE_WORKER_THREADS   fils de travail, un par cœur par défaut
   SYNALYSE_BLOCKING_THREADS fils des opérations bloquantes (Argon2, gzip, fichiers), 16 par défaut
   SYNALYSE_DATABASE_POOL_SIZE  connexions partagées de « serve », 10 par défaut ; le rédacteur en
@@ -249,6 +260,10 @@ async fn run() {
         ["admin", "create", rest @ ..] => admin_create(rest).await,
         ["admin", "support", rest @ ..] => admin_support(rest).await,
         ["admin", "token", rest @ ..] => admin_token(rest).await,
+        ["geoip", "install"] => geoip_install().await,
+        ["geoip", "status"] => geoip_status(),
+        ["geoip", "lookup", address] => geoip_lookup(address),
+        ["geoip", "remove"] => geoip_remove(),
         ["openapi"] => {
             print!("{}", api::doc::pretty());
             Ok(())
@@ -683,6 +698,45 @@ async fn admin_token(args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+/// `synalyse geoip install` : lit la base sur l'entrée standard.
+async fn geoip_install() -> Result<(), String> {
+    let dir = config::data_dir();
+    let source = tokio::task::spawn_blocking(move || geoip::install(&dir, std::io::stdin().lock()))
+        .await
+        .map_err(|e| e.to_string())??;
+    println!("Base installée dans {} : {}", config::data_dir().display(), geoip::describe(&source));
+    Ok(())
+}
+
+fn geoip_status() -> Result<(), String> {
+    match geoip::Geoip::read(&config::data_dir())?.and_then(|geoip| geoip.source()) {
+        Some(source) => println!("{}", geoip::describe(&source)),
+        None => println!("Aucune base de localisation : les visites n'ont ni pays, ni région, ni ville."),
+    }
+    Ok(())
+}
+
+fn geoip_lookup(address: &str) -> Result<(), String> {
+    let ip: std::net::IpAddr = address.parse().map_err(|_| format!("adresse IP invalide : {address}"))?;
+    let geoip = geoip::Geoip::read(&config::data_dir())?
+        .ok_or("aucune base de localisation : installez-en une par « synalyse geoip install »")?;
+    match geoip.place(ip) {
+        Some(place) => {
+            let named = |label: &str, name: Option<String>| name.map(|name| format!("{label} : {name}"));
+            let lines = [named("Pays", Some(place.country)), named("Région", place.region), named("Ville", place.city)];
+            println!("{}", lines.into_iter().flatten().collect::<Vec<_>>().join("\n"));
+        }
+        None => println!("Lieu inconnu."),
+    }
+    Ok(())
+}
+
+fn geoip_remove() -> Result<(), String> {
+    let removed = geoip::remove(&config::data_dir())?;
+    println!("{}", if removed { "Base de localisation retirée." } else { "Aucune base de localisation." });
+    Ok(())
+}
+
 /// `synalyse status [--json]` : lit l'état sans exiger un schéma à jour (il le signale).
 async fn show_status(json: bool) -> Result<(), String> {
     let config = Config::from_env()?;
@@ -890,6 +944,7 @@ async fn serve(migrate: bool) -> Result<(), String> {
         tokio::spawn(jobs::run_periodically(runner));
     }
     let reports = report::Reports::new(config.database_pool_size);
+    let geoip = Arc::new(geoip::Geoip::open(&config.data_dir));
     let state = AppState {
         pool,
         config: Arc::new(config),
@@ -900,6 +955,7 @@ async fn serve(migrate: bool) -> Result<(), String> {
         usage: Arc::default(),
         readiness: Arc::default(),
         reports: Arc::new(reports),
+        geoip,
     };
     // Les écoutes d'abord : un serveur qui ne peut pas écouter s'arrête sans laisser de battement.
     let listener = tokio::net::TcpListener::bind(listen).await.map_err(|e| format!("écoute sur {listen} : {e}"))?;
@@ -930,8 +986,10 @@ async fn serve(migrate: bool) -> Result<(), String> {
         data_dir: state.config.data_dir.clone(),
         idle: vec![state.pool.clone(), writer_pool],
         salts: state.salts.clone(),
+        geoip: state.geoip.clone(),
     };
     let heartbeat = tokio::spawn(status::heartbeat(beat, stopped.clone()));
+    tokio::spawn(state.geoip.clone().watch(stopped.clone()));
     tokio::spawn(status::watch(state.pool.clone(), state.config.data_dir.clone(), stopped));
     let heartbeat_pool = state.pool.clone();
     let max_connections = state.config.max_connections;

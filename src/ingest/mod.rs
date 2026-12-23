@@ -504,6 +504,7 @@ async fn write_live(
     let mut ctx = VisitorContext {
         lang: normalize::language(&project, hit.l.as_deref()),
         screen_w: normalize::screen_width(&project, hit.sw),
+        place: browser.place(&project, &state.geoip),
         project: project.clone(),
         visitor: identity.visitor,
         fallbacks: identity.fallbacks,

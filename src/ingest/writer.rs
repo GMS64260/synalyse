@@ -1203,7 +1203,9 @@ async fn resolve_session(
             os: event.agent.os.to_string(),
             lang: event.lang.clone(),
             screen_w: event.screen_w,
-            country: None,
+            country: event.place.as_ref().map(|place| place.country.clone()),
+            region: event.place.as_ref().and_then(|place| place.region.clone()),
+            city: event.place.as_ref().and_then(|place| place.city.clone()),
         },
     );
     state.remember((project, actor), session.clone());

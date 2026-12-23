@@ -171,7 +171,7 @@ test('serve et les autres commandes refusent un schéma en retard ; migrate le r
     const started = await cli(neuve, ['serve', '--migrate'], { SYNALYSE_LISTEN: '192.0.2.1:9' });
     assert.notEqual(started.code, 0);
     assert.match(started.stderr, /écoute sur 192\.0\.2\.1:9/, started.stderr);
-    assert.equal(await sqlOk(neuve, SUPER, 'SELECT count(*) FROM schema_migrations WHERE completed'), '23');
+    assert.equal(await sqlOk(neuve, SUPER, 'SELECT count(*) FROM schema_migrations WHERE completed'), '24');
     assert.equal(await sqlOk(neuve, SUPER, "SELECT count(*) FROM pg_class WHERE relname LIKE '%\\_v1'"), '0', 'pas d\'anciennes tables');
     assert.equal(await sqlOk(neuve, APP, 'SELECT count(*) FROM persons'), '0', 'droits donnés par serve --migrate');
     assert.equal(await sqlOk(neuve, APP, "SELECT has_table_privilege('visitor_salts', 'TRUNCATE')::text"), 'true', 'sels effacés pour de bon');
@@ -229,6 +229,12 @@ test('la migration 0009 reprend sans perte une base au schéma 0008 avec donnée
     assert.equal(await q("SELECT count(*) > 0 FROM audience_archive_breakdowns WHERE dimension = 'event' AND label = '$outlink'"), 't');
     assert.equal(await q("SELECT (SELECT sum(hits) FROM audience_archive_breakdowns) = (SELECT sum(hits) FROM audience_archive_breakdowns_v1)"), 't');
     assert.equal(await q("SELECT count(*) FROM audience_archive_days WHERE actions IS NOT NULL"), '0', 'ancienne définition gardée');
+    // Ces journées ne connaissaient pas les lieux : toutes leurs visites y comptent comme venues d'un lieu inconnu (0024).
+    const archived = (dimension) => q(`SELECT string_agg(day || ' ' || sessions, ',' ORDER BY project_id, day)
+      FROM (SELECT project_id, day, sum(sessions) AS sessions FROM audience_archive_breakdowns WHERE dimension = '${dimension}' GROUP BY 1, 2) d`);
+    const visits = await archived('channel');
+    assert.ok(visits);
+    for (const dimension of ['country', 'region', 'city']) assert.equal(await archived(dimension), visits, dimension);
     assert.equal(await q("SELECT count(*) FROM migration_report WHERE version = 9 AND item = 'visites' AND before <> after"), '0');
     assert.equal(await q("SELECT completed FROM schema_migrations WHERE version = 9"), 't');
     // Index secondaires construits après la copie ; plus d'index par visite sur les événements (0015).

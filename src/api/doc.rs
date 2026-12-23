@@ -378,6 +378,12 @@ pub struct FilterParams {
     os: Option<String>,
     /// Langue du navigateur.
     lang: Option<String>,
+    /// Code du pays, à deux lettres (`FR`).
+    country: Option<String>,
+    /// Région, suivie du code de son pays (`Bretagne, FR`).
+    region: Option<String>,
+    /// Ville, suivie du code de son pays (`Pau, FR`).
+    city: Option<String>,
     /// Chemin de la page d'entrée.
     entry: Option<String>,
     /// Chemin de la page de sortie.
@@ -427,6 +433,8 @@ pub struct Me {
     user: MeUser,
     organizations: Vec<MeOrganization>,
     projects: Vec<authz::Visible>,
+    /// Base qui donne le pays, la région et la ville des visites, ou null si le serveur n'en a pas.
+    geoip: Option<crate::geoip::Credit>,
 }
 
 #[derive(ToSchema)]
@@ -577,6 +585,8 @@ pub struct Project {
     /// Mesure sans bandeau de consentement : données réduites, chiffres arrondis, ni filtre, ni canal, ni
     /// personne, ni enregistrement (`docs/sans-bandeau.md` du dépôt).
     exempt_mode: bool,
+    /// Base qui donne le pays, la région et la ville des visites, ou null si le serveur n'en a pas.
+    geoip: Option<crate::geoip::Credit>,
     /// Adresses et réseaux dont les envois publics ne sont pas comptés ; null dans une liste, et pour
     /// qui n'administre pas le projet.
     excluded_ips: Option<Vec<String>>,
@@ -896,6 +906,10 @@ pub struct RecentSession {
     device: i16,
     browser: String,
     os: String,
+    /// Code du pays, à deux lettres.
+    country: Option<String>,
+    region: Option<String>,
+    city: Option<String>,
 }
 
 /// Effacement d'une personne, sans rien qui la désigne.

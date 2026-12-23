@@ -43,6 +43,7 @@ use tokio::sync::Mutex;
 use tokio_postgres::GenericClient;
 
 use crate::error::AppError;
+use crate::geoip::Geoip;
 use crate::ingest::SaltStore;
 use crate::{AppState, db, jobs, maint, metrics, store};
 
@@ -57,6 +58,8 @@ const OVERDUE_MINUTES: i64 = 15;
 const RETENTION_LATE_HOURS: i32 = 48;
 /// Sauvegarde plus ancienne : alerte.
 const BACKUP_OLD_HOURS: i64 = 48;
+/// Base de localisation plus ancienne : alerte. Les éditeurs en publient une chaque mois.
+const GEOIP_OLD_DAYS: i64 = 120;
 /// Projets en retard nommés par `synalyse status` ; les autres sont comptés.
 const RETENTION_LISTED: usize = 20;
 /// Projets en retard ou en erreur rendus par l'état (API, `--json`) ; les autres sont comptés.
@@ -481,9 +484,18 @@ pub async fn audit_writable(client: &impl GenericClient) -> Result<bool, AppErro
 }
 
 /// Compteurs d'un serveur montrés à une organisation : la file, le budget d'admission, les octets
-/// en vol, les pertes, le disque et la sauvegarde ; ni volume écrit ou importé, ni refus.
-const SHARED_STATS: [&str; 8] =
-    ["queue", "queue_capacity", "admitted", "admission_capacity", "bytes_in_flight", "lost", "disk", "backup_at"];
+/// en vol, les pertes, le disque, la sauvegarde et la base de localisation ; ni volume écrit ou importé, ni refus.
+const SHARED_STATS: [&str; 9] = [
+    "queue",
+    "queue_capacity",
+    "admitted",
+    "admission_capacity",
+    "bytes_in_flight",
+    "lost",
+    "disk",
+    "backup_at",
+    "geoip",
+];
 
 /// Vue d'une organisation sur une instance qui en porte d'autres : ce qui appartient aux autres
 /// ou à l'exploitant est retiré.
@@ -663,6 +675,21 @@ pub fn alerts(s: &Snapshot) -> Vec<Alert> {
             );
         }
     }
+    // Une base de localisation vieillit : les réseaux changent de main.
+    for srv in &live {
+        let Some((base, built)) = geoip(srv) else { continue };
+        let days = (s.at - built).num_days();
+        if days > GEOIP_OLD_DAYS {
+            out.push(
+                alert(
+                    "warning",
+                    "geoip_old",
+                    format!("base de localisation « {base} » vieille de {days} jours : installez la suivante"),
+                )
+                .about(&srv.name),
+            );
+        }
+    }
     if !reported
         && let Some(d) = &s.disk
         && let Some((level, percent)) = low_disk(d.total_bytes, d.free_bytes)
@@ -670,6 +697,26 @@ pub fn alerts(s: &Snapshot) -> Vec<Alert> {
         out.push(alert(level, "disk", format!("dossier de données : {percent} % de place libre ({})", d.path)));
     }
     out
+}
+
+/// Base de localisation d'un serveur, d'après son battement : son type et sa date.
+fn geoip(srv: &Server) -> Option<(&str, DateTime<Utc>)> {
+    let read = |key: &str| srv.stats.get("geoip")?.get(key)?.as_str();
+    Some((read("base")?, read("built_at")?.parse().ok()?))
+}
+
+/// La base de localisation en une ligne ; serveur par serveur si ceux qui reçoivent des visites n'ont pas la même.
+fn located(servers: &[Server]) -> String {
+    let receives = |srv: &&Server| !srv.stale && srv.roles.split(',').any(|role| role.trim() == "ingest");
+    let base = |srv: &Server| {
+        geoip(srv).map_or("aucune base".into(), |(base, built)| format!("{base} du {}", built.format("%Y-%m-%d")))
+    };
+    let said: Vec<(&str, String)> = servers.iter().filter(receives).map(|srv| (srv.name.as_str(), base(srv))).collect();
+    match said.split_first() {
+        None => "aucun serveur ne reçoit de visites".into(),
+        Some(((_, first), rest)) if rest.iter().all(|(_, one)| one == first) => first.clone(),
+        Some(_) => said.iter().map(|(name, base)| format!("{name} : {base}")).collect::<Vec<_>>().join(" ; "),
+    }
 }
 
 /// Durée lisible : « 42 s », « 12 min », « 3 h », « 2 j ».
@@ -869,6 +916,7 @@ pub struct Beat {
     pub idle: Vec<Pool>,
     /// Sels des visiteurs : celui du lendemain est préparé ici, même sans visite le soir.
     pub salts: Arc<SaltStore>,
+    pub geoip: Arc<Geoip>,
 }
 
 /// Une connexion inutilisée depuis ce délai est fermée : chaque processus de PostgreSQL garde
@@ -928,6 +976,7 @@ pub async fn heartbeat(beat: Beat, mut stop: tokio::sync::watch::Receiver<bool>)
         stats["disk"] =
             json!(disk(&beat.data_dir).map(|d| json!({ "total_bytes": d.total_bytes, "free_bytes": d.free_bytes })));
         stats["backup_at"] = json!(backup(&beat.data_dir, Utc::now()).map(|b| b.at));
+        stats["geoip"] = json!(beat.geoip.source().map(|s| json!({ "base": s.kind, "built_at": s.built_at })));
         let totals = metrics::totals();
         let delta = deltas(&sent, &totals);
         let result = async {
@@ -1170,6 +1219,7 @@ pub fn render_text(s: &Snapshot) -> String {
             duration(b.age_seconds)
         ))
     );
+    let _ = writeln!(out, "Localisation : {}", located(&s.servers));
     if let Some(d) = &s.disk {
         let _ = writeln!(
             out,

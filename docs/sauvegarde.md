@@ -9,7 +9,7 @@ Une instance de Synalyse garde ses données à deux endroits : la base PostgreSQ
 | Fichier | Contenu |
 |---|---|
 | `base.dump` | `pg_dump --format=custom --no-unlogged-table-data` : schéma, partitions et données de toutes les tables, sauf celles des tables non journalisées |
-| `donnees.tar` | le dossier `SYNALYSE_DATA_DIR`, sauf `last-backup` |
+| `donnees.tar` | le dossier `SYNALYSE_DATA_DIR`, sauf `last-backup` et la base de localisation |
 | `SHA256SUMS` | empreintes des deux fichiers, vérifiées par `bin/restore` |
 | `sauvegarde.txt` | heure du début, version de `pg_dump`, durées |
 
@@ -18,6 +18,7 @@ Ne sont **pas** sauvegardés :
 - **le sel du jour de l'empreinte des visiteurs anonymes** (table `visitor_salts`, non journalisée). Avec lui, on pourrait retrouver l'adresse IP d'un visiteur à partir de son empreinte : il ne quitte jamais le serveur, et `bin/backup` refuse une copie qui le contiendrait. Il y en a un par jour pour toute l'instance. Après une restauration, un nouveau sel est tiré à la première visite reçue. Un visiteur anonyme déjà venu le jour même reçoit alors une nouvelle empreinte : il compte deux fois parmi les visiteurs uniques de ce jour, jamais plus. Les jours suivants ne changent pas, le sel changeant chaque jour de toute façon ;
 - **la configuration et les secrets** : variables d'environnement, fichiers `*_FILE`, certificats. Gardez-les avec la configuration du déploiement, à part des sauvegardes de données ;
 - **les rôles PostgreSQL et leurs mots de passe** : `pg_dump` ne copie qu'une base. Sur un serveur PostgreSQL neuf, recréez les deux rôles (voir « Base de données et migrations » dans le README) ;
+- **la base de localisation** (`geoip.mmdb`), qui se télécharge à nouveau : voir [Pays, région et ville des visites](localisation.md) ;
 - **ce qui arrive après le début de la copie de la base** : la sauvegarde est l'état de la base à cet instant. Les événements reçus ensuite ne sont que dans la sauvegarde suivante.
 
 La copie de la base est cohérente : `pg_dump` lit toutes les tables dans un même instantané. Le dossier de données est copié ensuite : chaque enregistrement que la base connaît a son fichier, au moins aussi long que ce que la base en dit. Un enregistrement supprimé entre les deux copies laisse une ligne sans fichier, que `synalyse migrate verify` signale après une restauration. Un enregistrement commencé entre les deux laisse un fichier sans ligne : `migrate verify` le signale aussi, et la tâche `recordings_purge` l'efface un jour après sa dernière écriture, comme tout fichier orphelin. Ce ménage ne touche qu'un dossier qui appartient à la base : le dossier porte un fichier `instance`, copie de l'identité de la base (table `instance`), que la sauvegarde emporte. Un serveur branché par erreur sur une autre base, ou une base restaurée pointée sur un autre dossier, n'efface donc aucun fichier.

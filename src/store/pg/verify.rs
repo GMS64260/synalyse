@@ -151,11 +151,13 @@ fn checks() -> Vec<(&'static str, String)> {
                       LEFT JOIN person_distinct_ids m ON m.project_id = v.project_id AND m.distinct_id = f.distinct_id
                      WHERE m.person_id IS DISTINCT FROM v.id"
         .to_string();
-    // Les libellés de la dimension « event » changent, pas les totaux d'une journée archivée.
+    // Les libellés de la dimension « event » changent, pas les totaux d'une journée archivée. Les lieux, qu'elle ne connaissait
+    // pas, sont ajoutés par la migration 0024.
     let archives = "WITH o AS (SELECT project_id, day, dimension, SUM(hits) AS hits, COUNT(*) AS n
                                  FROM audience_archive_breakdowns_v1 GROUP BY 1, 2, 3),
                          n AS (SELECT project_id, day, dimension, SUM(hits) AS hits, COUNT(*) AS n
-                                 FROM audience_archive_breakdowns GROUP BY 1, 2, 3)
+                                 FROM audience_archive_breakdowns
+                                WHERE dimension NOT IN ('country', 'region', 'city') GROUP BY 1, 2, 3)
                     SELECT project_id, day, 'déclenchements archivés « ' || dimension || ' »',
                            o.hits::text, n.hits::text
                       FROM o FULL JOIN n USING (project_id, day, dimension)

@@ -4,13 +4,13 @@
 
 import { propertyName } from './answer.js';
 import { DATE_OPS, NUMBER_OPS, PRESENCE_OPS, TEXT_OPS, kindOf, listing, plainNumber } from './definition.js';
-import { CHANNELS, DEVICES } from './labels.js';
+import { CHANNELS, DEVICES, countries } from './labels.js';
 import { api, h } from './ui.js';
 
 /** Valeurs d'une comparaison, au plus. */
 const MOST_VALUES = 20;
 const PAGE_KEYS = ['path', 'host', 'title'];
-export const SESSION_KEYS = ['channel', 'referrer', 'utm_source', 'utm_medium', 'utm_campaign', 'device', 'browser', 'os', 'lang', 'entry', 'exit'];
+export const SESSION_KEYS = ['channel', 'referrer', 'utm_source', 'utm_medium', 'utm_campaign', 'device', 'browser', 'os', 'lang', 'country', 'region', 'city', 'entry', 'exit'];
 
 /** Ce que le site a envoyé, demandé une fois et au besoin. Une liste qui échoue est vide : la saisie reste libre. */
 export function catalogue({ root, project }) {
@@ -30,8 +30,8 @@ export function catalogue({ root, project }) {
 
 /** Les comparaisons qu'une propriété permet, en groupes, et ses valeurs quand elles sont connues d'avance. */
 function opsOf(one) {
-  const listed = one.on === 'session' ? { channel: CHANNELS, device: DEVICES }[one.key] : null;
-  if (listed) return { listed, ops: [['Texte', TEXT_OPS.slice(0, 2)]] };
+  const listed = one.on === 'session' ? { channel: () => Object.entries(CHANNELS), device: () => Object.entries(DEVICES), country: countries }[one.key]?.() : null;
+  if (listed) return { listed, ops: [['Texte', TEXT_OPS.slice(0, 2)], ...(one.key === 'country' ? [['Présence', PRESENCE_OPS]] : [])] };
   const free = ['event', 'person'].includes(one.on);
   return { listed: null, ops: [['Texte', TEXT_OPS], ...(free ? [['Nombre', NUMBER_OPS], ['Date', DATE_OPS]] : []), ['Présence', PRESENCE_OPS]] };
 }
@@ -157,7 +157,7 @@ export function conditionFields({ touched, pick, type, amount, remove, several }
     const { listed, ops } = opsOf(one);
     const kind = kindOf(one.op);
     const value = (name_, current, set) => {
-      if (listed) return pick(name_, 'Valeur', [['', 'Choisir…'], ...Object.entries(listed)], current, set, { about: which, bare: true });
+      if (listed) return pick(name_, 'Valeur', [['', 'Choisir…'], ...listed], current, set, { about: which, bare: true });
       if (kind === 'date') return h('input', { class: 'field', type: 'date', name: name_, value: current, 'aria-label': `Date${which}`, onchange: (event) => { set(event.target.value); touched(name_); } });
       if (kind === 'number') return amount(name_, 'Valeur', current, set, { about: which, placeholder: '0' });
       const hint = one.key && !['matches', 'not_matches'].includes(one.op) ? suggest(`${one.on}:${one.key}`, () => known.values(one.on, one.key)) : null;
@@ -167,7 +167,7 @@ export function conditionFields({ touched, pick, type, amount, remove, several }
     const [subject, named] = property(`${field}.${i}.quoi`, 'Propriété', one, which);
     const unset = one.unset ? h('div', { class: 'one' }, h('span', { text: 'ou (non renseigné)' }), remove(`${values}.vide.retirer`, `« non renseigné »${which}`, () => { one.unset = false; }, `${values}.0`)) : null;
     return h('li', { class: 'condition' }, subject, remove(`${field}.${i}.retirer`, `la condition ${i + 1}${about}`, () => list.splice(i, 1), back), named,
-      pick(`${field}.${i}.op`, 'Comparaison', listed ? ops[0][1] : ops, one.op, (op) => turn(one, () => { one.op = op; }), { about: which, bare: true }),
+      pick(`${field}.${i}.op`, 'Comparaison', ops.length > 1 ? ops : ops[0][1], one.op, (op) => turn(one, () => { one.op = op; }), { about: which, bare: true }),
       kind === 'none' ? null : listing(one.op) ? several(values, one.values, value, { about: which, extra: unset })
         : h('div', { class: 'several' }, one.values.slice(0, one.op === 'between' ? 2 : 1).flatMap((current, n) => [n ? h('span', { text: 'et' }) : null, value(`${values}.${n}`, current, (next) => { one.values[n] = next; })])));
   }

@@ -1,7 +1,7 @@
 // Tuile d'un tableau de bord : une analyse et son résultat, un texte ou un lien. Elle reçoit de quoi calculer et lire
 // les objectifs ; elle ne connaît ni l'écran qui la porte, ni la session.
 
-import { briefText, chartOf, csvOf, emptiness, figures, notes, propertyName, sentence, summaryTable, viewOf } from './answer.js';
+import { briefText, chartOf, csvOf, drawnAs, emptiness, figures, notes, propertyName, sentence, summaryTable, viewOf } from './answer.js';
 import { giveBack } from './chart.js';
 import { citesGoal, composed, conditionText, lookOf } from './definition.js';
 import { stepName } from './entonnoir.js';
@@ -195,8 +195,8 @@ export function tileCard({ ask, queue, goalsOf, marksOf, open, href, done, lost 
     if (empty) return body.replaceChildren(message(empty.brief ?? empty.text), small);
     const { chart } = view.look;
     const table = chart === 'table' ? summaryTable(view) : null;
-    const list = table || ['totals', 'steps', 'durations'].includes(chart);
-    const drawn = table ?? chartOf(view, insight.name, { height: PLOT[tile.height], marks: card.marks, open: (notes) => open(insight, notes) });
+    const list = table || ['totals', 'steps', 'durations'].includes(drawnAs(view));
+    const drawn = table ?? chartOf(view, insight.name, { height: PLOT[tile.height], named: 3, marks: card.marks, open: (notes) => open(insight, notes) });
     // Un chiffre seul, sous un titre qui dit la même chose : le lire deux fois n'apprend rien.
     if (view.lines.length === 1 && view.lines[0].name === insight.name) (chart === 'number' ? drawn : null)?.querySelector('dt').classList.add('sr-only');
     // Une longue liste défile dans la tuile : elle ne doit pas repousser les autres.

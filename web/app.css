@@ -250,6 +250,47 @@ button.key[aria-pressed="false"] i { background: var(--schiste); }
 .row .pct { color: var(--granit); font-size: 13px; width: 44px; text-align: right; }
 .empty { padding: 28px 12px 36px; color: var(--granit); text-align: center; }
 
+/* ——— Carte du monde : une seule teinte, d'autant plus forte que le nombre est grand ——— */
+.panel.wide { grid-column: 1 / -1; }
+.places { display: grid; grid-template-columns: minmax(0, 1.75fr) minmax(0, 1fr); gap: 8px 20px; align-items: start; }
+.world { container-type: inline-size; min-width: 0; padding: 4px 12px 8px; }
+.atlas { position: relative; aspect-ratio: 10000 / 4321; max-height: var(--haut, none); margin-inline: auto; }
+.atlas svg { display: block; width: 100%; height: 100%; overflow: hidden; }
+.atlas .land { fill: color-mix(in srgb, var(--schiste) 62%, var(--surface)); stroke: var(--surface); stroke-width: 0.7px; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+.atlas .land.on { fill: color-mix(in srgb, var(--serie) var(--fond), var(--neve)); }
+.atlas .aimed { fill: none; stroke: var(--terre); stroke-width: 1.6px; stroke-linejoin: round; vector-effect: non-scaling-stroke; pointer-events: none; }
+.atlas .ring { pointer-events: none; }
+.atlas .ring, .atlas .dot { fill: none; stroke: var(--surface); stroke-width: 11px; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.atlas .dot { stroke: color-mix(in srgb, var(--serie) var(--fond), var(--neve)); stroke-width: 8px; }
+.atlas .dot.nil { stroke: color-mix(in srgb, var(--schiste) 62%, var(--surface)); }
+.atlas .ring.small { stroke-width: 5px; }
+.atlas .dot.small { stroke-width: 3.5px; }
+.atlas.near .small { display: none; }
+/* Sur une carte étroite, des points de cette taille cacheraient les pays voisins. */
+@container (max-width: 620px) {
+  .atlas .ring { stroke-width: 5.5px; }
+  .atlas .dot { stroke-width: 4px; }
+  .atlas .ring.small { stroke-width: 2.5px; }
+  .atlas .dot.small { stroke-width: 1.8px; }
+}
+.atlas.pickable .on, .atlas.pickable .dot { cursor: pointer; }
+.contrast-credit .hint.credit { padding: 0; margin: 10px 0 0; }
+.world-first { margin: 6px 0 0; max-width: none; }
+.world-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 16px; margin-top: 8px; }
+.levels { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 13px; }
+.levels li { display: inline-flex; align-items: center; gap: 6px; }
+.levels i { width: 14px; height: 10px; border-radius: 3px; background: color-mix(in srgb, var(--serie) var(--fond), var(--neve)); }
+.world-foot .tabs { margin-left: auto; }
+.tabs button { padding: 4px 9px; border: 0; border-radius: 6px; background: none; color: var(--granit); font-size: 13px; white-space: nowrap; }
+.tabs button:hover { color: var(--encre); }
+.tabs button[aria-pressed="true"] { color: var(--encre); background: var(--neve); font-weight: 600; }
+.hint.credit, .outcome .hint.pad.credit { display: block; max-width: none; font-size: 13px; }
+.credit a { color: inherit; text-underline-offset: 3px; white-space: nowrap; }
+.credit a:hover { color: var(--encre); }
+.panel .hint.credit { padding: 8px 12px 4px; }
+.outcome > .world { padding: 16px 20px 10px; }
+.board-foot .hint.credit { padding: 0; margin: 10px 2px 0; }
+
 /* ——— Écrans pleins : connexion, premier projet, installation ——— */
 .screen { max-width: 440px; margin: 9vh auto 0; padding: 0 20px 48px; }
 .screen.wide { max-width: 720px; }
@@ -278,7 +319,7 @@ pre.snippet { background: var(--surface); border: 1px solid var(--schiste); bord
   .metric { border-bottom: 1px solid var(--schiste); }
   .metric:nth-child(2n) { border-right: 0; }
   .metric:last-child { grid-column: 1 / -1; border-bottom: 0; }
-  .panels { grid-template-columns: minmax(0, 1fr); }
+  .panels, .places { grid-template-columns: minmax(0, 1fr); }
   .metric .value { font-size: 26px; }
   .under { min-height: 250px; }
 }
@@ -500,6 +541,8 @@ pre.snippet { background: var(--surface); border: 1px solid var(--schiste); bord
 /* ——— Utilisateurs ——— */
 .rec.person { grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1.2fr) minmax(0, 1.1fr); }
 .rec.person .rec-when { overflow: hidden; text-overflow: ellipsis; }
+/* L'appareil, puis le lieu : coupé, le second ne se lirait jamais. */
+.rec.person .rec-place { white-space: normal; overflow-wrap: anywhere; }
 div.rec:hover { background: none; }
 .part-title { font-size: 16px; font-weight: 700; margin: 22px 2px 10px; }
 .funnel .blank-title { margin-bottom: 14px; overflow-wrap: anywhere; }

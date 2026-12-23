@@ -187,6 +187,10 @@ Le refus tient en une ligne sur votre page de confidentialité, `<script src="ht
 
 Pour mesurer le site d'un client, [un modèle de contrat de sous-traitance](docs/sous-traitance.md) est prêt à remplir.
 
+## Pays, région et ville
+
+Une base de localisation, que vous installez sur votre serveur, donne le lieu des visites d'un site mesuré avec bandeau : une carte du monde, des filtres et des répartitions par pays, région ou ville. L'adresse IP n'est ni gardée ni envoyée à personne. [Pays, région et ville des visites](docs/localisation.md) dit laquelle prendre, comment l'installer en une ligne et ce que valent ces lieux.
+
 ## Reprendre un site Matomo
 
 Dans les réglages du projet, ouvrez **Compatibilité Matomo**, puis renseignez l’identifiant numérique Matomo et les domaines autorisés. Cette opération demande un droit d’administration du projet. L’API accepte aussi `PATCH /api/v1/projects/<id>` avec `{"matomo_site_id": 3}`. Utilisez `null` pour retirer l’association.

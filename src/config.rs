@@ -128,7 +128,7 @@ impl Config {
         let base_url = base_url(&std::env::var("SYNALYSE_BASE_URL").unwrap_or_default())?;
         let proxies = env_or("SYNALYSE_TRUSTED_PROXIES", "0");
         let trusted_proxies = proxies.parse().map_err(|_| format!("SYNALYSE_TRUSTED_PROXIES invalide : {proxies}"))?;
-        let data_dir = env_or("SYNALYSE_DATA_DIR", "./data").into();
+        let data_dir = data_dir();
         let roles = match std::env::var("SYNALYSE_ROLES") {
             Ok(text) => Roles::parse(&text)?,
             Err(_) => Roles::default(),
@@ -170,6 +170,11 @@ impl Config {
     pub fn tracker_url(&self) -> Option<String> {
         tracker_url(&self.base_url)
     }
+}
+
+/// Dossier des fichiers écrits par le serveur.
+pub fn data_dir() -> PathBuf {
+    env_or("SYNALYSE_DATA_DIR", "./data").into()
 }
 
 /// Adresse publique du service, sans barre finale ; celle de développement si la variable est vide.

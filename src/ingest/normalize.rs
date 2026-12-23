@@ -5,8 +5,9 @@
 //! (`matomo_import`), mais ses actions passent par les mêmes règles (`written`).
 //!
 //! - **L'adresse IP du visiteur n'est vue qu'ici** (principe P6) : `Browser` la lit dans la
-//!   requête, `identify` en calcule l'empreinte du jour, puis elle est oubliée. Seule autre
-//!   lecture : sa comparaison aux adresses exclues du projet (`exclusion`). Un envoi serveur
+//!   requête, `identify` en calcule l'empreinte du jour, puis elle est oubliée. Seules autres
+//!   lectures : sa comparaison aux adresses exclues du projet (`exclusion`), et la recherche de son pays, de
+//!   sa région et de sa ville dans la base du serveur (`crate::geoip`), qui seuls sont gardés. Un envoi serveur
 //!   authentifié (import) n'a jamais d'empreinte : son visiteur est un identifiant stable.
 //! - **Politique de propriétés** (§ 3.2), appliquée par `properties` à toutes les entrées :
 //!   adresses IP et géolocalisation retirées, chaîne de requête ôtée des URL, propriétés de
@@ -18,8 +19,8 @@
 //!   hit, jamais des propriétés de l'événement.
 //! - **Mode sans bandeau** d'un site (`crate::exempt`) : l'empreinte du jour, propre au domaine, est
 //!   la seule identité, la chaîne de requête de l'adresse n'est pas lue, ni le titre d'une page ni les
-//!   propriétés d'une action ne sont gardés, la langue perd son pays et la largeur de l'écran n'est
-//!   pas gardée.
+//!   propriétés d'une action ne sont gardés, la langue perd son pays, la largeur de l'écran n'est
+//!   pas gardée et le lieu n'est pas cherché.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -32,6 +33,7 @@ use serde_json::{Map, Value};
 use super::{Project, RawEvent, SaltStore, client_ip};
 use crate::error::AppError;
 use crate::exempt;
+use crate::geoip::{Geoip, Place};
 use crate::meta::persons::Change;
 use crate::metrics::{self, Rejection};
 use crate::referrer::{self, Acquisition};
@@ -110,6 +112,7 @@ pub struct CanonicalEvent {
     pub agent: Agent,
     pub lang: Option<String>,
     pub screen_w: Option<i32>,
+    pub place: Option<Arc<Place>>,
     /// Identifiant fixé par l'import (déterministe, ou donné par le client) : un import rejoué
     /// ne double pas ses événements. None en direct : le rédacteur tire un uuid v7.
     pub uuid: Option<ids::Uuid>,
@@ -136,6 +139,11 @@ impl<'a> Browser<'a> {
     /// Vrai si l'adresse de l'envoi est exclue de la mesure de ce projet.
     pub fn excluded_from(&self, project: &Project) -> bool {
         project.excludes(self.ip)
+    }
+
+    /// Lieu de l'envoi, d'après la base du serveur ; jamais cherché en mode sans bandeau.
+    pub fn place(&self, project: &Project, geoip: &Geoip) -> Option<Arc<Place>> {
+        if project.exempt { None } else { geoip.place(self.ip).map(Arc::new) }
     }
 }
 
@@ -219,6 +227,7 @@ pub fn import_context(
     agent: Agent,
     lang: Option<&str>,
     screen_w: Option<i32>,
+    place: Option<Place>,
 ) -> VisitorContext {
     let user = user.filter(|_| !project.exempt).map(|u| format!("u:{u}"));
     let identity = ingest::stable_id(user.as_deref()).map(|d| ingest::canonical(&d));
@@ -234,6 +243,7 @@ pub fn import_context(
     VisitorContext {
         lang: language(&project, lang),
         screen_w: screen_width(&project, screen_w),
+        place: place.filter(|_| !project.exempt).map(Arc::new),
         project,
         visitor,
         fallbacks,
@@ -281,6 +291,7 @@ pub struct VisitorContext {
     pub agent: Agent,
     pub lang: Option<String>,
     pub screen_w: Option<i32>,
+    pub place: Option<Arc<Place>>,
 }
 
 /// Texte d'une colonne : sans caractères de contrôle (octets nuls compris), borné.
@@ -553,6 +564,7 @@ pub fn build_event_uncounted(ctx: &VisitorContext, ts: DateTime<Utc>, raw: RawEv
         agent: ctx.agent,
         lang: ctx.lang.clone(),
         screen_w: ctx.screen_w,
+        place: ctx.place.clone(),
         uuid: None,
     };
     Some((event, dropped))
@@ -737,6 +749,7 @@ mod tests {
             agent: ua::parse("Mozilla/5.0 (Windows NT 10.0) Chrome/130.0 Safari/537.36"),
             lang: None,
             screen_w: None,
+            place: None,
         }
     }
 
@@ -870,7 +883,8 @@ mod tests {
         let on = |project: &Arc<Project>, ts: &str, page: &str, user: Option<&str>| {
             let traits = Some(json!({"offre": "pro"}));
             let (ts, agent) = (ts.parse().unwrap(), ua::parse(""));
-            import_context(project.clone(), ts, page, user, "v-1", traits, agent, Some("fr-CA"), Some(390))
+            let place = Place::new("fr", None, Some("Pau"));
+            import_context(project.clone(), ts, page, user, "v-1", traits, agent, Some("fr-CA"), Some(390), place)
         };
         let at = |project: &Arc<Project>, ts: &str, user| on(project, ts, "https://www.demo.test/a", user);
         let (open, closed) = (project(false), project(true));
@@ -880,12 +894,13 @@ mod tests {
         let known = at(&open, before, Some("42"));
         assert!(known.identified && known.user && known.change.set.len() == 1);
         assert_eq!((known.lang.as_deref(), known.screen_w), (Some("fr-CA"), Some(390)));
+        assert_eq!(known.place.map(|place| place.country.clone()).as_deref(), Some("FR"));
 
         let (first, next) = (at(&closed, before, Some("42")), at(&closed, after, Some("42")));
         assert_ne!(first.visitor, next.visitor);
         assert_eq!(next.fallbacks, [Some(first.visitor), None]);
         assert!(!next.identified && !next.user && next.change.is_empty() && next.distinct.is_none());
-        assert_eq!((next.lang.as_deref(), next.screen_w), (Some("fr"), None));
+        assert_eq!((next.lang.as_deref(), next.screen_w, next.place.is_none()), (Some("fr"), None, true));
         assert_eq!(first.visitor, at(&closed, before, None).visitor, "l'utilisateur n'est pas lu");
 
         let host = |project, host: &str| on(project, before, &format!("https://{host}/b"), None).visitor;

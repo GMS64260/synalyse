@@ -191,6 +191,9 @@ pub(super) async fn detail(client: &impl GenericClient, project_id: i64, visitor
                 "device": s.device,
                 "browser": s.browser,
                 "os": s.os,
+                "country": s.country,
+                "region": s.region,
+                "city": s.city,
             })
         })
         .collect();

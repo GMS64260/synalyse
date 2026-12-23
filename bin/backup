@@ -89,6 +89,8 @@ while :; do
     [ -e "$entry" ] || [ -L "$entry" ] || continue
     case "${entry##*/}" in
       last-backup|.last-backup.tmp|lost+found|.sauvegarde-en-cours) continue ;;
+      # La base de localisation se télécharge à nouveau (docs/localisation.md).
+      geoip.mmdb|.geoip.mmdb.*) continue ;;
     esac
     cp -al -- "$entry" "$snapshot/" 2>/dev/null || { linked=0; break; }
   done

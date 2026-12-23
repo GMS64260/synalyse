@@ -227,5 +227,6 @@ pub async fn me(State(state): State<AppState>, principal: Principal) -> Result<J
             "id": r.get::<_, i64>(0), "name": r.get::<_, String>(1), "role": r.get::<_, String>(2),
         })).collect::<Vec<_>>(),
         "projects": projects,
+        "geoip": state.geoip.credit(),
     })))
 }

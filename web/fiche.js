@@ -1,8 +1,9 @@
 // Les personnes que le site reconnaît : leur liste, la fiche de l'une d'elles, et ce qu'on y fait (docs/personnes.md).
 
+import { placesFrom } from './carte.js';
 import { plainNumber } from './definition.js';
 import { dialog, entry, menu } from './dialogue.js';
-import { CHANNELS, DEVICES, eventLabel } from './labels.js';
+import { CHANNELS, DEVICES, displayLabel, eventLabel } from './labels.js';
 import { seenAt, traitText, traitValue, visitorName } from './personnes.js';
 import { api, count, duration, fr, h, nf, save } from './ui.js';
 
@@ -100,6 +101,9 @@ function erased(erasures) {
 
 // ——— Fiche ———
 
+/** Lieu d'une visite, du plus précis connu : « Pau (France) ». */
+const visitPlace = ({ country, region, city }) => (country ? displayLabel(city || region ? 'city' : 'country', city || region ? `${city || region}, ${country}` : country) : null);
+
 /** `rights` : { edit, erase } ; `reload(nom)` relit la fiche après un changement, et rend le clavier à ce bouton-là. */
 export function personProfile(ctx, visitor, timeline, rights, reload) {
   const traits = Object.entries(visitor.traits).sort(([a], [b]) => a.localeCompare(b, 'fr'));
@@ -111,7 +115,7 @@ export function personProfile(ctx, visitor, timeline, rights, reload) {
     h('span', { class: 'rec-page', text: session.entry_path === session.exit_path ? session.entry_path : `${session.entry_path} → ${session.exit_path}` }),
     h('span', { class: 'rec-fig' }, h('strong', { text: nf.format(session.pageviews) }), `${session.pageviews > 1 ? ' pages' : ' page'} en ${duration(session.duration_seconds)}`),
     h('span', { class: 'rec-fig', text: session.referrer || CHANNELS[session.channel] }),
-    h('span', { class: 'rec-place', text: [DEVICES[session.device], session.browser, session.os].filter((part) => part && part !== 'Inconnu').join(', ') })));
+    h('span', { class: 'rec-place', text: [DEVICES[session.device], session.browser, session.os, visitPlace(session)].filter((part) => part && part !== 'Inconnu').join(', ') })));
   const moment = (event) => h('li', { class: event.kind === 'event' ? 'tl event' : 'tl' },
     h('time', { datetime: event.ts, text: briefly(event.ts) }),
     h('span', { class: 'tl-what' }, event.kind === 'event' ? h('strong', { text: eventLabel(event.name) }) : event.path,
@@ -147,6 +151,7 @@ export function personProfile(ctx, visitor, timeline, rights, reload) {
       : h('p', { class: 'hint', text: 'Aucune propriété. Votre site peut en joindre avec synalyse(\'identify\', …) ou synalyse(\'set\', …).' })),
     h('h2', { class: 'part-title', text: 'Dernières visites' }),
     h('section', { class: 'slab' }, visitor.recent_sessions.length ? h('ul', { class: 'recs' }, visitor.recent_sessions.map(visit)) : h('p', { class: 'empty', text: 'Aucune visite.' })),
+    ...[visitor.recent_sessions.some((session) => session.country) ? placesFrom(ctx.geoip) : null].filter(Boolean),
     h('h2', { class: 'part-title', text: 'Pages vues et actions' }),
     h('section', { class: 'slab' }, timeline.events.length ? events : h('p', { class: 'empty', text: 'Aucune activité.' })),
     following(timeline.next_cursor, 'Voir les précédentes', async (cursor) => {

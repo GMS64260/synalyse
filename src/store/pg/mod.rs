@@ -55,11 +55,11 @@ pub(crate) fn session_where(sql: &mut Sql, scope: &ProjectScope, range: &DayRang
         format!("s.anchor_at >= {} AND s.anchor_at < {}", sql.bind(range.start), sql.bind(range.end)),
     ];
     for (dim, value) in &filters.text {
-        let column = dim.column();
+        let read = dim.expression();
         if value.is_empty() {
-            clauses.push(format!("(s.{column} IS NULL OR s.{column} = '')"));
+            clauses.push(format!("({read} IS NULL OR {read} = '')"));
         } else {
-            clauses.push(format!("s.{column} = {}", sql.bind(value.clone())));
+            clauses.push(format!("{read} = {}", sql.bind(value.clone())));
         }
     }
     for (dim, value) in &filters.int {

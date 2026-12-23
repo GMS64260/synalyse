@@ -121,7 +121,7 @@ function card(one, { base, changed, memory, heading = null }) {
   }
   // Ce qui reste fermé dans ce lien se dit avant les réglages : le destinataire verrait une tuile vide.
   if (one.sensitive.length) {
-    box.append(h('h3', { text: 'Analyses à accepter' }), h('p', { class: 'hint', text: fr('Leurs réponses peuvent contenir ce que le site reçoit : une adresse de page, une campagne, une propriété. Le lien ne les montre qu’avec l’accord d’un administrateur de leur site ; si l’une d’elles change, elle se referme.') }),
+    box.append(h('h3', { text: 'Analyses à accepter' }), h('p', { class: 'hint', text: fr('Leurs réponses peuvent contenir ce que le site reçoit : une adresse de page, une campagne, une région, une ville, une propriété. Le lien ne les montre qu’avec l’accord d’un administrateur de leur site ; si l’une d’elles change, elle se referme.') }),
       h('ul', { class: 'share-list' }, one.sensitive.map((item) => h('li', {}, h('span', {}, h('a', { href: `#p/${item.project_id}/analyses?id=${item.insight_id}`, target: '_blank', rel: 'noopener', text: item.name }), h('small', { text: item.approved ? 'Montrée' : 'Non montrée' })),
         // L'accord se donne sur le site de l'analyse, qui n'est pas toujours celui de l'écran.
         item.approvable || item.approved ? h('button', { class: 'link', type: 'button', name: `lien.accord.${item.seal}`, text: item.approved ? 'Refermer' : 'Montrer', 'aria-label': fr(`${item.approved ? 'Refermer' : 'Montrer'} « ${item.name} »`), onclick: () => send(`/api/v1/projects/${item.project_id}/shares/${one.id}/approvals/${item.seal}`, { method: item.approved ? 'DELETE' : 'PUT' }) }) : null))));

@@ -127,6 +127,7 @@ ${salt ? "echo '2; 0 0 TABLE DATA public visitor_salts synalyse_owner'" : ''}
 `, { mode: 0o755 });
   await writeFile(join(data, 'recordings', '7', '0123456789abcdef.rec'), 'enregistrement', { mode: 0o600 });
   await writeFile(join(data, 'last-backup'), '2026-01-01T00:00:00Z\n');
+  await writeFile(join(data, 'geoip.mmdb'), 'base de localisation');
   const run = (args = [dest], extra = {}) => exec('sh', [new URL('../bin/backup', import.meta.url).pathname, ...args], {
     env: { PATH: `${tools}:${process.env.PATH}`, SYNALYSE_DATA_DIR: data, SYNALYSE_DATABASE_OWNER_URL: 'postgres://own:s3cret@db/s', ...extra },
   }).catch((e) => e);
@@ -146,7 +147,7 @@ test('bin/backup : instantané par liens durs, empreintes, last-backup, mot de p
     assert.match(sums.stdout, /base\.dump: OK/);
     const listing = (await exec('tar', ['-tf', join(folder, 'donnees.tar')])).stdout.split('\n');
     assert.ok(listing.includes('./recordings/7/0123456789abcdef.rec'), listing.join(' '));
-    assert.ok(!listing.some((f) => /last-backup|lost\+found|sauvegarde-en-cours/.test(f)), listing.join(' '));
+    assert.ok(!listing.some((f) => /last-backup|lost\+found|sauvegarde-en-cours|geoip/.test(f)), listing.join(' '));
     assert.ok(!(await readdir(b.data)).includes('.sauvegarde-en-cours'), 'instantané retiré');
     const stamp = (await readFile(join(b.data, 'last-backup'), 'utf8')).trim();
     assert.match(stamp, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);

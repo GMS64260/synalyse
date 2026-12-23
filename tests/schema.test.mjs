@@ -6,7 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { readFileSync, readdirSync } from 'node:fs';
-import { BROWSER, call, eventually, login, newProject, track } from './helpers.mjs';
+import { BROWSER, call, eventually, importEvents, login, newProject, track } from './helpers.mjs';
 
 const PSQL = process.env.SYNALYSE_TEST_PSQL?.split(' ').filter(Boolean);
 const CLI = process.env.SYNALYSE_TEST_CLI;
@@ -336,9 +336,9 @@ test('reprise : un utilisateur migré garde sa fiche, par l\'import comme par le
   assert.ok(person, 'utilisateur migré');
   const total = (await call('GET', `${root}/visitors`, { cookie })).body.total;
   const ts = Date.now() - 60_000;
-  const imported = await call('POST', `${root}/import`, { cookie, body: { events: [
+  const imported = await importEvents({ cookie }, project.id, [
     { ts, visitor: 'continuite', user: 'client-1', ua: BROWSER, u: 'https://demo.test/continuite', ti: 'Continuité' },
-  ] } });
+  ]);
   assert.deepEqual(imported.body, { accepted: 1, rejected: 0, duplicates: 0 });
   await track(project.public_key, [{ t: 'pageview', u: 'https://demo.test/continuite/traceur', ti: 'Traceur' }],
     { distinct: 'u:client-1', ua: `${BROWSER} Continuite/${Date.now()}` });
@@ -362,7 +362,7 @@ test('le rédacteur écrit le nouveau schéma par lots : uuid, acteur, identifia
     else if (kind === 2) events.push({ ...base, t: 'event', n: 'Achat', ti: 'Panier' });
     else events.push({ ...base, traits: { rang: i } });
   }
-  const res = await call('POST', `/api/v1/projects/${project.id}/import`, { cookie, body: { events } });
+  const res = await importEvents({ cookie }, project.id, events);
   assert.deepEqual(res.body, { accepted: 1200, rejected: 0, duplicates: 0 });
   const q = (text) => sqlOk(MAIN, SUPER, text);
   const p = project.id;
@@ -370,7 +370,7 @@ test('le rédacteur écrit le nouveau schéma par lots : uuid, acteur, identifia
   // Import : uuid v8 déterministe ; rejoué, l'import ne double rien.
   assert.equal(await q(`SELECT count(*) FROM events WHERE project_id = ${p} AND substr(uuid::text, 15, 1) <> '8'`), '0', 'uuid v8');
   const uuids = await q(`SELECT md5(string_agg(uuid::text, ',' ORDER BY ts, uuid)) FROM events WHERE project_id = ${p}`);
-  const replay = await call('POST', `/api/v1/projects/${project.id}/import`, { cookie, body: { events } });
+  const replay = await importEvents({ cookie }, project.id, events);
   assert.deepEqual(replay.body, { accepted: 0, rejected: 0, duplicates: 1200 });
   assert.equal(await q(`SELECT md5(string_agg(uuid::text, ',' ORDER BY ts, uuid)) FROM events WHERE project_id = ${p}`), uuids);
   assert.equal(await q(`SELECT string_agg(DISTINCT distinct_id, ',' ORDER BY distinct_id) FROM events WHERE project_id = ${p}`), 'lot-0,lot-1,lot-2');

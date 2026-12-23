@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process';
 import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { BASE, BROWSER, call, dayIn, login, newProject } from './helpers.mjs';
+import { BASE, BROWSER, call, dayIn, importEvents, login, newProject } from './helpers.mjs';
 
 const exec = promisify(execFile);
 const script = fileURLToPath(new URL('../bin/compare-matomo.mjs', import.meta.url));
@@ -36,10 +36,10 @@ test('la comparaison avec Matomo additionne les jours gardés, sources et pages 
 
   const [first, skipped, last] = [dateAgo(4), dateAgo(3), dateAgo(2)];
   const hit = (day, visitor, props) => ({ visitor, ts: Date.parse(`${day}T09:00:00Z`), u: 'https://demo.test/fr', ua: BROWSER, ...props });
-  const imported = await call('POST', `${root}/import`, { cookie, body: { events: [
+  const imported = await importEvents({ cookie }, project.id, [
     hit(first, 'a', { r: 'https://www.google.fr/' }), hit(first, 'a', { t: 'event', n: 'Acheter' }),
     hit(skipped, 'a', {}), hit(last, 'b', { u: 'https://demo.test/fr/?source=lettre' }),
-  ] } });
+  ]);
   assert.equal(imported.body.accepted, 4);
 
   const matomo = await fakeMatomo('jeton-matomo-essai', {

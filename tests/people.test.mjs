@@ -1,7 +1,7 @@
 // Visiteurs reconnus : rattachement de la visite anonyme, fiche, fil d'événements, rétention.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { BROWSER, call, eventually, login, newProject, newToken, track, dayIn } from './helpers.mjs';
+import { BROWSER, call, dayIn, eventually, importEvents, login, newProject, newToken, track } from './helpers.mjs';
 
 const page = (path, extra = {}) => ({ t: 'pageview', u: `https://demo.test${path}`, ...extra });
 
@@ -57,7 +57,7 @@ test('recherche, pagination et cloisonnement des fiches', async () => {
   const base = Date.UTC(2026, 8, 1, 10);
   const events = ['alice', 'alban', 'bob_50%'].map((user, i) => ({ ts: base + i * 3600000, visitor: `v${i}`, user, ua: BROWSER, t: 'pageview', u: 'https://demo.test/' }));
   events.push({ ts: base + 9 * 3600000, visitor: 'anonyme', ua: BROWSER, t: 'pageview', u: 'https://demo.test/' });
-  const imported = await call('POST', `/api/v1/projects/${project.id}/import`, { cookie, body: { events } });
+  const imported = await importEvents({ cookie }, project.id, events);
   assert.equal(imported.body.accepted, 4);
 
   const all = await call('GET', `/api/v1/projects/${project.id}/visitors`, { cookie });
@@ -108,7 +108,7 @@ test('rétention par semaine et par jour, sur des visites datées', async () => 
   }
   events.push({ ts: at(8), visitor: 'passant', ua: BROWSER, t: 'pageview', u: 'https://demo.test/' }); // anonyme : hors rétention
   events.sort((a, b) => a.ts - b.ts);
-  assert.equal((await call('POST', `/api/v1/projects/${project.id}/import`, { cookie, body: { events } })).body.accepted, events.length);
+  assert.equal((await importEvents({ cookie }, project.id, events)).body.accepted, events.length);
 
   const weekly = await call('GET', `/api/v1/projects/${project.id}/retention?from=2026-08-31&to=2026-09-13&unit=week`, { cookie });
   assert.equal(weekly.status, 200);

@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { API, BASE, BROWSER, call, login, newProject } from './helpers.mjs';
+import { API, BASE, BROWSER, call, importEvents, login, newProject } from './helpers.mjs';
 
 test('la description OpenAPI est servie sans authentification, identique à docs/openapi.json', async () => {
   const res = await fetch(`${BASE}/api/v1/openapi.json`);
@@ -91,7 +91,7 @@ test('pagination par curseur des personnes et de leur fil : rien de perdu ni de 
   const events = ['a', 'b', 'c', 'd', 'e'].map((u, i) => ({ ts, visitor: `v${i}`, user: `egal-${u}`, ua: BROWSER, t: 'pageview', u: 'https://demo.test/' }));
   events.push({ ts: ts - 60000, visitor: 'v9', user: 'avant', ua: BROWSER, t: 'pageview', u: 'https://demo.test/' });
   for (let i = 0; i < 6; i += 1) events.push(page('', i));
-  const imported = await call('POST', `${API}/projects/${project.id}/import`, { cookie, body: { events } });
+  const imported = await importEvents({ cookie }, project.id, events);
   assert.equal(imported.body.accepted, events.length);
 
   const read = async (path, key, limit) => {

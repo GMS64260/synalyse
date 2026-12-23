@@ -68,7 +68,7 @@ test('des événements espacés de plus de trente minutes ouvrent une nouvelle s
   const { token } = await newToken(cookie, project.id, 'ingest');
   const t0 = Date.parse('2026-11-10T09:00:00Z');
   const at = (minutes) => ({ ts: t0 + minutes * 60000, visitor: 'a', ua: 'Mozilla/5.0 Chrome/130', u: 'https://demo.test/' + minutes });
-  const res = await call('POST', `/api/v1/projects/${project.id}/import`, { token, body: { events: [at(0), at(29), at(59), at(90), at(95)] } });
+  const res = await importEvents({ token }, project.id, [at(0), at(29), at(59), at(90), at(95)]);
   assert.deepEqual(res.body, { accepted: 5, rejected: 0, duplicates: 0 });
   const s = await call('GET', `/api/v1/projects/${project.id}/stats/summary?from=2026-11-10&to=2026-11-10`, { cookie });
   // 0, 29 et 59 minutes s'enchaînent (écarts de 29 et 30 min) ; 90 est à 31 min de 59.
@@ -77,7 +77,7 @@ test('des événements espacés de plus de trente minutes ouvrent une nouvelle s
   assert.equal(s.body.pageviews, 5);
 
   // Un second envoi, plus tard, prolonge la session trouvée en base et non en mémoire seulement.
-  await call('POST', `/api/v1/projects/${project.id}/import`, { token, body: { events: [at(110)] } });
+  await importEvents({ token }, project.id, [at(110)]);
   const again = await call('GET', `/api/v1/projects/${project.id}/stats/summary?from=2026-11-10&to=2026-11-10`, { cookie });
   assert.equal(again.body.sessions, 2);
   assert.equal(again.body.pageviews, 6);
@@ -98,12 +98,12 @@ test('l\'import écarte les événements invalides et les domaines non autorisé
   const project = await newProject(cookie);
   const { token } = await newToken(cookie, project.id, 'ingest');
   const base = { ts: Date.parse('2026-11-10T09:00:00Z'), visitor: 'a', ua: 'Mozilla/5.0 Chrome/130' };
-  const res = await call('POST', `/api/v1/projects/${project.id}/import`, { token, body: { events: [
+  const res = await importEvents({ token }, project.id, [
     { ...base, u: 'https://demo.test/ok' },
     { ...base, u: 'https://autre-site.test/' },
     { ...base, u: 'javascript:alert(1)' },
     { ...base, u: 'https://demo.test/', t: 'event' },
-  ] } });
+  ]);
   assert.deepEqual(res.body, { accepted: 1, rejected: 3, duplicates: 0 });
 });
 
@@ -113,7 +113,7 @@ test('un import de forme inattendue est refusé entier, avec le rang de l\'évé
   const { token } = await newToken(cookie, project.id, 'ingest');
   const base = { ts: Date.parse('2026-11-10T09:00:00Z'), visitor: 'a', ua: 'Mozilla/5.0 Chrome/130', u: 'https://demo.test/' };
   const events = [base, base, { ...base, ts: 'x'.repeat(5000) }, base];
-  const res = await call('POST', `/api/v1/projects/${project.id}/import`, { token, body: { events } });
+  const res = await importEvents({ token }, project.id, events);
   assert.equal(res.status, 422, JSON.stringify(res.body));
   assert.equal(res.body.error.code, 'invalid_body');
   assert.match(res.body.error.message, /événement n° 3 : /);

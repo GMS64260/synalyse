@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { BASE, BROWSER, call, dayIn, login, newProject, newToken, siteOverview } from './helpers.mjs';
+import { BASE, BROWSER, call, dayIn, importEvents, login, newProject, newToken, siteOverview } from './helpers.mjs';
 
 const cli = process.env.SYNALYSE_TEST_CLI;
 const exec = promisify(execFile);
@@ -43,11 +43,11 @@ test('les rapports Matomo suivent le contrat d’une intégration existante et r
   const day = dateAgo(2);
   const start = Date.parse(`${day}T09:00:00Z`);
   const item = (seconds, props = {}) => ({ visitor: 'a', ts: start + seconds * 1000, u: 'https://demo.test/fr', ua: BROWSER, ...props });
-  const imported = await call('POST', `${root}/import`, { cookie, body: { events: [
+  const imported = await importEvents({ cookie }, project.id, [
     item(0, { r: 'https://www.google.fr/' }),
     item(30, { t: 'event', n: 'Acheter', p: { category: 'Clic' } }),
     item(60, { t: 'event', n: 'outlink', p: { target_host: 'example.com' } }),
-  ] } });
+  ]);
   assert.equal(imported.body.accepted, 3);
   const range = { idSite, period: 'range', date: 'last7' };
   const read = (method, fields) => matomo(method, token, { ...range, ...fields });
@@ -91,7 +91,7 @@ test('la purge conserve les rapports, retire les détails et refuse de rouvrir u
     { user: 'actif', visitor: 'b', ts: day(newer), u: 'https://demo.test/recente', ua: BROWSER },
   ];
   const patch = (body) => call('PATCH', root, { cookie, body });
-  const data = (events) => call('POST', `${root}/import`, { cookie, body: { events } });
+  const data = (events) => importEvents({ cookie }, project.id, events);
   assert.equal((await patch({ matomo_site_id: idSite, audience_retention_days: 0 })).status, 400);
   assert.equal((await data(events)).body.accepted, 4);
   assert.equal((await patch({ matomo_site_id: idSite, audience_retention_days: 2 })).body.audience_retention_days, 2);

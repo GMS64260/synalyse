@@ -2,13 +2,13 @@
 // heure pour une période en cours, et rien d'un site que l'appelant ne peut pas ouvrir.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { BROWSER, call, dayIn, eventually, login, newProject, newToken, track } from './helpers.mjs';
+import { BROWSER, call, dayIn, eventually, importEvents, login, newProject, newToken, track } from './helpers.mjs';
 
 const RANGE = 'from=2026-11-08&to=2026-11-14';
 const page = (ts, visitor, path = '/') => ({ ts, visitor, ua: BROWSER, u: `https://demo.test${path}` });
 
 async function load(cookie, project, events) {
-  const res = await call('POST', `/api/v1/projects/${project.id}/import`, { cookie, body: { events } });
+  const res = await importEvents({ cookie }, project.id, events);
   assert.equal(res.body.accepted, events.length, JSON.stringify(res.body));
 }
 

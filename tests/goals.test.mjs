@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { call, login, newProject, newToken } from './helpers.mjs';
+import { call, importEvents, login, newProject, newToken } from './helpers.mjs';
 
 test('les objectifs distinguent les déclenchements des visites converties et appliquent les filtres', async () => {
   const cookie = await login();
@@ -27,7 +27,7 @@ test('les objectifs distinguent les déclenchements des visites converties et ap
     item('b', 10, '/merci-suivant', {}, 'https://www.google.fr/'),
     item('b', 13, '/merci-suivant', { t: 'event', n: 'matomo_goal', p: { goal_id: 42 } }),
   ];
-  assert.equal((await call('POST', `${base}/import`, { cookie, body: { events } })).body.accepted, 5);
+  assert.equal((await importEvents({ cookie }, project.id, events)).body.accepted, 5);
   const read = (suffix = '', auth = { cookie }) => call('GET', `${base}/goals/report?${range}${suffix}`, auth);
   const report = await read();
   assert.equal(report.status, 200);

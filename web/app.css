@@ -743,6 +743,17 @@ div.rec:hover { background: none; }
 .crowd li > a:first-child span, .crowd .fig { color: var(--granit); font-size: 14px; }
 .crowd-more { display: flex; flex-wrap: wrap; gap: 4px 18px; }
 .crowd-open { padding: 0 20px 12px; }
+.contrasts { list-style: none; margin: 0; padding: 0; }
+.contrasts:empty { display: none; }
+.contrasts li { display: grid; grid-template-columns: minmax(0, 1fr) 160px; gap: 4px 20px; align-items: center; padding: 11px 0; border-top: 1px solid var(--schiste); }
+.contrast-said { display: grid; gap: 1px; min-width: 0; }
+.contrast-said strong { overflow-wrap: anywhere; }
+.contrast-said span { color: var(--granit); font-size: 15px; }
+.contrast-bars { display: grid; gap: 4px; }
+.contrast-bar { display: block; height: 8px; border-radius: 3px; background: var(--neve); overflow: hidden; }
+.contrast-bar i { display: block; height: 100%; background: var(--granit); opacity: 0.55; }
+.contrast-bar i.own { background: var(--serie); opacity: 1; }
+.contrast-acts { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 0 18px; }
 .dialog::backdrop { background: rgba(15, 21, 30, 0.45); }
 .dialog-form { margin: 0; padding: 22px 24px; grid-template-columns: minmax(0, 1fr); }
 .dialog h2 { font-size: 20px; letter-spacing: -0.02em; line-height: 1.25; overflow-wrap: anywhere; }
@@ -860,6 +871,7 @@ textarea.field { font: inherit; line-height: 1.5; resize: vertical; padding: 10p
 @media (max-width: 600px) {
   .crowd li { display: flex; flex-wrap: wrap; }
   .crowd li > a:first-child { flex: 1 1 100%; }
+  .contrasts li { grid-template-columns: minmax(0, 1fr); }
   .tiles { grid-template-columns: minmax(0, 1fr); }
   .tile, .tile.w2, .tile.w4, .tile.w6 { grid-column: 1; }
   .board-bar { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }

@@ -439,6 +439,17 @@ pub struct Stop {
     pub ts: i64,
 }
 
+/// Une visite ou une personne entrée, et ce qu'elle a parcouru : de sa première étape à la dernière si elle va au bout.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Trace {
+    pub who: i64,
+    /// Visite de sa première étape.
+    pub visit: i64,
+    pub from: i64,
+    /// Instant de la dernière étape ; None si elle s'arrête avant.
+    pub until: Option<i64>,
+}
+
 /// Des personnes à retrouver : celles que compte un nombre.
 #[derive(Debug, Clone, Copy)]
 pub struct Seek {
@@ -469,6 +480,8 @@ pub struct Outcome {
     pub valued_at: Vec<u64>,
     /// Vide si aucune étape n'est choisie.
     pub stops: Vec<Stop>,
+    /// Toutes les entrées de l'ensemble, si on les a demandées ([`Calculator::tracing`]).
+    pub traces: Vec<Trace>,
     /// Visiteurs retrouvés, plusieurs fois peut-être ([`Calculator::seeking`]).
     pub found: Vec<i64>,
     /// D'autres valeurs existent, qui ne sont ni montrées ni dans le reste ([`Attribution::Every`]).
@@ -497,10 +510,14 @@ pub struct Calculator {
     /// Étape dont on veut savoir qui s'y arrête.
     stop: Option<usize>,
     stops: Vec<Stop>,
+    /// Au plus combien d'entrées retenir.
+    trace: usize,
+    traces: Vec<Trace>,
     seek: Option<Seek>,
     found: Vec<i64>,
     more: bool,
     current: Option<(i64, bool)>,
+    who: i64,
     visitor: i64,
     seq: u32,
     unit: Unit,
@@ -527,10 +544,13 @@ impl Calculator {
             valued_at: vec![0; rules.steps],
             stop: None,
             stops: Vec::new(),
+            trace: 0,
+            traces: Vec::new(),
             seek: None,
             found: Vec::new(),
             more: false,
             current: None,
+            who: 0,
             visitor: 0,
             seq: 0,
             unit: Unit::default(),
@@ -560,6 +580,12 @@ impl Calculator {
         self
     }
 
+    /// Retient aussi le parcours de ce nombre d'entrées.
+    pub fn tracing(mut self, most: usize) -> Self {
+        self.trace = most;
+        self
+    }
+
     /// Retient aussi qui compte dans ce nombre : de l'ensemble, ou de la première valeur d'une répartition s'il y en a une.
     pub fn seeking(mut self, seek: Option<Seek>) -> Self {
         self.seek = seek;
@@ -576,7 +602,7 @@ impl Calculator {
         if !hit.known {
             return;
         }
-        self.visitor = hit.visitor;
+        (self.who, self.visitor) = (hit.who, hit.visitor);
         self.seq += 1;
         let mut unit = std::mem::take(&mut self.unit);
         self.advance(&mut unit, hit);
@@ -718,6 +744,10 @@ impl Calculator {
         if let Some(Place { visit, ts, .. }) = steps.last().filter(|_| self.stop == Some(steps.len() - 1)) {
             self.stops.push(Stop { visit: *visit, ts: *ts });
         }
+        if self.traces.len() < self.trace {
+            let until = steps.get(self.rules.steps - 1).map(|last| last.ts);
+            self.traces.push(Trace { who: self.who, visit: steps[0].visit, from: steps[0].ts, until });
+        }
         let open = self.rules.window.zip(last).is_some_and(|(window, last)| last + window > self.now);
         self.running += u64::from(open && steps.len() < self.rules.steps);
         let (from, to) = self.rules.timing;
@@ -816,6 +846,7 @@ impl Calculator {
             running: self.running,
             valued_at: self.valued_at,
             stops: self.stops,
+            traces: self.traces,
             found: self.found,
             more: self.more,
         }

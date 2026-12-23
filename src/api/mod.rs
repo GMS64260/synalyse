@@ -97,6 +97,7 @@ pub fn router() -> Router<AppState> {
         .route("/projects/{project_id}/insights/preview", post(insights::preview))
         .route("/projects/{project_id}/insights/next", post(insights::next))
         .route("/projects/{project_id}/insights/people", post(insights::behind))
+        .route("/projects/{project_id}/insights/contrast", post(insights::contrast))
         .route("/projects/{project_id}/insights/catalog/events", get(insights::events))
         .route("/projects/{project_id}/insights/catalog/properties", get(insights::properties))
         .route("/projects/{project_id}/insights/catalog/values", get(insights::values))

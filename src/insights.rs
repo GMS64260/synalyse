@@ -13,6 +13,7 @@ use serde::Serialize;
 use tokio_postgres::GenericClient;
 use utoipa::ToSchema;
 
+use crate::analysis::contrast::{Among, Contrast};
 use crate::analysis::formula::Formula;
 use crate::analysis::insight::{self, Condition, Query, What, letters};
 use crate::analysis::interval::{Buckets, Interval};
@@ -27,6 +28,7 @@ use crate::exempt;
 use crate::report;
 use crate::store::pg::behind::{self, Crowd, Who};
 use crate::store::pg::cohorts::{self, Cohorts};
+use crate::store::pg::contrasts;
 use crate::store::pg::goals::{self, Goal};
 use crate::store::pg::journeys::{self, Next, Reading};
 use crate::store::pg::trends::{self, Drawn, Frame, Kept, Line};
@@ -877,7 +879,7 @@ impl Plan {
     /// Ce que demande un entonnoir, sans rien de particulier.
     fn reading<'a>(&'a self, funnel: &'a Funnel) -> Reading<'a> {
         let (goals, now, tracked) = (&self.goals[..], self.now, self.tracked());
-        Reading { funnel, goals, labels: None, now, stop: None, tracked, seek: None }
+        Reading { funnel, goals, labels: None, now, stop: None, tracked, trace: 0, seek: None }
     }
 
     /// Où vont ceux qui s'arrêtent à l'étape de ce rang ; null si la définition n'est pas un entonnoir.
@@ -888,6 +890,19 @@ impl Plan {
         let frame = Frame { by: &[], ..self.frame(self.range(self.span)?, self.buckets(self.span), kept) };
         let asked = Reading { stop: Some(rank), ..self.reading(funnel) };
         journeys::next(client, &self.scope, &frame, &asked).await.map(Some)
+    }
+
+    /// Ce qui distingue ceux qui vont au bout ; null si la définition n'est pas un entonnoir.
+    pub async fn contrast(
+        &self,
+        client: &impl GenericClient,
+        among: Among,
+        event: &str,
+    ) -> Result<Option<Contrast>, AppError> {
+        let Query::Funnel(funnel) = &self.query else { return Ok(None) };
+        let kept = trends::kept(client, &self.scope).await?;
+        let frame = Frame { by: &[], ..self.frame(self.range(self.span)?, self.buckets(self.span), kept) };
+        contrasts::read(client, &self.scope, &frame, &self.reading(funnel), (among, event)).await.map(Some)
     }
 
     async fn funnel(&self, client: &impl GenericClient, funnel: &Funnel, kept: Kept) -> Result<Answer, AppError> {

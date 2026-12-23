@@ -5,6 +5,7 @@ pub mod audience;
 pub mod behind;
 pub mod catalog;
 pub mod cohorts;
+pub mod contrasts;
 pub mod erase;
 pub mod goals;
 pub mod journeys;

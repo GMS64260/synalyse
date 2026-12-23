@@ -5,6 +5,7 @@
 //! `formula` les calculs entre séries, et `pattern` les motifs de ses conditions. `board` décrit un tableau de bord.
 
 pub mod board;
+pub mod contrast;
 pub mod formula;
 pub mod funnel;
 pub mod insight;

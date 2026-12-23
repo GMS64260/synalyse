@@ -97,6 +97,7 @@ pub const PREFIX: &str = "/api/v1";
         super::insights::preview,
         super::insights::next,
         super::insights::behind,
+        super::insights::contrast,
         super::insights::events,
         super::insights::properties,
         super::insights::values,

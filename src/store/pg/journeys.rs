@@ -41,13 +41,15 @@ pub struct Reading<'a> {
     pub stop: Option<usize>,
     /// Avec [`Attribution::Every`], une personne a une suite par valeur : combien la mémoire permet d'en suivre.
     pub tracked: usize,
+    /// Au plus combien d'entrées suivre une à une.
+    pub trace: usize,
     /// Nombre dont on veut les personnes ; avec une répartition, celui de la seule valeur de `labels`.
     pub seek: Option<Seek>,
 }
 
 impl Reading<'_> {
     /// Fin de ce qui se lit. Une personne se suit jusqu'au bout du délai, mais jamais après l'instant de la lecture.
-    fn end(&self, frame: &Frame<'_>) -> DateTime<Utc> {
+    pub(super) fn end(&self, frame: &Frame<'_>) -> DateTime<Utc> {
         match self.funnel.across {
             Across::Visitor => horizon(frame.range.end, self.funnel).min(self.now),
             Across::Visit => frame.range.events_end(),
@@ -138,6 +140,17 @@ pub(super) fn entries(scan: &mut Scan<'_>, scope: &QueryContext, bounds: &str) -
     Ok(Some(format!("SELECT s.id FROM sessions s{people} WHERE {}", clauses.join(" AND "))))
 }
 
+/// Vrai si l'événement `e` remplit une des étapes, sans regarder ce qu'elle demande à la visite.
+pub(super) fn fits(scan: &mut Scan<'_>, funnel: &Funnel, goals: &[Option<Goal>]) -> Result<String, AppError> {
+    let bare = |one: &Series| {
+        let mut one = one.clone();
+        one.filters.retain(early);
+        one
+    };
+    let steps: Vec<Series> = funnel.series.iter().map(bare).collect();
+    Ok(format!("(({}) <> 0)", mask(scan, &steps.iter().collect::<Vec<_>>(), goals)?.text))
+}
+
 /// Un bit par série, sur l'événement `e`, et ce que vise au moins l'une d'elles. Les conditions sur la visite se
 /// vérifient après la jointure : `later` les rend, avec leur bit.
 struct Mask {
@@ -214,7 +227,7 @@ async fn pass(
     frame: &Frame<'_>,
     asked: &Reading<'_>,
 ) -> Result<(Vec<Vec<String>>, Calculator), AppError> {
-    let Reading { funnel, goals, labels, now, stop, tracked, seek } = *asked;
+    let Reading { funnel, goals, labels, now, stop, tracked, trace, seek } = *asked;
     let person = funnel.across == Across::Visitor;
     // La base ne sait pas quel chemin sera retenu : elle propose bien plus de valeurs qu'il n'en faut, et le calcul choisit.
     // Les premières se comptent en entier ; des autres, les seules entrées.
@@ -228,6 +241,7 @@ async fn pass(
         Calculator::new(rules, !person, values, frame.buckets.starts.len(), now.timestamp_millis(), scope.exempt)
             .watching(far)
             .seeking(seek)
+            .tracing(trace)
             .stopping(stop);
     if frame.buckets.void.len() == frame.buckets.starts.len() {
         return Ok((labels.map(<[_]>::to_vec).unwrap_or_default(), calculator));
@@ -269,7 +283,7 @@ async fn pass(
            JOIN sessions s ON s.id = e.session_id{people}
           WHERE {visits}",
         who = if person { "s.actor_id" } else { "s.id" },
-        visit = if stop.is_some() { "s.id" } else { "0::int8" },
+        visit = if stop.is_some() || trace > 0 { "s.id" } else { "0::int8" },
         known = if person { "s.identified" } else { "true" },
         mask = steps.after("e.mask"),
         barred = barred.after("e.barred"),

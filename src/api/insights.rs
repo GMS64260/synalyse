@@ -25,6 +25,7 @@ use super::cursor::{self, Cursor, List};
 use super::doc;
 use super::stats::project_scope;
 use crate::AppState;
+use crate::analysis::contrast::{Among, Contrast};
 use crate::analysis::insight::{self, Property, What};
 use crate::analysis::period::{Period, Preset, Span};
 use crate::analysis::point::Point;
@@ -140,6 +141,18 @@ pub struct Behind {
     /// Le nombre dont on veut les personnes.
     #[serde(default)]
     point: Point,
+}
+
+/// Entonnoir dont on veut savoir ce qui distingue ceux qui vont au bout.
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Contrasted {
+    query: insight::Query,
+    #[serde(default)]
+    among: Among,
+    /// Nom de l'événement dont on compare les propriétés, avec `among` à `event`.
+    #[serde(default)]
+    event: Option<String>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -811,6 +824,63 @@ pub async fn next(
     let key = report::key(&("next", plan.key(), rank));
     let asked = Asked { key, refresh, settled: plan.settled() };
     let work: Work<Option<Next>> = Box::new(move |client| Box::pin(async move { plan.next(client, rank).await }));
+    let body = state.reports.answer(&state.pool, org, asked, work).await?;
+    Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
+}
+
+#[utoipa::path(
+    post,
+    path = "/projects/{project_id}/insights/contrast",
+    operation_id = "insights_contrast",
+    tag = "analyses",
+    summary = "Ce qui distingue ceux qui vont au bout",
+    description = "Compare ceux qui vont au bout d'un entonnoir à ceux qui s'arrêtent en chemin : pages vues et événements \
+                   faits entre l'entrée et la dernière étape, traits de la visite, propriétés de la personne ou d'un \
+                   événement. Ne rend que les écarts d'au moins deux points que le hasard ne donnerait pas une fois sur \
+                   mille. La répartition de l'entonnoir n'y compte pas. Lire des propriétés demande le droit de voir les \
+                   personnes. Fermé sur un site mesuré sans bandeau (403).",
+    params(
+        ("project_id" = i64, Path, description = "Identifiant du projet"),
+        AnswerParams,
+        doc::FilterParams,
+    ),
+    request_body = Contrasted,
+    responses(
+        (status = 200, description = "Les écarts, du plus grand au plus petit.", body = Contrast),
+        (status = 400, description = "Définition, événement, période ou filtre invalide (`bad_request`).", body = ErrorBody),
+        (status = 503, description = "Calcul trop lourd (`too_heavy`), ou trop de calculs à la fois (`unavailable`).", body = ErrorBody),
+    ),
+    security(("session" = []), ("jeton" = ["read"]), ("jeton" = ["read_personal"]), ("jeton" = ["admin"]))
+)]
+pub async fn contrast(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(project): Path<i64>,
+    Query(params): Query<HashMap<String, String>>,
+    super::JsonBody(Contrasted { query, among, event }): super::JsonBody<Contrasted>,
+) -> Result<Response, AppError> {
+    let client = state.pool.get().await?;
+    let access =
+        authz::check(&**client, &principal, On::Project(project), Permission::ReadAnalytics, Resource::None).await?;
+    let query = query.checked().map_err(AppError::BadRequest)?;
+    if query.reads_people() || matches!(among, Among::Person | Among::Event) {
+        people(&**client, &principal, project, Resource::None).await?;
+    }
+    if query.kind() != "funnel" {
+        return Err(AppError::bad("« query » attendu : la définition d'un entonnoir."));
+    }
+    let event = event.unwrap_or_default();
+    if (among == Among::Event) == event.is_empty()
+        || event.contains('\0')
+        || event.chars().count() > insight::MAX_NAME_CHARS
+    {
+        return Err(AppError::bad("« event » attendu : le nom d'un événement, avec « among » à « event » seulement."));
+    }
+    let (org, plan, refresh) = planned(client, access, query, &params).await?;
+    let key = report::key(&("contrast", plan.key(), among, &event));
+    let asked = Asked { key, refresh, settled: plan.settled() };
+    let work: Work<Option<Contrast>> =
+        Box::new(move |client| Box::pin(async move { plan.contrast(client, among, &event).await }));
     let body = state.reports.answer(&state.pool, org, asked, work).await?;
     Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
 }

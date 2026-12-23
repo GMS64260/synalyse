@@ -10,6 +10,7 @@ Une analyse répond à une question sur un site : combien de commandes par semai
 | `GET …/insights/{insight_id}/report` | Calcule une analyse enregistrée |
 | `POST …/insights/next?step=B` | Où vont ensuite ceux qui s'arrêtent à une étape d'un [entonnoir](#entonnoirs) |
 | `POST …/insights/people` | [Les personnes](#les-personnes-derrière-un-nombre) que compte un nombre d'une analyse |
+| `POST …/insights/contrast` | [Ce qui distingue](#entonnoirs) ceux qui vont au bout d'un entonnoir |
 | `GET …/insights/catalog/events`, `…/properties`, `…/values` | Noms d'événements, de propriétés et valeurs que le site a envoyés, pour construire une définition |
 
 ## Cinq sortes d'analyse
@@ -134,6 +135,19 @@ Deux événements du même instant, fréquents après un import à la seconde, s
 **Répartition.** `attribution` dit d'où vient la valeur : de la première étape où elle est renseignée (`first`), de la dernière (`last`), d'une étape choisie (`step`, avec `at`), ou de toutes à la fois (`every` : une étape d'une autre valeur ne compte pas). Une propriété qui n'existe qu'à une étape tardive ne se connaît que chez ceux qui l'atteignent : le taux de ses valeurs est alors trop haut. `valued_at` dit combien tiennent leur valeur de chaque étape. Les valeurs montrées sont celles qui comptent le plus d'entrées ; les autres sont réunies, sauf avec `every`, où une même personne peut compter sous plusieurs : `more_values` dit alors que la liste est coupée. Une personne revenue sous une autre valeur entre aussi dans l'évolution de celle-ci : une ligne peut avoir des `entered` et aucune étape franchie.
 
 **Où vont-ils ensuite ?** `insights/next` prend la même définition et la lettre d'une étape, sauf la dernière. Parmi ceux qui s'y arrêtent, il donne les cinq pages les plus vues juste après dans la même visite, `others` pour le reste, et `left`, ceux dont la visite finit sans autre page. Sans ordre, une lettre désigne un nombre d'étapes faites : la première, ceux qui n'en ont fait qu'une. Fermé sur un site mesuré sans bandeau : la réponse dépend de l'étape suivante, et y mettre une page que presque personne n'a vue la trahirait.
+
+**Qu'est-ce qui distingue ceux qui vont au bout ?** `insights/contrast` compare ceux qui finissent à ceux qui s'arrêtent en chemin.
+
+    POST /api/v1/projects/{id}/insights/contrast
+    { "query": { "kind": "funnel", "series": [{ "page": "/panier" }, { "events": ["Commande"] }] }, "among": "actions" }
+
+- **`among`** dit ce qu'on compare : les pages vues et les événements faits en chemin (`actions`, par défaut), la visite où l'on entre (`visit` : canal, campagne, appareil, langue, page d'entrée…), les propriétés des personnes reconnues (`person`), ou celles d'un événement fait en chemin (`event`, que nomme le champ `event`).
+- **« En chemin »** va de l'entrée à la dernière étape ; pour qui s'arrête avant, à la fin de sa visite ou de son délai. Une page que tout le monde voit en partant y paraît donc plus fréquente chez ceux qui s'arrêtent. Ce qui remplit une étape de l'entonnoir ne se compare pas.
+- **Chaque ligne** donne combien l'ont, parmi les `done` qui vont au bout et les `lost` qui s'arrêtent. Quand deux valeurs d'un même trait se partagent tout le monde, une seule est rendue : l'autre est son reste.
+- **Seuls sortent les écarts d'au moins deux points que le hasard ne donnerait pas une fois sur mille** (test exact de Fisher). Quand on compare plus de cinquante choses, le seuil se resserre : moins d'une lecture sur vingt en montre une par erreur. `compared` dit combien l'ont été : les deux mille plus courantes, vues chez dix visites ou personnes au moins. Sous dix d'un côté, rien ne se compare.
+- Un écart n'est pas une cause : ceux qui lisent la page des tarifs voulaient peut-être déjà acheter.
+
+La répartition de l'entonnoir n'y compte pas. Fermé sur un site mesuré sans bandeau.
 
 **Les routes `/funnels`** restent servies, avec leurs propres entonnoirs : par visite, dans l'ordre, sans délai. À la version 0.4.0, ceux qui existaient ont été copiés en analyses, sous le même numéro. Depuis, les deux listes vivent chacune de leur côté, et l'interface ne montre que les analyses. Un nom qui finit par « (à revoir) » signale une copie qui ne compte peut-être plus la même chose :
 

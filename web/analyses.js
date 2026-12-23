@@ -7,6 +7,7 @@ import {
 import { giveBack } from './chart.js';
 import { addToBoard } from './ajout.js';
 import { nextText, stepName } from './entonnoir.js';
+import { contrastDialog } from './contraste.js';
 import { ANY_ORDER, KIND_NAMES, LETTERS, NUMBERS, attributionOf, blankCondition, blankSeries, blankStep, canonical, draftOf, marksOf, onProperty, proposed, queryOf, titleOf, usualWindow, wavers } from './definition.js';
 import { entry, menu } from './dialogue.js';
 import { SESSION_KEYS, catalogue, conditionFields, formFields, suggestions } from './fields.js';
@@ -437,6 +438,8 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
     };
     /** Les personnes derrière un nombre de cette réponse. */
     const crowd = seesPeople ? (point) => peopleDialog(ctx, view, queryOf(source).query, point, fileName(name.trim() || titleOf(source, goals)) || 'analyse') : null;
+    /** Ce qui distingue ceux qui vont au bout de cet entonnoir. */
+    const contrast = view.funnel && !exempt && view.funnel.whole.reached[0] ? () => contrastDialog(ctx, queryOf(source).query, { unit: view.funnel.unit, people: seesPeople, events: known.events, split: (one) => { draft.by = [one]; draft.limit ||= 5; open = true; touched('par.0', { shape: true, focus: 'par.0' }); } }) : null;
     /** Le nombre que montre ce point du graphique. */
     const pointAt = (step, line) => {
       if (view.retention) return { step: step + view.retention.from, ...(line?.labels.length ? { labels: line.labels } : {}) };
@@ -456,7 +459,9 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
     present(
       draft.look.chart === 'number' ? null : figures(view), chart,
       h('p', { class: 'hint pad', text: legendText(view) }),
-      crowd ? h('div', { class: 'row-actions crowd-open' }, h('button', { class: 'btn quiet', type: 'button', name: 'personnes', text: 'Voir les personnes', onclick: () => crowd(lastRead === null || view.look.chart === 'table' ? {} : pointAt(lastRead, null)) })) : null,
+      crowd || contrast ? h('div', { class: 'row-actions crowd-open' },
+        crowd ? h('button', { class: 'btn quiet', type: 'button', name: 'personnes', text: 'Voir les personnes', onclick: () => crowd(lastRead === null || view.look.chart === 'table' ? {} : pointAt(lastRead, null)) }) : null,
+        contrast ? h('button', { class: 'btn quiet', type: 'button', name: 'distinguer', text: 'Qu’est-ce qui distingue ceux qui vont au bout ?', onclick: contrast }) : null) : null,
       table, detailTable(view),
       read.length ? h('ul', { class: 'notes' }, read.map((text) => h('li', { text }))) : null,
       h('p', { class: 'hint pad' }, `Calculé à ${new Intl.DateTimeFormat('fr-FR', { hour: '2-digit', minute: '2-digit' }).format(new Date(answer.computed_at))}. `,

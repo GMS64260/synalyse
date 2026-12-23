@@ -30,19 +30,17 @@ pub async fn each_event(
     scope: &QueryContext,
     range: &DayRange,
     filters: &Filters,
-    pageviews_only: bool,
     mut each: impl FnMut(&EventHit),
 ) -> Result<(), AppError> {
     let mut sql = Sql::new();
     let filter = session_where(&mut sql, scope, range, filters);
     let lower = sql.bind(range.start);
     let upper = sql.bind(range.events_end());
-    let only = if pageviews_only { format!("AND e.name = '{PAGEVIEW}'") } else { String::new() };
     sql.text = format!(
         "SELECT e.session_id, s.actor_id, e.name, e.path, (EXTRACT(EPOCH FROM e.ts) * 1000)::bigint
            FROM events e
            JOIN sessions s ON s.project_id = e.project_id AND s.id = e.session_id
-          WHERE {filter} AND e.ts >= {lower} AND e.ts < {upper} {only}
+          WHERE {filter} AND e.ts >= {lower} AND e.ts < {upper}
           ORDER BY e.session_id, e.ts, e.uuid"
     );
     let rows = client.query_raw(&sql.text, sql.refs()).await?;

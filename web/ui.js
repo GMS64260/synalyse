@@ -69,7 +69,8 @@ export async function api(path, { method = 'GET', body, signal, headers = {} } =
 
 /** Sous ce nombre, un pourcentage trompe : de 2 à 3 visites, « +50 % » ne dit rien. */
 const FEW = 30;
-const ROUNDED_FEW = 100;
+/** Et sous celui-ci, quand les nombres sont à la dizaine. */
+export const ROUNDED_FEW = 100;
 
 /**
  * Écart entre deux valeurs, tel qu'il se lit : { text, tone }, ou null s'il n'y en a pas à dire.

@@ -90,7 +90,7 @@ function bar(row, i, color) {
 
 /** Une barre par étape ; répartie, une par valeur, chacune rapportée à ses propres entrées. `after(rang)` : ce qui
  *  suit une étape où l'on s'arrête. */
-export function stepsChart(view, { after = null } = {}) {
+export function stepsChart(view, { after = null, ways = null } = {}) {
   const { funnel, split, answer } = view;
   const { whole, names, unit, say, rate } = funnel;
   // Une valeur peut n'avoir que des entrées à certaines dates, et aucune étape : elle ne sert qu'à l'évolution.
@@ -103,10 +103,10 @@ export function stepsChart(view, { after = null } = {}) {
     return h('li', { class: 'funnel-step' },
       h('div', { class: 'funnel-head' },
         h('span', { class: 'funnel-name' }, h('span', { class: 'funnel-index', 'aria-hidden': 'true', text: String(i + 1) }), h('span', { text: name })),
-        h('span', { class: 'funnel-figures' }, h('strong', { text: say(whole.reached[i]) }), ` ${whole.reached[i] >= 2 || !told ? unit[1] : unit[0]}`,
+        h('span', { class: 'funnel-figures' }, h('span', {}, h('strong', { text: say(whole.reached[i]) }), ` ${whole.reached[i] >= 2 || !told ? unit[1] : unit[0]}`,
           i && told && whole.reached[0] ? h('span', { text: ` · ${share(part(whole.reached[i], whole.reached[0]), answer.rounded)} du début` }) : null,
           i > 1 && told && whole.reached[i - 1] ? h('span', { text: ` · ${share(part(whole.reached[i], whole.reached[i - 1]), answer.rounded)} de l’étape d’avant` }) : null,
-          known(middle) ? h('span', { text: ` · ${lasted(middle)} en médiane` }) : null)),
+          known(middle) ? h('span', { text: ` · ${lasted(middle)} en médiane` }) : null), ways && whole.reached[i] ? ways(i) : null)),
       bars.length ? h('ul', { class: 'funnel-values' }, bars.map((row) => h('li', {}, h('span', { class: 'name', text: row.name }), bar(row, i, row.color),
         h('span', { class: 'num', text: `${say(row.reached[i])} · ${rate(row.reached[i], row.reached[0])}` })))) : bar(whole, i, null),
       few ? h('p', { class: 'funnel-drop', text: 'Moins de cinq visiteurs vont plus loin.' }) : drop > 0 ? h('p', { class: 'funnel-drop' }, h('strong', { text: count(drop, 'abandon', 'abandons') }),

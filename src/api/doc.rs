@@ -24,13 +24,14 @@ use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use utoipa::openapi::schema::AdditionalProperties;
 use utoipa::openapi::security::{ApiKey, ApiKeyValue, HttpAuthScheme, HttpBuilder, SecurityScheme};
-use utoipa::openapi::{ContentBuilder, Ref, RefOr, ResponseBuilder};
+use utoipa::openapi::{ContentBuilder, Ref, RefOr, ResponseBuilder, Schema};
 use utoipa::{IntoParams, Modify, OpenApi, ToSchema};
 
 use super::stats::DayPoint;
 use crate::analysis::funnel::{FunnelResult, StepDef};
-use crate::analysis::paths::PathsResult;
+use crate::analysis::walk::PathsResult;
 use crate::authz::{self, Role};
 use crate::error::ErrorCode;
 use crate::recording::RecordingSettings;
@@ -140,7 +141,7 @@ pub const PREFIX: &str = "/api/v1";
         openapi,
     ),
     components(schemas(ErrorCode)),
-    modifiers(&Security, &Prefix),
+    modifiers(&Security, &Strict, &Prefix),
     tags(
         (name = "compte", description = "Connexion, déconnexion, compte courant."),
         (name = "organisations", description = "Réglages, journal d'audit, accès du support, état du service."),
@@ -206,6 +207,26 @@ impl Modify for Security {
                     .build(),
             ),
         );
+    }
+}
+
+/// Ferme les formes dont le serveur refuse un champ de trop, mais que leur `enum` ne dit pas : elles se lisent par une
+/// structure à part (`#[serde(try_from)]`).
+struct Strict;
+
+impl Modify for Strict {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        let schemas = &mut openapi.components.get_or_insert_with(Default::default).schemas;
+        for name in ["PathsStage", "InsightPointStage"] {
+            let Some(RefOr::T(Schema::OneOf(forms))) = schemas.get_mut(name) else {
+                unreachable!("{name} a plusieurs formes");
+            };
+            for form in &mut forms.items {
+                if let RefOr::T(Schema::Object(form)) = form {
+                    form.additional_properties = Some(Box::new(AdditionalProperties::FreeForm(false)));
+                }
+            }
+        }
     }
 }
 
@@ -940,6 +961,16 @@ mod tests {
 
     fn spec() -> Value {
         serde_json::to_value(document()).unwrap()
+    }
+
+    /// Le serveur refuse un champ de trop dans une étape de parcours : le schéma le dit aussi.
+    #[test]
+    fn a_stage_of_a_path_is_closed() {
+        let schemas = &spec()["components"]["schemas"];
+        for name in ["PathsStage", "InsightPointStage"] {
+            let forms = schemas[name]["oneOf"].as_array().unwrap();
+            assert!(forms.iter().all(|form| form["additionalProperties"] == false), "{name}");
+        }
     }
 
     /// Routes du routeur de l'API, lues dans `api::router` : (méthode, adresse, module, fonction).

@@ -211,6 +211,11 @@ impl Grid {
         }
     }
 
+    /// Faux si ce pas n'a pas commencé pour cette cohorte, ou si l'on n'en sait rien.
+    pub fn knows(&self, cohort: usize, column: usize) -> bool {
+        self.cell(cohort, column) != Cell::Void
+    }
+
     /// Combien de cases de chaque cohorte sont finies, en partant du départ.
     pub fn done(&self) -> Vec<usize> {
         let done = |cohort| (0..=self.columns).take_while(|column| self.cell(cohort, *column) == Cell::Done).count();
@@ -263,7 +268,7 @@ impl Table {
 
     /// Cases de chaque cohorte ; null pour un pas qui n'a pas commencé.
     pub fn known_cells(&self, grid: &Grid) -> Vec<Vec<Option<u64>>> {
-        let known = |cohort, column, count| (grid.cell(cohort, column) != Cell::Void).then_some(count);
+        let known = |cohort, column, count| grid.knows(cohort, column).then_some(count);
         let row = |(cohort, row): (usize, &Vec<u64>)| {
             row.iter().enumerate().map(|(column, count)| known(cohort, column, *count)).collect()
         };

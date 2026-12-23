@@ -54,8 +54,10 @@ pub struct Hit {
     /// Qui franchit les étapes : une visite, ou une personne.
     pub who: i64,
     pub visitor: i64,
-    /// Visite de l'événement, lue pour [`Outcome::stops`] seulement.
+    /// Visite de l'événement, et de quoi le reconnaître parmi ceux du même instant : lus pour [`Outcome::stops`] et
+    /// [`Outcome::traces`] seulement.
     pub visit: i64,
+    pub event: i64,
     /// Faux : un anonyme, qu'on ne reconnaît pas d'un jour à l'autre. Il se compte à part.
     pub known: bool,
     pub ts: i64,
@@ -74,10 +76,13 @@ pub struct Hit {
 struct Place {
     ts: i64,
     visit: i64,
+    event: i64,
     /// Ordre de lecture : deux événements peuvent avoir le même instant.
     seq: u32,
     rank: u16,
     blank: bool,
+    /// Rang de la série franchie, sans ordre : ce n'est pas toujours celui de l'étape.
+    series: u8,
 }
 
 /// Événements qui ont validé les premières étapes, dans l'ordre.
@@ -179,7 +184,8 @@ impl Machine {
         if self.barred.last().is_some_and(|(ts, ..)| *ts != hit.ts) {
             self.judge(rules);
         }
-        let place = Place { ts: hit.ts, visit: hit.visit, seq, rank: hit.rank as u16, blank: hit.blank };
+        let Hit { ts, visit, event, blank, .. } = *hit;
+        let place = Place { ts, visit, event, seq, rank: hit.rank as u16, blank, series: 0 };
         match rules.order {
             Order::Loose => self.loose(rules, hit, place, start),
             Order::Strict => self.strict(rules, hit, place, start),
@@ -335,6 +341,7 @@ impl Machine {
                 continue;
             }
             for rank in (0..rules.steps).filter(|rank| hit.mask >> rank & 1 == 1 && set >> rank & 1 == 0) {
+                let place = Place { series: rank as u8, ..place };
                 let (old, path) = (&mut self.sets[set | 1 << rank], path.and(place));
                 if old.len == 0 || path.starts_after(old) {
                     *old = path;
@@ -432,12 +439,39 @@ pub struct Reading {
     pub converted: Vec<u64>,
 }
 
-/// Quelqu'un qui s'arrête à l'étape choisie, et l'instant où il l'a franchie.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Stop {
-    pub visit: i64,
-    pub ts: i64,
+/// Une étape où l'on veut savoir qui passe.
+#[derive(Debug, Clone, Copy)]
+pub struct Halt {
+    pub step: usize,
+    /// Seulement ceux qui s'y arrêtent.
+    pub missed: bool,
 }
+
+/// L'événement qui franchit une étape.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pass {
+    pub ts: i64,
+    pub event: i64,
+    /// Rang de la série franchie : celui de l'étape, sauf dans un entonnoir sans ordre.
+    pub series: u8,
+}
+
+/// Quelqu'un qui passe par l'étape choisie ([`Halt`]), et quand.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stop {
+    pub who: i64,
+    pub visitor: i64,
+    /// Visite où il la franchit.
+    pub visit: i64,
+    pub at: Pass,
+    /// L'étape d'avant ; None pour la première.
+    pub before: Option<Pass>,
+    /// Étapes d'avant ces deux-là qui ont eu lieu au même instant que l'une d'elles, dans l'ordre du chemin.
+    pub near: Box<[i64]>,
+}
+
+/// Passages retenus, au plus : 28 Mio. Un de plus dit qu'il en reste.
+pub const MOST_STOPS: usize = 300_000;
 
 /// Une visite ou une personne entrée, et ce qu'elle a parcouru : de sa première étape à la dernière si elle va au bout.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -480,7 +514,8 @@ pub struct Outcome {
     pub valued_at: Vec<u64>,
     /// Vide si aucune étape n'est choisie.
     pub stops: Vec<Stop>,
-    /// Toutes les entrées de l'ensemble, si on les a demandées ([`Calculator::tracing`]).
+    /// Les entrées de l'ensemble, si on les a demandées ([`Calculator::tracing`]) ; avec un délai, celles qui l'ont eu en
+    /// entier : parmi les autres, on ne connaît que les plus rapides.
     pub traces: Vec<Trace>,
     /// Visiteurs retrouvés, plusieurs fois peut-être ([`Calculator::seeking`]).
     pub found: Vec<i64>,
@@ -507,8 +542,7 @@ pub struct Calculator {
     excluded: u64,
     running: u64,
     valued_at: Vec<u64>,
-    /// Étape dont on veut savoir qui s'y arrête.
-    stop: Option<usize>,
+    stop: Option<Halt>,
     stops: Vec<Stop>,
     /// Au plus combien d'entrées retenir.
     trace: usize,
@@ -574,9 +608,9 @@ impl Calculator {
         self
     }
 
-    /// Retient aussi qui s'arrête à l'étape de ce rang.
-    pub fn stopping(mut self, rank: Option<usize>) -> Self {
-        self.stop = rank;
+    /// Retient aussi qui passe par cette étape.
+    pub fn stopping(mut self, halt: Option<Halt>) -> Self {
+        self.stop = halt;
         self
     }
 
@@ -741,15 +775,34 @@ impl Calculator {
         if line > 0 {
             return;
         }
-        if let Some(Place { visit, ts, .. }) = steps.last().filter(|_| self.stop == Some(steps.len() - 1)) {
-            self.stops.push(Stop { visit: *visit, ts: *ts });
-        }
-        if self.traces.len() < self.trace {
-            let until = steps.get(self.rules.steps - 1).map(|last| last.ts);
-            self.traces.push(Trace { who: self.who, visit: steps[0].visit, from: steps[0].ts, until });
+        if let Some(Halt { step, missed }) = self.stop
+            && steps.len() > step
+            && (!missed || steps.len() == step + 1)
+            && self.stops.len() <= MOST_STOPS
+        {
+            let any = self.rules.order == Order::Any;
+            let pass = |rank: usize| {
+                let Place { ts, event, series, .. } = steps[rank];
+                Pass { ts, event, series: if any { series } else { rank as u8 } }
+            };
+            let (at, before) = (pass(step), step.checked_sub(1).map(pass));
+            let tied = |rank: &usize| {
+                let ts = steps[*rank].ts;
+                ts == at.ts || before.is_some_and(|before| rank + 1 < step && ts == before.ts)
+            };
+            let near = (0..step).filter(tied).map(|rank| steps[rank].event).collect();
+            self.stops.push(Stop { who: self.who, visitor: self.visitor, visit: steps[step].visit, at, before, near });
         }
         let open = self.rules.window.zip(last).is_some_and(|(window, last)| last + window > self.now);
         self.running += u64::from(open && steps.len() < self.rules.steps);
+        let traced = if self.rules.window.is_some() { &settled } else { &path };
+        if self.traces.len() < self.trace
+            && !traced.out
+            && let [first, ..] = traced.steps()
+        {
+            let until = traced.steps().get(self.rules.steps - 1).map(|last| last.ts);
+            self.traces.push(Trace { who: self.who, visit: first.visit, from: first.ts, until });
+        }
         let (from, to) = self.rules.timing;
         if steps.len() > to {
             self.timing.add(gap(from, to));

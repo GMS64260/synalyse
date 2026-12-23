@@ -4,10 +4,13 @@
 import { STEP_NAMES, propertyName, seriesName } from './answer.js';
 import { conditionsOf } from './entonnoir.js';
 import { displayLabel } from './labels.js';
+import { endsOf } from './parcours.js';
 import { USUAL_STEPS, returns } from './retention.js';
 import { count, cut, dayLabel, longYear, validDay } from './ui.js';
 
-export const KIND_NAMES = { trends: 'Tendances', stickiness: 'Assiduité', lifecycle: 'Cycle de vie', funnel: 'Entonnoir', retention: 'Rétention' };
+export const KIND_NAMES = { trends: 'Tendances', stickiness: 'Assiduité', lifecycle: 'Cycle de vie', funnel: 'Entonnoir', retention: 'Rétention', paths: 'Parcours' };
+/** Étapes d'un parcours, et pages nommées à chacune, quand rien n'est dit (src/analysis/paths.rs). */
+const [USUAL_DEPTH, USUAL_NODES] = [5, 6];
 /** Pas suivis par une rétention, au plus (src/analysis/retention.rs). */
 const MOST_STEPS = 31;
 export const LETTERS = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'];
@@ -55,11 +58,23 @@ const seriesOf = (one, id) => ({
 });
 
 /** Affichage d'un type quand sa définition n'en dit rien ; les autres sont en courbe. */
-const USUAL_CHART = { funnel: 'steps', retention: 'table' };
+const USUAL_CHART = { funnel: 'steps', retention: 'table', paths: 'flow' };
+
+/** Un bout d'un parcours, ou ce qu'il passe sous silence, tel que l'éditeur le tient : une page, un événement, ou rien. */
+export const blankStage = (what = '') => ({ what, page: '', event: '' });
+const stageOf = (one) => ({ ...blankStage(!one ? '' : one.event === undefined ? 'page' : 'event'), ...one });
+/** L'étape d'entonnoir que suit un parcours. `of` : l'entonnoir tel que l'API le lit ; `series`, ses étapes telles qu'un
+ *  écran les nomme. */
+const aroundOf = ({ of, step, side }) => ({ of: bareFunnel(of), step, side, across: of.across ?? 'visit', series: of.series.map((one, i) => seriesOf(one, LETTERS[i])) });
+/** Un entonnoir sans ce qui ne change pas qui franchit ses étapes, sous sa forme la plus courte. */
+export function bareFunnel(query) {
+  const { kind, period, look, breakdown, attribution, at, timing, interval, compare, ...of } = queryOf(draftOf({ ...query, kind: 'funnel' })).query ?? query;
+  return of;
+}
 
 /** Définition de l'API, mise à plat pour l'éditeur : toutes les listes y sont, même vides. */
 export function draftOf(query) {
-  const series = query.series.map((one, i) => seriesOf(one, LETTERS[i]));
+  const series = (query.series ?? []).map((one, i) => seriesOf(one, LETTERS[i]));
   const retention = query.kind === 'retention';
   // L'éditeur montre toujours un départ et un retour : sans le second, toute nouvelle visite en est un.
   if (retention && series.length === 1) series.push(blankStep(series[0].id === 'B' ? 'A' : 'B', 'site'));
@@ -68,10 +83,11 @@ export function draftOf(query) {
     kind: query.kind, series,
     across: query.across ?? 'visit', order: query.order ?? 'loose',
     window: query.window ? { n: String(query.window.n), unit: query.window.unit } : query.across === 'visitor' ? usualWindow() : null,
-    exclude: (query.exclude ?? []).map((one) => ({ ...seriesOf(one.what, ''), after: one.after || series[0].id, before: one.before || series.at(-1).id })),
+    exclude: (query.kind === 'paths' ? [] : query.exclude ?? []).map((one) => ({ ...seriesOf(one.what, ''), after: one.after || series[0].id, before: one.before || series.at(-1).id })),
     attribution: query.attribution ?? 'first', at: query.at ?? '', timing: query.timing ? { ...query.timing } : null,
-    start: query.start ?? 'first_in_period', cumulative: Boolean(query.cumulative), against: query.against ?? 'start', average: query.average ?? 'weighted',
+    start: retention ? query.start ?? 'first_in_period' : 'first_in_period', cumulative: Boolean(query.cumulative), against: query.against ?? 'start', average: query.average ?? 'weighted',
     steps: String(query.steps ?? USUAL_STEPS[interval] ?? ''),
+    ...pathOf(query.kind === 'paths' ? query : {}),
     match: query.where?.match ?? 'all',
     groups: (query.where?.groups ?? []).map((group) => ({ match: group.match ?? 'all', filters: conditions(group.filters) })),
     by: (query.breakdown?.by ?? []).map(({ on, key }) => ({ on, key })),
@@ -81,6 +97,12 @@ export function draftOf(query) {
     look: { chart: USUAL_CHART[query.kind] ?? 'line', format: 'number', ...query.look, targets: (query.look?.targets ?? []).map((one) => ({ label: one.label ?? '', text: String(one.value).replace('.', ',') })) },
   };
 }
+
+/** Réglages propres à un parcours. */
+const pathOf = ({ through, start, end, exclude = [], groups = [], depth, nodes, funnel }) => ({
+  through: through ?? 'pages', from: stageOf(start), to: stageOf(end), skip: exclude.map(stageOf), pool: [...groups],
+  depth: String(depth ?? USUAL_DEPTH), nodes: nodes ?? USUAL_NODES, funnel: funnel ? aroundOf(funnel) : null,
+});
 
 /** Un nombre tel qu'on l'écrit, « 1 200,50 », ramené à « 1200.50 » ; null s'il est illisible. */
 export function plainNumber(text) {
@@ -123,6 +145,50 @@ export const attributionOf = ({ order, attribution }) => (order === 'any' && att
 /** Vrai si la valeur d'une répartition peut changer d'une étape à l'autre d'un entonnoir. */
 export const wavers = ({ by, across }) => by.some((one) => ['event', 'page'].includes(one.on) || (one.on === 'session' && across === 'visitor'));
 
+/** Un bout de parcours tel que l'API l'attend ; null s'il n'est pas fini. */
+export const stageQuery = ({ what, page, event }) => (what === 'page' && page.trim().startsWith('/') ? { page: page.trim() } : what === 'event' && event.trim() ? { event: event.trim() } : null);
+/** Étapes qu'il faut montrer au moins : entre un départ et une arrivée, il en reste une. */
+export const fewestSteps = ({ from, to, funnel }) => ((funnel ? funnel.side === 'between' : from.what && to.what) ? 3 : 2);
+
+/** La définition d'un parcours. Un départ ou une arrivée à moitié dits en feraient un autre : il attend. */
+function pathsQuery(draft, conditionsReady, missing) {
+  const query = { kind: 'paths' };
+  if (draft.through !== 'pages') query.through = draft.through;
+  if (draft.funnel) {
+    const { of, step, side } = draft.funnel;
+    query.funnel = { of, step, side };
+  }
+  let whole = true;
+  for (const [key, one, name] of draft.funnel ? [] : [['start', draft.from, 'de départ'], ['end', draft.to, 'd’arrivée']]) {
+    if (!one.what) continue;
+    const ready = stageQuery(one);
+    if (ready) query[key] = ready; else { whole = false; missing.push(one.what === 'page' ? `la page ${name} (son adresse commence par /)` : `l’événement ${name}`); }
+  }
+  const skip = draft.skip.map(stageQuery);
+  if (skip.includes(null)) missing.push('ce qu’il faut passer sous silence');
+  if (skip.some(Boolean)) query.exclude = skip.filter(Boolean);
+  const pool = draft.pool.map((one) => one.trim());
+  const good = pool.filter((one) => one.startsWith('/') && one.includes('*'));
+  if (good.length < pool.length) missing.push('le motif des pages à réunir (il commence par / et contient *)');
+  if (good.length) query.groups = good;
+  const depth = Number(plainNumber(draft.depth) ?? NaN);
+  const fewest = fewestSteps(draft);
+  if (Number.isInteger(depth) && depth >= fewest && depth <= 20) { if (depth !== USUAL_DEPTH) query.depth = depth; } else { whole = false; missing.push(`le nombre d’étapes, de ${fewest} à 20`); }
+  if (draft.nodes !== USUAL_NODES) query.nodes = draft.nodes;
+  const groups = draft.funnel ? [] : conditionsReady();
+  if (groups.length) query.where = { ...(draft.match === 'any' ? { match: 'any' } : {}), groups };
+  query.period = draft.period;
+  const look = draft.look.chart === 'flow' ? {} : { chart: draft.look.chart };
+  for (const key of ['least', 'most']) {
+    const text = String(draft.look[key] ?? '').trim();
+    if (!text) continue;
+    const n = Number(plainNumber(text) ?? NaN);
+    if (Number.isInteger(n) && n >= 0 && n < 2 ** 32) look[key] = n; else missing.push('le nombre de visites des passages à montrer');
+  }
+  if (Object.keys(look).length) query.look = look;
+  return { query: whole ? query : null, missing };
+}
+
 /** La définition prête à partir, et ce qu'il reste à compléter : un réglage commencé ne part pas. */
 export function queryOf(draft) {
   const missing = [];
@@ -132,6 +198,8 @@ export function queryOf(draft) {
     if (!ready) missing.push(`la condition « ${one.key ? propertyName(one) : 'propriété'} »${where}`);
     return ready ?? [];
   });
+  const ready = () => draft.groups.map((group) => ({ ...(group.match === 'any' ? { match: 'any' } : {}), filters: filters(group.filters, '') })).filter((group) => group.filters.length);
+  if (draft.kind === 'paths') return pathsQuery(draft, ready, missing);
   const funnel = draft.kind === 'funnel';
   const retention = draft.kind === 'retention';
   const read = (one, where) => {
@@ -154,7 +222,7 @@ export function queryOf(draft) {
   const series = asked.flatMap((one, i) => read(one, funnel ? ` de l’étape ${i + 1}` : retention ? [' du départ', ' du retour'][i] : draft.series.length > 1 ? ` de la série ${one.id}` : ''));
   const query = { kind: draft.kind, series, period: draft.period };
   if (draft.interval) query.interval = draft.interval;
-  const groups = draft.groups.map((group) => ({ ...(group.match === 'any' ? { match: 'any' } : {}), filters: filters(group.filters, '') })).filter((group) => group.filters.length);
+  const groups = ready();
   if (groups.length) query.where = { ...(draft.match === 'any' ? { match: 'any' } : {}), groups };
   if (funnel) {
     if (draft.series.length < 2) missing.push('une seconde étape');
@@ -229,17 +297,30 @@ export function composed(common = {}, own = {}) {
 }
 
 /** Vrai si un site mesuré sans bandeau peut calculer cette définition (docs/sans-bandeau.md). */
-export const fitsExempt = (query) => (query.kind === 'funnel' ? funnelFitsExempt(query) : query.kind === 'trends') && !query.where && !query.breakdown && query.interval !== 'hour'
+export const fitsExempt = (query) => (query.kind === 'paths' ? pathsFitExempt(query) : seriesFitExempt(query));
+
+const pathsFitExempt = (query) => !(query.start && query.end) && [query.start, query.end].every((one) => !one || (one.page && !one.page.includes('*')))
+  && !query.funnel && !query.where && !query.exclude?.length && !query.groups?.length && (query.through ?? 'pages') === 'pages' && (query.nodes ?? USUAL_NODES) === USUAL_NODES;
+
+const seriesFitExempt = (query) => (query.kind === 'funnel' ? funnelFitsExempt(query) : query.kind === 'trends') && !query.where && !query.breakdown && query.interval !== 'hour'
   && query.series.every((one) => !one.filters?.length && !one.property && ['total', 'visitors', 'sessions'].includes(one.math ?? 'total') && (one.events?.length ?? 0) <= 1);
 
 const funnelFitsExempt = (query) => (query.across ?? 'visit') === 'visit' && (query.order ?? 'loose') === 'loose' && !query.window && !query.exclude?.length && !query.timing
   && query.series.every((one) => one.page || one.goal || one.events?.length === 1);
+
+/** Vrai si une définition cite un objectif de son site. */
+export const citesGoal = (query) => (query.series ?? query.funnel?.of.series ?? []).some((one) => one.goal);
 
 /** Une définition sous sa forme la plus courte : deux qui disent la même chose sont alors le même texte. */
 export const canonical = (query) => JSON.stringify(queryOf(draftOf(query)).query);
 
 /** Nom proposé pour une analyse, d'après une définition complète : ce qu'elle compte, et comment elle le découpe. */
 export function titleOf(draft, goals) {
+  if (draft.kind === 'paths') {
+    const { start, end } = endsOf(draft, goals);
+    const { side } = draft.funnel ?? {};
+    return cut(side === 'stopped' ? `Après l’abandon à « ${start} »` : start && end ? `De ${start} à ${end}` : end ? `Ce qui mène à ${end}` : start ? `Après ${start}` : { pages: 'Pages, depuis l’arrivée', events: 'Événements, l’un après l’autre', all: 'Pages et événements, depuis l’arrivée' }[draft.through], 100);
+  }
   if (draft.kind === 'funnel') return cut(`${[draft.series[0], draft.series.at(-1)].map((one) => seriesName(one, goals, 'funnel')).join(' → ')}${draft.by.length ? `, par ${draft.by.map((one) => propertyName(one).toLowerCase()).join(' et ')}` : ''}`, 100);
   if (draft.kind === 'retention') {
     const [start, back] = draft.series.map((one) => (one.what !== 'site' ? seriesName(one, goals, 'funnel') : one.filters.length ? `Visite${conditionsOf(one)}` : ''));

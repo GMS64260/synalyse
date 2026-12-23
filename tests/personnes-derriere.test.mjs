@@ -190,6 +190,31 @@ test('une rétention : la cohorte, ceux qui reviennent, et ceux qui ne reviennen
   }
 });
 
+test('une rétention par page : deux départs du même instant, et un pas à venir', async () => {
+  const shop = await newProject(cookie);
+  const pages = ['/', '/tarifs', '/aide', '/panier'];
+  const start = Date.parse(`${ago(12)}T09:00:00Z`);
+  const events = Array.from({ length: 60 }, (_, i) => [0, 1, 7, 8].flatMap((day) => Array.from({ length: 3 }, (_, n) => (
+    { user: `p${i}`, visitor: `p${i}`, ua: BROWSER, ts: start + day * DAY + (i % 7) * 60_000, u: `https://demo.test${pages[(i * 7 + day + n) % 4]}` })))).flat();
+  assert.equal((await importEvents({ cookie }, shop.id, events)).body.rejected, 0);
+  for (const from of ['recurring', 'first_in_period', 'first_ever']) {
+    const query = { kind: 'retention', interval: 'day', steps: 3, start: from, period: { from: ago(13), to: ago(0) }, series: [{ events: ['$pageview'] }], breakdown: { by: [{ on: 'page', key: 'path' }] } };
+    const { retention } = await preview(query, shop);
+    let compared = 0;
+    for (const line of retention.lines.filter((one) => one.labels.length)) for (const [cohort, at] of retention.cohorts.entries()) {
+      if (!line.sizes[cohort]) continue;
+      compared += 1;
+      const found = async (point) => (await behind(query, { at, labels: line.labels, ...point }, { project: shop })).users.length;
+      assert.deepEqual([await found({}), await found({ step: 1 })], [line.sizes[cohort], line.returned[cohort][1]], `${from} ${line.labels} ${at}`);
+    }
+    assert.ok(compared > (from === 'recurring' ? 6 : 1), 'cas sans intérêt');
+    // De demain, on ne sait ni qui revient, ni qui ne revient pas.
+    const last = retention.cohorts.at(-1);
+    assert.equal(retention.lines[0].returned.at(-1)[2], null);
+    assert.deepEqual(await behind(query, { at: last, step: 2, missed: true }, { project: shop }), { users: [], anonymous: 0 });
+  }
+});
+
 test('la liste se lit par pages, de la plus récemment vue à la plus ancienne, avec ses visites', async () => {
   const query = { kind: 'trends', interval: 'day', period: { from: ago(20), to: ago(0) }, series: [{}] };
   const seen = [];
@@ -219,6 +244,12 @@ test('un nombre qui n\'existe pas est refusé, avec une phrase', async () => {
     [{ kind: 'funnel', period, series: [{ page: '/' }, { page: '/aide' }] }, { id: 'C' }, 'la lettre d\'une étape'],
     [cohort, {}, 'le début d\'une cohorte'],
     [cohort, { at: ago(5), step: 9 }, 'un pas que montre la rétention'],
+    [cohort, { at: ago(5), missed: true }, 'le pas auquel ils ne reviennent pas'],
+    [cohort, { at: ago(5), id: 'A' }, '« id » n\'a pas de sens'],
+    [trend, { missed: true }, '« missed » n\'a pas de sens'],
+    [trend, { stage: { page: '/' } }, '« stage » n\'a pas de sens'],
+    [{ ...trend, breakdown: { by: [{ on: 'session', key: 'browser' }] } }, { labels: ['\u0000'] }, 'un caractère interdit'],
+    [{ kind: 'paths', period }, { at: ago(5) }, '« at » n\'a pas de sens'],
   ];
   for (const [query, point, said] of cases) {
     const { status, body } = await ask(query, point);
@@ -226,6 +257,7 @@ test('un nombre qui n\'existe pas est refusé, avec une phrase', async () => {
     assert.ok(body.error.message.includes(said), `${said} : ${body.error.message}`);
   }
   assert.ok([400, 422].includes((await ask(trend, { bidule: 1 })).status));
+  assert.equal((await ask({ kind: 'paths', period }, { step: 0, stage: { page: '/', event: 'x' } })).status, 422);
   assert.equal((await ask(trend, {}, { params: '&cursor=nimporte' })).status, 400);
 });
 

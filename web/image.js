@@ -1,12 +1,13 @@
-// Image d'un graphique, à coller dans un document. Elle se dessine depuis la réponse, toujours à la même largeur et
-// en clair : ni l'écran, ni son thème, ni ce qu'on y a masqué n'y changent rien.
+// Image d'un graphique, à coller dans un document. Elle se dessine depuis la réponse, toujours à la même largeur, sauf un
+// long parcours, et en clair : ni l'écran, ni son thème, ni ce qu'on y a masqué n'y changent rien.
 
 import { briefText, chartOf, figures, legendText } from './answer.js';
 import { rulesText, timed } from './entonnoir.js';
+import { PITCH, cutKeys, flowLayout, flowShapes, labelOf, levelName, pathsSaid } from './parcours.js';
 import { retentionTable } from './retention.js';
 import { cut, h, nf, save, share, svg } from './ui.js';
 
-const WIDTH = 960;
+const USUAL = 960;
 const PLOT = 380;
 const PAD = 32;
 /** Lignes et pas d'une grille de rétention, au plus : au-delà, ses cases ne se liraient plus. */
@@ -18,6 +19,8 @@ const FONT = 'Manrope, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica 
 const STYLES = ['fill', 'fill-opacity', 'fill-rule', 'stroke', 'stroke-width', 'stroke-dasharray', 'stroke-linecap', 'stroke-linejoin', 'opacity', 'font-size', 'font-weight', 'paint-order', 'visibility'];
 
 const ruler = document.createElement('canvas').getContext('2d');
+// L'image est dessinée au double : des largeurs arrondies à l'écran y seraient trop courtes.
+ruler.textRendering = 'geometricPrecision';
 const widthOf = (text, size, weight = 400) => { ruler.font = `${weight} ${size}px ${FONT}`; return ruler.measureText(text).width; };
 
 /** Coupe un texte en lignes, sans dépasser `lines`. */
@@ -64,6 +67,7 @@ export async function saveImage(view, { name, site, file }) {
   try {
     const paper = getComputedStyle(host);
     const ink = (key) => paper.getPropertyValue(key).trim();
+    const WIDTH = Math.max(USUAL, view.paths ? view.paths.nodes.length * PITCH + 2 * PAD : 0);
     const inner = WIDTH - 2 * PAD;
     const root = svg('svg', { xmlns: 'http://www.w3.org/2000/svg', 'font-family': FONT });
     const style = svg('style', {});
@@ -82,7 +86,7 @@ export async function saveImage(view, { name, site, file }) {
     // La comparaison ne se dit que si l'image la montre.
     const compares = big || !drawn || drawn.querySelector('.key.before');
     const about = compares ? legendText(view) : briefText({ ...view, answer: { ...view.answer, compared: null } });
-    const rules = view.funnel ? [compares ? '' : rulesText(view).slice(0, -1), view.look.chart === 'durations' ? `Durées ${timed(view).replace(/^De/, 'de')}` : ''] : [];
+    const rules = view.paths ? [pathsSaid(view).slice(0, -1)] : view.funnel ? [compares ? '' : rulesText(view).slice(0, -1), view.look.chart === 'durations' ? `Durées ${timed(view).replace(/^De/, 'de')}` : ''] : [];
     for (const line of wrap([site, about.replace(/\.$/, ''), ...rules].filter(Boolean).join('. ').concat('.'), inner, 14, 400)) { y += 15; write(line, PAD, 14, { color: '--granit' }); y += 5; }
     y += 16;
 
@@ -119,6 +123,33 @@ export async function saveImage(view, { name, site, file }) {
         y = top + (strong === 700 ? 36 : 30);
       }
       if (lines.length > GRID.rows || head.cells.length - 2 > steps) { y += 14; write('La suite est dans le fichier CSV.', PAD, 13, { color: '--granit' }); }
+    } else if (view.paths) {
+      const layout = flowLayout(view.paths, inner, PLOT + 40);
+      const { defs, drawn: bands, bars } = flowShapes(layout, ink);
+      const top = y;
+      const wide = layout.pitch - 26;
+      root.append(svg('g', { transform: `translate(${PAD} ${top})` }, defs, ...bands.map(({ el }) => el), ...bars));
+      view.paths.nodes.forEach((_, level) => { y = top + 13; write(wrap(levelName(view, level), wide, 12, 400, 1)[0], PAD + level * layout.pitch, 12, { color: '--granit' }); });
+      for (const one of layout.boxes) {
+        const { two, top: above } = labelOf(one);
+        const [x, n] = [PAD + one.x + 15, view.answer.rounded && !one.node.count ? 'moins de 5' : nf.format(one.node.count)];
+        const name = wrap(one.node.name, two ? wide : wide - widthOf(n, 12) - 6, 12, 600, 1)[0];
+        y = top + above + (two ? 14 : 16);
+        write(name, x, 12, { weight: 600 });
+        if (two) { y += 17; write(n, x, 12); } else write(n, x + widthOf(name, 12, 600) + 6, 12);
+      }
+      y = top + layout.height;
+      let x = PAD;
+      for (const [side, text] of cutKeys(layout)) {
+        const [near, far] = side === 'out' ? ['0', '1'] : ['1', '0'];
+        root.append(svg('linearGradient', { id: `cle-${side}`, x1: near, x2: far }, svg('stop', { offset: 0, 'stop-color': ink('--terre'), 'stop-opacity': 0.6 }), svg('stop', { offset: 1, 'stop-color': ink('--terre'), 'stop-opacity': 0 })),
+          svg('rect', { x, y, width: 22, height: 11, fill: `url(#cle-${side})` }));
+        y += 10;
+        write(text, x + 30, 13, { color: '--granit' });
+        y -= 10;
+        x += widthOf(text, 13) + 60;
+      }
+      y += 10;
     } else if (big || !drawn) {
       // Un chiffre par série, côte à côte : ceux de l'écran, ou ceux qui accompagnent un tableau.
       const cells = [...(big ? drawn : figures(view, { large: true })).querySelectorAll('dt')];

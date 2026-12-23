@@ -17,7 +17,8 @@ use super::doc;
 use super::stats::{parse_period, project_scope, report_transaction};
 use crate::AppState;
 use crate::analysis::funnel::{self, FunnelCalculator, Hit, MatchOp, StepDef};
-use crate::analysis::paths::PathCalculator;
+use crate::analysis::paths::{NODES, Stage};
+use crate::analysis::walk::{PathsResult, Rules};
 use crate::audit;
 use crate::auth::Principal;
 use crate::authz::{self, On, Permission, Resource};
@@ -25,6 +26,7 @@ use crate::error::{AppError, ErrorBody};
 use crate::exempt;
 use crate::store::QueryContext;
 use crate::store::pg::product::{each_event, visits};
+use crate::store::pg::walks;
 
 fn funnel_json(row: &Row) -> Value {
     json!({
@@ -258,7 +260,7 @@ async fn run_funnel(
     precise(&scope, steps)?;
     let range = period.range(&scope)?;
     let mut calculator = FunnelCalculator::new(steps, scope.exempt).map_err(AppError::BadRequest)?;
-    each_event(client, &scope, &range, &filters, false, |event| {
+    each_event(client, &scope, &range, &filters, |event| {
         let pageview = event.is_pageview();
         calculator.push(&Hit {
             session: event.session,
@@ -377,6 +379,7 @@ pub async fn preview_funnel(
     responses(
         (status = 200, description = "Pages et passages de l'une à l'autre, étape par étape.", body = doc::PathsReport),
         (status = 400, description = "Période ou filtre invalide (`bad_request`).", body = ErrorBody),
+        (status = 503, description = "Trop de pages différentes (`too_heavy`), ou serveur occupé (`unavailable`).", body = ErrorBody),
     ),
     security(("session" = []), ("jeton" = ["read"]), ("jeton" = ["read_personal"]), ("jeton" = ["admin"]))
 )]
@@ -393,17 +396,25 @@ pub async fn paths(
     let scope = project_scope(&*tx, project_id).await?;
     let filters = scope.filters(&query)?;
     let range = period.range(&scope)?;
-    let number = |key: &str, default: usize| query.get(key).and_then(|v| v.parse().ok()).unwrap_or(default);
-    let start = query.get("start").cloned();
+    let number = |key: &str, default: usize, most: usize| {
+        query.get(key).and_then(|v| v.parse().ok()).unwrap_or(default).clamp(2, most)
+    };
     // Sans bandeau, le nombre de pages nommées ne se choisit pas : en nommer une de plus dirait qui passait
     // par elle parmi les « autres pages ».
-    let max_nodes = if scope.exempt { 6 } else { number("max_nodes", 6) };
-    let mut calculator = PathCalculator::new(number("depth", 5), max_nodes, start, scope.exempt);
-    each_event(&*tx, &scope, &range, &filters, true, |event| calculator.push(event.session, event.visitor, event.path))
-        .await?;
+    let nodes = NODES as usize;
+    let rules = Rules {
+        depth: number("depth", 5, 8),
+        nodes: if scope.exempt { nodes } else { number("max_nodes", nodes, 15) },
+        start: query.get("start").filter(|start| !start.is_empty()).cloned().map(Stage::Page),
+        literal: true,
+        exempt: scope.exempt,
+        ..Rules::default()
+    };
+    let walk = walks::pages(&*tx, &scope, &range, &filters, rules).await?;
     let sessions = visits(&*tx, &scope, &range, &filters).await?;
     tx.commit().await?;
-    let mut result = serde_json::to_value(calculator.finish(sessions.unsigned_abs())).expect("parcours sérialisables");
+    let result = PathsResult::new(walk, sessions.unsigned_abs());
+    let mut result = serde_json::to_value(result).expect("parcours sérialisables");
     result["rounded"] = json!(scope.exempt);
     result["from"] = json!(period.from);
     result["to"] = json!(period.to);

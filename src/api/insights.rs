@@ -269,6 +269,12 @@ fn traced(name: &str, query: &insight::Query) -> Value {
     if !exclude.is_empty() {
         out["exclude"] = json!(exclude);
     }
+    if let insight::Query::Paths(paths) = query {
+        out["through"] = json!({
+            "of": paths.through, "start": paths.start, "end": paths.end, "exclude": paths.exclude, "groups": paths.groups,
+            "funnel": paths.funnel.as_ref().map(|one| json!({ "step": one.step, "side": one.side })),
+        });
+    }
     out
 }
 
@@ -500,7 +506,7 @@ fn described(scope: &QueryContext) -> Result<(), AppError> {
     params(
         ("project_id" = i64, Path, description = "Identifiant du projet"),
         ("q" = Option<String>, Query, description = "Celles dont le nom contient ce texte."),
-        ("kind" = Option<String>, Query, description = "Celles d'un type : `trends`, `stickiness`, `lifecycle`, `funnel` ou `retention`."),
+        ("kind" = Option<String>, Query, description = "Celles d'un type : `trends`, `stickiness`, `lifecycle`, `funnel`, `retention` ou `paths`."),
         ("limit" = Option<i64>, Query, description = "Analyses par page, de 1 à 200 (50 par défaut)."),
         ("cursor" = Option<String>, Query, description = "`next_cursor` de la page précédente."),
     ),
@@ -892,7 +898,7 @@ pub async fn contrast(
     tag = "analyses",
     summary = "Les personnes derrière un nombre",
     description = "Les personnes que compte un nombre d'une analyse : une série à une date, une étape d'un entonnoir ou \
-                   ceux qui s'y arrêtent, une case d'une rétention, une étape du cycle de vie. Les visiteurs anonymes sont \
+                   ceux qui s'y arrêtent, une case d'une rétention, une étape du cycle de vie ou d'un parcours. Les visiteurs anonymes sont \
                    comptés, pas listés. Demande le droit de voir les personnes ; fermé sur un site mesuré sans bandeau (403).",
     params(
         ("project_id" = i64, Path, description = "Identifiant du projet"),

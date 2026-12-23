@@ -320,6 +320,14 @@ test('ni jeton ni objectif ni note ne changent ce que lit le public, et ne suppr
   assert.match((await refused(403, 'PUT', at(project, `goals/${goal.id}`), written, auth)).message, /lien de partage/);
   await refused(403, 'DELETE', at(project, `goals/${goal.id}`), undefined, auth);
   await ok('PUT', at(project, `goals/${free.id}`), written, auth);
+  // Un parcours autour d'un entonnoir compte aussi les objectifs de ses étapes et de ses exclusions.
+  const [step, barred] = [await ok('POST', at(project, 'goals'), { name: 'Étape', kind: 'event', value: 'Étape' }, auth), await ok('POST', at(project, 'goals'), { name: 'Exclu', kind: 'event', value: 'Exclu' }, auth)];
+  const of = { series: [{ page: '/' }, { goal: step.id }], exclude: [{ what: { goal: barred.id }, after: 'A', before: 'B' }] };
+  await share(project, { insight_id: await save(project, { kind: 'paths', period: NOVEMBER, funnel: { of, step: 'B', side: 'before' } }) });
+  for (const one of [step, barred]) {
+    await refused(403, 'PUT', at(project, `goals/${one.id}`), written, auth);
+    await refused(403, 'DELETE', at(project, `goals/${one.id}`), undefined, auth);
+  }
   await refused(403, 'DELETE', at(project, `insights/${id}`), undefined, auth);
   await refused(403, 'DELETE', at(project, `dashboards/${board.id}`), undefined, auth);
   // Le nom du site se lit sur les tuiles, et son fuseau décale les journées ; ses autres réglages ne se voient pas.

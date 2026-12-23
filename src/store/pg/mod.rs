@@ -15,6 +15,7 @@ pub mod product;
 pub mod trends;
 pub mod v1;
 pub mod verify;
+pub mod walks;
 pub mod write;
 
 use tokio_postgres::types::ToSql;

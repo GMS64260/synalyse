@@ -101,11 +101,14 @@ fn lectures(
         Default::default()
     };
     let names: String = (0..frame.by.len()).map(|rank| format!(", h.l{rank}")).collect();
+    // Deux départs du même instant, sous deux valeurs : toujours le même, sans quoi la liste des personnes ne
+    // répondrait pas au nombre.
+    let tied: String = (0..frame.by.len()).map(|rank| format!(", h.l{rank} COLLATE \"C\"")).collect();
     // `hits` : le départ de chacun, sous le nom qu'attend le classement des valeurs.
     let starts = format!(
         "all_starts AS (SELECT {labels}s.actor_id AS who, s.identified AS known, s.id AS visit, s.anchor_at AS anchor,
                                {step} AS at, {at} AS ts FROM {source}),
-         kept_starts AS (SELECT DISTINCT ON ({per}) h.* FROM all_starts h WHERE {before} ORDER BY {per}, h.ts, h.visit),
+         kept_starts AS (SELECT DISTINCT ON ({per}) h.* FROM all_starts h WHERE {before} ORDER BY {per}, h.ts, h.visit{tied}),
          starts AS (SELECT h.who, h.known, h.at, h.ts{names} FROM kept_starts h{files} WHERE {after}{born}),
          hits AS (SELECT * FROM starts WHERE known)"
     );

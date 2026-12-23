@@ -7,7 +7,7 @@ Un lien de partage montre un [tableau de bord](tableaux.md) ou une [analyse](ana
 - **Le nom, les textes, les liens et les graphiques**, avec la période et le découpage choisis par vous. Pour une analyse, la page n'en montre qu'une.
 - **Pas les conditions** : une analyse filtrée dit seulement qu'elle compte « une partie des visites ». Son nom, lui, se lit : nommez-la en conséquence.
 - **Pas ce qui peut nommer quelqu'un**, sans un accord ([plus bas](#ce-qui-demande-un-accord)).
-- **Pas les petits groupes d'une rétention** : une cohorte de moins de cinq personnes n'y a pas de nombre. Dans une répartition, d'autres valeurs se taisent parfois avec elle, sans quoi une soustraction la donnerait.
+- **Pas les petits groupes d'une rétention** : une cohorte de moins de cinq personnes n'y a pas de nombre. Dans une répartition, d'autres valeurs se taisent parfois avec elle, sans quoi une soustraction la donnerait. Dans un parcours, les nombres sont à la dizaine et les temps moyens à la seconde ; une page, un passage ou un parcours de moins de cinq visites ne s'y montre pas.
 - **Pas les notes datées**, sauf si vous cochez « Montrer les notes datées » : leur date et leur texte, jamais leur auteur.
 
 La page suit vos modifications : elle montre le tableau tel qu'il est au moment où on l'ouvre. Laissée ouverte, elle refait ses chiffres toutes les demi-heures ; si le serveur ne répond pas, elle garde les derniers, le dit, et réessaie.
@@ -22,7 +22,7 @@ Sans mot de passe, **quiconque a l'adresse voit les chiffres** : la personne à 
 
 ## Ce qui demande un accord
 
-Une réponse peut contenir ce que le site reçoit : l'adresse d'une page, un titre, une campagne, une propriété d'événement ou de personne. Une analyse qui se répartit ainsi, qui calcule sur une propriété, qui porte une condition sur une propriété ou un titre de page (la sienne ou celle du tableau), ou dont une série porte sur une page précise, reste fermée dans le lien (« Analyse non partagée »), jusqu'à ce qu'un **administrateur de son site** accepte de la montrer, lien par lien.
+Une réponse peut contenir ce que le site reçoit : l'adresse d'une page, un titre, une campagne, une propriété d'événement ou de personne. Une analyse qui se répartit ainsi, qui calcule sur une propriété, qui porte une condition sur une propriété ou un titre de page (la sienne ou celle du tableau), ou dont une série porte sur une page précise, ainsi que tout parcours, reste fermée dans le lien (« Analyse non partagée »), jusqu'à ce qu'un **administrateur de son site** accepte de la montrer, lien par lien.
 
 L'accord vise ce que l'analyse donne à lire. Changer sa période ou son affichage le garde ; changer ses séries, la règle d'un objectif qu'elle compte, ses conditions ou sa répartition la referme, jusqu'à un nouvel accord. Sans une telle condition, n'en ont pas besoin les répartitions par canal, appareil, navigateur, système, langue, site de provenance ou domaine.
 

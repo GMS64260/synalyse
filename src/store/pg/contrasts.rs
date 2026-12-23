@@ -34,17 +34,18 @@ pub async fn read(
         return Err(exempt::closed("comparer ceux qui vont au bout aux autres croise ce qu'a fait chacun."));
     }
     let asked = Reading { trace: MAX_ENTRIES + 1, ..*asked };
-    let (_, Outcome { traces, .. }) = journeys::read(client, scope, frame, &asked).await?;
+    let (_, Outcome { traces, whole, .. }) = journeys::read(client, scope, frame, &asked).await?;
     if traces.len() > MAX_ENTRIES {
         return Err(AppError::TooHeavy(
             "Trop d'entrées dans cet entonnoir pour les comparer une à une : choisissez une période plus courte."
                 .into(),
         ));
     }
+    let recent = asked.funnel.window.map(|_| whole.reached[0].saturating_sub(traces.len() as u64));
     let done = traces.iter().filter(|one| one.until.is_some()).count() as u64;
     let lost = traces.len() as u64 - done;
     if done.min(lost) < FEWEST {
-        return Ok(Contrast::new(done, lost, Vec::new()));
+        return Ok(Contrast { recent, ..Contrast::new(done, lost, Vec::new()) });
     }
     let sql = lines(scope, frame, &asked, &traces, (among, event))?;
     let rows = client.query(&sql.text, &sql.refs()).await?;
@@ -60,7 +61,7 @@ pub async fn read(
         let count = |column: usize| row.get::<_, i64>(column).unsigned_abs();
         Line { on, key, value: row.get(2), done: count(3), lost: count(4) }
     });
-    Ok(Contrast::new(done, lost, found.collect()))
+    Ok(Contrast { recent, ..Contrast::new(done, lost, found.collect()) })
 }
 
 /// Combien ont chaque trait, de part et d'autre.
@@ -80,7 +81,7 @@ fn lines(
     // Le début de chacun ne sert qu'à lire ce qu'il a fait en chemin.
     let (rows, from) = match among {
         Among::Actions | Among::Event => {
-            let window = asked.funnel.window.filter(|_| person).map(Window::millis);
+            let window = asked.funnel.window.map(Window::millis);
             let last = |one: &Trace| one.until.or(window.map(|window| one.from + window + 1)).unwrap_or(i64::MAX);
             let begun = scan.sql.bind(traces.iter().map(|one| one.from).collect::<Vec<i64>>());
             let ended = scan.sql.bind(traces.iter().map(last).collect::<Vec<i64>>());
@@ -107,7 +108,7 @@ fn lines(
             };
             let from = format!(
                 "{events} AND e.project_id = {project} AND e.ts >= {start} AND e.ts < {end} AND {wanted} AND NOT {step}
-                      AND (EXTRACT(EPOCH FROM e.ts) * 1000)::int8 > u.begun AND (EXTRACT(EPOCH FROM e.ts) * 1000)::int8 < u.ended
+                      AND (EXTRACT(EPOCH FROM e.ts) * 1000)::int8 >= u.begun AND (EXTRACT(EPOCH FROM e.ts) * 1000)::int8 < u.ended
                     CROSS JOIN LATERAL {value}"
             );
             let rows = format!(

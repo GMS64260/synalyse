@@ -56,7 +56,7 @@ export function dialog(title, content, { submit = null, run = null, danger = fal
   return { box, close, fail: (text) => { error.textContent = text; } };
 }
 
-/** Menu d'actions. `about` : ce qu'il commande, pour un lecteur d'écran ; `items()` : ses boutons et ses liens, faits à
+/** Menu d'actions ; un clic ailleurs le ferme (`app.js`). `about` : ce qu'il commande, pour un lecteur d'écran ; `items()` : ses boutons et ses liens, faits à
  *  chaque ouverture. */
 export function menu(text, about, items, attrs = {}) {
   const list = h('div', { class: 'menu-items' });
@@ -69,9 +69,6 @@ export function menu(text, about, items, attrs = {}) {
   box.addEventListener('focusout', (event) => { if (event.relatedTarget && !box.contains(event.relatedTarget)) box.open = false; });
   return box;
 }
-document.addEventListener('pointerdown', (event) => {
-  for (const box of document.querySelectorAll('details.menu[open]')) if (!box.contains(event.target)) box.open = false;
-});
 
 /** Entrée d'un menu. */
 export const entry = (text, run, attrs = {}) => h('button', { type: 'button', text, onclick: run, ...attrs });

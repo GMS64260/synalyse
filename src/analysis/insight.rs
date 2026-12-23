@@ -20,6 +20,7 @@ use utoipa::ToSchema;
 
 use super::formula::Formula;
 use super::interval::Interval;
+use super::paths::{Around, Paths};
 use super::pattern;
 use super::period::{Compare, Period};
 use super::retention::Retention;
@@ -37,7 +38,7 @@ const DEFAULT_LABELS: i64 = 10;
 pub const MAX_NAME_CHARS: usize = 200;
 const MAX_LABEL_CHARS: usize = 100;
 pub const MAX_VALUE_CHARS: usize = 1000;
-const MAX_PATH_CHARS: usize = 1024;
+pub const MAX_PATH_CHARS: usize = 1024;
 const MAX_UNIT_CHARS: usize = 12;
 const MAX_TARGETS: usize = 5;
 
@@ -51,6 +52,7 @@ pub enum Query {
     Lifecycle(Lifecycle),
     Funnel(Funnel),
     Retention(Retention),
+    Paths(Paths),
 }
 
 /// Tendances : des séries dans le temps, leur valeur sur la période, et des formules entre elles.
@@ -814,6 +816,7 @@ impl Query {
             }
             Self::Funnel(one) => Self::Funnel(one.checked()?),
             Self::Retention(one) => Self::Retention(one.checked()?),
+            Self::Paths(one) => Self::Paths(one.checked()?),
         };
         patterns_fit(query.conditions())?;
         Ok(query)
@@ -827,6 +830,7 @@ impl Query {
             Self::Lifecycle(_) => "lifecycle",
             Self::Funnel(_) => "funnel",
             Self::Retention(_) => "retention",
+            Self::Paths(_) => "paths",
         }
     }
 
@@ -838,17 +842,24 @@ impl Query {
             Self::Lifecycle(one) => &one.series,
             Self::Funnel(one) => &one.series,
             Self::Retention(one) => &one.series,
+            Self::Paths(one) => one.funnel.as_ref().map_or(&[], |around| &around.of.series),
         }
     }
 
     /// Tout ce que l'analyse lit : ses séries, puis ce que visent ses exclusions. Les droits, l'accord d'un lien de
     /// partage et la clé d'une réponse gardée en dépendent.
     pub fn counted(&self) -> impl Iterator<Item = &Series> {
-        let exclude = match self {
-            Self::Funnel(one) => &one.exclude[..],
-            Self::Trends(_) | Self::Stickiness(_) | Self::Lifecycle(_) | Self::Retention(_) => &[],
-        };
+        let exclude = self.funnel().map_or(&[][..], |funnel| &funnel.exclude);
         self.series().iter().chain(exclude.iter().map(|one| &one.what))
+    }
+
+    /// L'entonnoir dont elle suit les étapes.
+    pub fn funnel(&self) -> Option<&Funnel> {
+        match self {
+            Self::Funnel(one) => Some(one),
+            Self::Paths(one) => one.funnel.as_ref().map(|around| &*around.of),
+            Self::Trends(_) | Self::Stickiness(_) | Self::Lifecycle(_) | Self::Retention(_) => None,
+        }
     }
 
     /// Vrai si des visites ou des personnes en sortent pour ce qu'elles ont fait.
@@ -864,6 +875,7 @@ impl Query {
             Self::Lifecycle(one) => &one.conditions,
             Self::Funnel(one) => &one.conditions,
             Self::Retention(one) => &one.conditions,
+            Self::Paths(one) => one.funnel.as_ref().map_or(&one.conditions, |around| &around.of.conditions),
         }
     }
 
@@ -874,6 +886,7 @@ impl Query {
             Self::Lifecycle(one) => one.period,
             Self::Funnel(one) => one.period,
             Self::Retention(one) => one.period,
+            Self::Paths(one) => one.period,
         }
     }
 
@@ -885,6 +898,7 @@ impl Query {
             Self::Lifecycle(one) => one.interval,
             Self::Funnel(one) => one.interval,
             Self::Retention(one) => one.interval,
+            Self::Paths(_) => None,
         }
     }
 
@@ -892,7 +906,7 @@ impl Query {
         match self {
             Self::Trends(one) => one.compare,
             Self::Funnel(one) => one.compare,
-            Self::Stickiness(_) | Self::Lifecycle(_) | Self::Retention(_) => None,
+            Self::Stickiness(_) | Self::Lifecycle(_) | Self::Retention(_) | Self::Paths(_) => None,
         }
     }
 
@@ -902,7 +916,7 @@ impl Query {
             Self::Trends(one) => &one.breakdown,
             Self::Funnel(one) => &one.breakdown,
             Self::Retention(one) => &one.breakdown,
-            Self::Stickiness(_) | Self::Lifecycle(_) => &None,
+            Self::Stickiness(_) | Self::Lifecycle(_) | Self::Paths(_) => &None,
         };
         breakdown.as_ref().map_or((&[], 0), |breakdown| (&breakdown.by, breakdown.limit))
     }
@@ -910,7 +924,7 @@ impl Query {
     pub fn formulas(&self) -> &[FormulaDef] {
         match self {
             Self::Trends(one) => &one.formulas,
-            Self::Stickiness(_) | Self::Lifecycle(_) | Self::Funnel(_) | Self::Retention(_) => &[],
+            Self::Stickiness(_) | Self::Lifecycle(_) | Self::Funnel(_) | Self::Retention(_) | Self::Paths(_) => &[],
         }
     }
 
@@ -929,12 +943,18 @@ impl Query {
     }
 
     /// Vrai si l'analyse ne peut sortir par un lien de partage qu'avec l'accord d'un administrateur : elle lit ce qui
-    /// peut nommer quelqu'un, se pose sur une page dont elle donne l'adresse, ou se répartit par une valeur que le site
+    /// peut nommer quelqu'un, montre des pages dont elle donne l'adresse, ou se répartit par une valeur que le site
     /// n'a pas choisi de montrer (page, campagne).
     pub fn sensitive(&self) -> bool {
         self.reads_people()
+            || matches!(self, Self::Paths(_))
             || self.counted().any(|one| one.page.is_some())
             || self.split().0.iter().any(|one| !one.common())
+    }
+
+    /// Vrai si des pages ou des événements y sont passés sous silence.
+    pub fn skips(&self) -> bool {
+        matches!(self, Self::Paths(one) if !one.exclude.is_empty())
     }
 
     /// Séries qui portent des conditions à elles.
@@ -953,6 +973,40 @@ impl Query {
             series.into_iter().map(bare).collect()
         };
         let open = Where::default;
+        let funnel = |one: Funnel| {
+            let Funnel {
+                series,
+                across,
+                order,
+                window,
+                exclude: _,
+                conditions: _,
+                breakdown,
+                attribution,
+                at,
+                timing,
+                interval,
+                compare,
+                period,
+                look,
+            } = one;
+            Funnel {
+                series: bare(series),
+                across,
+                order,
+                window,
+                exclude: Vec::new(),
+                conditions: open(),
+                breakdown,
+                attribution,
+                at,
+                timing,
+                interval,
+                compare,
+                period,
+                look,
+            }
+        };
         match self {
             Self::Trends(Trends { series, interval, conditions: _, breakdown, formulas, compare, period, look }) => {
                 Self::Trends(Trends {
@@ -972,37 +1026,7 @@ impl Query {
             Self::Lifecycle(Lifecycle { series, interval, conditions: _, period, look }) => {
                 Self::Lifecycle(Lifecycle { series: bare(series), interval, conditions: open(), period, look })
             }
-            Self::Funnel(Funnel {
-                series,
-                across,
-                order,
-                window,
-                exclude: _,
-                conditions: _,
-                breakdown,
-                attribution,
-                at,
-                timing,
-                interval,
-                compare,
-                period,
-                look,
-            }) => Self::Funnel(Funnel {
-                series: bare(series),
-                across,
-                order,
-                window,
-                exclude: Vec::new(),
-                conditions: open(),
-                breakdown,
-                attribution,
-                at,
-                timing,
-                interval,
-                compare,
-                period,
-                look,
-            }),
+            Self::Funnel(one) => Self::Funnel(funnel(one)),
             Self::Retention(Retention {
                 series,
                 start,
@@ -1025,6 +1049,31 @@ impl Query {
                 steps,
                 conditions: open(),
                 breakdown,
+                period,
+                look,
+            }),
+            Self::Paths(Paths {
+                through,
+                start,
+                end,
+                exclude: _,
+                groups,
+                depth,
+                nodes,
+                funnel: around,
+                conditions: _,
+                period,
+                look,
+            }) => Self::Paths(Paths {
+                through,
+                start,
+                end,
+                exclude: Vec::new(),
+                groups,
+                depth,
+                nodes,
+                funnel: around.map(|Around { of, step, side }| Around { of: Box::new(funnel(*of)), step, side }),
+                conditions: open(),
                 period,
                 look,
             }),

@@ -56,8 +56,9 @@ export function suggestions(place) {
   };
 }
 
-/** Champs d'un éditeur. `touched(nom, { typed, shape, focus })` : ce qu'il fait d'un changement ; `typed`, la saisie
- *  continue ; `shape`, les réglages changent de forme ; `focus`, le champ où remettre le clavier. */
+/** Champs d'un éditeur. `touched(nom, { typed, shape, focus, gesture })` : ce qu'il fait d'un changement ; `typed`, la
+ *  saisie continue ; `shape`, les réglages changent de forme ; `focus`, le champ où remettre le clavier ; `gesture`, un
+ *  bouton pressé, dont chaque fois compte. */
 export function formFields(touched) {
   const options = (choices, value) => choices.map(([key, label]) => (Array.isArray(label)
     ? h('optgroup', { label: key }, options(label, value)) : h('option', { value: key, text: label, selected: String(key) === String(value) })));
@@ -86,7 +87,7 @@ export function formFields(touched) {
     judge();
     return h('div', { class: 'amount' }, control, wrong);
   };
-  const act = (field, text, run, focus, attrs = {}) => h('button', { class: 'link', type: 'button', name: field, text, onclick: () => { run(); touched(field, { shape: true, focus }); }, ...attrs });
+  const act = (field, text, run, focus, attrs = {}) => h('button', { class: 'link', type: 'button', name: field, text, onclick: () => { run(); touched(field, { shape: true, focus, gesture: true }); }, ...attrs });
   const remove = (field, about, run, focus) => act(field, 'Retirer', run, focus, { 'aria-label': `Retirer ${about}` });
 
   /** Une ou plusieurs valeurs, l'une ou l'autre. `most` : leur nombre, au plus ; `extra` : une ligne de plus. */

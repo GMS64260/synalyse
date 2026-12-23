@@ -3,7 +3,7 @@
 // la fois.
 
 import { LIMITS, boardPicker, fresh, tilesOf, urlOf } from './ajout.js';
-import { blankCondition, conditionOf, conditionText, conditions, fitsExempt } from './definition.js';
+import { blankCondition, citesGoal, conditionOf, conditionText, conditions, fitsExempt } from './definition.js';
 import { dialog, entry, menu } from './dialogue.js';
 import { catalogue, conditionFields, formFields, suggestions } from './fields.js';
 import { saveImage } from './image.js';
@@ -704,7 +704,7 @@ export function board(ctx, body, saved, access, { editing = ctx.params.has('modi
         group.tiles = group.tiles.filter((tile) => {
           const one = insights.get(tile.insight);
           if (!one || one.project_id !== project.id) return true;
-          const fits = one.query && !one.query.series.some((series) => series.goal) && (!to.exempt_mode || fitsExempt(one.query));
+          const fits = one.query && !citesGoal(one.query) && (!to.exempt_mode || fitsExempt(one.query));
           if (!fits) { left += 1; return false; }
           delete tile.insight;
           if (to.exempt_mode) delete tile.own?.filters;

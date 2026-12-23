@@ -182,7 +182,10 @@ pub async fn counts(client: &impl GenericClient, project: i64, goal: i64) -> Res
     let text = format!(
         "SELECT EXISTS (SELECT 1 {SHOWN} AND i.project_id = $1
             AND (i.query -> 'series' @> jsonb_build_array(jsonb_build_object('goal', $2::bigint))
+              OR i.query #> '{{funnel,of,series}}' @> jsonb_build_array(jsonb_build_object('goal', $2::bigint))
               OR i.query -> 'exclude' @> jsonb_build_array(
+                     jsonb_build_object('what', jsonb_build_object('goal', $2::bigint)))
+              OR i.query #> '{{funnel,of,exclude}}' @> jsonb_build_array(
                      jsonb_build_object('what', jsonb_build_object('goal', $2::bigint)))))"
     );
     Ok(client.query_one(&text, &[&project, &goal]).await?.get(0))

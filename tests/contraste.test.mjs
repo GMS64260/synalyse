@@ -54,15 +54,18 @@ function chance(a, c, n, m) {
 
 const isFirst = (one) => one.page === '/';
 const isLast = (one) => one.event === 'Commande';
-/** Le parcours de chacun : une visite, ou une personne qui a tant de jours pour finir. */
-function courses(across, days) {
+/** Le parcours de chacun : une visite, ou une personne qui a tant de jours pour finir. Avec un délai, seules comptent les
+ *  entrées qui l'ont eu en entier : `late` en rend les autres. */
+function courses(across, days, late = false) {
   const lists = across === 'visit' ? people.flat().filter((visit) => visit.day >= period.from && visit.day <= period.to).map((visit) => ({ visits: [visit], known: true }))
     : people.filter(([visit]) => visit.known).map((visits) => ({ visits }));
   return lists.flatMap(({ visits }) => {
     const all = visits.flatMap((visit) => visit.actions.map((one) => ({ ...one, visit }))).sort((a, b) => a.ts - b.ts);
-    const starts = all.filter((one) => isFirst(one) && one.visit.day >= period.from && one.visit.day <= period.to);
-    if (!starts.length) return [];
     const span = days ? days * DAY : Infinity;
+    const begun = all.filter((one) => isFirst(one) && one.visit.day >= period.from && one.visit.day <= period.to);
+    const starts = begun.filter((one) => !days || one.ts + span <= NOW);
+    if (late) return begun.length && !starts.length ? [visits] : [];
+    if (!starts.length) return [];
     const end = all.find((one) => isLast(one) && starts.some((start) => start.ts < one.ts && one.ts - start.ts <= span));
     const start = end ? starts.findLast((one) => one.ts < end.ts) : starts[0];
     const until = end ? end.ts : start.ts + span + 1;
@@ -82,7 +85,7 @@ function expected(list, traits) {
   const gap = ({ done, lost }) => Math.abs(done / of.done - lost / of.lost);
   const lines = compared.filter(([, one]) => gap(one) >= 0.02 && chance(one.done, one.lost, of.done, of.lost) < Math.min(0.001, 0.05 / compared.length))
     .sort(([, a], [, b]) => gap(b) - gap(a)).map(([trait, one]) => { const [on, key, value] = JSON.parse(trait); return { on, ...(key ? { key } : {}), value, ...one }; });
-  return { ...of, compared: compared.length, lines };
+  return { ...of, recent: null, compared: compared.length, lines };
 }
 
 const actions = ({ way }) => way.map((one) => (one.page ? ['page', '', one.page] : ['event', '', one.event]));
@@ -114,9 +117,16 @@ test('les pages et les événements du chemin, visite par visite', async () => {
 
 test('une personne reconnue, d\'une visite à l\'autre, dans son délai', async () => {
   for (const days of [1, 7, 20]) {
-    const wanted = expected(courses('visitor', days), actions);
-    assert.deepEqual(await contrast(funnel({ across: 'visitor', window: { n: days, unit: 'day' } })), wanted, `${days} jours`);
+    const recent = courses('visitor', days, true).length;
+    assert.deepEqual(await contrast(funnel({ across: 'visitor', window: { n: days, unit: 'day' } })), { ...expected(courses('visitor', days), actions), recent }, `${days} jours`);
+    assert.equal(recent > 20, days === 20, `${recent}`);
   }
+});
+
+test('ce qui a lieu après le délai n\'est plus en chemin, même dans une visite', async () => {
+  const wanted = expected(courses('visit', 5 / 1440), actions);
+  assert.notDeepEqual(wanted.lines, expected(courses('visit'), actions).lines);
+  assert.deepEqual(await contrast(funnel({ window: { n: 5, unit: 'minute' } })), { ...wanted, recent: 0 });
 });
 
 test('la visite, la personne, et un événement', async () => {

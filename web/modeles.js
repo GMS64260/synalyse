@@ -31,6 +31,23 @@ export function funnelsFor({ pages, events, goals, exempt }) {
   ].filter(Boolean);
 }
 
+/** Parcours que le site peut montrer : [titre, ce qu'il montre, définition]. */
+export function pathsFor({ pages, events, goals, exempt }) {
+  const paths = (more = {}) => ({ kind: 'paths', ...more, period: '30d' });
+  const own = events.some((name) => !name.startsWith('$'));
+  const contact = pages.find((path) => path !== '/' && /contact|devis|rendez-vous|reserv/i.test(path));
+  const other = pages.find((path) => path !== '/' && path !== contact);
+  // Un objectif se vise par ce qui le déclenche.
+  const aims = goals.filter((goal) => (exempt ? ['page'] : ['page', 'page_prefix', 'event']).includes(goal.kind)).slice(0, 2).map((goal) => [goal, goal.kind === 'event' ? { event: goal.value } : { page: goal.kind === 'page_prefix' ? `${goal.value}*` : goal.value }]);
+  return [
+    pages.length ? ['Depuis l’arrivée sur le site', 'La première page vue, puis où l’on va, étape par étape.', paths()] : null,
+    ...aims.map(([goal, end]) => [`Ce qui mène à « ${goal.name} »`, 'Le chemin des visites qui atteignent cet objectif, en remontant.', paths({ ...(end.event ? { through: 'all' } : {}), end })]),
+    contact ? [`Ce qui mène à ${sized(contact, 40)}`, 'Les pages vues juste avant.', paths({ end: { page: contact } })] : null,
+    other ? [`Après ${sized(other, 40)}`, 'Où l’on va en quittant cette page, à changer d’un clic.', paths({ start: { page: other } })] : null,
+    own && !exempt ? ['Les événements, l’un après l’autre', 'Ce que l’on fait, dans quel ordre, sans les pages vues.', paths({ through: 'events' })] : null,
+  ].filter(Boolean);
+}
+
 /** Rétentions que le site peut montrer : [titre, ce qu'elle montre, définition]. */
 export function retentionsFor({ events, goals }) {
   const retention = (series, more) => ({ kind: 'retention', series: series.map((one, i) => ({ id: LETTERS[i], ...one })), start: 'first_ever', ...more });

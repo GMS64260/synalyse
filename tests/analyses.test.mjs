@@ -311,6 +311,11 @@ test('une journée archivée garde les totaux du site, et rien d\'autre', { skip
   const period = { from: ago(4), to: ago(1) };
   const body = await answer(project, { period, interval: 'day', series: [{ math: 'sessions' }, { math: 'visitors' }, {}, { events: ['$pageview'] }, { events: ['Achat'] }, { page: '/' }] });
   assert.ok(body.detail_from > ago(4) && body.detail_from <= ago(1));
+  // Ce qu'on devient se lit aussi la veille : du premier jour détaillé, on ne sait rien, et la liste le dit.
+  const lives = { kind: 'lifecycle', period, interval: 'day', series: [{}] };
+  const opened = async (at) => (await call('POST', `${API}/projects/${project.id}/insights/people`, { cookie, body: { query: lives, point: { id: 'new', at } } })).body;
+  assert.equal((await answer(project, lives)).lines.find((one) => one.id === 'new').values[body.axis.indexOf(body.detail_from)], null);
+  assert.deepEqual([(await opened(body.detail_from)).detailed_from, (await opened(addDays(body.detail_from, 1))).detailed_from], [body.detail_from, null]);
   const line = Object.fromEntries(body.lines.map((one) => [one.id, one]));
   assert.deepEqual([line.A.values, line.A.total, line.A.estimated], [[1, 0, 0, 2], 3, false]);
   assert.deepEqual([line.B.values, line.B.total, line.B.estimated], [[1, 0, 0, 2], 3, true]);

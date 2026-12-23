@@ -3,6 +3,7 @@
 
 import { STEP_NAMES, seriesName, valueName } from './answer.js';
 import { dialog } from './dialogue.js';
+import { linkPoint, levelName, nodePoint } from './parcours.js';
 import { api, count, csv, dayLabel, download, fr, h, longYear, nf, stepLabel } from './ui.js';
 
 /** Personnes lues d'un coup, à l'écran puis pour un tableur (src/api/insights.rs en permet mille). */
@@ -22,6 +23,7 @@ const steps = ({ answer }, starts = answer.axis) => starts.map((start) => [start
 /** Les choix qu'offre cette réponse : [nom, libellé, options, valeur de départ]. Le nom est celui d'un champ du point
  *  que lit le serveur, sauf `labels`, un rang parmi `values`, et `end`, l'issue. */
 function choices(view, start) {
+  if (view.paths) return pathChoices(view, start);
   const { answer, draft, goals, lines, split } = view;
   const values = split ? [...new Map(lines.filter((line) => !line.rest).map((line) => [line.labels.join('\0'), line.labels])).values()] : [];
   const rank = values.findIndex((labels) => labels.join('\0') === start.labels?.join('\0'));
@@ -49,8 +51,30 @@ function choices(view, start) {
   return { list: list.filter(Boolean), values };
 }
 
+/** Un parcours : une de ses étapes, puis ce qui la suit. Chaque option porte le point qu'elle demande. */
+function pathChoices(view, start) {
+  const { paths } = view;
+  const key = JSON.stringify;
+  const nodes = paths.nodes.flat().filter((one) => nodePoint(paths, one));
+  const chosen = start.stage ? key({ step: start.step, stage: start.stage }) : '{}';
+  const places = paths.nodes.map((list, level) => [levelName(view, level), list.filter((one) => nodePoint(paths, one)).map((one) => [key(nodePoint(paths, one)), one.name])]).filter(([, list]) => list.length);
+  /** Ce qui suit l'étape choisie : la suivante, ou la fin de la visite ; aligné sur l'arrivée, son début aussi. */
+  const following = (at) => {
+    const node = nodes.find((one) => key(nodePoint(paths, one)) === at);
+    if (!node) return null;
+    const ways = [...node.next, ...node.before.filter((link) => link.from === null)].map((link) => [link, linkPoint(paths, link)]).filter(([, point]) => point);
+    return [['', 'Peu importe la suite'], ...ways.map(([link, point]) => [key(point), link.from === null ? 'Leur visite commence là' : link.to === null ? 'Leur visite finit là' : `Puis ${paths.nodes[link.level + 1][link.to].name}`])];
+  };
+  return {
+    list: [['place', 'Étape', [['{}', 'Tous ces parcours'], ...places], places.some(([, list]) => list.some(([value]) => value === chosen)) ? chosen : '{}'],
+      ['then', 'Ensuite', following(chosen) ?? [['', 'Peu importe la suite']], start.next || start.missed ? key(start) : '']],
+    values: [], following,
+  };
+}
+
 /** Le point demandé, d'après ce qui est choisi. */
-function pointOf({ id, at, step, end, labels }, values) {
+function pointOf({ id, at, step, end, labels, place, then }, values) {
+  if (place) return JSON.parse(then || place);
   return { ...(id ? { id } : {}), ...(at ? { at } : {}), ...(step ? { step: Number(step) } : {}), ...(end ? { missed: true } : {}), ...(labels ? { labels: values[Number(labels)] } : {}) };
 }
 
@@ -69,7 +93,7 @@ export function crowdText({ total, anonymous, detailed_from: from }) {
  * `start` : le nombre d'où l'on vient, tel que le serveur le lit ; `file` : le nom du fichier pour un tableur.
  */
 export function peopleDialog(ctx, view, query, start = {}, file = 'analyse') {
-  const { list, values } = choices(view, start);
+  const { list, values, following } = choices(view, start);
   const url = `${ctx.root}/insights/people`;
   const body = () => ({ query, point: pointOf(Object.fromEntries(fields.map((field) => [field.name, field.disabled ? '' : field.value])), values) });
   let request = null; let cursor = null;
@@ -128,16 +152,32 @@ export function peopleDialog(ctx, view, query, start = {}, file = 'analyse') {
   }
 
   /** L'issue n'a pas toujours de sens : personne ne s'arrête à la dernière étape, et une cohorte entière n'en a pas. */
-  const follow = () => {
+  const follow = (changed = '') => {
     const named = (name) => fields.find((field) => field.name === name);
+    if (following) {
+      const then = named('then');
+      const found = following(named('place').value);
+      if (changed === 'place') then.replaceChildren(...optionsOf(found ?? [['', '']], ''));
+      then.disabled = !found || found.length < 2;
+      then.closest('label').hidden = then.disabled;
+      return;
+    }
     const end = named('end');
+    if (view.retention) {
+      // Un pas qui n'a pas commencé ne dit rien de personne.
+      const { cohorts, whole } = view.retention;
+      const step = named('step');
+      const returned = whole.returned[cohorts.indexOf(named('at').value)] ?? [];
+      for (const option of step.options) option.disabled = option.value !== '' && !known(returned[Number(option.value)]);
+      if (step.selectedOptions[0]?.disabled) step.value = '';
+    }
     if (!end) return;
     const off = view.retention ? !named('step').value : named('id').value === view.answer.funnel.steps.at(-1);
     end.disabled = off;
     end.closest('label').hidden = off;
   };
-  const fields = list.map(([name, , options, value]) => h('select', { class: 'field', name, onchange: () => { follow(); load(); } },
-    options.map(([key, text]) => h('option', { value: key, selected: key === value, text }))));
+  const optionsOf = (options, value) => options.map(([key, text]) => (Array.isArray(text) ? h('optgroup', { label: key }, optionsOf(text, value)) : h('option', { value: key, selected: key === value, text })));
+  const fields = list.map(([name, , options, value]) => h('select', { class: 'field', name, onchange: () => { follow(name); load(); } }, optionsOf(options, value)));
   const settings = h('div', { class: 'crowd-choices' }, list.map(([, label], i) => h('label', { class: 'setting' }, h('span', { text: label }), fields[i])));
   const { box } = dialog('Les personnes derrière ce nombre', [settings, said, rows, h('div', { class: 'crowd-more' }, more, save)]);
   box.classList.add('wide');

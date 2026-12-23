@@ -4142,7 +4142,7 @@
           {
             "name": "kind",
             "in": "query",
-            "description": "Celles d'un type : `trends`, `stickiness`, `lifecycle`, `funnel` ou `retention`.",
+            "description": "Celles d'un type : `trends`, `stickiness`, `lifecycle`, `funnel`, `retention` ou `paths`.",
             "required": false,
             "schema": {
               "type": "string"
@@ -5706,7 +5706,7 @@
           "analyses"
         ],
         "summary": "Les personnes derrière un nombre",
-        "description": "Les personnes que compte un nombre d'une analyse : une série à une date, une étape d'un entonnoir ou ceux qui s'y arrêtent, une case d'une rétention, une étape du cycle de vie. Les visiteurs anonymes sont comptés, pas listés. Demande le droit de voir les personnes ; fermé sur un site mesuré sans bandeau (403).",
+        "description": "Les personnes que compte un nombre d'une analyse : une série à une date, une étape d'un entonnoir ou ceux qui s'y arrêtent, une case d'une rétention, une étape du cycle de vie ou d'un parcours. Les visiteurs anonymes sont comptés, pas listés. Demande le droit de voir les personnes ; fermé sur un site mesuré sans bandeau (403).",
         "operationId": "insights_behind",
         "parameters": [
           {
@@ -10650,6 +10650,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Trop de pages différentes (`too_heavy`), ou serveur occupé (`unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -11799,7 +11809,7 @@
         "properties": {
           "kind": {
             "type": "string",
-            "description": "`trends`, `stickiness`, `lifecycle`, `funnel` ou `retention`."
+            "description": "`trends`, `stickiness`, `lifecycle`, `funnel`, `retention` ou `paths`."
           },
           "from": {
             "type": "string",
@@ -11819,7 +11829,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Début de chaque pas : `2026-12-01`, ou `2026-12-01T13:00` au pas de l'heure. Pour l'assiduité, le nombre\nde pas : `1`, `2`, `3`… Pour une rétention, le nombre de pas depuis le départ, `0` compris."
+            "description": "Début de chaque pas : `2026-12-01`, ou `2026-12-01T13:00` au pas de l'heure. Pour l'assiduité, le nombre\nde pas : `1`, `2`, `3`… Pour une rétention, le nombre de pas depuis le départ, `0` compris. Vide pour un parcours."
           },
           "incomplete": {
             "type": "array",
@@ -11845,7 +11855,7 @@
             "items": {
               "$ref": "#/components/schemas/AnswerLine"
             },
-            "description": "Une courbe par série, puis par formule, et par valeur de la répartition. Pour un entonnoir, son taux\nd'aboutissement (`rate`), en pour cent ; un pas n'en a pas sous cinq entrées. Pour une rétention, la part moyenne\nde ceux qui reviennent (`rate`), en pour cent ; `total` est celle du pas qui suit le départ."
+            "description": "Une courbe par série, puis par formule, et par valeur de la répartition. Pour un entonnoir, son taux\nd'aboutissement (`rate`), en pour cent ; un pas n'en a pas sous cinq entrées. Pour une rétention, la part moyenne\nde ceux qui reviennent (`rate`), en pour cent ; `total` est celle du pas qui suit le départ. Vide pour un parcours."
           },
           "funnel": {
             "oneOf": [
@@ -11863,6 +11873,17 @@
               {
                 "$ref": "#/components/schemas/RetentionAnswer",
                 "description": "Ce que compte une rétention ; null pour une autre analyse."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "paths": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PathsAnswer",
+                "description": "Ce que compte un parcours ; null pour une autre analyse."
               },
               {
                 "type": "null"
@@ -12459,6 +12480,15 @@
             "format": "int64",
             "minimum": 0
           },
+          "recent": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Combien sont entrés trop récemment pour avoir eu tout leur délai : même au bout, ils ne se comparent pas. Null sans\ndélai.",
+            "minimum": 0
+          },
           "compared": {
             "type": "integer",
             "format": "int64",
@@ -12470,7 +12500,7 @@
             "items": {
               "$ref": "#/components/schemas/ContrastLine"
             },
-            "description": "Du plus grand écart au plus petit."
+            "description": "Du plus grand écart au plus petit, cinquante au plus."
           }
         }
       },
@@ -14305,6 +14335,91 @@
           }
         }
       },
+      "InsightPaths": {
+        "type": "object",
+        "description": "Parcours : les pages que voient les visites l'une après l'autre, les événements qu'elles font, ou les deux.",
+        "properties": {
+          "through": {
+            "$ref": "#/components/schemas/PathsThrough"
+          },
+          "start": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PathsStage",
+                "description": "Ne suit que les visites qui y passent, à partir de la première fois. Se voit même s'il n'est pas de ce que `through`\nenchaîne, ou s'il est exclu ; `end` aussi."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "end": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PathsStage",
+                "description": "Ne suit que les visites qui y arrivent, jusqu'à la première fois ; après `start`, s'il est donné. Seul, il aligne les\nparcours sur leur fin : on lit ce qui y mène."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "exclude": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PathsStage"
+            },
+            "description": "Ce qu'on passe sous silence, vingt au plus : la page d'avant et celle d'après se suivent alors."
+          },
+          "groups": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Pages à réunir sous un même nom, vingt motifs au plus : dans `/produit/*`, `*` remplace n'importe quoi. Une page va\nau premier motif qui la prend, sans regarder la casse. Celles d'un même motif qui se suivent dans une visite ne font qu'une étape."
+          },
+          "depth": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Étapes montrées, départ ou arrivée compris : de 2 à 20, et 3 au moins entre un départ et une arrivée ; 5 par défaut.",
+            "minimum": 0
+          },
+          "nodes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Pages ou événements nommés à chaque étape, de 2 à 15, 6 par défaut ; le reste est réuni.",
+            "minimum": 0
+          },
+          "funnel": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PathsAround",
+                "description": "Suit ceux d'un entonnoir, autour d'une de ses étapes. Il dit alors d'où l'on part, où l'on va et quelles visites\ncomptent : ni `start`, ni `end`, ni `where`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "where": {
+            "$ref": "#/components/schemas/Where",
+            "description": "Conditions sur la visite. Une condition de page ou d'événement est remplie dès qu'un de ses événements la remplit ;\nnégative, si aucun ne la contredit."
+          },
+          "period": {
+            "$ref": "#/components/schemas/Period"
+          },
+          "look": {
+            "$ref": "#/components/schemas/PathsLook"
+          }
+        },
+        "additionalProperties": false
+      },
       "InsightPoint": {
         "type": "object",
         "description": "Le nombre dont on veut voir les personnes, dit comme la réponse de l'analyse le range.",
@@ -14339,15 +14454,82 @@
               "null"
             ],
             "format": "int32",
-            "description": "Pour une rétention, le nombre de pas depuis le départ ; toute la cohorte si rien n'est dit.",
+            "description": "Pour une rétention, le nombre de pas depuis le départ ; toute la cohorte si rien n'est dit. Pour un parcours, le\nnombre d'étapes depuis le départ, ou en remontant depuis l'arrivée s'il s'aligne sur elle : 0 pour la première.\nSeul, il compte les parcours qui vont jusque-là.",
             "minimum": 0
+          },
+          "stage": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/InsightPointStage",
+                "description": "Pour un parcours, ce qu'on y voit ou fait ; tous les parcours suivis si rien n'est dit."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "next": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/InsightPointStage",
+                "description": "Pour un parcours, ce qui vient aussitôt après, dans l'ordre du temps."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "missed": {
             "type": "boolean",
-            "description": "Les autres : pour un entonnoir, qui franchit cette étape et pas la suivante ; pour une rétention, qui n'est pas\nrevenu à ce pas."
+            "description": "Les autres : pour un entonnoir, qui franchit cette étape et pas la suivante ; pour une rétention, qui n'est pas\nrevenu à ce pas ; pour un parcours, ceux dont la visite finit là, ou y commence s'il s'aligne sur son arrivée."
           }
         },
         "additionalProperties": false
+      },
+      "InsightPointStage": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Une page, ou le motif de regroupement qui en réunit plusieurs.",
+            "required": [
+              "page"
+            ],
+            "properties": {
+              "page": {
+                "type": "string",
+                "description": "Une page, ou le motif de regroupement qui en réunit plusieurs."
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "event"
+            ],
+            "properties": {
+              "event": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "description": "Une étape de l'entonnoir suivi, par sa lettre.",
+            "required": [
+              "step"
+            ],
+            "properties": {
+              "step": {
+                "type": "string",
+                "description": "Une étape de l'entonnoir suivi, par sa lettre."
+              }
+            },
+            "additionalProperties": false
+          }
+        ],
+        "description": "Une étape d'un parcours, comme la réponse la nomme."
       },
       "InsightQuery": {
         "oneOf": [
@@ -14450,6 +14632,27 @@
                     "type": "string",
                     "enum": [
                       "retention"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/InsightPaths"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "paths"
                     ]
                   }
                 }
@@ -15298,6 +15501,50 @@
           }
         }
       },
+      "PathFlow": {
+        "type": "object",
+        "description": "Un passage d'une étape à la suivante.",
+        "required": [
+          "level",
+          "count"
+        ],
+        "properties": {
+          "level": {
+            "type": "integer",
+            "description": "Rang de l'étape d'où il part.",
+            "minimum": 0
+          },
+          "from": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Rang dans `levels[level]` ; null si la visite commence après cette étape-là.",
+            "minimum": 0
+          },
+          "to": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Rang dans `levels[level + 1]` ; null si la visite finit là.",
+            "minimum": 0
+          },
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "average": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Secondes de l'une à l'autre, en moyenne. Null aux bouts d'une visite, et sur un site mesuré sans bandeau ; entières\ndans un lien de partage."
+          }
+        }
+      },
       "PathLink": {
         "type": "object",
         "required": [
@@ -15341,6 +15588,139 @@
           }
         }
       },
+      "PathOn": {
+        "type": "string",
+        "description": "Ce qu'est une étape d'un parcours.",
+        "enum": [
+          "page",
+          "event",
+          "step",
+          "others",
+          "more"
+        ]
+      },
+      "PathStop": {
+        "type": "object",
+        "required": [
+          "on",
+          "value",
+          "count"
+        ],
+        "properties": {
+          "on": {
+            "$ref": "#/components/schemas/PathOn"
+          },
+          "value": {
+            "type": "string",
+            "description": "Chemin, motif, nom d'événement ou lettre d'étape ; vide pour `others` et `more`."
+          },
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "PathsAnswer": {
+        "type": "object",
+        "description": "Ce que compte un parcours. Site mesuré sans bandeau, ou lien de partage : à la dizaine, zéro sous cinq, et les pages\naussi peu vues sont réunies aux autres.",
+        "required": [
+          "followed",
+          "levels",
+          "links"
+        ],
+        "properties": {
+          "visits": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Visites de la période qui remplissent les conditions, avec ou sans page vue ; ce total reste exact, sauf dans un lien\nde partage : à la dizaine, et null pour moins de cinq. Null aussi quand le parcours suit un entonnoir.",
+            "minimum": 0
+          },
+          "followed": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Parcours suivis : autant de visites, ou de personnes autour de l'étape d'un entonnoir qui en suit.",
+            "minimum": 0
+          },
+          "levels": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/PathStop"
+              }
+            },
+            "description": "Ce qui se voit ou se fait à chaque étape, dans l'ordre du temps."
+          },
+          "links": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PathFlow"
+            },
+            "description": "Les passages d'une étape à la suivante, du plus au moins suivi."
+          }
+        }
+      },
+      "PathsAround": {
+        "type": "object",
+        "description": "Ce que l'on suit d'un entonnoir.",
+        "required": [
+          "of",
+          "step",
+          "side"
+        ],
+        "properties": {
+          "of": {
+            "$ref": "#/components/schemas/InsightFunnel",
+            "description": "L'entonnoir. Sa période, sa répartition, sa comparaison et son affichage ne comptent pas."
+          },
+          "step": {
+            "type": "string",
+            "description": "Lettre d'une de ses étapes. Dans un entonnoir sans ordre, la deuxième veut dire « deux étapes faites », quelles\nqu'elles soient : la réponse nomme alors celle que chacun franchit à ce moment-là."
+          },
+          "side": {
+            "$ref": "#/components/schemas/PathsSide"
+          }
+        },
+        "additionalProperties": false
+      },
+      "PathsChart": {
+        "type": "string",
+        "enum": [
+          "flow",
+          "table"
+        ]
+      },
+      "PathsLook": {
+        "type": "object",
+        "description": "Affichage : sans effet sur le calcul.",
+        "properties": {
+          "chart": {
+            "$ref": "#/components/schemas/PathsChart"
+          },
+          "least": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Ne dessine que les passages d'au moins tant de visites, ou d'au plus tant.",
+            "minimum": 0
+          },
+          "most": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
       "PathsReport": {
         "allOf": [
           {
@@ -15372,6 +15752,7 @@
       },
       "PathsResult": {
         "type": "object",
+        "description": "Réponse de `GET /paths`, telle qu'elle est servie depuis la première version.",
         "required": [
           "sessions_in_period",
           "matched",
@@ -15407,6 +15788,53 @@
             }
           }
         }
+      },
+      "PathsSide": {
+        "type": "string",
+        "enum": [
+          "before",
+          "between",
+          "after",
+          "stopped"
+        ]
+      },
+      "PathsStage": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "page"
+            ],
+            "properties": {
+              "page": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "event"
+            ],
+            "properties": {
+              "event": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        ],
+        "description": "Une page, par son chemin ou par un motif où `*` remplace n'importe quoi ; ou un événement, par son nom."
+      },
+      "PathsThrough": {
+        "type": "string",
+        "description": "Ce qu'un parcours enchaîne.",
+        "enum": [
+          "pages",
+          "events",
+          "all"
+        ]
       },
       "PeopleBehind": {
         "type": "object",
@@ -16916,8 +17344,20 @@
               }
             ]
           },
+          "paths": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PathsAnswer",
+                "description": "À la dizaine, sans les passages de moins de cinq visites ; les pages qu'aussi peu de visites voient sont réunies\naux autres."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "rounded": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "Les nombres sont à la dizaine, et zéro veut dire moins de cinq : un parcours, ou un site mesuré sans bandeau."
           },
           "measured_from": {
             "type": [
@@ -17009,7 +17449,8 @@
           "query",
           "goals",
           "filtered",
-          "partial"
+          "partial",
+          "skips"
         ],
         "properties": {
           "name": {
@@ -17043,6 +17484,10 @@
               "type": "string"
             },
             "description": "Lettres des séries qui portent leurs propres conditions."
+          },
+          "skips": {
+            "type": "boolean",
+            "description": "Un parcours y passe des pages ou des événements sous silence, qui ne sont pas donnés."
           }
         }
       },

@@ -11,8 +11,8 @@ use utoipa::ToSchema;
 pub const FEWEST: u64 = 10;
 /// Écarts rendus, au plus.
 pub const MOST_LINES: usize = 50;
-/// Écart entre les deux parts, au moins.
-const GAP: f64 = 0.02;
+/// Écart entre les deux parts, au moins : un cinquantième, soit deux points.
+const GAP: u128 = 50;
 /// Chance qu'aurait le hasard de donner un tel écart, au plus : pour un seul, et pour l'ensemble de ceux qu'on essaie.
 const LEVEL: f64 = 0.001;
 const FAMILY: f64 = 0.05;
@@ -69,9 +69,12 @@ pub struct Contrast {
     /// Combien vont au bout, et combien s'arrêtent en chemin. Sous dix d'un côté, rien ne se compare.
     pub done: u64,
     pub lost: u64,
+    /// Combien sont entrés trop récemment pour avoir eu tout leur délai : même au bout, ils ne se comparent pas. Null sans
+    /// délai.
+    pub recent: Option<u64>,
     /// Combien de pages, d'événements ou de valeurs ont été comparés.
     pub compared: u64,
-    /// Du plus grand écart au plus petit.
+    /// Du plus grand écart au plus petit, cinquante au plus.
     pub lines: Vec<Line>,
 }
 
@@ -81,14 +84,21 @@ impl Contrast {
         let compared = found.len() as u64;
         let level = LEVEL.min(FAMILY / compared.max(1) as f64);
         let gap = |line: &Line| line.done as f64 / done as f64 - line.lost as f64 / lost as f64;
+        // En nombres entiers : deux points tout juste en sont deux.
+        let wide = |line: &Line| {
+            let apart = (u128::from(line.done) * u128::from(lost)).abs_diff(u128::from(line.lost) * u128::from(done));
+            apart * GAP >= u128::from(done) * u128::from(lost)
+        };
         let mut lines: Vec<Line> = found;
-        lines.retain(|line| gap(line).abs() >= GAP && chance((line.done, line.lost), (done, lost)) < level);
-        // De deux valeurs qui se partagent tout le monde, l'une dit déjà l'autre : reste celle de ceux qui vont au bout.
+        lines.retain(|line| wide(line) && chance((line.done, line.lost), (done, lost)) < level);
+        // De deux valeurs qui se partagent tout le monde, l'une dit déjà l'autre : reste celle de ceux qui vont au bout. Un
+        // événement refait peut porter les deux : son compte ne prouve pas un partage.
         let told: Vec<bool> = lines
             .iter()
             .map(|line| {
                 let whole = |other: &Line| line.done + other.done == done && line.lost + other.lost == lost;
-                let same = |other: &Line| line.key.is_some() && (line.on, &line.key) == (other.on, &other.key);
+                let one = matches!(line.on, On::Session | On::Person);
+                let same = |other: &Line| one && (line.on, &line.key) == (other.on, &other.key);
                 gap(line) < 0.0 && lines.iter().any(|other| same(other) && whole(other))
             })
             .collect();
@@ -96,7 +106,7 @@ impl Contrast {
         lines.retain(|_| !told.next().unwrap_or_default());
         lines.sort_by(|a, b| gap(b).abs().total_cmp(&gap(a).abs()).then_with(|| a.value.cmp(&b.value)));
         lines.truncate(MOST_LINES);
-        Self { done, lost, compared, lines }
+        Self { done, lost, recent: None, compared, lines }
     }
 }
 
@@ -182,6 +192,8 @@ mod tests {
         // Significatif, mais trop petit pour compter.
         assert!(Contrast::new(1_000_000, 1_000_000, vec![line("/a", 510_000, 500_000)]).lines.is_empty());
         assert_eq!(Contrast::new(1_000_000, 1_000_000, vec![line("/a", 530_000, 500_000)]).lines.len(), 1);
+        assert_eq!(Contrast::new(1500, 1500, vec![line("/a", 45, 15)]).lines.len(), 1, "deux points, tout juste");
+        assert!(Contrast::new(1500, 1500, vec![line("/a", 44, 15)]).lines.is_empty());
     }
 
     #[test]
@@ -204,6 +216,9 @@ mod tests {
         );
         let said: Vec<_> = kept.lines.iter().map(|one| one.value.as_str()).collect();
         assert_eq!((kept.compared, said), (5, vec!["en", "fr", "1", "Linux"]));
+        let offer = |value: &str, done, lost| Line { on: On::Property, ..device("offre", value, done, lost) };
+        let kept = Contrast::new(20, 100, vec![offer("or", 15, 10), offer("argent", 5, 90)]);
+        assert_eq!(kept.lines.len(), 2, "un événement refait porte parfois les deux");
     }
 
     #[test]

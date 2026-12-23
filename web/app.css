@@ -327,7 +327,7 @@ pre.snippet { background: var(--surface); border: 1px solid var(--schiste); bord
 .funnel-head { display: flex; justify-content: space-between; align-items: baseline; gap: 6px 18px; flex-wrap: wrap; }
 .funnel-name { font-weight: 700; display: inline-flex; align-items: center; gap: 10px; min-width: 0; overflow-wrap: anywhere; }
 .funnel-index { flex: none; width: 24px; height: 24px; border-radius: 50%; background: var(--encre); color: var(--surface); font-size: 13px; font-weight: 700; display: inline-grid; place-items: center; }
-.funnel-figures { color: var(--granit); font-size: 14px; }
+.funnel-figures { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; color: var(--granit); font-size: 14px; }
 .funnel-figures strong { color: var(--encre); font-size: 16px; }
 .funnel-bar { position: relative; height: 26px; background: var(--neve); border-radius: 5px; margin-top: 10px; overflow: hidden; }
 .funnel-bar i { position: absolute; inset: 0 auto 0 0; background: var(--serie); border-radius: 5px 0 0 5px; }
@@ -360,17 +360,47 @@ pre.snippet { background: var(--surface); border: 1px solid var(--schiste); bord
 .editor > .btn { justify-self: start; }
 
 /* ——— Parcours ——— */
-.paths { padding: 20px 16px 12px; overflow-x: auto; }
-.paths svg { display: block; }
-.paths .flow { fill: var(--serie); opacity: 0.16; }
-.paths .flow:hover { opacity: 0.34; }
-.paths .flow.exit { fill: var(--terre); opacity: 0.22; }
-.paths .node rect { fill: var(--serie); }
-.paths .node.exit rect { fill: var(--terre); }
-.paths .node-name { fill: var(--encre); font-size: 13px; font-weight: 600; }
-.paths .node-count { fill: var(--granit); font-size: 12px; }
-.paths .node.pick { cursor: pointer; }
-.paths .node.pick:hover .node-name { text-decoration: underline; }
+.paths { padding: 14px 20px 6px; overflow-x: auto; }
+.flow-plot { position: relative; }
+.flow-plot svg { display: block; }
+.flow:not(.cut) { fill: var(--serie); }
+.flow { fill-opacity: 0.16; transition: fill-opacity 0.12s ease; }
+.flow.cut { fill-opacity: 1; }
+.flow.pick { cursor: pointer; }
+.fade { stop-color: var(--terre); }
+.lit .flow { fill-opacity: 0.06; }
+.lit .flow.cut { fill-opacity: 0.35; }
+.lit .flow.on { fill-opacity: 0.36; }
+.lit .flow.cut.on { fill-opacity: 1; }
+.flow-plot .bar { fill: var(--serie); }
+.flow-plot .bar.others, .flow-plot .bar.more { fill: var(--c0); }
+.flow-head { position: absolute; color: var(--granit); font-size: 13px; line-height: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.flow-node { background: none; border: 0; font: inherit; color: inherit; text-align: left; cursor: pointer; }
+.flow-plot .flow-node { position: absolute; display: flex; gap: 6px; align-items: baseline; font-size: 13px; line-height: 18px; border-radius: 4px; padding: 0 3px; margin-left: -3px; }
+.flow-plot .flow-node:not(.two) { line-height: 24px; }
+.flow-plot .flow-node.two { display: block; }
+.flow-plot .name { min-width: 0; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.flow-plot .two .name { display: block; }
+.flow-plot .num { flex: none; }
+.flow-node:hover .name { text-decoration: underline; text-decoration-color: var(--terre); text-underline-offset: 3px; }
+.flow-key { position: sticky; left: 0; width: max-content; display: flex; align-items: center; gap: 7px; color: var(--granit); font-size: 13px; margin-top: 2px; }
+.flow-key i { width: 22px; height: 11px; border-radius: 2px; background: linear-gradient(to right, var(--terre), transparent); opacity: 0.6; }
+.flow-key.in i { background: linear-gradient(to left, var(--terre), transparent); }
+.flow-level + .flow-level { margin-top: 14px; }
+.flow-level h4 { margin: 0; padding: 0 8px; color: var(--granit); font-size: 13px; font-weight: 600; }
+.flow-level .rows.ranking { padding: 4px 0; }
+.flow-level small { display: block; padding: 0 12px 6px; color: var(--granit); font-size: 13px; }
+.acts { justify-items: start; }
+.dialog .rows.ranking { padding: 0; }
+.figures-table .to { text-align: left; white-space: normal; overflow-wrap: anywhere; min-width: 130px; }
+.figures-table.passages tbody th { font-weight: 600; }
+.pickable [data-link] { cursor: pointer; }
+.pickable [data-link]:hover { background: var(--neve); }
+.funnel-figures .menu { margin-left: auto; }
+.funnel-figures .menu summary { min-height: 28px; padding: 2px 10px; font-size: 13px; }
+.tile .paths { padding: 2px 16px 4px; }
+.tile .paths.listed { max-height: 330px; overflow-y: auto; overscroll-behavior: contain; }
+.tile.small .paths.listed { max-height: 170px; } .tile.large .paths.listed { max-height: 520px; }
 .topbar input[type="date"] { width: 148px; padding-inline: 8px; }
 .topbar select.field:not(.site) { max-width: 210px; }
 

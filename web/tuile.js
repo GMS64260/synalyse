@@ -3,7 +3,7 @@
 
 import { briefText, chartOf, csvOf, emptiness, figures, notes, propertyName, sentence, summaryTable, viewOf } from './answer.js';
 import { giveBack } from './chart.js';
-import { composed, conditionText, lookOf } from './definition.js';
+import { citesGoal, composed, conditionText, lookOf } from './definition.js';
 import { stepName } from './entonnoir.js';
 import { richText, safeUrl } from './texte.js';
 import { fr, h } from './ui.js';
@@ -38,6 +38,7 @@ const CLOSED = {
 function partial(insight, view) {
   const some = (id) => insight.partial?.includes(id);
   const { series, order } = view.draft;
+  if (view.paths) return (view.draft.funnel?.series ?? []).filter((one) => some(one.id)).map((one) => `« ${stepName(one, view.goals)} »`);
   if (view.retention) return ['le départ', 'le retour'].filter((_, i) => series[i] && some(series[i].id));
   const names = view.funnel ? series.map((one, i) => [one.id, order === 'any' ? stepName(one, view.goals) : view.funnel.names[i]]) : view.lines.map((line) => [line.id, line.name]);
   return [...new Set(names.filter(([id]) => some(id)).map(([, name]) => `« ${name} »`))];
@@ -49,6 +50,7 @@ function scope({ query, filtered, ...insight }, filters, view) {
   // Un cycle de vie n'a qu'une série, dont ses lignes ne portent pas le nom.
   if (view.lifecycle && insight.partial?.length) return 'Une partie des visites seulement.';
   if (filtered) return `Une partie des visites seulement${some ? `, et moins encore pour ${some}` : ''}.`;
+  if (view.paths && some) return `Seulement ceux qui remplissent les conditions de ${some}.`;
   if (some) return view.lines.length === 1 && !view.funnel && !view.retention ? 'Une partie des visites seulement.' : `Une partie des visites seulement pour ${some}.`;
   const groups = query.where?.groups ?? [];
   const all = [...groups.flatMap((group) => group.filters), ...filters];
@@ -142,13 +144,16 @@ export function tileCard({ ask, queue, goalsOf, marksOf, open, href, done, lost 
     try {
       const [answer, goals] = await Promise.all([
         queue(() => patient(() => ask(tile, { refresh, signal: mine.signal }), mine.signal)),
-        insight.query.series.some((one) => one.goal) ? goalsOf(insight) : [],
+        citesGoal(insight.query) ? goalsOf(insight) : [],
       ]);
       if (request !== mine) return;
       const marks = await marksOf(insight, answer);
       if (request !== mine) return;
       const shown = lookOf(insight.query);
-      for (const one of shown.series) one.partial = insight.partial?.includes(one.id);
+      for (const one of shown.funnel?.series ?? shown.series) one.partial = insight.partial?.includes(one.id);
+      shown.skips = Boolean(insight.skips);
+      // Un lien tait les conditions, mais dit qu'il y en a.
+      shown.narrowed = Boolean(insight.filtered) || filters.length > 0;
       Object.assign(card, { answer, goals, filters, marks, view: viewOf(answer, shown, goals) });
       draw();
     } catch (error) {

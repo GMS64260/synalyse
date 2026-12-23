@@ -13,7 +13,7 @@ Une analyse répond à une question sur un site : combien de commandes par semai
 | `POST …/insights/contrast` | [Ce qui distingue](#entonnoirs) ceux qui vont au bout d'un entonnoir |
 | `GET …/insights/catalog/events`, `…/properties`, `…/values` | Noms d'événements, de propriétés et valeurs que le site a envoyés, pour construire une définition |
 
-## Cinq sortes d'analyse
+## Six sortes d'analyse
 
 `kind` dit laquelle :
 
@@ -21,7 +21,8 @@ Une analyse répond à une question sur un site : combien de commandes par semai
 - **`stickiness`**, assiduité : combien de personnes ont fait un événement pendant un, deux, trois… pas de la période ;
 - **`lifecycle`**, cycle de vie : à chaque pas, les personnes nouvelles (`new`), présentes aussi au pas d'avant (`returning`), revenues après une absence (`back`), et parties (`gone`, présentes au pas d'avant et plus à celui-ci). Une seule série ;
 - **`funnel`**, entonnoir : combien franchissent une suite d'étapes, et où les autres s'arrêtent ([plus bas](#entonnoirs)) ;
-- **`retention`**, rétention : parmi ceux qui viennent une première fois, combien reviennent un, deux, trois… pas plus tard ([plus bas](#rétention)).
+- **`retention`**, rétention : parmi ceux qui viennent une première fois, combien reviennent un, deux, trois… pas plus tard ([plus bas](#rétention)) ;
+- **`paths`**, parcours : les pages que l'on voit ou les événements que l'on fait l'un après l'autre ([plus bas](#parcours)).
 
 `GET …/insights?kind=funnel` ne liste qu'une sorte.
 
@@ -142,8 +143,8 @@ Deux événements du même instant, fréquents après un import à la seconde, s
     { "query": { "kind": "funnel", "series": [{ "page": "/panier" }, { "events": ["Commande"] }] }, "among": "actions" }
 
 - **`among`** dit ce qu'on compare : les pages vues et les événements faits en chemin (`actions`, par défaut), la visite où l'on entre (`visit` : canal, campagne, appareil, langue, page d'entrée…), les propriétés des personnes reconnues (`person`), ou celles d'un événement fait en chemin (`event`, que nomme le champ `event`).
-- **« En chemin »** va de l'entrée à la dernière étape ; pour qui s'arrête avant, à la fin de sa visite ou de son délai. Une page que tout le monde voit en partant y paraît donc plus fréquente chez ceux qui s'arrêtent. Ce qui remplit une étape de l'entonnoir ne se compare pas.
-- **Chaque ligne** donne combien l'ont, parmi les `done` qui vont au bout et les `lost` qui s'arrêtent. Quand deux valeurs d'un même trait se partagent tout le monde, une seule est rendue : l'autre est son reste.
+- **« En chemin »** va de l'entrée à la dernière étape ; pour qui s'arrête avant, à la fin de sa visite ou de son délai (`window`). Avec un délai, ceux qui ne l'ont pas encore eu en entier ne se comparent pas, même déjà au bout : on ne connaîtrait d'eux que les plus rapides. `recent` les compte. Une page que tout le monde voit en partant y paraît donc plus fréquente chez ceux qui s'arrêtent. Ce qui remplit une étape de l'entonnoir ne se compare pas.
+- **Chaque ligne** donne combien l'ont, parmi les `done` qui vont au bout et les `lost` qui s'arrêtent. Les cinquante plus grands écarts sont rendus, au plus. Quand deux valeurs d'un trait de la visite ou de la personne se partagent tout le monde, une seule est rendue : l'autre est son reste.
 - **Seuls sortent les écarts d'au moins deux points que le hasard ne donnerait pas une fois sur mille** (test exact de Fisher). Quand on compare plus de cinquante choses, le seuil se resserre : moins d'une lecture sur vingt en montre une par erreur. `compared` dit combien l'ont été : les deux mille plus courantes, vues chez dix visites ou personnes au moins. Sous dix d'un côté, rien ne se compare.
 - Un écart n'est pas une cause : ceux qui lisent la page des tarifs voulaient peut-être déjà acheter.
 
@@ -192,6 +193,35 @@ La première série est le **départ**, la seconde le **retour**, chacune avec s
 
 La route `/retention` reste servie, inchangée ; l'interface ne montre que les analyses.
 
+## Parcours
+
+```json
+{
+  "kind": "paths",
+  "through": "all",
+  "start": { "page": "/" }, "end": { "event": "Commande" },
+  "groups": ["/produit/*"], "exclude": [{ "page": "/cookies" }],
+  "depth": 6, "nodes": 8,
+  "period": "30d", "look": { "chart": "flow" }
+}
+```
+
+La plus courte, `{"kind": "paths"}`, montre les pages vues depuis l'arrivée sur le site.
+
+- **`through`** dit ce qui s'enchaîne : les pages (`pages`, par défaut), les événements (`events`), ou les deux (`all`).
+- **`start`** ne suit que les visites qui y passent, à partir de la première fois. **`end`**, celles qui y arrivent, jusqu'à la première fois. Ils se voient toujours, même un événement parmi des pages. Avec `end` seul, les étapes se comptent en remontant : on lit ce qui y mène. Avec les deux, l'arrivée se cherche après le départ (recharger la page de départ n'est pas y revenir), et un chemin trop long se raccourcit au milieu (`more`).
+- **`groups`** réunit des pages sous un même nom : dans `/produit/*`, `*` remplace n'importe quoi, et un motif ignore la casse. Une page va au premier motif qui la prend ; plusieurs de suite n'y font qu'une étape. `start`, `end` et `exclude` acceptent aussi un motif.
+- **`exclude`** passe sous silence : ce qui vient avant et ce qui vient après se suivent alors.
+- **`depth`**, les étapes montrées (5 par défaut, 20 au plus) ; **`nodes`**, ce qui est nommé à chacune (6 par défaut, 15 au plus). Le reste est réuni dans `others`.
+- **`funnel`** suit ceux d'un entonnoir : `of` est sa définition, `step` la lettre d'une étape, et `side` dit quoi montrer : ce qui y mène (`before`), ce qui la sépare de l'étape d'avant (`between`), ce qui la suit (`after`), ou ce que font ceux qui s'arrêtent là (`stopped`). Il remplace `start`, `end` et `where`. Dans un entonnoir sans ordre, `step` dit la combientième étape est franchie, `A` pour la première ; la réponse nomme celle que c'était.
+- **`look`** : un diagramme (`flow`) ou un tableau (`table`), et les passages dessinés, d'au moins `least` visites ou d'au plus `most`.
+
+**La réponse.** `paths.followed` compte les parcours suivis, et `visits` les visites de la période qui remplissent les conditions (`null` autour d'un entonnoir). `levels` donne chaque étape dans l'ordre du temps, avec ce qu'on y trouve (`on` : `page`, `event`, `step` pour une étape d'entonnoir, `others` ou `more`) et combien de visites y sont. `links` donne les passages : `from` et `to` sont des rangs dans deux étapes voisines, `null` quand la visite commence ou finit là, et `average` les secondes de l'une à l'autre.
+
+Un parcours tient dans une visite, sauf entre deux étapes d'un entonnoir qui suit des personnes : il va alors d'une visite à l'autre. Recharger une page ne compte pas pour une étape ; y revenir plus tard, si, comme refaire un événement. Une page revient donc à plusieurs étapes, comptée à chacune. Ce qui a lieu au même instant qu'une étape d'entonnoir passe après elle.
+
+La route `GET …/paths` reste servie, avec les mêmes nombres ; l'interface ne montre que les analyses.
+
 ## Les personnes derrière un nombre
 
     POST /api/v1/projects/{id}/insights/people?limit=50
@@ -207,10 +237,12 @@ La route `/retention` reste servie, inchangée ; l'interface ne montre que les a
 | Cycle de vie | `new`, `returning`, `back`, `gone` | un pas, ou toute la période | |
 | Entonnoir | l'étape | le pas de l'entrée, ou toute la période | `labels` ; `missed` : ceux qui s'arrêtent là |
 | Rétention | | une cohorte, obligatoire | `labels` ; `step` : les pas depuis le départ ; `missed` : ceux qui ne reviennent pas à ce pas |
+| Parcours | | | `step` : la distance au départ, ou à l'arrivée quand elle seule est donnée (seul, ceux qui vont jusque-là) ; `stage` : ce qu'on y trouve, `{"page": …}`, `{"event": …}` ou `{"step": "B"}` pour une étape d'entonnoir ; `next` : ce qui vient aussitôt après ; `missed` : la visite finit là. Ces trois-là demandent `step`, et les deux derniers une étape dont la suite se montre |
 
+- Un champ de `point` sans objet pour l'analyse est refusé (`400`) : ignoré, il ouvrirait un autre nombre.
 - `people` va de la personne vue le plus récemment à la plus ancienne, avec ses propriétés, ses visites et ses enregistrements ; `next_cursor` donne la suite, jusqu'à mille à la fois.
 - `total` compte les personnes reconnues de toutes les pages. `anonymous` compte les visiteurs que ce nombre réunit aussi et qui ne se consultent pas un à un : les anonymes, dont l'empreinte change chaque jour, et les personnes effacées depuis.
-- `detailed_from` est donné quand la période commence avant le premier jour encore détaillé : qui n'est venu qu'avant n'y est pas.
+- `detailed_from` est donné quand ce nombre lit des jours d'avant le premier encore détaillé : qui n'est venu qu'alors n'y est pas. D'un nombre inconnu (`null`), la liste est vide.
 - La liste se recalcule à chaque lecture et ne reste pas en mémoire. Elle demande le droit de voir les personnes, n'est jamais montrée par un lien de partage, et reste fermée sur un site mesuré sans bandeau.
 
 À l'écran, « Voir les personnes » ouvre cette liste sous une analyse ; un point du graphique, une case de cohorte ou « Voir qui s'arrête là » l'ouvrent déjà réglée.
@@ -242,15 +274,15 @@ Une définition qui lit une valeur choisie par le site (propriété d'événemen
 
 ## Site mesuré sans bandeau
 
-Restent ouverts : les tendances sur tout le site, des événements, une page ou un objectif, comptées en nombre de fois, en visiteurs ou en visites, avec les formules et la comparaison ; et les entonnoirs par visite, dans l'ordre, dont chaque étape est une page, un événement ou un objectif. Le pas le plus fin est le jour, et la période comparée est lue entière. Une série y compte un seul événement : réuni aux pages vues, un événement rare se devinerait à l'arrondi de leur somme. Une formule additionne ce que chacune montre déjà.
+Restent ouverts : les tendances sur tout le site, des événements, une page ou un objectif, comptées en nombre de fois, en visiteurs ou en visites, avec les formules et la comparaison ; les entonnoirs par visite, dans l'ordre, dont chaque étape est une page, un événement ou un objectif ; et les parcours d'une page à l'autre, depuis l'arrivée, à partir d'une page ou jusqu'à une page. Le pas le plus fin est le jour, et la période comparée est lue entière. Une série y compte un seul événement : réuni aux pages vues, un événement rare se devinerait à l'arrondi de leur somme. Une formule additionne ce que chacune montre déjà.
 
-Sont fermés (`403`) : les conditions, les répartitions, les autres calculs, l'assiduité, le cycle de vie, la rétention, et, dans un entonnoir, le suivi d'une personne, le délai, les autres ordres, les exclusions, les durées entre deux étapes choisies et « Où vont-ils ensuite ? » ; et le catalogue des propriétés et des valeurs. Une telle définition ne se calcule pas et ne s'enregistre pas.
+Sont fermés (`403`) : les conditions, les répartitions, les autres calculs, l'assiduité, le cycle de vie, la rétention, et, dans un entonnoir, le suivi d'une personne, le délai, les autres ordres, les exclusions, les durées entre deux étapes choisies et « Où vont-ils ensuite ? » ; dans un parcours, les événements, les motifs, les exclusions, deux bouts à la fois, le nombre de pages nommées à chaque étape et le suivi d'un entonnoir ; et le catalogue des propriétés et des valeurs. Une telle définition ne se calcule pas et ne s'enregistre pas.
 
 Les nombres sont à la dizaine, et nuls sous cinq visiteurs, sauf ceux que l'audience montre aussi exacts : visites, visiteurs et pages vues de tout le site. Le nombre total d'événements est fait des pages vues, exactes, et des autres tels que leur liste les montre. Voir [Mesurer sans bandeau](sans-bandeau.md).
 
 ## Limites
 
 - Dix séries, ou douze étapes, vingt événements par série, cinq formules, cinquante valeurs de répartition.
-- Quarante mille points par réponse et trente secondes de calcul ; pour « Où vont-ils ensuite ? », trois cent mille visites arrêtées. Au-delà, `503` avec le code `too_heavy`. La même demande échouerait encore ; réduisez la période, la répartition ou le nombre de séries.
+- Quarante mille points par réponse et trente secondes de calcul ; trois cent mille visites arrêtées pour « Où vont-ils ensuite ? » et pour un parcours autour d'un entonnoir, trois cent mille entrées pour ce qui distingue ceux qui vont au bout, un million de visiteurs pour une liste de personnes, et environ cent mille pages ou événements différents dans un parcours, moins si leurs adresses sont longues. Au-delà, `503` avec le code `too_heavy`. La même demande échouerait encore ; réduisez la période, la répartition ou le nombre de séries.
 - Quelques analyses se calculent à la fois, les autres attendent dix secondes au plus avant un `503` avec `Retry-After`.
 - Une réponse est gardée une minute, et dix minutes si sa période est close. `refresh=true` la refait ; `computed_at` dit quand elle a été calculée.

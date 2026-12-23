@@ -15,7 +15,7 @@ use super::goals::Goal;
 use super::trends::{At, Frame, Scan, columns, ranked};
 use super::{Sql, session_where};
 use crate::analysis::insight::{Condition, Matching, On, Op, Series, What};
-use crate::analysis::journey::{Calculator, Hit, MOST_FOUND, Outcome, Seek, Stop};
+use crate::analysis::journey::{Calculator, Halt, Hit, MOST_FOUND, MOST_STOPS, Outcome, Seek, Stop};
 use crate::analysis::steps::{Across, Attribution, Funnel, Order, Window};
 use crate::error::AppError;
 use crate::exempt;
@@ -23,10 +23,10 @@ use crate::store::{PAGEVIEW, QueryContext, action_sql};
 
 /// Pages montrées à la suite d'une étape.
 const NEXT_PAGES: i64 = 5;
-/// Visites ou personnes arrêtées à une étape, dont on cherche la page suivante : au plus une dizaine de Mio.
-const MAX_STOPS: usize = 300_000;
+/// De quoi reconnaître un événement parmi ceux du même instant.
+pub(super) const EVENT: &str = "uuid_hash_extended(e.uuid, 0)";
 /// Lignes lues avant de rendre la main : le délai d'une demande se vérifie alors.
-const BREATH: usize = 256;
+pub(super) const BREATH: usize = 256;
 
 /// Un entonnoir sur les jours d'un `Frame`.
 pub struct Reading<'a> {
@@ -37,8 +37,8 @@ pub struct Reading<'a> {
     pub labels: Option<&'a [Vec<String>]>,
     /// Instant de la lecture, après lequel rien ne compte pour une personne, et d'où se juge un délai écoulé.
     pub now: DateTime<Utc>,
-    /// Étape dont on veut savoir qui s'y arrête.
-    pub stop: Option<usize>,
+    /// Étape dont on veut savoir qui y passe, ou s'y arrête.
+    pub stop: Option<Halt>,
     /// Avec [`Attribution::Every`], une personne a une suite par valeur : combien la mémoire permet d'en suivre.
     pub tracked: usize,
     /// Au plus combien d'entrées suivre une à une.
@@ -276,7 +276,7 @@ async fn pass(
     };
     let people = scan.people();
     let hits = format!(
-        "SELECT {split}{who} AS who, s.actor_id AS visitor, {visit} AS visit, {known} AS known, e.ts, e.uuid, {mask} AS mask,
+        "SELECT {split}{who} AS who, s.actor_id AS visitor, {visit} AS visit, {event} AS event, {known} AS known, e.ts, e.uuid, {mask} AS mask,
                 {barred} AS barred, {entry} AS at
            FROM (SELECT e.session_id, e.ts, e.uuid, {steps} AS mask, {out} AS barred{texts}
                    FROM events e WHERE {bounds} AND ({targets}) OFFSET 0) e
@@ -284,6 +284,7 @@ async fn pass(
           WHERE {visits}",
         who = if person { "s.actor_id" } else { "s.id" },
         visit = if stop.is_some() || trace > 0 { "s.id" } else { "0::int8" },
+        event = if stop.is_some() { EVENT } else { "0::int8" },
         known = if person { "s.identified" } else { "true" },
         mask = steps.after("e.mask"),
         barred = barred.after("e.barred"),
@@ -300,8 +301,7 @@ async fn pass(
     let useful = if funnel.order == Order::Strict { "true" } else { "(h.mask <> 0 OR h.barred <> 0)" };
     // Au même instant, dans l'ordre des étapes.
     let place = "CASE WHEN h.mask = 0 THEN 2147483647 ELSE h.mask & -h.mask END";
-    let columns =
-        "h.who, h.visitor, h.known, (EXTRACT(EPOCH FROM h.ts) * 1000)::int8 AS ms, h.mask, h.barred, h.at, h.visit";
+    let columns = "h.who, h.visitor, h.known, (EXTRACT(EPOCH FROM h.ts) * 1000)::int8 AS ms, h.mask, h.barred, h.at, h.visit, h.event";
     let kept = format!("{useful} AND (h.known OR (h.at IS NOT NULL AND h.mask & {first} <> 0))");
     scan.sql.text = if frame.by.is_empty() {
         format!(
@@ -318,9 +318,9 @@ async fn pass(
         // Les valeurs montrées d'abord, dans leur ordre.
         format!(
             "WITH hits AS ({hits}), top AS ({top})
-             SELECT who, visitor, known, ms, mask, barred, at, visit, rank, blank, labels FROM (
+             SELECT who, visitor, known, ms, mask, barred, at, visit, event, rank, blank, labels FROM (
                  SELECT t.rank::int8 AS who, 0::int8 AS visitor, true AS known, 0::int8 AS ms, 0 AS mask, 0 AS barred,
-                        NULL::timestamp AS at, 0::int8 AS visit, t.rank, false AS blank, ARRAY[{shown}] AS labels,
+                        NULL::timestamp AS at, 0::int8 AS visit, 0::int8 AS event, t.rank, false AS blank, ARRAY[{shown}] AS labels,
                         NULL::timestamptz AS ts, 0 AS place, NULL::uuid AS uuid
                    FROM top t
                  UNION ALL
@@ -339,7 +339,7 @@ async fn pass(
         if lines % BREATH == 0 {
             tokio::task::yield_now().await;
         }
-        if let Some(labels) = row.get::<_, Option<Vec<String>>>(10) {
+        if let Some(labels) = row.get::<_, Option<Vec<String>>>(11) {
             values.push(labels);
             continue;
         }
@@ -347,13 +347,14 @@ async fn pass(
             who: row.get(0),
             visitor: row.get(1),
             visit: row.get(7),
+            event: row.get(8),
             known: row.get(2),
             ts: row.get(3),
             mask: row.get::<_, i32>(4) as u16,
             excluded: row.get::<_, i32>(5) as u8,
             entry: row.get::<_, Option<NaiveDateTime>>(6).and_then(|at| frame.buckets.rank(at)),
-            rank: row.get::<_, i32>(8) as usize,
-            blank: row.get(9),
+            rank: row.get::<_, i32>(9) as usize,
+            blank: row.get(10),
         });
     }
     if every && labels.is_none() && values.len() > near + far {
@@ -372,13 +373,37 @@ pub async fn who(
 ) -> Result<Who, AppError> {
     let (_, Outcome { mut found, .. }) = read(client, scope, frame, asked).await?;
     if found.len() >= MOST_FOUND {
-        return Err(AppError::TooHeavy(
-            "Trop de monde derrière ce nombre : choisissez une période plus courte.".into(),
-        ));
+        return Err(crowded());
     }
     found.sort_unstable();
     found.dedup();
     Ok(Who::known(found))
+}
+
+pub(super) fn crowded() -> AppError {
+    AppError::TooHeavy("Trop de monde derrière ce nombre : choisissez une période plus courte.".into())
+}
+
+/// Qui passe par l'étape `asked.stop`, et quand.
+pub(super) async fn stops(
+    client: &impl GenericClient,
+    scope: &QueryContext,
+    frame: &Frame<'_>,
+    asked: &Reading<'_>,
+) -> Result<Vec<Stop>, AppError> {
+    let (_, Outcome { stops, .. }) = read(client, scope, frame, asked).await?;
+    if stops.len() > MOST_STOPS {
+        return Err(AppError::TooHeavy(
+            "Trop de monde à cette étape pour en suivre chacun : choisissez une période plus courte.".into(),
+        ));
+    }
+    Ok(stops)
+}
+
+/// Les étapes du même instant, comme PostgreSQL écrit un tableau ; None sans aucune.
+pub(super) fn near(stop: &Stop) -> Option<String> {
+    let events: Vec<String> = stop.near.iter().map(i64::to_string).collect();
+    (!events.is_empty()).then(|| format!("{{{}}}", events.join(",")))
 }
 
 /// Où vont ceux qui s'arrêtent à une étape.
@@ -414,23 +439,20 @@ pub async fn next(
     if scope.exempt {
         return Err(exempt::closed("la suite d'une étape dépend de la suivante, et pourrait trahir une page peu vue."));
     }
-    let (_, Outcome { stops, .. }) = read(client, scope, frame, asked).await?;
-    if stops.len() > MAX_STOPS {
-        return Err(AppError::TooHeavy(
-            "Trop de visites s'arrêtent à cette étape pour les suivre toutes : choisissez une période plus courte."
-                .into(),
-        ));
-    }
+    let stops = stops(client, scope, frame, asked).await?;
     let stopped = stops.len() as u64;
-    let (visits, instants): (Vec<i64>, Vec<i64>) = stops.into_iter().map(|Stop { visit, ts }| (visit, ts)).unzip();
     let mut sql = Sql::new();
-    let (project, start) = (sql.bind(scope.id), sql.bind(frame.range.start));
-    let (last, visits, instants) = (sql.bind(asked.end(frame)), sql.bind(visits), sql.bind(instants));
+    let (project, start, last) = (sql.bind(scope.id), sql.bind(frame.range.start), sql.bind(asked.end(frame)));
+    let mut list = |read: fn(&Stop) -> i64| sql.bind(stops.iter().map(read).collect::<Vec<i64>>());
+    let (visits, instants, events) = (list(|one| one.visit), list(|one| one.at.ts), list(|one| one.at.event));
+    let near = sql.bind(stops.iter().map(near).collect::<Vec<_>>());
     sql.text = format!(
         "SELECT path, COUNT(*), (SUM(COUNT(*)) OVER ())::int8 FROM (
              SELECT DISTINCT ON (p.visit) e.path
-               FROM unnest({visits}::int8[], {instants}::int8[]) AS p(visit, ms)
-               JOIN events e ON e.session_id = p.visit AND (EXTRACT(EPOCH FROM e.ts) * 1000)::int8 > p.ms
+               FROM unnest({visits}::int8[], {instants}::int8[], {events}::int8[], {near}::text[]) AS p(visit, ms, event, near)
+               JOIN events e ON e.session_id = p.visit AND (EXTRACT(EPOCH FROM e.ts) * 1000)::int8 >= p.ms
+                AND ((EXTRACT(EPOCH FROM e.ts) * 1000)::int8 > p.ms
+                     OR ({EVENT} <> p.event AND {EVENT} <> ALL(COALESCE(p.near, '{{}}')::int8[])))
               WHERE e.project_id = {project} AND e.ts >= {start} AND e.ts < {last} AND e.name = '{PAGEVIEW}'
               ORDER BY p.visit, e.ts, e.uuid) seen
           GROUP BY path ORDER BY 2 DESC, path COLLATE \"C\" LIMIT {NEXT_PAGES}"

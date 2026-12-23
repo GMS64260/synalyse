@@ -461,6 +461,13 @@ pub fn open(scope: &QueryContext, query: &insight::Query, extra: &[Condition]) -
     match query {
         insight::Query::Trends(_) => {}
         insight::Query::Funnel(funnel) => return journeys::open(funnel, extra),
+        insight::Query::Paths(paths) if paths.precise() && extra.is_empty() => return Ok(()),
+        insight::Query::Paths(_) => {
+            return refused(
+                "un parcours y suit les pages depuis une page de départ ou jusqu'à une page d'arrivée, sans condition, \
+                 exclusion ni regroupement, et en nomme six à chaque étape.",
+            );
+        }
         insight::Query::Stickiness(_) | insight::Query::Lifecycle(_) | insight::Query::Retention(_) => {
             return refused("l'assiduité, la rétention et le cycle de vie suivent des personnes d'un jour à l'autre.");
         }
@@ -869,7 +876,7 @@ impl Frame<'_> {
 }
 
 /// Jours que lit un pas de la période, ou la période entière.
-fn days_of(scope: &QueryContext, frame: &Frame<'_>, step: Option<usize>) -> Result<DayRange, AppError> {
+pub fn days_of(scope: &QueryContext, frame: &Frame<'_>, step: Option<usize>) -> Result<DayRange, AppError> {
     let Some(start) = step.and_then(|step| frame.buckets.starts.get(step)) else { return Ok(frame.range) };
     let last = (frame.buckets.interval.next(*start) - Duration::minutes(1)).date();
     let (from, to) = (start.date().max(frame.range.from), last.min(frame.range.to));

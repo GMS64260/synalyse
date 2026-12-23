@@ -89,6 +89,8 @@ pub struct SharedInsight {
     filtered: bool,
     /// Lettres des séries qui portent leurs propres conditions.
     partial: Vec<String>,
+    /// Un parcours y passe des pages ou des événements sous silence, qui ne sont pas donnés.
+    skips: bool,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -189,6 +191,7 @@ async fn disclosed(
         goals,
         filtered: !query.common().is_empty() || query.excludes() || !board.settings(tile).filters.is_empty(),
         partial: query.partial(),
+        skips: query.skips(),
         query: query.clone().disclosed(),
     });
     Ok(out)

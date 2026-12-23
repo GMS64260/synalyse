@@ -1,307 +1,387 @@
-//! Parcours : les suites de pages les plus fréquentes, niveau par niveau, sous la forme
-//! d'un graphe prêt à dessiner (diagramme de flux).
-//!
-//! Chaque visite fournit la suite de ses pages ; les rechargements consécutifs d'une
-//! même page comptent pour une seule. On garde les `depth` premières pages, depuis
-//! l'entrée sur le site ou depuis la première occurrence de la page de départ demandée.
+//! Définition d'un parcours : d'où l'on part, où l'on va, et ce qui se réunit en chemin. Le calcul est dans
+//! [`super::walk`].
 
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 
-use serde::Serialize;
+use super::insight::{MAX_NAME_CHARS, MAX_PATH_CHARS, Where};
+use super::period::Period;
+use super::steps::Funnel;
+use super::walk::Rules;
 
-use crate::exempt::Crowd;
+/// Étapes montrées, au plus et quand rien n'est dit.
+const MAX_DEPTH: u32 = 20;
+const DEPTH: u32 = 5;
+/// Pages nommées à chaque étape, au plus et quand rien n'est dit.
+const MAX_NODES: u32 = 15;
+pub const NODES: u32 = 6;
+const MAX_RULES: usize = 20;
 
-pub const OTHERS: &str = "__autres__";
-pub const EXIT: &str = "__sortie__";
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, utoipa::ToSchema)]
-#[schema(as = PathNode)]
-pub struct Node {
-    pub label: String,
-    pub sessions: u64,
+/// Parcours : les pages que voient les visites l'une après l'autre, les événements qu'elles font, ou les deux.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = InsightPaths)]
+pub struct Paths {
+    #[serde(default, skip_serializing_if = "Through::is_pages")]
+    pub through: Through,
+    /// Ne suit que les visites qui y passent, à partir de la première fois. Se voit même s'il n'est pas de ce que `through`
+    /// enchaîne, ou s'il est exclu ; `end` aussi.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<Stage>,
+    /// Ne suit que les visites qui y arrivent, jusqu'à la première fois ; après `start`, s'il est donné. Seul, il aligne les
+    /// parcours sur leur fin : on lit ce qui y mène.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<Stage>,
+    /// Ce qu'on passe sous silence, vingt au plus : la page d'avant et celle d'après se suivent alors.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<Stage>,
+    /// Pages à réunir sous un même nom, vingt motifs au plus : dans `/produit/*`, `*` remplace n'importe quoi. Une page va
+    /// au premier motif qui la prend, sans regarder la casse. Celles d'un même motif qui se suivent dans une visite ne font qu'une étape.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
+    /// Étapes montrées, départ ou arrivée compris : de 2 à 20, et 3 au moins entre un départ et une arrivée ; 5 par défaut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<u32>,
+    /// Pages ou événements nommés à chaque étape, de 2 à 15, 6 par défaut ; le reste est réuni.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nodes: Option<u32>,
+    /// Suit ceux d'un entonnoir, autour d'une de ses étapes. Il dit alors d'où l'on part, où l'on va et quelles visites
+    /// comptent : ni `start`, ni `end`, ni `where`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funnel: Option<Around>,
+    /// Conditions sur la visite. Une condition de page ou d'événement est remplie dès qu'un de ses événements la remplit ;
+    /// négative, si aucun ne la contredit.
+    #[serde(default, rename = "where", skip_serializing_if = "Where::is_empty")]
+    pub conditions: Where,
+    #[serde(default)]
+    pub period: Period,
+    #[serde(default)]
+    pub look: PathsLook,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, utoipa::ToSchema)]
-#[schema(as = PathLink)]
-pub struct Link {
-    pub level: usize,
-    pub from: String,
-    pub to: String,
-    pub sessions: u64,
+/// Ce qu'un parcours enchaîne.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[schema(as = PathsThrough)]
+pub enum Through {
+    #[default]
+    Pages,
+    /// Les événements qui ne sont pas des pages vues.
+    Events,
+    All,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, utoipa::ToSchema)]
-pub struct PathsResult {
-    /// Visites de la période, toujours exactes.
-    pub sessions_in_period: u64,
-    /// Visites qui contiennent la page de départ (toutes, s'il n'y en a pas).
-    pub matched: u64,
-    pub levels: Vec<Vec<Node>>,
-    pub links: Vec<Link>,
+impl Through {
+    fn is_pages(&self) -> bool {
+        *self == Self::Pages
+    }
 }
 
-pub struct PathCalculator {
-    depth: usize,
-    max_nodes: usize,
-    start: Option<String>,
-    /// Mode sans bandeau : les pages de moins de cinq visiteurs rejoignent les autres, et les nombres sont
-    /// à la dizaine.
-    exempt: bool,
-    matched: Crowd,
-    nodes: Vec<HashMap<String, Crowd>>,
-    links: Vec<HashMap<(String, String), Crowd>>,
-    /// Visite en cours de lecture, et son visiteur.
-    current: Option<(i64, i64)>,
-    sequence: Vec<String>,
+/// Une page, par son chemin ou par un motif où `*` remplace n'importe quoi ; ou un événement, par son nom.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case", try_from = "Named")]
+#[schema(as = PathsStage)]
+pub enum Stage {
+    Page(String),
+    Event(String),
 }
 
-impl PathCalculator {
-    /// `depth` : niveaux affichés (2 à 8). `max_nodes` : pages gardées par niveau (2 à 15),
-    /// les autres sont regroupées. `start` : chemin de la page de départ, ou None.
-    pub fn new(depth: usize, max_nodes: usize, start: Option<String>, exempt: bool) -> Self {
-        let depth = depth.clamp(2, 8);
-        Self {
-            depth,
-            max_nodes: max_nodes.clamp(2, 15),
-            start: start.filter(|s| !s.is_empty()),
+/// Ce que lit [`Stage`] : un seul de ces champs, et aucun autre. Un `enum` nu ferait passer un champ de trop pour du JSON
+/// illisible.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Named {
+    page: Option<String>,
+    event: Option<String>,
+}
+
+impl TryFrom<Named> for Stage {
+    type Error = &'static str;
+
+    fn try_from(named: Named) -> Result<Self, Self::Error> {
+        match (named.page, named.event) {
+            (Some(page), None) => Ok(Self::Page(page)),
+            (None, Some(event)) => Ok(Self::Event(event)),
+            _ => Err("« page » ou « event » attendu, l'un ou l'autre"),
+        }
+    }
+}
+
+/// Ce que l'on suit d'un entonnoir.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = PathsAround)]
+pub struct Around {
+    /// L'entonnoir. Sa période, sa répartition, sa comparaison et son affichage ne comptent pas.
+    pub of: Box<Funnel>,
+    /// Lettre d'une de ses étapes. Dans un entonnoir sans ordre, la deuxième veut dire « deux étapes faites », quelles
+    /// qu'elles soient : la réponse nomme alors celle que chacun franchit à ce moment-là.
+    pub step: String,
+    pub side: Side,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[schema(as = PathsSide)]
+pub enum Side {
+    /// Ce qui mène à cette étape, dans la visite où elle est franchie.
+    Before,
+    /// De l'étape d'avant à celle-ci, d'une visite à l'autre si l'entonnoir suit des personnes ; jamais la première.
+    Between,
+    /// Ce qui la suit, dans la même visite.
+    After,
+    /// La même chose, pour ceux qui ne franchissent pas la suivante ; jamais la dernière.
+    Stopped,
+}
+
+/// Affichage : sans effet sur le calcul.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PathsLook {
+    #[serde(default)]
+    pub chart: PathsChart,
+    /// Ne dessine que les passages d'au moins tant de visites, ou d'au plus tant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub least: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub most: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PathsChart {
+    /// Une colonne par étape, et des liens entre elles.
+    #[default]
+    Flow,
+    /// Une ligne par passage.
+    Table,
+}
+
+impl Stage {
+    /// Borne et normalise. `what` nomme le réglage, dans un message destiné à l'utilisateur.
+    pub fn checked(self, what: &str) -> Result<Self, String> {
+        let bounded = |text: String, most: usize| {
+            let text = text.trim().to_string();
+            (!text.is_empty() && !text.contains('\0') && text.chars().count() <= most).then_some(text)
+        };
+        match self {
+            Self::Page(path) => (bounded(path, MAX_PATH_CHARS).filter(|path| path.starts_with('/')).map(Self::Page))
+                .ok_or_else(|| format!("{what} : l'adresse d'une page commence par /.")),
+            Self::Event(name) => {
+                bounded(name, MAX_NAME_CHARS).map(Self::Event).ok_or_else(|| format!("{what} : nommez un événement."))
+            }
+        }
+    }
+
+    fn is_pattern(&self) -> bool {
+        matches!(self, Self::Page(path) if path.contains('*'))
+    }
+}
+
+/// Vrai si `path` suit ce motif, où `*` remplace n'importe quoi, même rien. Un motif ne regarde pas la casse, comme les
+/// conditions « commence par » et « contient » ; une adresse entière, si.
+pub fn fits(pattern: &str, path: &str) -> bool {
+    if !pattern.contains('*') {
+        return pattern == path;
+    }
+    let (pattern, path) = (pattern.to_lowercase(), path.to_lowercase());
+    let Some((first, others)) = pattern.split_once('*') else { return false };
+    let Some(mut rest) = path.strip_prefix(first) else { return false };
+    let (middle, last) = others.rsplit_once('*').map_or((None, others), |(middle, last)| (Some(middle), last));
+    for part in middle.into_iter().flat_map(|middle| middle.split('*')) {
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    rest.ends_with(last)
+}
+
+impl Paths {
+    /// Borne et normalise. Le message d'erreur est destiné à l'utilisateur.
+    pub(super) fn checked(self) -> Result<Self, String> {
+        let one = |stage: Option<Stage>, what: &str| stage.map(|stage| stage.checked(what)).transpose();
+        let (start, end) = (one(self.start, "Départ")?, one(self.end, "Arrivée")?);
+        if self.exclude.len() > MAX_RULES || self.groups.len() > MAX_RULES {
+            return Err(format!("{MAX_RULES} exclusions et {MAX_RULES} regroupements au plus."));
+        }
+        let exclude = (self.exclude.into_iter().map(|stage| stage.checked("Exclusion"))).collect::<Result<_, _>>()?;
+        let grouped = |pattern: String| match Stage::Page(pattern).checked("Regroupement")? {
+            Stage::Page(pattern) if pattern.contains('*') => Ok(pattern),
+            _ => Err("Regroupement : un motif contient *, qui remplace n'importe quoi, comme /produit/*.".to_string()),
+        };
+        let groups = self.groups.into_iter().map(grouped).collect::<Result<_, _>>()?;
+        let funnel = self.funnel.map(Around::checked).transpose()?;
+        if funnel.is_some() && (start.is_some() || end.is_some() || !self.conditions.is_empty()) {
+            return Err("Suivre un entonnoir dit déjà d'où l'on part, où l'on va et quelles visites comptent.".into());
+        }
+        let between =
+            (start.is_some() && end.is_some()) || funnel.as_ref().is_some_and(|one| one.side == Side::Between);
+        let fewest = if between { 3 } else { 2 };
+        if self.depth.is_some_and(|depth| !(fewest..=MAX_DEPTH).contains(&depth)) {
+            return Err(format!("De {fewest} à {MAX_DEPTH} étapes sont attendues."));
+        }
+        if self.nodes.is_some_and(|nodes| !(2..=MAX_NODES).contains(&nodes)) {
+            return Err(format!("De 2 à {MAX_NODES} pages par étape sont attendues."));
+        }
+        Ok(Self {
+            start,
+            end,
+            exclude,
+            groups,
+            funnel,
+            conditions: self.conditions.checked()?,
+            period: self.period.checked()?,
+            ..self
+        })
+    }
+
+    /// Règles du calcul.
+    pub fn rules(&self, exempt: bool) -> Rules {
+        let side = self.funnel.as_ref().map(|one| one.side);
+        Rules {
+            through: self.through,
+            depth: self.depth.unwrap_or(DEPTH) as usize,
+            nodes: self.nodes.unwrap_or(NODES) as usize,
+            start: self.start.clone(),
+            end: self.end.clone(),
+            exclude: self.exclude.clone(),
+            groups: self.groups.clone(),
+            backward: side.map_or(self.start.is_none() && self.end.is_some(), |side| side == Side::Before),
+            closed: side.map_or(self.start.is_some() && self.end.is_some(), |side| side == Side::Between),
+            literal: false,
             exempt,
-            matched: Crowd::default(),
-            nodes: vec![HashMap::new(); depth],
-            links: vec![HashMap::new(); depth],
-            current: None,
-            sequence: Vec::new(),
         }
     }
 
-    /// Ajoute une page vue. Les pages doivent arriver groupées par session et triées par date.
-    pub fn push(&mut self, session: i64, visitor: i64, path: &str) {
-        if self.current.is_none_or(|(current, _)| current != session) {
-            self.close_session();
-            self.current = Some((session, visitor));
+    /// Ce que le mode sans bandeau ferme : tout ce qui laisse choisir quelles pages un nombre réunit.
+    pub fn precise(&self) -> bool {
+        let one = self.start.is_none() || self.end.is_none();
+        let stages = self.start.iter().chain(&self.end);
+        let named = stages.clone().all(|stage| matches!(stage, Stage::Page(_)) && !stage.is_pattern());
+        let plain = self.exclude.is_empty() && self.groups.is_empty() && self.nodes.is_none_or(|nodes| nodes == NODES);
+        one && named && plain && self.through == Through::Pages && self.funnel.is_none() && self.conditions.is_empty()
+    }
+}
+
+impl Around {
+    fn checked(self) -> Result<Self, String> {
+        // Rien de ce qui ne change pas qui franchit l'étape : le garder ferait deux définitions d'un même calcul.
+        let of = Funnel {
+            breakdown: None,
+            timing: None,
+            interval: None,
+            compare: None,
+            period: Period::default(),
+            look: Default::default(),
+            ..*self.of
+        };
+        let of = of.checked()?;
+        let rank = of.series.iter().position(|one| one.id == self.step);
+        let open = match self.side {
+            Side::Before | Side::After => rank.is_some(),
+            Side::Between => rank.is_some_and(|rank| rank > 0),
+            Side::Stopped => rank.is_some_and(|rank| rank + 1 < of.series.len()),
+        };
+        if !open {
+            return Err(match self.side {
+                Side::Between => "Choisissez une étape de l'entonnoir, sauf la première.",
+                Side::Stopped => "Choisissez une étape de l'entonnoir, sauf la dernière.",
+                Side::Before | Side::After => "Choisissez une étape de l'entonnoir.",
+            }
+            .into());
         }
-        if self.sequence.last().map(String::as_str) != Some(path) {
-            self.sequence.push(path.to_string());
-        }
+        Ok(Self { of: Box::new(of), ..self })
     }
 
-    fn close_session(&mut self) {
-        let Some((_, visitor)) = self.current else { return };
-        let visitor = self.exempt.then_some(visitor);
-        let mut seq = std::mem::take(&mut self.sequence);
-        if let Some(start) = &self.start {
-            match seq.iter().position(|p| p == start) {
-                Some(pos) => {
-                    seq.drain(..pos);
-                }
-                None => return,
-            }
-        }
-        if seq.is_empty() {
-            return;
-        }
-        self.matched.add(visitor);
-        let ended = seq.len() <= self.depth;
-        seq.truncate(self.depth);
-        for level in 0..seq.len() {
-            self.nodes[level].entry(seq[level].clone()).or_default().add(visitor);
-            let to = if level + 1 < seq.len() {
-                seq[level + 1].clone()
-            } else if ended && level + 1 < self.depth {
-                EXIT.to_string()
-            } else {
-                continue;
-            };
-            self.links[level].entry((seq[level].clone(), to)).or_default().add(visitor);
-        }
-    }
-
-    /// `sessions` : visites de la période, avec ou sans page vue ; ce total reste exact. Le reste se
-    /// calcule sur les nombres montrés, exacts ou à la dizaine selon le mode : leur ordre, et la page que
-    /// la limite garde, n'en disent pas plus.
-    pub fn finish(mut self, sessions: u64) -> PathsResult {
-        self.close_session();
-        let shown = |crowd: &Crowd| if self.exempt { crowd.shown() } else { crowd.visits };
-        // Par niveau : garder les pages les plus vues, regrouper le reste.
-        let mut kept: Vec<Vec<String>> = Vec::new();
-        let mut levels = Vec::new();
-        for counts in &self.nodes {
-            let mut sorted: Vec<(u64, &String, &Crowd)> =
-                counts.iter().map(|(p, crowd)| (shown(crowd), p, crowd)).collect();
-            sorted.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-            let named = sorted.iter().take(self.max_nodes).take_while(|(n, ..)| *n > 0).count();
-            let (top, left) = sorted.split_at(named);
-            let mut rest = Crowd::default();
-            left.iter().for_each(|(_, _, crowd)| rest.merge(crowd));
-            let mut level: Vec<Node> =
-                top.iter().map(|(n, label, _)| Node { label: (*label).clone(), sessions: *n }).collect();
-            if shown(&rest) > 0 {
-                level.push(Node { label: OTHERS.into(), sessions: shown(&rest) });
-            }
-            // Les niveaux suivants ont moins de visites encore.
-            if level.is_empty() {
-                break;
-            }
-            kept.push(top.iter().map(|(_, label, _)| (*label).clone()).collect());
-            levels.push(level);
-        }
-
-        let mut merged: HashMap<(usize, String, String), Crowd> = HashMap::new();
-        for (level, links) in self.links.iter().enumerate().take(kept.len()) {
-            for ((from, to), crowd) in links {
-                let from = if kept[level].contains(from) { from.clone() } else { OTHERS.to_string() };
-                let to = if to == EXIT || kept.get(level + 1).is_some_and(|k| k.contains(to)) {
-                    to.clone()
-                } else {
-                    OTHERS.to_string()
-                };
-                merged.entry((level, from, to)).or_default().merge(crowd);
-            }
-        }
-        let mut links: Vec<Link> = merged
-            .into_iter()
-            .map(|((level, from, to), crowd)| Link { level, from, to, sessions: shown(&crowd) })
-            .filter(|link| link.sessions > 0)
-            .collect();
-        // Par niveau, du plus fréquent au plus rare, puis par chemin.
-        links.sort_by(|a, b| {
-            a.level
-                .cmp(&b.level)
-                .then(b.sessions.cmp(&a.sessions))
-                .then_with(|| a.from.cmp(&b.from))
-                .then_with(|| a.to.cmp(&b.to))
-        });
-        PathsResult { sessions_in_period: sessions, matched: shown(&self.matched), levels, links }
+    /// Rang de l'étape.
+    pub fn rank(&self) -> usize {
+        self.of.series.iter().position(|one| one.id == self.step).unwrap_or_default()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
+
     use super::*;
 
-    fn run(depth: usize, max_nodes: usize, start: Option<&str>, visits: &[&[&str]]) -> PathsResult {
-        let mut calc = PathCalculator::new(depth, max_nodes, start.map(String::from), false);
-        for (i, pages) in visits.iter().enumerate() {
-            for page in *pages {
-                calc.push(i as i64 + 1, i as i64 + 1, page);
-            }
-        }
-        calc.finish(visits.len() as u64)
-    }
-
-    /// Mode sans bandeau : `(visites, pages)`, une visite par visiteur, ou toutes du même.
-    fn exempt(depth: usize, max_nodes: usize, visits: &[(usize, &[&str])], alone: bool) -> PathsResult {
-        let mut calc = PathCalculator::new(depth, max_nodes, None, true);
-        let each = visits.iter().flat_map(|(n, pages)| std::iter::repeat_n(*pages, *n));
-        for (session, pages) in (1..).zip(each) {
-            pages.iter().for_each(|page| calc.push(session, if alone { 1 } else { session }, page));
-        }
-        calc.finish(visits.iter().map(|(n, _)| *n as u64).sum())
-    }
-
-    fn link(level: usize, from: &str, to: &str, sessions: u64) -> Link {
-        Link { level, from: from.into(), to: to.into(), sessions }
+    fn checked(value: Value) -> Result<Paths, String> {
+        serde_json::from_value::<Paths>(value).map_err(|e| e.to_string())?.checked()
     }
 
     #[test]
-    fn levels_links_and_exits() {
-        let r = run(3, 5, None, &[&["/", "/a", "/b", "/c"], &["/", "/a"], &["/", "/", "/b"], &["/x"]]);
-        assert_eq!((r.sessions_in_period, r.matched), (4, 4));
-        assert_eq!(
-            r.levels[0],
-            vec![Node { label: "/".into(), sessions: 3 }, Node { label: "/x".into(), sessions: 1 }]
-        );
-        assert_eq!(
-            r.levels[1],
-            vec![Node { label: "/a".into(), sessions: 2 }, Node { label: "/b".into(), sessions: 1 }]
-        );
-        assert_eq!(r.levels[2], vec![Node { label: "/b".into(), sessions: 1 }]);
-        assert_eq!(
-            r.links,
-            vec![
-                link(0, "/", "/a", 2),
-                link(0, "/", "/b", 1), // le rechargement de « / » est ignoré
-                link(0, "/x", EXIT, 1),
-                link(1, "/a", "/b", 1),
-                link(1, "/a", EXIT, 1),
-                link(1, "/b", EXIT, 1),
-                // La première visite continue au-delà du troisième niveau : pas de sortie comptée.
-            ]
-        );
-    }
-
-    #[test]
-    fn groups_rare_pages_and_keeps_totals() {
-        let visits: Vec<Vec<&str>> =
-            vec![vec!["/", "/a"], vec!["/", "/a"], vec!["/", "/b"], vec!["/", "/c"], vec!["/", "/d"]];
-        let refs: Vec<&[&str]> = visits.iter().map(Vec::as_slice).collect();
-        let r = run(2, 2, None, &refs);
-        assert_eq!(
-            r.levels[1],
-            vec![
-                Node { label: "/a".into(), sessions: 2 },
-                Node { label: "/b".into(), sessions: 1 },
-                Node { label: OTHERS.into(), sessions: 2 }
-            ]
-        );
-        assert_eq!(r.links, vec![link(0, "/", "/a", 2), link(0, "/", OTHERS, 2), link(0, "/", "/b", 1)]);
-        assert_eq!(r.levels[1].iter().map(|n| n.sessions).sum::<u64>(), 5);
-    }
-
-    /// Mode sans bandeau : une page de moins de cinq visiteurs n'est pas nommée, et aucun nombre n'est exact.
-    #[test]
-    fn an_exempt_result_names_no_rare_page() {
-        let visits: [(usize, &[&str]); 4] =
-            [(14, &["/", "/a"]), (7, &["/", "/b"]), (4, &["/", "/c"]), (2, &["/", "/d", "/e"])];
-        let r = exempt(3, 5, &visits, false);
-        assert_eq!((r.sessions_in_period, r.matched), (27, 30), "le total de la période reste exact");
-        let node = |label: &str, sessions| Node { label: label.into(), sessions };
-        assert_eq!(
-            r.levels,
-            [vec![node("/", 30)], vec![node("/a", 10), node("/b", 10), node(OTHERS, 10)]],
-            "/c et /d sont réunies ; le niveau de /e, deux visites, disparaît"
-        );
-        assert_eq!(
-            r.links,
-            [
-                link(0, "/", "/a", 10),
-                link(0, "/", "/b", 10),
-                link(0, "/", OTHERS, 10),
-                link(1, "/a", EXIT, 10),
-                link(1, "/b", EXIT, 10),
-            ],
-            "les quatre sorties depuis /c valent zéro"
-        );
-        // Les mêmes visites, faites par une seule personne : rien que leur nombre.
-        let r = exempt(3, 5, &visits, true);
-        assert_eq!((r.sessions_in_period, r.matched), (27, 0));
-        assert!(r.levels.is_empty() && r.links.is_empty());
-    }
-
-    /// Sept pages d'entrée montrées à 10 : la limite garde les premières par chemin, pas les plus vues.
-    #[test]
-    fn an_exempt_limit_does_not_follow_the_exact_order() {
-        let pages: [(usize, &[&str]); 7] =
-            [(12, &["/a"]), (14, &["/b"]), (13, &["/c"]), (11, &["/d"]), (10, &["/e"]), (9, &["/f"]), (8, &["/g"])];
-        for limit in 2..=6 {
-            let first = exempt(2, limit, &pages, false).levels.remove(0);
-            let names: Vec<&str> = first.iter().map(|node| node.label.as_str()).collect();
-            assert_eq!(names[..limit], ["/a", "/b", "/c", "/d", "/e", "/f"][..limit]);
-            assert_eq!(names[limit..], [OTHERS]);
+    fn a_star_stands_for_anything() {
+        for (pattern, path, fit) in [
+            ("/a", "/a", true),
+            ("/a", "/a/", false),
+            ("/produit/*", "/produit/12", true),
+            ("/produit/*", "/produit/", true),
+            ("/produit/*", "/produit", false),
+            ("/*/avis", "/p/12/avis", true),
+            ("/*/avis", "/avis", false),
+            ("/a*b*c", "/a-b-b-c", true),
+            ("/a*b*c", "/acb", false),
+            ("/a*b*b", "/ab", false),
+            ("/**", "/", true),
+            ("/a*a", "/a", false),
+            ("/é*", "/éa", true),
+            ("/É*/Avis", "/éa/avis", true),
+            ("/A", "/a", false),
+        ] {
+            assert_eq!(fits(pattern, path), fit, "{pattern} {path}");
         }
     }
 
     #[test]
-    fn starts_from_a_given_page() {
-        let r = run(2, 5, Some("/a"), &[&["/", "/a", "/b"], &["/a"], &["/", "/c"]]);
-        assert_eq!((r.sessions_in_period, r.matched), (3, 2));
-        assert_eq!(r.levels[0], vec![Node { label: "/a".into(), sessions: 2 }]);
-        assert_eq!(r.links, vec![link(0, "/a", "/b", 1), link(0, "/a", EXIT, 1)]);
+    fn a_definition_is_bounded() {
+        let plain = checked(json!({})).unwrap();
+        assert_eq!((plain.rules(false).depth, plain.rules(false).nodes), (5, 6));
+        assert!(plain.precise());
+        let kept =
+            checked(json!({"start": {"page": " /a "}, "exclude": [{"event": "Clic"}], "groups": ["/p/*"]})).unwrap();
+        assert_eq!((&kept.start, kept.precise()), (&Some(Stage::Page("/a".into())), false));
+        let end = checked(json!({"end": {"page": "/a"}})).unwrap();
+        assert!(end.precise() && end.rules(true).backward && !end.rules(true).closed);
+        for (wrong, why) in [
+            (json!({"start": {"page": "a"}}), "commence par /"),
+            (json!({"start": {"event": ""}}), "nommez"),
+            (json!({"groups": ["/produit"]}), "contient *"),
+            (json!({"depth": 21}), "De 2 à 20"),
+            (json!({"depth": 2, "start": {"page": "/a"}, "end": {"page": "/b"}}), "De 3 à 20"),
+            (json!({"nodes": 16}), "De 2 à 15"),
+            (json!({"steps": 3}), "unknown field"),
+        ] {
+            let said = checked(wrong.clone()).unwrap_err();
+            assert!(said.contains(why), "{wrong} : {said}");
+        }
+        for open in [
+            json!({"through": "all"}),
+            json!({"start": {"page": "/a*"}}),
+            json!({"start": {"page": "/a"}, "end": {"page": "/b"}}),
+            json!({"nodes": 7}),
+            json!({"end": {"event": "Clic"}}),
+        ] {
+            assert!(!checked(open.clone()).unwrap().precise(), "{open}");
+        }
     }
 
     #[test]
-    fn empty_input() {
-        let r = run(5, 5, None, &[]);
-        assert_eq!((r.sessions_in_period, r.matched), (0, 0));
-        assert!(r.levels.is_empty() && r.links.is_empty());
+    fn a_funnel_says_where_a_path_goes() {
+        let around = |step: &str, side: &str| {
+            json!({"funnel": {"of": {"series": [{"page": "/"}, {"page": "/b"}, {"page": "/c"}], "period": "7d", "compare": "previous"},
+                              "step": step, "side": side}})
+        };
+        let kept = checked(around("B", "between")).unwrap();
+        assert!(kept.rules(false).closed && !kept.rules(false).backward);
+        let funnel = kept.funnel.unwrap();
+        assert_eq!((funnel.rank(), funnel.of.compare, funnel.of.period), (1, None, Period::default()));
+        assert!(checked(around("A", "before")).unwrap().rules(false).backward);
+        for (step, side) in [("A", "between"), ("C", "stopped"), ("Z", "after")] {
+            assert!(checked(around(step, side)).is_err(), "{step} {side}");
+        }
+        let mut both = around("B", "after");
+        both["start"] = json!({"page": "/"});
+        assert!(checked(both).is_err());
     }
 }

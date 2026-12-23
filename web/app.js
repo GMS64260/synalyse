@@ -5,13 +5,14 @@ import { goalAnalysis, renderAnalyses } from './analyses.js';
 import { periodText, propertyName } from './answer.js';
 import { giveBack, timeChart } from './chart.js';
 import { KIND_NAMES } from './definition.js';
+import { menu } from './dialogue.js';
 import { CHANNELS, DEVICES, FILTER_NAMES, PERIODS, displayLabel, eventLabel } from './labels.js';
 import { siteShares } from './liens.js';
 import { noteBook, noteLinks, readNotes } from './notes.js';
 import { traitText, visitorName } from './personnes.js';
 import { renderDashboards } from './tableaux.js';
 import {
-  addDays, api, change, count, cut, dateRange, dayLabel, daysBetween, duration, h, nf, pf, share, stepLabel, svg, todayIn, validDay,
+  addDays, api, change, count, dateRange, dayLabel, daysBetween, duration, h, nf, pf, share, stepLabel, svg, todayIn, validDay,
 } from './ui.js';
 
 const app = document.getElementById('app');
@@ -32,7 +33,6 @@ const PANELS = [
 // Site mesuré sans bandeau de consentement (docs/sans-bandeau.md) : ce que l'API n'ouvre pas ne s'affiche pas.
 const EXEMPT_CLOSED = { tabs: ['channel', 'utm_campaign'], sections: ['retention', 'utilisateurs', 'enregistrements'] };
 const GUIDE = 'https://github.com/GMS64260/synalyse/blob/main/docs/sans-bandeau.md';
-const ROUNDED = 'Site mesuré sans bandeau de consentement : les nombres sont arrondis à la dizaine, zéro veut dire moins de cinq visiteurs.';
 
 // Le signe de Synalyse : une courbe en S qui monte vers un point, la mesure.
 function logoMark() {
@@ -119,7 +119,7 @@ function render() {
   if (route.sub === 'entonnoirs') return renderAnalyses(shell(project, route.params, 'entonnoirs', { dated: false }), accessTo(project), 'funnel');
   if (route.sub === 'tableaux') return renderDashboards(shell(project, route.params, 'tableaux', { dated: false }), accessTo(project));
   if (route.sub === 'objectifs') return renderGoals(project, route.params);
-  if (route.sub === 'parcours') return renderPaths(project, route.params);
+  if (route.sub === 'parcours') return renderAnalyses(shell(project, route.params, 'parcours', { dated: false }), accessTo(project), 'paths');
   if (route.sub === 'enregistrements') return renderRecordings(project, route.params);
   if (route.sub === 'retention') return renderAnalyses(shell(project, route.params, 'retention', { dated: false }), accessTo(project), 'retention');
   if (route.sub === 'utilisateurs') return renderPeople(project, route.params);
@@ -551,14 +551,14 @@ function shell(project, params, section, { dated = true, filtered = dated, title
       me.projects.map((p) => h('option', { value: p.id, text: p.name, selected: p.id === project.id })))
     : h('strong', { text: project.name });
   const topbar = h('header', { class: 'topbar' }, brand(), projectPicker, live, h('span', { class: 'spacer' }), ...(dated ? [...custom, periodSelect] : []),
-    h('details', { class: 'menu' }, h('summary', { class: 'field', text: 'Réglages' }), h('div', { class: 'menu-items' },
+    menu('Réglages', 'Réglages', () => [
       h('a', { href: `#${pathOf('installation')}`, text: 'Code de suivi et réglages' }),
       h('a', { href: '#new', text: 'Ajouter un site' }),
       h('button', { type: 'button', text: 'Se déconnecter', onclick: async () => {
         await api('/api/v1/auth/logout', { method: 'POST' }).catch(() => {});
         me = null;
         renderLogin();
-      } }))));
+      } })]));
   // État et Journal, à droite des analyses, pour qui administre l'organisation du site.
   // Un accès du support sans les personnes ne montre pas leurs sections, qu'il ne peut pas ouvrir.
   const hidden = project.exempt_mode ? EXEMPT_CLOSED.sections
@@ -851,125 +851,6 @@ function goalEditor(ctx, existing) {
   h('label', { class: 'editor-name' }, 'Déclencheur', kind),
   h('label', { class: 'editor-name' }, valueLabel, value), notice,
   h('div', { class: 'row-actions' }, save, h('a', { class: 'btn quiet', href: ctx.href({ edit: null }), text: 'Annuler' }), remove));
-}
-
-// ——— Parcours ———
-
-const EXIT = '__sortie__';
-const OTHERS = '__autres__';
-const pathLabel = (label) => (label === EXIT ? 'Sortie du site' : label === OTHERS ? 'Autres pages' : label);
-
-async function renderPaths(project, params) {
-  const ctx = shell(project, params, 'parcours');
-  const depth = Math.min(8, Math.max(2, Number(params.get('depth')) || 4));
-  const start = params.get('start') || '';
-  const startSelect = h('select', { class: 'field', 'aria-label': 'Point de départ', onchange: (e) => ctx.update({ start: e.target.value || null }) },
-    h('option', { value: '', text: "Depuis l'entrée sur le site" }), start ? h('option', { value: start, text: `Depuis ${start}`, selected: true }) : null);
-  const depthSelect = h('select', { class: 'field', 'aria-label': "Nombre d'étapes", onchange: (e) => ctx.update({ depth: e.target.value }) },
-    [3, 4, 5, 6].map((n) => h('option', { value: n, text: `${n} étapes`, selected: n === depth })));
-  const diagram = h('div', { class: 'paths' }, h('p', { class: 'empty', text: 'Calcul…' }));
-  const note = h('p', { class: 'hint' });
-  ctx.show(h('div', { class: 'toolbar' }, startSelect, depthSelect), h('section', { class: 'slab' }, diagram), note);
-
-  api(`${ctx.root}/stats/breakdown?dim=page&limit=40&${ctx.range()}`).then((data) => {
-    if (ctx.stale()) return;
-    for (const row of data.rows) if (row.label !== start) startSelect.append(h('option', { value: row.label, text: `Depuis ${row.label}` }));
-  }).catch(() => {});
-
-  api(`${ctx.root}/paths?depth=${depth}&max_nodes=6&start=${encodeURIComponent(start)}&${ctx.range()}`).then((data) => {
-    if (ctx.stale()) return;
-    if (!data.matched) {
-      const few = data.rounded && data.sessions_in_period > 0;
-      return diagram.replaceChildren(h('p', { class: 'empty', text: few ? `Moins de cinq visiteurs ${start ? `sont passés par ${start}` : 'ont vu une page'} sur cette période.`
-        : start ? `Aucune visite n'est passée par ${start} sur cette période.` : 'Aucune visite sur cette période.' }));
-    }
-    note.textContent = (start
-      ? `${data.rounded ? `Environ ${nf.format(data.matched)} visites` : `${nf.format(data.matched)} visites sur ${nf.format(data.sessions_in_period)}`} sont passées par ${start}. Cliquez sur une page pour repartir de là.`
-      : `${nf.format(data.matched)} visites. L'épaisseur d'un lien est proportionnelle au nombre de visites ; cliquez sur une page pour repartir de là.`)
-      + (data.rounded ? ` ${ROUNDED}` : '');
-    drawPaths(diagram, data, (label) => ctx.update({ start: label }));
-  }).catch(ctx.fail(diagram));
-}
-
-function drawPaths(container, data, onPick) {
-  // Colonnes : les pages de chaque niveau, puis les sorties venues du niveau précédent.
-  const columns = data.levels.map((level) => level.map((n) => ({ label: n.label, sessions: n.sessions })));
-  columns.push([]);
-  for (const link of data.links) {
-    if (link.to !== EXIT) continue;
-    const column = columns[link.level + 1];
-    const node = column.find((n) => n.label === EXIT) || column[column.push({ label: EXIT, sessions: 0 }) - 1];
-    node.sessions += link.sessions;
-  }
-  while (columns.length && !columns.at(-1).length) columns.pop();
-  // Arrondis chacun de son côté, les liens d'une page peuvent dépasser son nombre : elle est dessinée assez
-  // haute pour les porter tous.
-  const linked = (keep) => data.links.reduce((sum, link) => sum + (keep(link) ? link.sessions : 0), 0);
-  columns.forEach((column, i) => column.forEach((node) => {
-    node.size = Math.max(node.sessions, linked((l) => l.level === i && l.from === node.label), linked((l) => l.level === i - 1 && l.to === node.label));
-  }));
-
-  const nodeW = 10; const gap = 14; const labelW = 170;
-  const W = Math.max(columns.length * (nodeW + labelW), container.clientWidth - 32);
-  const H = 420; const top = 8;
-  const tallest = Math.max(...columns.map((c) => c.reduce((s, n) => s + n.size, 0)));
-  const scale = (H - top - gap * (Math.max(...columns.map((c) => c.length)) - 1)) / tallest;
-  const colX = (i) => (columns.length === 1 ? 0 : (i * (W - nodeW - labelW)) / (columns.length - 1));
-  columns.forEach((column, i) => {
-    let y = top;
-    for (const node of column) {
-      Object.assign(node, { x: colX(i), y, h: Math.max(2, node.size * scale), out: 0, in: 0 });
-      y += node.h + gap;
-    }
-  });
-
-  const root = svg('svg', { viewBox: `0 0 ${W} ${H}`, width: W, height: H, role: 'img', 'aria-label': 'Diagramme des parcours de pages, niveau par niveau.' });
-  const find = (level, label) => columns[level]?.find((n) => n.label === label);
-  // Liens triés selon l'ordre des pages d'arrivée : moins de croisements.
-  const links = [...data.links].sort((a, b) => a.level - b.level
-    || columns[a.level].findIndex((n) => n.label === a.from) - columns[b.level].findIndex((n) => n.label === b.from)
-    || columns[a.level + 1].findIndex((n) => n.label === a.to) - columns[b.level + 1].findIndex((n) => n.label === b.to));
-  for (const link of links) {
-    const from = find(link.level, link.from); const to = find(link.level + 1, link.to);
-    if (!from || !to) continue;
-    const t = Math.max(1, link.sessions * scale);
-    const x1 = from.x + nodeW; const x2 = to.x; const mid = (x1 + x2) / 2;
-    const y1 = from.y + from.out; const y2 = to.y + to.in;
-    from.out += t; to.in += t;
-    const band = svg('path', { class: link.to === EXIT ? 'flow exit' : 'flow',
-      d: `M${x1},${y1}C${mid},${y1} ${mid},${y2} ${x2},${y2}L${x2},${y2 + t}C${mid},${y2 + t} ${mid},${y1 + t} ${x1},${y1 + t}Z` });
-    const title = svg('title');
-    title.textContent = `${pathLabel(link.from)} → ${pathLabel(link.to)} : ${nf.format(link.sessions)} ${link.sessions > 1 ? 'visites' : 'visite'}`;
-    band.append(title);
-    root.append(band);
-  }
-  columns.forEach((column) => {
-    for (const node of column) {
-      const special = node.label === EXIT || node.label === OTHERS;
-      const group = svg('g', { class: `node${node.label === EXIT ? ' exit' : ''}${special ? '' : ' pick'}` });
-      group.append(svg('rect', { x: node.x, y: node.y, width: nodeW, height: node.h, rx: 2 }));
-      const name = svg('text', { x: node.x + nodeW + 8, y: node.y + Math.min(node.h / 2, 14) + 4, class: 'node-name' });
-      const text = pathLabel(node.label);
-      name.textContent = text.length > 22 ? `${cut(text, 21)}…` : text;
-      const count = svg('text', { x: node.x + nodeW + 8, y: node.y + Math.min(node.h / 2, 14) + 20, class: 'node-count' });
-      count.textContent = nf.format(node.sessions);
-      const title = svg('title');
-      // Les sorties s'additionnent ici : une somme d'arrondis n'est l'arrondi de rien, elle ne s'écrit pas.
-      const counted = !(data.rounded && node.label === EXIT);
-      title.textContent = text + (counted ? ` : ${nf.format(node.sessions)} ${node.sessions > 1 ? 'visites' : 'visite'}` : '');
-      group.append(title, name);
-      if (counted && node.h >= 26) group.append(count);
-      if (!special) {
-        group.setAttribute('tabindex', '0');
-        group.setAttribute('role', 'button');
-        group.setAttribute('aria-label', `Repartir de ${text}`);
-        group.addEventListener('click', () => onPick(node.label));
-        group.addEventListener('keydown', (e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), onPick(node.label)));
-      }
-      root.append(group);
-    }
-  });
-  container.replaceChildren(root);
 }
 
 // ——— Utilisateurs ———
@@ -1718,9 +1599,8 @@ function auditSettings(base, settings) {
 }
 
 window.addEventListener('hashchange', () => me && render());
-let resizeTimer = null;
-window.addEventListener('resize', () => {
-  clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(() => me && readRoute().view === 'p' && readRoute().sub === 'parcours' && render(), 200);
+// Un clic hors d'un menu ouvert le ferme.
+document.addEventListener('pointerdown', (event) => {
+  for (const box of document.querySelectorAll('details.menu[open]')) if (!box.contains(event.target)) box.open = false;
 });
 boot();

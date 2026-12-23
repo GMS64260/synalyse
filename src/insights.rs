@@ -17,12 +17,14 @@ use crate::analysis::contrast::{Among, Contrast};
 use crate::analysis::formula::Formula;
 use crate::analysis::insight::{self, Condition, Query, What, letters};
 use crate::analysis::interval::{Buckets, Interval};
-use crate::analysis::journey::{self, Outcome, Seek};
+use crate::analysis::journey::{self, Halt, Outcome, Seek};
+use crate::analysis::paths::{Paths, Side};
 use crate::analysis::period::{self, Period, Span};
-use crate::analysis::point::Point;
+use crate::analysis::point::{Passage, Point};
 use crate::analysis::retention::{self, Grid, Retention, Table};
 use crate::analysis::spread::Bin;
 use crate::analysis::steps::{Across, Attribution, Funnel, FunnelChart, Order, Window};
+use crate::analysis::walk::{self, Walk};
 use crate::error::AppError;
 use crate::exempt;
 use crate::report;
@@ -32,6 +34,7 @@ use crate::store::pg::contrasts;
 use crate::store::pg::goals::{self, Goal};
 use crate::store::pg::journeys::{self, Next, Reading};
 use crate::store::pg::trends::{self, Drawn, Frame, Kept, Line};
+use crate::store::pg::walks;
 use crate::store::{DayRange, Filters, QueryContext, day_start};
 
 /// Valeurs d'une réponse au plus, période comparée comprise : environ 400 Kio.
@@ -78,7 +81,7 @@ pub struct Settings {
 /// Réponse d'une analyse.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct Answer {
-    /// `trends`, `stickiness`, `lifecycle`, `funnel` ou `retention`.
+    /// `trends`, `stickiness`, `lifecycle`, `funnel`, `retention` ou `paths`.
     kind: &'static str,
     /// Premier et dernier jour lus, dans le fuseau du site.
     from: NaiveDate,
@@ -86,7 +89,7 @@ pub struct Answer {
     /// Pas retenu : celui de la définition, ou celui que le serveur a choisi.
     interval: Interval,
     /// Début de chaque pas : `2026-12-01`, ou `2026-12-01T13:00` au pas de l'heure. Pour l'assiduité, le nombre
-    /// de pas : `1`, `2`, `3`… Pour une rétention, le nombre de pas depuis le départ, `0` compris.
+    /// de pas : `1`, `2`, `3`… Pour une rétention, le nombre de pas depuis le départ, `0` compris. Vide pour un parcours.
     axis: Vec<String>,
     /// Rangs des pas entamés : coupés par la période, par le début de la mesure, ou en cours.
     incomplete: Vec<usize>,
@@ -94,12 +97,14 @@ pub struct Answer {
     compared: Option<Compared>,
     /// Une courbe par série, puis par formule, et par valeur de la répartition. Pour un entonnoir, son taux
     /// d'aboutissement (`rate`), en pour cent ; un pas n'en a pas sous cinq entrées. Pour une rétention, la part moyenne
-    /// de ceux qui reviennent (`rate`), en pour cent ; `total` est celle du pas qui suit le départ.
+    /// de ceux qui reviennent (`rate`), en pour cent ; `total` est celle du pas qui suit le départ. Vide pour un parcours.
     lines: Vec<AnswerLine>,
     /// Ce que compte un entonnoir ; null pour une autre analyse.
     funnel: Option<FunnelAnswer>,
     /// Ce que compte une rétention ; null pour une autre analyse.
     retention: Option<RetentionAnswer>,
+    /// Ce que compte un parcours ; null pour une autre analyse.
+    paths: Option<PathsAnswer>,
     /// Événements laissés de côté : leur propriété à calculer est donnée, mais n'est pas un nombre.
     unread: Vec<Unread>,
     /// Site mesuré sans bandeau : hors totaux du site, les nombres sont à la dizaine la plus proche, et nuls sous
@@ -361,6 +366,35 @@ impl RetentionAnswer {
     }
 }
 
+/// Ce que compte un parcours. Site mesuré sans bandeau, ou lien de partage : à la dizaine, zéro sous cinq, et les pages
+/// aussi peu vues sont réunies aux autres.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct PathsAnswer {
+    /// Visites de la période qui remplissent les conditions, avec ou sans page vue ; ce total reste exact, sauf dans un lien
+    /// de partage : à la dizaine, et null pour moins de cinq. Null aussi quand le parcours suit un entonnoir.
+    visits: Option<u64>,
+    /// Parcours suivis : autant de visites, ou de personnes autour de l'étape d'un entonnoir qui en suit.
+    followed: u64,
+    /// Ce qui se voit ou se fait à chaque étape, dans l'ordre du temps.
+    levels: Vec<Vec<walk::Node>>,
+    /// Les passages d'une étape à la suivante, du plus au moins suivi.
+    links: Vec<walk::Link>,
+}
+
+impl PathsAnswer {
+    fn new(visits: Option<u64>, Walk { matched, levels, links }: Walk) -> Self {
+        Self { visits, followed: matched, levels, links }
+    }
+
+    fn shared(self) -> Self {
+        let Self { visits, followed, levels, links } = self;
+        // Des conditions en font l'effectif d'un petit groupe. Zéro reste zéro : la page dit alors qu'il n'y a rien.
+        let told = visits.map(|exact| (exact, exempt::rounded_u64(exact)));
+        let visits = told.filter(|(exact, shown)| *exact == 0 || *shown > 0).map(|(_, shown)| shown);
+        Self::new(visits, Walk { matched: followed, levels, links }.shared())
+    }
+}
+
 /// Réponse d'une analyse à qui suit un lien de partage. Ses champs sont cités un par un : ce qui s'ajoute à
 /// [`Answer`] ne sort pas sans qu'on en décide ici.
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -378,6 +412,10 @@ pub struct SharedAnswer {
     /// Sans les cohortes de moins de cinq personnes, dont l'effectif est alors null. Dans une répartition, d'autres
     /// valeurs peuvent l'être aussi, quel que soit leur effectif : une soustraction rendrait la petite.
     retention: Option<RetentionAnswer>,
+    /// À la dizaine, sans les passages de moins de cinq visites ; les pages qu'aussi peu de visites voient sont réunies
+    /// aux autres.
+    paths: Option<PathsAnswer>,
+    /// Les nombres sont à la dizaine, et zéro veut dire moins de cinq : un parcours, ou un site mesuré sans bandeau.
     rounded: bool,
     measured_from: Option<NaiveDate>,
     detail_from: Option<NaiveDate>,
@@ -397,6 +435,7 @@ impl From<Answer> for SharedAnswer {
             mut lines,
             funnel,
             retention,
+            paths,
             unread: _,
             rounded,
             measured_from,
@@ -422,7 +461,8 @@ impl From<Answer> for SharedAnswer {
             lines,
             funnel,
             retention,
-            rounded,
+            rounded: rounded || paths.is_some(),
+            paths: paths.map(PathsAnswer::shared),
             measured_from,
             detail_from,
             computed_at,
@@ -446,8 +486,10 @@ impl Plan {
             goals.push(match series.what() {
                 What::Goal(id) => {
                     let name = match &query {
-                        Query::Funnel(funnel) if rank < funnel.series.len() => format!("Étape {} : ", rank + 1),
-                        Query::Funnel(_) => "Exclusion : ".into(),
+                        Query::Funnel(_) | Query::Paths(_) if rank < query.series().len() => {
+                            format!("Étape {} : ", rank + 1)
+                        }
+                        Query::Funnel(_) | Query::Paths(_) => "Exclusion : ".into(),
                         Query::Retention(_) => if rank == 0 { "Départ : " } else { "Retour : " }.into(),
                         _ if query.series().len() > 1 => format!("Série {} : ", series.id),
                         _ => String::new(),
@@ -464,7 +506,7 @@ impl Plan {
         let whole_days =
             scope.exempt || query.kind() != "trends" || query.series().iter().any(|s| s.math.window().is_some());
         let interval = match &query {
-            Query::Funnel(_) => period::wide_interval(asked, span),
+            Query::Funnel(_) | Query::Paths(_) => period::wide_interval(asked, span),
             // Le pas y est la question posée : une autre période ne le change pas.
             Query::Retention(one) => one.interval.unwrap_or(Interval::Week),
             _ => period::interval(asked, span, whole_days),
@@ -491,6 +533,8 @@ impl Plan {
         let drawn = match &self.query {
             Query::Funnel(_) => 3,
             Query::Retention(_) => 1,
+            // Un parcours a sa propre borne : tant d'étapes, et tant de pages à chacune.
+            Query::Paths(_) => 0,
             _ => self.query.series().len() + self.query.formulas().len(),
         };
         // Les valeurs et le reste ; une rétention y ajoute l'ensemble.
@@ -506,7 +550,7 @@ impl Plan {
             _ => 1,
         };
         let steps = self.buckets(self.span).starts.len() * width;
-        if lines * steps > MAX_POINTS || self.paths() * values > MAX_PATHS {
+        if lines * steps > MAX_POINTS || self.suites() * values > MAX_PATHS {
             return Err(AppError::TooHeavy(
                 "Trop de points à calculer : passez à la semaine ou au mois, raccourcissez la période ou montrez moins \
                  de valeurs."
@@ -517,8 +561,8 @@ impl Plan {
     }
 
     /// Suites qu'un entonnoir garde en même temps pour une seule personne et une seule valeur, au plus.
-    fn paths(&self) -> usize {
-        let Query::Funnel(funnel) = &self.query else { return 0 };
+    fn suites(&self) -> usize {
+        let Some(funnel) = self.query.funnel() else { return 0 };
         let days = match self.interval {
             Interval::Hour | Interval::Day => 1,
             Interval::Week => 7,
@@ -536,7 +580,7 @@ impl Plan {
 
     /// Valeurs d'une répartition qu'on peut suivre une par une, en plus de l'ensemble.
     fn tracked(&self) -> usize {
-        (MAX_PATHS / self.paths().max(1)).saturating_sub(1).min(MOST_TRACKED)
+        (MAX_PATHS / self.suites().max(1)).saturating_sub(1).min(MOST_TRACKED)
     }
 
     fn buckets(&self, span: Span) -> Buckets {
@@ -557,6 +601,11 @@ impl Plan {
         let end = |range: DayRange| match &self.query {
             Query::Funnel(funnel) => journeys::horizon(range.end, funnel),
             Query::Retention(one) => cohorts::horizon(&self.grid(one, Vec::new()), &self.scope).unwrap_or(range.end),
+            // La dernière visite commencée dans la période, ou celle où une personne franchit l'étape, dure un jour au plus.
+            Query::Paths(one) => {
+                let entered = one.funnel.as_ref().map_or(range.end, |around| journeys::horizon(range.end, &around.of));
+                entered + Duration::days(1)
+            }
             _ => range.end,
         };
         self.range(self.span).is_ok_and(|range| self.now >= end(range))
@@ -585,6 +634,7 @@ impl Plan {
             Query::Lifecycle(_) => self.lifecycle(client, kept).await,
             Query::Funnel(funnel) => self.funnel(client, funnel, kept).await,
             Query::Retention(retention) => self.retention(client, retention, kept).await,
+            Query::Paths(paths) => self.paths(client, paths, kept).await,
         }
     }
 
@@ -612,6 +662,7 @@ impl Plan {
             lines: Vec::new(),
             funnel: None,
             retention: None,
+            paths: None,
             unread: Vec::new(),
             rounded: self.scope.exempt,
             measured_from: frame.kept.measured_from,
@@ -795,17 +846,15 @@ impl Plan {
             return Err(exempt::closed("les personnes n'y sont pas suivies."));
         }
         let kept = trends::kept(client, &self.scope).await?;
-        let who = self.who(client, point, kept).await?;
+        let (who, from) = self.who(client, point, kept).await?;
         let found = behind::read(client, self.scope.id, who, after, limit).await?;
-        Ok(Crowd { detailed_from: kept.detail_from.filter(|first| *first > self.span.from), ..found })
+        Ok(Crowd { detailed_from: kept.detail_from.filter(|first| *first > from), ..found })
     }
 
-    async fn who(&self, client: &impl GenericClient, point: &Point, kept: Kept) -> Result<Who, AppError> {
+    /// Qui compte dans ce nombre, et le premier jour où on le cherche.
+    async fn who(&self, client: &impl GenericClient, point: &Point, kept: Kept) -> Result<(Who, NaiveDate), AppError> {
         let labels = point.labels.as_deref().unwrap_or_default();
-        let by = self.query.split().0;
-        if !labels.is_empty() && labels.len() != by.len() {
-            return Err(AppError::bad("« labels » attendu : une valeur par critère de la répartition."));
-        }
+        point.checked(&self.query).map_err(AppError::BadRequest)?;
         // Sans valeur choisie, la répartition ne compte pas.
         let framed = |span: Span| -> Result<Frame<'_>, AppError> {
             let frame = self.frame(self.range(span)?, self.buckets(span), kept);
@@ -819,7 +868,11 @@ impl Plan {
         };
         // Un pas à venir, effacé ou d'avant la mesure n'a personne.
         let empty = |frame: &Frame<'_>, step: usize| frame.unknown(false)[step];
-        let nobody = || Ok(Who::known(Vec::new()));
+        // Premier jour que lit un pas, ou la période.
+        let first = |frame: &Frame<'_>, step: Option<usize>| {
+            step.map_or(frame.range.from, |step| frame.buckets.starts[step].date().max(frame.range.from))
+        };
+        let nobody = |from: NaiveDate| Ok((Who::known(Vec::new()), from));
         let rank = |what: &str| match &point.id {
             None => Ok(0),
             Some(id) => (self.query.series().iter().position(|one| one.id == *id))
@@ -830,34 +883,45 @@ impl Plan {
         match &self.query {
             Query::Trends(one) => {
                 let (rank, step) = (rank("série")?, step(&frame)?);
-                if step.is_some_and(|step| empty(&frame, step)) {
-                    return nobody();
+                let mut from = first(&frame, step);
+                let mut void = step.is_some_and(|step| empty(&frame, step));
+                if let Some(days) = one.series[rank].math.window() {
+                    // Les actifs se comptent sur une fenêtre, qui peut remonter à des jours effacés : le nombre est alors nul.
+                    from = trends::days_of(scope, &frame, step)?.to - Duration::days(days - 1);
+                    void |= kept.detail_from.is_some_and(|detailed| from < detailed);
                 }
-                trends::who(scope, &frame, &one.series[rank], goal(rank), step, labels)
+                if void {
+                    return nobody(from);
+                }
+                Ok((trends::who(scope, &frame, &one.series[rank], goal(rank), step, labels)?, from))
             }
             Query::Stickiness(one) => {
                 let rank = rank("série")?;
                 let steps = (point.at.as_deref().and_then(|at| at.parse().ok()))
                     .filter(|steps| (1..=frame.buckets.starts.len() as i64).contains(steps))
                     .ok_or_else(|| AppError::bad("« at » attendu : un nombre de pas, à partir de 1."))?;
-                trends::who_stuck(scope, &frame, &one.series[rank], goal(rank), steps)
+                Ok((trends::who_stuck(scope, &frame, &one.series[rank], goal(rank), steps)?, first(&frame, None)))
             }
             Query::Lifecycle(_) => {
                 let frame = framed(self.begun())?;
                 let stage = (point.id.as_deref())
                     .filter(|id| ["new", "returning", "back", "gone"].contains(id))
                     .ok_or_else(|| AppError::bad("« id » attendu : new, returning, back ou gone."))?;
-                trends::who_lives(scope, &frame, &self.query.series()[0], goal(0), stage, step(&frame)?)
+                let step = step(&frame)?;
+                let who = trends::who_lives(scope, &frame, &self.query.series()[0], goal(0), stage, step)?;
+                // Ce qu'on devient se lit aussi sur le pas d'avant.
+                Ok((who, self.interval.start_day(first(&frame, step) - Duration::days(1))))
             }
             Query::Funnel(funnel) => {
                 let seek = Seek { step: rank("étape")?, missed: point.missed, bucket: step(&frame)? };
+                let from = first(&frame, seek.bucket);
                 if seek.bucket.is_some_and(|step| empty(&frame, step)) {
-                    return nobody();
+                    return nobody(from);
                 }
                 let only = [labels.to_vec()];
                 let labels = (!labels.is_empty()).then_some(&only[..]);
                 let asked = Reading { labels, seek: Some(seek), ..self.reading(funnel) };
-                journeys::who(client, scope, &frame, &asked).await
+                Ok((journeys::who(client, scope, &frame, &asked).await?, from))
             }
             Query::Retention(retention) => {
                 let frame = framed(self.whole())?;
@@ -866,14 +930,50 @@ impl Plan {
                 if point.step.is_some_and(|step| step as usize > retention.columns()) {
                     return Err(AppError::bad("« step » attendu : un pas que montre la rétention."));
                 }
-                if empty(&frame, cohort) {
-                    return nobody();
-                }
+                let from = first(&frame, Some(cohort));
                 let grid = self.grid(retention, frame.unknown(false));
+                // D'un pas qui n'a pas commencé, on ne sait ni qui revient, ni qui ne revient pas.
+                if !grid.knows(cohort, point.step.unwrap_or_default() as usize) {
+                    return nobody(from);
+                }
                 let asked = cohorts::Asked { grid: &grid, retention, goals: &self.goals, now: self.now };
-                cohorts::who(scope, &frame, &asked, (cohort, point.step, point.missed), labels)
+                Ok((cohorts::who(scope, &frame, &asked, (cohort, point.step, point.missed), labels)?, from))
+            }
+            Query::Paths(paths) => {
+                let (from, to) = (point.stage.clone(), point.next.clone());
+                let (from, to) = (from.map(Passage::named), to.map(Passage::named));
+                let (step, rules) = (point.step.unwrap_or_default() as usize, paths.rules(false));
+                let placed = from.is_some() || to.is_some() || point.missed;
+                if step >= rules.depth || (placed && point.step.is_none()) {
+                    return Err(AppError::bad("« step » attendu : une étape que montre le parcours."));
+                }
+                // Au-delà de ce qui se montre, on ne sait ni ce qui suit, ni si la visite finit là.
+                let last = if rules.backward && to.is_some() { step == 0 } else { step + 1 == rules.depth };
+                if (last && (to.is_some() || point.missed)) || (rules.closed && point.missed) {
+                    return Err(AppError::bad(
+                        "« next » et « missed » : ce parcours ne montre pas ce qui suit cette étape.",
+                    ));
+                }
+                let seek = walk::Seek { step, from, to, missed: point.missed };
+                Ok((walks::who(client, scope, &frame, &self.walk(paths), seek).await?, first(&frame, None)))
             }
         }
+    }
+
+    /// Ce que demande un parcours.
+    fn walk<'a>(&'a self, paths: &'a Paths) -> walks::Asked<'a> {
+        let reading = paths.funnel.as_ref().map(|around| {
+            let halt = Halt { step: around.rank(), missed: around.side == Side::Stopped };
+            Reading { stop: Some(halt), ..self.reading(&around.of) }
+        });
+        walks::Asked { paths, reading }
+    }
+
+    async fn paths(&self, client: &impl GenericClient, paths: &Paths, kept: Kept) -> Result<Answer, AppError> {
+        let frame = self.frame(self.range(self.span)?, self.buckets(self.span), kept);
+        let (visits, walk) = walks::read(client, &self.scope, &frame, &self.walk(paths)).await?;
+        let paths = Some(PathsAnswer::new(visits, walk));
+        Ok(Answer { axis: Vec::new(), incomplete: Vec::new(), paths, ..self.answer(&frame) })
     }
 
     /// Ce que demande un entonnoir, sans rien de particulier.
@@ -888,7 +988,7 @@ impl Plan {
         let kept = trends::kept(client, &self.scope).await?;
         // Sans sa répartition : la question porte sur l'ensemble.
         let frame = Frame { by: &[], ..self.frame(self.range(self.span)?, self.buckets(self.span), kept) };
-        let asked = Reading { stop: Some(rank), ..self.reading(funnel) };
+        let asked = Reading { stop: Some(Halt { step: rank, missed: true }), ..self.reading(funnel) };
         journeys::next(client, &self.scope, &frame, &asked).await.map(Some)
     }
 

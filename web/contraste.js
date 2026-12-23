@@ -24,11 +24,12 @@ export function traitName({ on, key, value }) {
 export const contrastText = (line, { done, lost }) => `${share(line.done / done)} de ceux qui vont au bout, ${share(line.lost / lost)} des autres.`;
 
 /** Ce qui a été comparé, ou pourquoi rien ne l'a été. */
-export function comparedText({ done, lost, compared, lines }, among, unit) {
+export function comparedText({ done, lost, recent, compared, lines }, among, unit) {
+  const late = recent ? ` ${count(recent, `${unit[0]} entrée`, `${unit[1]} entrées`)} trop récemment, dont le délai court encore, ${recent > 1 ? 'ne sont pas comparées' : 'n’est pas comparée'}.` : '';
   const sides = `${count(done, ...unit)} ${done > 1 ? 'vont' : 'va'} au bout, ${nf.format(lost)} ${lost > 1 ? 's’arrêtent' : 's’arrête'} en chemin`;
-  if (Math.min(done, lost) < FEWEST) return `Il en faut au moins ${FEWEST} de chaque côté pour comparer : ${sides}. Choisissez une période plus longue.`;
+  if (Math.min(done, lost) < FEWEST) return `Il en faut au moins ${FEWEST} de chaque côté pour comparer : ${sides}. Choisissez une période plus longue.${late}`;
   const tried = count(compared, ...(COMPARED[among] ?? COMPARED.visit));
-  return lines.length ? `${sides}. ${tried}.` : `${sides}. ${tried} : rien ne les distingue nettement.`;
+  return `${sides}. ${tried}${lines.length ? '' : ' : rien ne les distingue nettement'}.${late}`;
 }
 
 const bar = (part, own) => { const box = h('i', { class: own ? 'own' : null }); box.style.width = `${part ? Math.max(0.5, part * 100) : 0}%`; return h('span', { class: 'contrast-bar' }, box); };
@@ -73,7 +74,11 @@ export function contrastDialog(ctx, query, { unit, people, events, split }) {
       h('div', { class: 'contrast-bars', 'aria-hidden': 'true' }, bar(line.done / answer.done, true), bar(line.lost / answer.lost, false)),
       h('div', { class: 'contrast-acts' },
         line.on === 'event' && people ? h('button', { class: 'link', type: 'button', text: 'Ses propriétés', 'aria-label': fr(`Comparer les propriétés de « ${eventLabel(line.value)} »`), onclick: () => detail(line) }) : null,
-        ['session', 'person'].includes(line.on) ? h('button', { class: 'link', type: 'button', text: 'Répartir l’entonnoir', 'aria-label': fr(`Répartir l’entonnoir par ${propertyName(line).toLowerCase()}`), onclick: () => { box.close(); split({ on: line.on, key: line.key }); } }) : null,
+        ['session', 'person'].includes(line.on) ? h('button', { class: 'link', type: 'button', text: 'Répartir l’entonnoir', 'aria-label': fr(`Répartir l’entonnoir par ${propertyName(line).toLowerCase()}`), onclick: () => {
+          // La fenêtre rend d'abord le clavier ; la répartition le pose ensuite sur son réglage.
+          box.addEventListener('close', () => split({ on: line.on, key: line.key }), { once: true });
+          box.close();
+        } }) : null,
         h('button', { class: 'link', type: 'button', text: 'Masquer', ...about(line), onclick: () => { hidden.add(name(line)); draw(); (list.children[Math.min(i, list.children.length - 1)]?.querySelector('.contrast-acts button:last-child') ?? said).focus(); } })));
   }
   function draw() {

@@ -4,6 +4,7 @@
 import { PARTLY, axisNumber, shareChart, timeChart } from './chart.js';
 import { datedColumns, durationsChart, funnelCsv, funnelNotes, funnelOf, funnelSentence, funnelSilence, rulesText, stepName, stepsChart, stepsTable } from './entonnoir.js';
 import { FILTER_NAMES, displayLabel, eventLabel } from './labels.js';
+import { pathsCsv, pathsHeadline, pathsNotes, pathsOf, pathsRules, pathsSentence, pathsSilence, pathsTable, flowChart } from './parcours.js';
 import { retentionCsv, retentionHeadline, retentionNotes, retentionOf, retentionRules, retentionSentence, retentionSilence, retentionTable, returnTime, returns, stepsAfter } from './retention.js';
 import { change, count, csv, dayLabel, duration, fr, h, longYear, nf, share, stepLabel } from './ui.js';
 
@@ -159,6 +160,7 @@ export function viewOf(answer, draft, goals) {
     : answer.axis.map((start, i) => ({ ...stepLabel(start, answer.interval), incomplete: answer.incomplete.includes(i) }));
   const view = { answer, draft, look, lines, main, drawn: main.filter((line) => line.color !== null), steps, lifecycle, split };
   if (retention) return { ...view, goals, retention: retentionOf(answer, draft, lines) };
+  if (answer.kind === 'paths') return { ...view, goals, paths: pathsOf(answer, { ...draft, look }, goals) };
   return funnel ? { ...view, goals, funnel: funnelOf(answer, draft, goals, lines) } : view;
 }
 
@@ -182,6 +184,7 @@ const figureOf = (line, figure) => (figure === 'average' ? line.say(line.average
 
 /** Chiffres clés : un par série, tant qu'ils tiennent sur une rangée. */
 export function figures(view, { large = false } = {}) {
+  if (view.paths) return pathsHeadline(view);
   if (!large && view.retention) return retentionHeadline(view);
   if (!large && (view.funnel || view.split || view.lifecycle || view.answer.kind === 'stickiness' || view.lines.length > FIGURES)) return null;
   const figure = large ? view.look.figure ?? 'total' : 'total';
@@ -217,6 +220,7 @@ export function chartOf(view, label, more = {}) {
   const { answer, look, steps, lifecycle, drawn } = view;
   const chart = lifecycle ? 'stacked' : replaced(view) ? 'line' : look.chart;
   if (chart === 'steps') return stepsChart(view, more);
+  if (chart === 'flow') return flowChart(view, { ...more, label });
   if (chart === 'durations') return durationsChart(view);
   if (chart === 'number') return figures(view, { large: true });
   if (chart === 'table') return null;
@@ -266,6 +270,7 @@ export function further(body, fill) {
 export function summaryTable(view) {
   if (view.funnel) return stepsTable(view);
   if (view.retention) return retentionTable(view);
+  if (view.paths) return pathsTable(view);
   const { answer, lines } = view;
   const people = answer.kind === 'stickiness';
   const average = !people && answer.axis.length > 1;
@@ -295,8 +300,8 @@ export function summaryTable(view) {
 
 /** Valeur de chaque date, construites à l'ouverture : une longue période répartie en cinquante valeurs pèse lourd. */
 export function detailTable(view) {
-  // Les cohortes disent déjà tout.
-  if (view.retention) return null;
+  // Les cohortes et les passages disent déjà tout.
+  if (view.retention || view.paths) return null;
   const { steps, answer } = view;
   const lines = view.funnel ? datedColumns(view) : view.lines;
   const shown = lines.slice(0, COLUMNS);
@@ -325,6 +330,7 @@ export function detailTable(view) {
 export function csvOf(view) {
   if (view.funnel) return funnelCsv(view);
   if (view.retention) return retentionCsv(view);
+  if (view.paths) return pathsCsv(view);
   const { answer, lines } = view;
   const before = lines.filter((line) => line.previous);
   const cell = (line, value) => (value === 0 && !line.exact ? line.say(0) : value);
@@ -338,6 +344,7 @@ export function sentence(view) {
   const { answer, lines } = view;
   if (view.funnel) return fr(`Résultat ${periodText(answer.from, answer.to)}. ${funnelSentence(view)}`);
   if (view.retention) return fr(`Résultat ${periodText(answer.from, answer.to)}. ${retentionSentence(view)}`);
+  if (view.paths) return fr(`Résultat ${periodText(answer.from, answer.to)}. ${pathsSentence(view)}`);
   const read = lines.slice(0, 3).map((line) => `${line.name} : ${total(line)}${line.gap ? ` (${line.gap.text})` : ''}`);
   const rest = lines.length > 3 ? `, et ${count(lines.length - 3, 'autre série', 'autres séries')} dans le tableau` : '';
   return fr(`Résultat ${periodText(answer.from, answer.to)}. ${read.join(' ; ')}${rest}.`);
@@ -349,6 +356,7 @@ const shareSaid = ({ look, split, answer, draft }) => (look.chart === 'number' &
 /** Période, découpage et comparaison d'une réponse. */
 export function legendText(view) {
   const { answer } = view;
+  if (view.paths) return fr(`${pathsRules(view)}, ${periodText(answer.from, answer.to)}.`);
   const { compared } = answer;
   const dated = !view.funnel || view.look.chart === 'line';
   const text = `${periodText(answer.from, answer.to)}${dated ? `, ${PER_STEP[answer.interval]}` : ''}${view.funnel ? `. ${rulesText(view).slice(0, -1)}` : ''}`;
@@ -364,7 +372,7 @@ export function legendText(view) {
 /** La même chose en plus court, sous une tuile : le découpage si le graphique en a un, la comparaison sans ses dates. */
 export function briefText(view) {
   const { answer, draft, look, lifecycle } = view;
-  if (answer.kind === 'stickiness') return legendText(view);
+  if (answer.kind === 'stickiness' || view.paths) return legendText(view);
   if (view.retention) return `${shareSaid(view)}Départs ${periodText(answer.from, answer.to)}, ${PER_STEP[answer.interval]}.`;
   const whole = !lifecycle && ['number', 'totals', 'shares', 'table', 'steps', 'durations'].includes(look.chart);
   const text = `${periodText(answer.from, answer.to)}${whole ? '' : `, ${PER_STEP[answer.interval]}`}`;
@@ -386,6 +394,7 @@ export function notes(view) {
   const out = unknowns(view);
   if (view.funnel) return [...out, ...funnelNotes(view).map(fr)];
   if (view.retention) return [...out, ...retentionNotes(view).map(fr)];
+  if (view.paths) return [...out, ...pathsNotes(view).map(fr)];
   if (replaced(view)) out.push(`Ces nombres ne s’additionnent pas : une courbe remplace l’affichage « ${SUMS.find(([key]) => key === view.look.chart)[1]} ».`);
   if (lines.some((line) => line.formula && !known(line.total) && line.values.some(known))) out.push('Le calcul n’a pas de total : ses séries ne sont pas connues sur les mêmes jours.');
   if (answer.compared && lines.some((line) => known(line.total) && line.previous && !known(line.previous.total))) out.push('Écart non calculé : la période d’avant n’est pas entièrement connue.');
@@ -414,15 +423,18 @@ export function emptiness(view) {
 function silence(view) {
   const { answer, draft, lines } = view;
   if (!answer.measured_from) return { text: 'Ce site n’a encore rien envoyé.', actions: ['install'] };
-  if (view.retention ? !retentionSilence(view) : view.funnel ? !funnelSilence(view) : lines.some((line) => line.total || line.values.some(Boolean))) return null;
+  if (view.paths ? !pathsSilence(view) : view.retention ? !retentionSilence(view) : view.funnel ? !funnelSilence(view) : lines.some((line) => line.total || line.values.some(Boolean))) return null;
   if (view.retention && retentionSilence(view).hushed) return retentionSilence(view);
   // Rien n'est connu, ce qui ne veut pas dire que rien n'a eu lieu.
   const missing = unknowns(view);
   // D'un entonnoir ou d'une rétention, ce sont les entrées qui le disent : sans aucune, un taux est toujours inconnu.
-  const asked = view.funnel ? [view.funnel.whole.entered] : view.retention ? [view.retention.whole.sizes] : lines.map((line) => [line.total, ...line.values]);
+  // Un parcours n'a pas de dates : il ne sait rien d'une période finie avant la mesure, ou dont le détail est effacé.
+  const over = answer.measured_from > answer.to || answer.detail_from > answer.to;
+  const asked = view.paths ? [over ? null : 0] : view.funnel ? [view.funnel.whole.entered] : view.retention ? [view.retention.whole.sizes] : lines.map((line) => [line.total, ...line.values]);
   if (missing.length && !asked.flat().some(known)) return { text: missing.join(' '), actions: ['days', 'year'] };
   if (view.funnel) return funnelSilence(view);
   if (view.retention) return retentionSilence(view);
+  if (view.paths) return pathsSilence(view);
   const people = answer.kind !== 'trends' || draft.series.every((one) => one.math.startsWith('active_'));
   if (people) {
     return { brief: 'Aucune personne reconnue sur cette période.', text: 'Aucune personne reconnue sur cette période. Cette analyse suit les visiteurs qui ont donné leur accord (synalyse(\'consent\', true)) et les utilisateurs connectés (synalyse(\'identify\', identifiant)) ; les autres sont anonymes d’un jour à l’autre.', actions: ['year'] };

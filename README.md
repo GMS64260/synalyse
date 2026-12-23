@@ -102,6 +102,7 @@ La migration 11 est légère aussi : rôles par projet, accès du support, journ
 | `salts_purge` | chaque jour à 2 h UTC | efface le sel de l'empreinte de la veille |
 | `retention` | chaque heure, projet par projet | archive les journées expirées, purge leur détail, y compris les événements hors visite, puis les personnes inactives |
 | `recordings_purge` | chaque heure | efface les enregistrements de session expirés et leurs fichiers, et les fichiers sans ligne depuis un jour |
+| `people_purge` | dès une demande, puis un jour plus tard | efface les visites, les actions et les enregistrements des personnes effacées ([docs/personnes.md](docs/personnes.md#effacer)) |
 | `projects_purge` | chaque heure | efface les sites supprimés, par étapes : enregistrements, visites, personnes, archives, puis le site lui-même. Un site de trois millions d'événements demande une heure environ |
 | `audit_purge` | toutes les six heures | applique les durées de garde du journal d'audit et de ses adresses IP, organisation par organisation, et inscrit chaque purge au journal. Elle passe par la connexion propriétaire, seule à pouvoir effacer dans le journal |
 
@@ -242,7 +243,7 @@ synalyse('identify', '42', { offre: 'pro' }); // utilisateur connecté de votre 
 synalyse('consent', true);                     // visiteur d'un site public qui a donné son accord
 ```
 
-La visite déjà commencée lui est rattachée. Il apparaît alors dans la section Utilisateurs (ses visites, son fil de pages vues et d'actions) et dans le tableau de rétention, qui montre quelle part des nouveaux visiteurs revient, jour après jour, semaine après semaine ou mois après mois.
+La visite déjà commencée lui est rattachée, et un visiteur qui avait donné son accord garde son passé en se connectant. Il apparaît alors dans la section Utilisateurs (ses visites, son fil de pages vues et d'actions), où sa fiche se corrige, se réunit à une autre, s'exporte et s'efface : voir [Personnes](docs/personnes.md). Il compte aussi dans le tableau de rétention, qui montre quelle part des nouveaux visiteurs revient, jour après jour, semaine après semaine ou mois après mois.
 
 ## Enregistrements de session
 

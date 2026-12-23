@@ -80,8 +80,8 @@ const USAGE: &str = "Usage :
   synalyse jobs run [--now [<instant>]] [--allow-future] [--project <id>] [<tâche>…]
                                         lance les tâches de fond dues (toutes, ou celles nommées :
                                         partitions, salts_purge, retention, recordings_purge,
-                                        projects_purge, audit_purge) ; --now les lance même si elles ne sont pas
-                                        dues, à l'heure donnée (RFC 3339) s'il y en a une. Un instant
+                                        people_purge, projects_purge, audit_purge) ; --now les lance même si
+                                        elles ne sont pas dues, à l'heure donnée (RFC 3339) s'il y en a une. Un instant
                                         futur avance les suppressions : il demande --allow-future, ne
                                         vaut que pour partitions et retention, et --project pour
                                         retention ; partitions et audit_purge demandent la connexion
@@ -106,7 +106,7 @@ const USAGE: &str = "Usage :
                                         crée un jeton d'API qui ouvre tous les projets de
                                         l'organisation, présents et à venir ; sa valeur est la seule
                                         chose écrite sur la sortie standard. Portée read par défaut
-                                        (ou read_personal, ingest, admin)
+                                        (ou read_personal, ingest, erase, admin)
   synalyse openapi                      écrit la description OpenAPI de l'API (docs/openapi.json)
 
 Configuration (variables d'environnement) :
@@ -712,13 +712,21 @@ fn script(body: String) -> Response {
     response
 }
 
+/// Un script du dépôt tel qu'il part chez les visiteurs : sans ses lignes de commentaire ni ses retraits. Les fins de
+/// ligne restent, et aucun de ces scripts ne contient de texte sur plusieurs lignes : il fait la même chose.
+fn light(source: &str) -> String {
+    let lines: Vec<&str> =
+        source.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with("//")).collect();
+    lines.join("\n")
+}
+
 async fn tracker() -> Response {
-    script(include_str!("../tracker/c.js").to_string())
+    script(light(include_str!("../tracker/c.js")))
 }
 
 /// Case par laquelle un visiteur refuse la mesure, à poser dans une politique de confidentialité.
 async fn refusal() -> Response {
-    let mut response = script(include_str!("../tracker/refus.js").to_string());
+    let mut response = script(light(include_str!("../tracker/refus.js")));
     response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     response
 }
@@ -731,7 +739,7 @@ async fn recorder() -> Response {
         // site qui utilise un chargeur AMD, il s'installe quand même sous `window.rrwebRecord`.
         "/*! rrweb — licence MIT, https://github.com/rrweb-io/rrweb */\n(function(){{var define,module,exports;\n{}\n}}).call(window);\n{}",
         include_str!("../vendor/rrweb/record.min.js"),
-        include_str!("../tracker/r.js")
+        light(include_str!("../tracker/r.js"))
     ))
 }
 

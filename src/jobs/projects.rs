@@ -41,15 +41,7 @@ pub async fn step(tx: &Transaction<'_>, data_dir: &Path) -> Result<Step, AppErro
 
     let files = recording::of_project(&**tx, project, RECORDINGS_PER_STEP).await?;
     if !files.is_empty() {
-        // Sans le dossier des serveurs qui les ont reçus, leurs fichiers resteraient pour toujours.
-        let dir = data_dir.join("recordings");
-        if !dir.is_dir() {
-            return Err(AppError::Internal(format!(
-                "dossier des enregistrements introuvable ({}) : l'effacement du projet {project} attend ; lancez la \
-                 tâche avec le SYNALYSE_DATA_DIR des serveurs qui reçoivent les enregistrements",
-                dir.display()
-            )));
-        }
+        recording::within_reach(data_dir)?;
         return Ok(Step { files, ..Step::new(Next::Continue, None) });
     }
     let rows = erase::chunk(&**tx, project).await?;

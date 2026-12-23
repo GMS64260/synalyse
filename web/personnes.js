@@ -12,11 +12,15 @@ const PAGE = 50;
 const FILE_PAGE = 1000;
 const FILE_PAGES = 20;
 const known = (value) => value !== null && value !== undefined;
-const seen = new Intl.DateTimeFormat('fr-FR', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+export const seenAt = new Intl.DateTimeFormat('fr-FR', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
 
 /** Comment se nomme un visiteur reconnu : par l'identifiant que donne le site, sinon par la fin du sien. */
 export const visitorName = (visitor) => visitor.user || `Visiteur ${visitor.id.slice(-6)}`;
-export const traitText = (traits) => Object.entries(traits).map(([key, value]) => `${key} : ${value}`).join(', ');
+/** Un nombre posé sur une fiche se lit tel quel : ni arrondi, ni espace dans une année ou un numéro de client. */
+const exact = new Intl.NumberFormat('fr-FR', { maximumFractionDigits: 20, useGrouping: false });
+/** La valeur d'une propriété, telle qu'elle se lit. */
+export const traitValue = (value) => (typeof value === 'boolean' ? (value ? 'oui' : 'non') : typeof value === 'number' ? exact.format(value) : value || '(vide)');
+export const traitText = (traits) => Object.entries(traits).map(([key, value]) => `${key} : ${traitValue(value)}`).join(', ');
 
 const WHOLE = ['', 'Toute la période'];
 const steps = ({ answer }, starts = answer.axis) => starts.map((start) => [start, stepLabel(start, answer.interval).long]);
@@ -110,7 +114,7 @@ export function peopleDialog(ctx, view, query, start = {}, file = 'analyse') {
   const row = (person) => h('li', {},
     h('a', { href: `#p/${ctx.project.id}/utilisateurs?v=${person.id}` }, h('strong', { text: visitorName(person) }), h('span', { text: traitText(person.traits) || (person.user ? '' : 'A donné son accord') })),
     h('span', { class: 'fig', text: count(person.sessions, 'visite', 'visites') }),
-    h('span', { class: 'fig', text: `Vu le ${seen.format(new Date(person.last_seen))}` }),
+    h('span', { class: 'fig', text: `Vu le ${seenAt.format(new Date(person.last_seen))}` }),
     person.recordings ? h('a', { class: 'fig', href: `#p/${ctx.project.id}/enregistrements?visiteur=${person.id}`, text: count(person.recordings, 'enregistrement', 'enregistrements') }) : null);
 
   async function load(next = false) {

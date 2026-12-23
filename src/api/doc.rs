@@ -134,6 +134,11 @@ pub const PREFIX: &str = "/api/v1";
         super::people::list,
         super::people::get,
         super::people::events,
+        super::person::update,
+        super::person::merge,
+        super::person::export,
+        super::person::erase,
+        super::person::erasures,
         super::recordings::list,
         super::recordings::get,
         super::recordings::delete,
@@ -162,7 +167,7 @@ pub const PREFIX: &str = "/api/v1";
 pub struct ApiDoc;
 
 /// Schémas de sécurité : session de l'interface et jeton d'API. Les portées d'un jeton
-/// (`read`, `read_personal`, `ingest`, `admin`) figurent dans chaque exigence de sécurité :
+/// (`read`, `read_personal`, `ingest`, `erase`, `admin`) figurent dans chaque exigence de sécurité :
 /// plusieurs exigences d'une opération sont des alternatives.
 struct Security;
 
@@ -187,7 +192,7 @@ impl Modify for Security {
                          /api/v1/projects/{project_id}/tokens, ou de tous les projets d'une organisation, \
                          créé par POST /api/v1/orgs/{org_id}/tokens. Portées : `read` (analyses), \
                          `read_personal` (analyses, personnes, enregistrements), `ingest` (import), \
-                         `admin` (réglages du projet et jetons). Un jeton n'ouvre ni le compte, ni les \
+                         `erase` (effacer une personne), `admin` (réglages du projet et jetons). Un jeton n'ouvre ni le compte, ni les \
                          rôles des membres.",
                     ))
                     .build(),
@@ -406,6 +411,8 @@ pub enum Scope {
     ReadPersonal,
     /// Import d'événements datés.
     Ingest,
+    /// Effacer une personne, et rien d'autre.
+    Erase,
     /// Réglages du projet et jetons ; pour un jeton d'organisation, création de projets. Ni les rôles
     /// des membres, ni les réglages de l'organisation.
     Admin,
@@ -643,7 +650,8 @@ pub struct MemberRoleSet {
 pub struct ImportResult {
     /// Événements écrits.
     accepted: i64,
-    /// Événements écartés : date hors bornes, uuid illisible, adresse invalide.
+    /// Événements écartés : date hors bornes, uuid illisible, adresse invalide, ou faits par une personne avant qu'elle ne
+    /// demande son effacement, encore en cours.
     rejected: i64,
     /// Événements déjà présents (même uuid), non réécrits.
     duplicates: i64,
@@ -866,6 +874,10 @@ pub struct Visitor {
 pub struct VisitorDetail {
     #[serde(flatten)]
     visitor: Visitor,
+    /// Identifiants sous lesquels le site l'a envoyée, vingt au plus : l'utilisateur, puis ceux des consentements.
+    identifiers: Vec<String>,
+    /// Combien elle en a en tout.
+    identifiers_count: i64,
     recordings: i64,
     recent_sessions: Vec<RecentSession>,
 }
@@ -884,6 +896,24 @@ pub struct RecentSession {
     device: i16,
     browser: String,
     os: String,
+}
+
+/// Effacement d'une personne, sans rien qui la désigne.
+#[derive(ToSchema)]
+pub struct Erasure {
+    id: i64,
+    asked_at: DateTime<Utc>,
+    /// Instant où tout ce qui était gardé a été effacé ; null tant que l'effacement est en cours.
+    erased_at: Option<DateTime<Utc>>,
+    /// Événements, visites et enregistrements effacés jusqu'ici.
+    events: i64,
+    sessions: i64,
+    recordings: i64,
+}
+
+#[derive(ToSchema)]
+pub struct Erasures {
+    erasures: Vec<Erasure>,
 }
 
 #[derive(ToSchema)]
@@ -1045,6 +1075,7 @@ mod tests {
             (TokenScope::Read, "read"),
             (TokenScope::ReadPersonal, "read_personal"),
             (TokenScope::Ingest, "ingest"),
+            (TokenScope::Erase, "erase"),
             (TokenScope::Admin, "admin"),
         ];
         for (method, path, module, function) in routes() {

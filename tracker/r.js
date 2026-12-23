@@ -51,8 +51,9 @@
     else { state.on = false; session(state); }
   }
 
-  function post(body, compressed, leaving, tries) {
-    var url = ctx.url + '?k=' + encodeURIComponent(ctx.key) + '&rid=' + state.id + (compressed ? '&z=1' : '');
+  // `born` : l'instant du premier événement. Le serveur, qui a sa propre horloge, n'en reçoit que l'âge au moment de l'envoi.
+  function post(body, born, compressed, leaving, tries) {
+    var url = ctx.url + '?k=' + encodeURIComponent(ctx.key) + '&rid=' + state.id + '&a=' + Math.max(0, Date.now() - born) + (compressed ? '&z=1' : '');
     // text/plain : requête simple, sans vérification CORS préalable.
     var blob = new Blob([body], { type: 'text/plain' });
     if (leaving && navigator.sendBeacon && blob.size < 60000 && navigator.sendBeacon(url, blob)) return;
@@ -66,7 +67,7 @@
         if ((res.status === 503 || res.status === 429) && tries < 2 && stopRrweb) {
           var wait = parseInt(res.headers.get('retry-after'), 10);
           setTimeout(function () {
-            if (stopRrweb) post(body, compressed, false, tries + 1);
+            if (stopRrweb) post(body, born, compressed, false, tries + 1);
           }, Math.min(wait > 0 ? wait : 5, 60) * 1000);
         }
       }).catch(function () {});
@@ -88,15 +89,16 @@
     }
     if (!buffer.length) return;
     var body = JSON.stringify({ d: id, e: buffer });
+    var born = buffer[0].timestamp;
     buffer = [];
     state.t = Date.now();
     session(state);
     // Un petit envoi part tel quel, et survit ainsi au changement de page. Un gros est compressé.
-    if (body.length < 60000 || !w.CompressionStream) return post(body, false, leaving);
+    if (body.length < 60000 || !w.CompressionStream) return post(body, born, false, leaving);
     try {
       var stream = new Blob([body]).stream().pipeThrough(new w.CompressionStream('gzip'));
-      new Response(stream).blob().then(function (zipped) { post(zipped, true, false); }, function () { post(body, false, false); });
-    } catch (e) { post(body, false, false); }
+      new Response(stream).blob().then(function (zipped) { post(zipped, born, true, false); }, function () { post(body, born, false, false); });
+    } catch (e) { post(body, born, false, false); }
   }
 
   stopRrweb = record({

@@ -16,12 +16,12 @@ export function dialog(title, content, { submit = null, run = null, danger = fal
   const error = h('p', { class: 'error', role: 'alert' });
   const id = `fenetre-${opened += 1}`;
   const go = submit ? h('button', { class: danger ? 'btn quiet danger' : 'btn', type: 'submit', text: submit }) : null;
-  let after = null; let sending = false; let shut = false;
+  let after = null; let sending = false; let shut = false; let shown = 0;
   const wait = (now) => { sending = now; for (const button of [go, leave]) if (now) button.setAttribute('aria-disabled', 'true'); else button.removeAttribute('aria-disabled'); };
   const leave = h('button', { class: 'btn quiet', type: 'button', text: submit ? 'Annuler' : 'Fermer', onclick: () => { if (!sending) close(); } });
   const form = h('form', { class: 'form dialog-form', novalidate: true, onsubmit: async (event) => {
     event.preventDefault();
-    if (!run || sending) return;
+    if (!run || sending || (danger && performance.now() - shown < 700)) return;
     wait(true);
     error.textContent = '';
     try {
@@ -35,10 +35,11 @@ export function dialog(title, content, { submit = null, run = null, danger = fal
   h('h2', { id, text: title }), ...content.filter(Boolean), error,
   h('div', { class: 'row-actions' }, go, leave));
   const box = h('dialog', { class: 'dialog', 'aria-labelledby': id }, form);
-  // Un clic à côté ferme, sauf s'il a commencé dedans : une sélection de texte qui déborde ne perd rien.
+  // Un clic à côté ferme, sauf s'il a commencé dedans : une sélection de texte qui déborde ne perd rien. Le second d'un
+  // double clic non plus : le premier vient d'ouvrir la fenêtre.
   let outside = false;
   box.addEventListener('pointerdown', (event) => { outside = event.target === box; });
-  box.addEventListener('click', (event) => { if (event.target === box && outside && !sending) close(); });
+  box.addEventListener('click', (event) => { if (event.target === box && outside && event.detail < 2 && !sending) close(); });
   box.addEventListener('cancel', (event) => { if (sending) event.preventDefault(); });
   // Changer d'écran, par le bouton Retour, ferme la fenêtre avec lui.
   const left = () => close();
@@ -51,8 +52,14 @@ export function dialog(title, content, { submit = null, run = null, danger = fal
     after?.();
   });
   const close = () => box.close();
+  // Une touche Entrée restée enfoncée depuis le bouton qui a ouvert la fenêtre ne la valide pas.
+  box.addEventListener('keydown', (event) => { if (event.key === 'Enter' && event.repeat && event.target.tagName !== 'TEXTAREA') event.preventDefault(); });
   document.body.append(box);
   box.showModal();
+  // Le second appui d'un double appui tombe parfois sur le bouton qui vient d'apparaître dessous : il ne détruit rien.
+  shown = performance.now();
+  // Le navigateur pose le clavier sur le premier bouton : jamais sur celui qui détruit.
+  if (danger) leave.focus();
   return { box, close, fail: (text) => { error.textContent = text; } };
 }
 

@@ -572,7 +572,7 @@ pub async fn add_token(
 ) -> Result<Value, AppError> {
     let name = clean_name(&body.name)?;
     let scope = Scope::parse(&body.scope)
-        .ok_or_else(|| AppError::bad("Portée inconnue : read, read_personal, ingest ou admin."))?;
+        .ok_or_else(|| AppError::bad("Portée inconnue : read, read_personal, ingest, erase ou admin."))?;
     if body.matomo_compatible && scope != Scope::Read {
         return Err(AppError::bad("Un jeton compatible Matomo ne lit que les analyses (portée read)."));
     }

@@ -31,6 +31,15 @@ pub async fn lock_actors(tx: &Transaction<'_>, sorted_keys: &[i64]) -> Result<()
     Ok(())
 }
 
+/// Prend ces verrous s'ils sont tous libres, sans attendre : à qui en tient déjà, attendre ferait un interblocage.
+pub async fn try_lock_actors(tx: &Transaction<'_>, keys: &[i64]) -> Result<bool, AppError> {
+    if keys.is_empty() {
+        return Ok(true);
+    }
+    let sql = "SELECT bool_and(pg_try_advisory_xact_lock(k)) FROM unnest($1::bigint[]) AS u(k)";
+    Ok(tx.query_one(sql, &[&keys]).await?.get(0))
+}
+
 /// Événements d'un import déjà présents : rangs (dans `keys`) de ceux dont la clé primaire
 /// `(project_id, ts, uuid)` existe.
 pub async fn existing(
@@ -185,6 +194,9 @@ pub async fn insert_sessions(tx: &Transaction<'_>, sessions: &[&NewSession]) -> 
 
 /// Applique les deltas d'un lot en une instruction, triés par clé de visite. Aucune colonne
 /// indexée n'y change : PostgreSQL peut faire des mises à jour HOT.
+///
+/// Une visite tenue en mémoire a pu disparaître de la base (personne effacée) : [`AppError::moved`], et le nouvel
+/// essai relit les visites.
 pub async fn apply_deltas(tx: &Transaction<'_>, deltas: &[(SessionKey, SessionDelta)]) -> Result<(), AppError> {
     if deltas.is_empty() {
         return Ok(());
@@ -214,9 +226,17 @@ pub async fn apply_deltas(tx: &Transaction<'_>, deltas: &[(SessionKey, SessionDe
               WHERE s.project_id = d.project_id AND s.anchor_at = d.anchor_at AND s.id = d.id",
         )
         .await?;
-    tx.execute(&update, &[&project, &anchor, &id, &last_at, &pageviews, &actions, &events, &exit_path, &exit_at])
+    let updated = tx
+        .execute(&update, &[&project, &anchor, &id, &last_at, &pageviews, &actions, &events, &exit_path, &exit_at])
         .await?;
-    Ok(())
+    if updated < deltas.len() as u64 { Err(AppError::Moved) } else { Ok(()) }
+}
+
+/// Donne à la personne `into` les visites de `from`. Comme pour [`adopt_session`], la lecture d'une analyse n'a pas de
+/// jointure à faire.
+pub async fn move_sessions(tx: &Transaction<'_>, project: i64, from: i64, into: i64) -> Result<u64, AppError> {
+    let sql = "UPDATE sessions SET actor_id = $3 WHERE project_id = $1 AND actor_id = $2";
+    Ok(tx.execute(sql, &[&project, &from, &into]).await?)
 }
 
 /// Visite en cours d'un acteur : commencée moins de `max_hours` avant l'instant, active depuis

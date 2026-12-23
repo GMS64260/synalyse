@@ -29,7 +29,7 @@ Les serveurs peuvent tourner pendant la sauvegarde. `pg_dump` ne bloque ni les l
 
 L'instantané de `pg_dump` empêche aussi le nettoyage des lignes mortes pendant toute la copie : sur une grosse base, sauvegardez aux heures creuses.
 
-Une sauvegarde contient des données personnelles : identifiants d'utilisateurs, propriétés, enregistrements de session, journal d'audit avec des adresses IP d'utilisateurs de l'interface. Le script la crée lisible de son seul propriétaire (`umask 077`). Gardez-la au même niveau d'accès que la base, chiffrez-la avant de la copier hors du serveur, et faites-la tourner : une donnée effacée par la conservation, la suppression d'un site, d'une personne ou d'un enregistrement reste dans les sauvegardes jusqu'à ce qu'elles soient supprimées. La garde des sauvegardes s'ajoute donc aux durées de conservation annoncées. Inversement, restaurer une sauvegarde fait revenir ce qui a été effacé depuis : après une restauration, refaites les suppressions demandées entre-temps. Un site supprimé depuis la sauvegarde rouvre, avec sa clé et ses jetons. Le journal restauré ne connaît pas ces suppressions : relevez-les dans celui de l'ancienne base s'il se lit encore (`project.delete`, `recording.delete`), ou tenez-en la liste ailleurs. Une sauvegarde qui échoue est effacée par le script : elle ne traîne pas hors de toute purge.
+Une sauvegarde contient des données personnelles : identifiants d'utilisateurs, propriétés, enregistrements de session, journal d'audit avec des adresses IP d'utilisateurs de l'interface. Le script la crée lisible de son seul propriétaire (`umask 077`). Gardez-la au même niveau d'accès que la base, chiffrez-la avant de la copier hors du serveur, et faites-la tourner : une donnée effacée par la conservation, la suppression d'un site, d'une personne ou d'un enregistrement reste dans les sauvegardes jusqu'à ce qu'elles soient supprimées. La garde des sauvegardes s'ajoute donc aux durées de conservation annoncées. Inversement, restaurer une sauvegarde fait revenir ce qui a été effacé depuis : après une restauration, refaites les suppressions demandées entre-temps. Un site supprimé depuis la sauvegarde rouvre, avec sa clé et ses jetons. Le journal restauré ne connaît pas ces suppressions : relevez-les dans celui de l'ancienne base s'il se lit encore (`project.delete`, `recording.delete`), ou tenez-en la liste ailleurs. Il ne dit pas quelle personne a été effacée : pour elles, suivez l'étape 5 de [Restaurer](#restaurer). Une sauvegarde qui échoue est effacée par le script : elle ne traîne pas hors de toute purge.
 
 ## Sauvegarder
 
@@ -107,7 +107,9 @@ On restaure toujours dans une base neuve et un dossier de données vide : la bas
 
 4. Démarrez les serveurs sur la base et le dossier restaurés. Les serveurs de l'instance d'origine apparaissent sur la page **État** sans signal récent jusqu'à leur effacement automatique, au bout de 24 heures.
 
-5. Faites aussitôt une sauvegarde de l'instance restaurée : `last-backup` n'est pas restauré, et la page **État** le signale jusqu'à la première sauvegarde.
+5. Refaites les [effacements de personnes](personnes.md#effacer) demandés depuis la sauvegarde : elle contient encore ces personnes, et ne sait rien de ces demandes. Tenez-en donc la liste hors de Synalyse, avec vos autres demandes d'accès et d'effacement.
+
+6. Faites aussitôt une sauvegarde de l'instance restaurée : `last-backup` n'est pas restauré, et la page **État** le signale jusqu'à la première sauvegarde.
 
 Une sauvegarde se restaure avec le binaire de sa version ou d'une version plus récente, qui applique ses migrations à l'étape 3. Un binaire plus ancien refuse un schéma plus récent.
 

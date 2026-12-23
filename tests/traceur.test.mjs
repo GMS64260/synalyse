@@ -7,10 +7,11 @@ import vm from 'node:vm';
 
 const read = (name) => readFile(new URL(`../tracker/${name}`, import.meta.url), 'utf8');
 const source = await read('c.js');
+/** Fin du tour : ce que la page a demandé part alors, en une requête. */
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
 /** Charge c.js comme le ferait une page, et garde ses envois, ses lectures et ses écritures. */
-function load(src, { attributes = {}, recording = false, url = 'https://demo.test/tarifs?jeton=1' } = {}) {
+function load(src, { attributes = {}, recording = false, url = 'https://demo.test/tarifs?jeton=1', queue } = {}) {
   const sent = [];
   const fetched = [];
   const scripts = [];
@@ -19,7 +20,7 @@ function load(src, { attributes = {}, recording = false, url = 'https://demo.tes
   const location = new URL(url);
   const emit = (event) => listeners[event.type]?.forEach((fn) => fn(event));
   const window = {
-    screen: { width: 1440 },
+    screen: { width: 1440 }, synalyse: queue && { q: queue },
     crypto: { randomUUID: () => '00000000-0000-4000-8000-000000000001' },
     localStorage: { getItem: (k) => stored.get(k) ?? null, setItem: (k, v) => stored.set(k, String(v)), removeItem: (k) => stored.delete(k) },
     addEventListener: (name, fn) => { (listeners[name] ??= []).push(fn); }, dispatchEvent: emit, location,
@@ -33,23 +34,27 @@ function load(src, { attributes = {}, recording = false, url = 'https://demo.tes
     createElement: () => ({}), head: { appendChild: (el) => scripts.push(el.src) },
   };
   const navigator = { language: 'fr-FR', sendBeacon: (address, body) => { sent.push({ address, body: JSON.parse(body) }); return true; } };
-  vm.runInNewContext(source, { window, document, navigator, history, location, URL, Event, fetch: window.fetch, encodeURIComponent });
+  vm.runInNewContext(source, { window, document, navigator, history, location, URL, Event, fetch: window.fetch, encodeURIComponent, Blob });
   return { window, history, sent, fetched, scripts, stored };
 }
 
-test('les envois suivent l\'adresse du script, à la racine comme sous un préfixe', () => {
+test('les envois suivent l\'adresse du script, à la racine comme sous un préfixe', async () => {
   const key = { 'data-key': 'cle' };
+  const addresses = async (...args) => {
+    const page = load(...args);
+    await settle();
+    return page.sent.map((s) => s.address);
+  };
   for (const [src, expected] of [
     ['https://stats.test/c.js', 'https://stats.test/i'],
     ['https://stats.test/c.js?v=2', 'https://stats.test/i'],
     ['https://stats.test/mesure/c.js', 'https://stats.test/mesure/i'],
     ['https://stats.test:8443/a/b/c.js#x', 'https://stats.test:8443/a/b/i'],
   ]) {
-    assert.deepEqual(load(src, { attributes: key }).sent.map((s) => s.address), [expected], src);
+    assert.deepEqual(await addresses(src, { attributes: key }), [expected], src);
   }
-  const explicit = load('https://cdn.test/c.js', { attributes: { ...key, 'data-api': 'https://stats.test/i' } });
-  assert.deepEqual(explicit.sent.map((s) => s.address), ['https://stats.test/i']);
-  assert.equal(load('https://stats.test/c.js').sent.length, 0, 'sans clé, rien');
+  assert.deepEqual(await addresses('https://cdn.test/c.js', { attributes: { ...key, 'data-api': 'https://stats.test/i' } }), ['https://stats.test/i']);
+  assert.deepEqual(await addresses('https://stats.test/c.js'), [], 'sans clé, rien');
 });
 
 test('sans accord, la page est mesurée et rien n\'est écrit ni demandé d\'autre', async () => {
@@ -76,36 +81,253 @@ test('avec accord, l\'enregistreur se charge depuis le même dossier', async () 
   assert.equal(page.stored.size, 0, 'le retrait efface l\'identifiant');
 });
 
-test('une application à page unique envoie une page vue par adresse, avec la précédente comme référent', () => {
+test('une application à page unique envoie une page vue par adresse, avec la précédente comme référent', async () => {
   const page = load('https://stats.test/c.js', { attributes: { 'data-key': 'cle' }, url: 'https://demo.test/a' });
   page.history.pushState(null, '', '/b');
   page.history.pushState(null, '', '/b');
-  assert.deepEqual(page.sent.map((s) => [s.body.e[0].u, s.body.e[0].r]), [
+  await settle();
+  assert.equal(page.sent.length, 1, 'un tour, un envoi');
+  assert.deepEqual(page.sent[0].body.e.map((e) => [e.u, e.r]), [
     ['https://demo.test/a', undefined],
     ['https://demo.test/b', 'https://demo.test/a'],
   ]);
+  for (let n = 0; n < 45; n += 1) page.history.pushState(null, '', `/p${n}`);
+  await settle();
+  assert.deepEqual(page.sent.slice(1).map((s) => s.body.e.length), [20, 20, 5], 'un envoi reste court');
   const manual = load('https://stats.test/c.js', { attributes: { 'data-key': 'cle', 'data-manual': '' } });
+  await settle();
   assert.equal(manual.sent.length, 0, 'data-manual : le site décide quand envoyer');
   manual.window.synalyse('event', 'Inscription', { offre: 'pro' });
+  await settle();
   assert.deepEqual(manual.sent[0].body.e, [{ t: 'event', n: 'Inscription', u: 'https://demo.test/tarifs?jeton=1', ti: 'Tarifs', p: { offre: 'pro' } }]);
   manual.window.synalyse('page');
   manual.history.pushState(null, '', '/fiche');
   manual.history.pushState(null, '', '/tarifs');
   manual.window.synalyse('page');
-  assert.deepEqual(manual.sent.slice(1).map((s) => new URL(s.body.e[0].u).pathname), ['/tarifs', '/tarifs'], 'retour d\'une page non comptée');
+  await settle();
+  assert.deepEqual(manual.sent[1].body.e.map((e) => new URL(e.u).pathname), ['/tarifs', '/tarifs'], 'retour d\'une page non comptée');
 });
 
-test('une propriété qui ne s\'écrit pas en JSON ne casse ni la page ni les envois suivants', () => {
-  const page = load('https://stats.test/c.js', { attributes: { 'data-key': 'cle' } });
+/** Une page chargée, et ce qu'elle dit de la personne depuis la fois d'avant : événements, identifiant, puis ce qui change. */
+async function visit(attributes = {}) {
+  const page = load('https://stats.test/c.js', { attributes: { 'data-key': 'cle', ...attributes } });
+  const said = async () => {
+    await settle();
+    return page.sent.splice(0).map(({ body }) => {
+      const change = Object.fromEntries(['tr', 'to', 'tu', 'pd'].filter((name) => name in body).map((name) => [name, body[name]]));
+      return [body.e.map((e) => e.n ?? e.t).join(' '), body.d, change];
+    });
+  };
+  assert.deepEqual(await said(), attributes['data-manual'] === undefined ? [['pageview', undefined, {}]] : []);
+  return { ...page, said, synalyse: page.window.synalyse };
+}
+const CONSENT = '00000000-0000-4000-8000-000000000001';
+
+test('une propriété qui ne s\'écrit pas en JSON est ignorée, sans rien casser ni rien perdre d\'autre', async () => {
+  const { synalyse, said, history } = await visit();
   const user = {};
   user.self = user;
-  page.window.synalyse('event', 'Achat', { total: 10n });
-  page.window.synalyse('event', 'Achat', user);
-  page.window.synalyse('identify', '42', user);
-  page.history.pushState(null, '', '/suite');
-  page.window.synalyse('identify', '42');
-  page.window.synalyse('event', 'Achat');
-  assert.deepEqual(page.sent.map((s) => s.body.e[0].n ?? s.body.e[0].t), ['pageview', 'Achat']);
+  synalyse('identify', '42', { offre: 'pro' });
+  synalyse('event', 'Achat', { total: 10n });
+  synalyse('event', '$achat', { total: 1 });
+  synalyse('event');
+  assert.deepEqual(await said(), [['Achat', 'u:42', { tr: { offre: 'pro' } }]]);
+  synalyse('set', user);
+  synalyse('identify', '42', user);
+  history.pushState(null, '', '/suite');
+  assert.deepEqual(await said(), [['pageview', 'u:42', {}]]);
+});
+
+test('une valeur illisible, un emoji coupé ou un envoi trop lourd ne perdent qu\'eux-mêmes', async () => {
+  const { synalyse, said, sent, history } = await visit();
+  synalyse('identify', '42', { offre: 'pro', total: 10n, prenom: 'Zoé \u{1f600}'.slice(0, 5), adresse: { ville: 'Pau' }, note: 'n'.repeat(5000) });
+  synalyse('event', 'Achat', { n: 3, total: 10n, chemin: 'C:\\ud83d' });
+  await settle();
+  const [{ body }] = sent.splice(0);
+  assert.deepEqual([body.tr.offre, body.tr.prenom, body.tr.note.length], ['pro', 'Zoé \ufffd', 1024]);
+  assert.deepEqual(Object.keys(body.tr), ['offre', 'prenom', 'note'], 'une fiche ne tient que des valeurs simples');
+  assert.deepEqual(body.e[0].p, { n: 3, chemin: 'C:\\ud83d' }, 'une barre oblique inverse n\'est pas un emoji');
+
+  // Ni le navigateur ni le serveur ne laissent passer plus de 64 Kio d'un coup. Un texte se coupe où le serveur le couperait.
+  const long = (n) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`t${i}`, '\u{1f600}'.repeat(1500)]));
+  history.pushState(null, '', '/liste');
+  for (let i = 0; i < 12; i += 1) {
+    synalyse('event', `Fiche ${i}`, { ...long(4), pile: ['x'.repeat(31_000)] });
+    synalyse('set', { etape: i, ...Object.fromEntries(Array.from({ length: 5 }, (_, j) => [`note ${i % 2} ${j}`, 'é'.repeat(2000)])) });
+  }
+  synalyse('event', 'Trop lourde', long(20));
+  await settle();
+  const bodies = sent.splice(0).map((one) => one.body);
+  assert.ok(bodies.every((one) => Buffer.byteLength(JSON.stringify(one)) < 65_536));
+  const events = bodies.flatMap((one) => one.e).filter((e) => e.t !== 'person');
+  assert.deepEqual(events.map((e) => e.n ?? e.t), ['pageview', ...Array.from({ length: 12 }, (_, i) => `Fiche ${i}`), 'Trop lourde']);
+  assert.deepEqual([events[12].p.t0, events[12].p.pile[0].length, events[13].p], ['\u{1f600}'.repeat(1024), 1024, undefined]);
+  const told = bodies.flatMap((one) => Object.entries(one.tr ?? {}));
+  assert.deepEqual([told.length, new Set(told.map(([name]) => name)).size, Object.fromEntries(told).etape], [11, 11, 11]);
+  assert.deepEqual(await said(), []);
+});
+
+test('un tour coupé en plusieurs envois ne dit la personne qu\'une fois, à la fin', async () => {
+  const { synalyse, sent } = await visit();
+  synalyse('consent', true);
+  await settle();
+  sent.length = 0;
+  synalyse('identify', '42', { offre: 'pro' });
+  for (let i = 0; i < 45; i += 1) {
+    synalyse('set', { etape: i });
+    synalyse('event', 'Clic', { i });
+  }
+  await settle();
+  const bodies = sent.map((one) => one.body);
+  assert.deepEqual(bodies.map((one) => one.e.length), [20, 20, 5]);
+  assert.deepEqual(bodies.map((one) => one.d), ['u:42', 'u:42', 'u:42']);
+  assert.deepEqual(bodies.map((one) => [one.tr, one.pd]), [[undefined, undefined], [undefined, undefined], [{ offre: 'pro', etape: 44 }, '00000000-0000-4000-8000-000000000001']]);
+  assert.deepEqual(bodies.flatMap((one) => one.e.map((e) => e.p.i)), Array.from({ length: 45 }, (_, i) => i));
+});
+
+test('un objet qui dit lui-même comment s\'écrire est cru', async () => {
+  const { synalyse, said, sent } = await visit();
+  class Client {
+    #offre = 'pro';
+    jeton = 'secret';
+    toJSON() { return { offre: this.#offre }; }
+  }
+  synalyse('identify', '42', new Client());
+  assert.deepEqual(await said(), [['person', 'u:42', { tr: { offre: 'pro' } }]]);
+  sent.length = 0;
+  synalyse('event', 'Achat', new Client());
+  synalyse('event', 'Date', new Date(0));
+  synalyse('event', 'Casse', { toJSON() { throw new Error('non'); }, jeton: 'secret' });
+  await settle();
+  assert.deepEqual(sent.flatMap((one) => one.body.e.map((e) => e.p)), [{ offre: 'pro' }, undefined, undefined]);
+});
+
+test('ce qu\'une action dit de la personne prend sa place parmi les autres changements', async () => {
+  const { synalyse, said } = await visit();
+  synalyse('event', 'Anonyme', { $set: { offre: 'essai' }, n: 1 });
+  assert.deepEqual(await said(), [['Anonyme', undefined, {}]]);
+  synalyse('identify', '42');
+  synalyse('event', 'Essai', { $set: { offre: 'essai', reste: 1 }, $set_once: { source: 'salon' }, $unset: ['ville'], n: 1 });
+  synalyse('set', { offre: 'pro' });
+  synalyse('unset', 'reste');
+  synalyse('event', 'Fin', { $unset: { source: '', age: '' } });
+  assert.deepEqual(await said(), [['Essai Fin', 'u:42', { tr: { offre: 'pro' }, tu: ['ville', 'reste', 'source', 'age'] }]]);
+});
+
+test('une action suivie du retrait de son cadre part quand même', async () => {
+  const { synalyse, sent, window } = await visit();
+  synalyse('event', 'Ferme');
+  window.dispatchEvent({ type: 'pagehide' });
+  assert.deepEqual(sent.map(({ body }) => body.e.map((e) => e.n)), [['Ferme']], 'sans attendre la fin du tour');
+});
+
+test('une connexion dit qui était là avant, une seule fois, et jamais d\'un utilisateur à l\'autre', async () => {
+  const { synalyse, said } = await visit();
+  synalyse('identify', 'marie');
+  assert.deepEqual(await said(), [], 'un anonyme n\'a rien à réunir');
+  synalyse('consent', false);
+  synalyse('consent', true);
+  synalyse('identify', 'marie');
+  synalyse('identify', 'marie');
+  synalyse('identify', 'luc');
+  assert.deepEqual(await said(), [['person', 'u:marie', { pd: CONSENT }]]);
+});
+
+test('ce qui a eu lieu avant une connexion ou un choix part sous le nom d\'avant', async () => {
+  const { synalyse, said } = await visit();
+  synalyse('event', 'Anonyme');
+  synalyse('consent', true);
+  synalyse('set', { source: 'salon' });
+  synalyse('identify', 'marie', { offre: 'pro' });
+  synalyse('event', 'Connexion');
+  synalyse('consent', false);
+  synalyse('event', 'Sans accord');
+  assert.deepEqual(await said(), [
+    ['Anonyme', undefined, {}],
+    ['person', CONSENT, { tr: { source: 'salon' } }],
+    ['Connexion', 'u:marie', { tr: { offre: 'pro' }, pd: CONSENT }],
+    ['Sans accord', undefined, {}],
+  ]);
+});
+
+test('les propriétés d\'une personne se posent, se complètent et se retirent ; rien pour un anonyme', async () => {
+  const { synalyse, said } = await visit();
+  synalyse('set', { offre: 'pro' });
+  synalyse('setOnce', { source: 'salon' });
+  synalyse('unset', 'offre');
+  assert.deepEqual(await said(), [], 'un visiteur que rien ne reconnaît n\'a pas de fiche');
+
+  const given = { offre: 'pro', ville: 'Pau' };
+  synalyse('identify', '42', given);
+  assert.deepEqual(await said(), [['person', 'u:42', { tr: given }]], 'la page vue est déjà partie : elles ne l\'attendent pas');
+  synalyse('set', { taille: 12 });
+  synalyse('setOnce', { source: 'salon', taille: 13 });
+  synalyse('unset', ['ville', 'constructor']);
+  synalyse('unset');
+  synalyse('set', 'offre');
+  synalyse('event', 'Achat');
+  assert.deepEqual(await said(), [['Achat', 'u:42', { tr: { taille: 12 }, to: { source: 'salon' }, tu: ['ville', 'constructor'] }]]);
+  synalyse('event', 'Achat');
+  assert.deepEqual(await said(), [['Achat', 'u:42', {}]], 'elles partent une fois : la fiche les garde');
+  assert.deepEqual(given, { offre: 'pro', ville: 'Pau' }, 'l\'objet du site n\'est pas changé');
+});
+
+test('des changements du même instant partent ensemble : le dernier l\'emporte', async () => {
+  const { synalyse, said } = await visit();
+  synalyse('identify', '42', { offre: 'essai' });
+  synalyse('identify', '42');
+  synalyse('identify', '42', { ville: 'Pau' });
+  synalyse('set', { offre: 'pro', taille: 1 });
+  synalyse('unset', 'taille');
+  synalyse('setOnce', { taille: 2 });
+  synalyse('unset', 'ville');
+  assert.deepEqual(await said(), [['person', 'u:42', { tr: { offre: 'pro', taille: 2 }, tu: ['ville'] }]]);
+  // Au-delà de trente noms, le serveur ne lirait pas la suite.
+  synalyse('set', Object.fromEntries(Array.from({ length: 70 }, (_, i) => [`p${i}`, i])));
+  assert.deepEqual((await said()).map(([, , { tr }]) => Object.keys(tr).length), [30, 30, 10]);
+  // La suite est à qui était là, même si un autre se connecte aussitôt.
+  synalyse('set', Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`p${i}`, i])));
+  synalyse('set', { p0: 'dernier', ['n'.repeat(9000)]: 1 });
+  synalyse('identify', '43');
+  assert.deepEqual((await said()).map(([, who, { tr }]) => [who, tr && Object.keys(tr).length, tr?.p0]), [['u:42', 30, undefined], ['u:42', 10, 'dernier']]);
+});
+
+test('avant la page vue, les propriétés l\'attendent ; avec data-manual, elles n\'attendent rien', async () => {
+  const early = load('https://stats.test/c.js', { attributes: { 'data-key': 'cle' }, queue: [['identify', '42', { offre: 'pro' }]] });
+  await settle();
+  assert.deepEqual(early.sent.map(({ body }) => [body.e.map((e) => e.t), body.tr]), [[['pageview'], { offre: 'pro' }]]);
+  const manual = await visit({ 'data-manual': '' });
+  manual.synalyse('identify', '42', { offre: 'pro' });
+  assert.deepEqual(await manual.said(), [['person', 'u:42', { tr: { offre: 'pro' } }]]);
+});
+
+test('un refus retient ce qui décrit la personne, et un autre onglet qui change d\'utilisateur l\'oublie', async () => {
+  const { synalyse, said, window, history } = await visit();
+  synalyse('identify', 'alice');
+  synalyse('optout');
+  synalyse('set', { nom: 'Alice' });
+  synalyse('event', 'Refusé');
+  assert.deepEqual(await said(), []);
+  synalyse('optout', false);
+  history.pushState(null, '', '/suite');
+  assert.deepEqual(await said(), [['pageview', 'u:alice', { tr: { nom: 'Alice' } }]]);
+  synalyse('optout');
+  synalyse('set', { nom: 'Alice B.' });
+  await said();
+  synalyse('optout', false);
+  window.dispatchEvent({ type: 'storage', key: 'synalyse_id', newValue: 'u:bruno' });
+  history.pushState(null, '', '/fin');
+  assert.deepEqual(await said(), [['pageview', 'u:bruno', {}]]);
+});
+
+test('les scripts servis tiennent sur des lignes entières : ni texte ni commentaire à cheval sur deux', async () => {
+  // Le serveur en retire les lignes de commentaire et les retraits (`light`, src/main.rs).
+  for (const name of ['c.js', 'refus.js', 'r.js', 'matomo.js']) {
+    const code = await read(name);
+    const lines = code.split('\n').map((line) => line.trim());
+    assert.ok(!lines.some((line) => line.startsWith('/*') && !line.endsWith('*/')), name);
+    assert.ok(!lines.some((line) => !line.startsWith('//') && (line.endsWith('\\') || line.includes('`'))), name);
+  }
 });
 
 /** Navigateur d'un visiteur : ses cookies, que les domaines partagent selon les règles du web, et un
@@ -167,7 +389,9 @@ function browser({ blocked = false, cookies = true } = {}) {
     };
     // c.js envoie du JSON, matomo.js un formulaire : l'adresse de la page dans les deux cas.
     const beacon = (_, body) => sent.push(body.startsWith('{') ? JSON.parse(body).e[0].u : Object.fromEntries(new URLSearchParams(body)));
-    const context = { window, document, location, URL, URLSearchParams, Event, history: {}, navigator: { language: 'fr', sendBeacon: beacon, ...navigator } };
+    const context = { window, document, location, URL, URLSearchParams, Event, Blob, history: {}, navigator: { language: 'fr', sendBeacon: beacon, ...navigator },
+      // La fin du tour vient aussitôt : ces essais ne regardent que ce qui part, et si cela part.
+      Promise: { resolve: () => ({ then: (fn) => fn() }) } };
     for (const [name, code] of scripts) {
       script.src = `https://stats.test/${name}`;
       vm.runInNewContext(code, context);

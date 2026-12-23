@@ -6,10 +6,10 @@ import { periodText, propertyName } from './answer.js';
 import { giveBack, timeChart } from './chart.js';
 import { KIND_NAMES } from './definition.js';
 import { menu } from './dialogue.js';
+import { missing, peopleList, personProfile } from './fiche.js';
 import { CHANNELS, DEVICES, FILTER_NAMES, PERIODS, displayLabel, eventLabel } from './labels.js';
 import { siteShares } from './liens.js';
 import { noteBook, noteLinks, readNotes } from './notes.js';
-import { traitText, visitorName } from './personnes.js';
 import { renderDashboards } from './tableaux.js';
 import {
   addDays, api, change, count, dateRange, dayLabel, daysBetween, duration, h, nf, pf, share, stepLabel, svg, todayIn, validDay,
@@ -265,6 +265,7 @@ const SCOPE_CHOICES = [
   ['read', 'Lecture des analyses', 'Audience, analyses, objectifs, entonnoirs, parcours et rétention.'],
   ['read_personal', 'Analyses, personnes et enregistrements', 'En plus des analyses : les utilisateurs reconnus et les enregistrements de session.'],
   ['ingest', 'Import d’événements', 'Envoi d’événements datés, par exemple une reprise d’historique.'],
+  ['erase', 'Effacement', 'Effacer un utilisateur, et rien d’autre : pour une application qui ferme un compte.'],
   ['admin', 'Administration', 'Tout le site : réglages, jetons, objectifs, entonnoirs, analyses, données personnelles.', 'Tous les sites : réglages, jetons, objectifs, entonnoirs, analyses, données personnelles. Peut aussi en ajouter.'],
 ];
 const scopeLabel = (scope) => SCOPE_CHOICES.find(([value]) => value === scope)?.[1] ?? scope;
@@ -856,78 +857,31 @@ function goalEditor(ctx, existing) {
 // ——— Utilisateurs ———
 
 
-async function renderPeople(project, params) {
+async function renderPeople(project, params, focus = '') {
   const ctx = shell(project, params, 'utilisateurs', { dated: false });
   const body = h('div', {}, h('p', { class: 'empty', text: 'Chargement…' }));
   ctx.show(body);
   const selected = /^\d+$/.test(params.get('v') || '') ? params.get('v') : '';
+  const canErase = ['owner', 'admin'].includes(project.role);
   try {
     if (selected) {
       const [visitor, timeline] = await Promise.all([api(`${ctx.root}/visitors/${selected}`), api(`${ctx.root}/visitors/${selected}/events?limit=100`)]);
-      if (!ctx.stale()) body.replaceChildren(...personProfile(ctx, visitor, timeline).filter(Boolean));
+      const rights = { edit: canShare(project), erase: canErase };
+      if (!ctx.stale()) body.replaceChildren(...personProfile(ctx, visitor, timeline, rights, (name) => { if (!ctx.stale()) renderPeople(project, params, name); }).filter(Boolean));
+      if (focus && !ctx.stale()) body.querySelector(`[name="${focus}"]`)?.focus({ preventScroll: true });
       return;
     }
     const q = (params.get('q') || '').trim();
-    const list = await api(`${ctx.root}/visitors?limit=100${q ? '&q=' + encodeURIComponent(q) : ''}`);
-    if (!ctx.stale()) body.replaceChildren(...peopleList(ctx, list, q).filter(Boolean));
+    const [list, erasures] = await Promise.all([
+      api(`${ctx.root}/visitors?limit=100${q ? '&q=' + encodeURIComponent(q) : ''}`),
+      canErase ? api(`${ctx.root}/erasures`).then((answer) => answer.erasures) : null,
+    ]);
+    if (ctx.stale()) return;
+    body.replaceChildren(...peopleList(ctx, list, q, erasures).filter(Boolean));
+    body.querySelector('[data-news]')?.focus();
   } catch (error) {
-    ctx.fail(body)(error);
+    if (selected && error.status === 404 && !ctx.stale()) body.replaceChildren(missing(ctx)); else ctx.fail(body)(error);
   }
-}
-
-function peopleList(ctx, list, q) {
-  if (!list.total) {
-    return [h('section', { class: 'slab blank' },
-      h('h2', { class: 'blank-title', text: 'Aucun visiteur reconnu pour l\'instant' }),
-      h('p', { text: 'Cette liste réunit les visiteurs que le site reconnaît d\'une visite à l\'autre. Dans une application, appelez synalyse(\'identify\', identifiant) quand un utilisateur est connecté ; vous pouvez joindre des propriétés : synalyse(\'identify\', \'42\', { offre: \'pro\' }).' }),
-      h('p', { text: 'Sur un site public, synalyse(\'consent\', true) après l\'accord du visiteur suffit. Sans cela, un visiteur reste anonyme et ne figure pas ici.' }))];
-  }
-  const input = h('input', { class: 'field', type: 'search', name: 'q', value: q, placeholder: 'Rechercher un identifiant…', 'aria-label': 'Rechercher un utilisateur par son identifiant', autocomplete: 'off', spellcheck: 'false' });
-  const search = h('form', { class: 'toolbar', role: 'search', onsubmit: (event) => { event.preventDefault(); ctx.update({ q: input.value.trim() || null }); } },
-    input, h('button', { class: 'btn quiet', type: 'submit', text: 'Rechercher' }),
-    q ? h('a', { class: 'btn quiet', href: ctx.href({ q: null }), text: 'Tout afficher' }) : null,
-    h('span', { class: 'hint inline', text: `${nf.format(list.total)} ${list.total > 1 ? 'visiteurs reconnus' : 'visiteur reconnu'}, dont ${nf.format(list.users)} ${list.users > 1 ? 'utilisateurs identifiés' : 'utilisateur identifié'}` }));
-  const rows = list.visitors.map((visitor) => h('li', {}, h('a', { class: 'rec person', href: ctx.href({ v: visitor.id, q: null }) },
-    h('span', { class: 'rec-when', text: visitorName(visitor) }),
-    h('span', { class: 'rec-page', text: traitText(visitor.traits) || (visitor.user ? '' : 'A donné son accord') }),
-    h('span', { class: 'rec-fig' }, h('strong', { text: nf.format(visitor.sessions) }), visitor.sessions > 1 ? ' visites' : ' visite'),
-    h('span', { class: 'rec-fig', text: `Vu le ${fullDate.format(new Date(visitor.last_seen))}` }),
-    h('span', { class: 'rec-place', text: `Arrivé le ${dayLabel(visitor.first_seen.slice(0, 10))}` }))));
-  return [search,
-    h('section', { class: 'slab' }, rows.length ? h('ul', { class: 'recs' }, rows) : h('p', { class: 'empty', text: `Aucun utilisateur ne correspond à « ${q} ».` })),
-    list.next_cursor ? h('p', { class: 'hint', text: 'Seuls les 100 visiteurs vus le plus récemment sont affichés. Utilisez la recherche pour en trouver un autre.' }) : null];
-}
-
-function personProfile(ctx, visitor, timeline) {
-  const traits = Object.entries(visitor.traits);
-  const sessions = visitor.recent_sessions.map((session) => h('li', {}, h('div', { class: 'rec person' },
-    h('span', { class: 'rec-when', text: fullDate.format(new Date(session.started_at)) }),
-    h('span', { class: 'rec-page', text: session.entry_path === session.exit_path ? session.entry_path : `${session.entry_path} → ${session.exit_path}` }),
-    h('span', { class: 'rec-fig' }, h('strong', { text: nf.format(session.pageviews) }), `${session.pageviews > 1 ? ' pages' : ' page'} en ${duration(session.duration_seconds)}`),
-    h('span', { class: 'rec-fig', text: session.referrer || CHANNELS[session.channel] }),
-    h('span', { class: 'rec-place', text: [DEVICES[session.device], session.browser, session.os].filter((part) => part && part !== 'Inconnu').join(', ') }))));
-  const events = timeline.events.map((event) => h('li', { class: event.kind === 'event' ? 'tl event' : 'tl' },
-    h('time', { datetime: event.ts, text: fullDate.format(new Date(event.ts)) }),
-    h('span', { class: 'tl-what' }, event.kind === 'event' ? h('strong', { text: eventLabel(event.name) }) : event.path,
-      event.kind === 'event' ? (event.path ? h('span', { class: 'tl-where', text: ` sur ${event.path}` }) : null) : event.title ? h('span', { class: 'tl-where', text: ` ${event.title}` }) : null)));
-  return [
-    h('div', { class: 'toolbar' },
-      h('a', { class: 'btn quiet', href: ctx.href({ v: null }), text: 'Tous les utilisateurs' }),
-      visitor.recordings ? h('a', { class: 'btn quiet', href: `#p/${ctx.project.id}/enregistrements?visiteur=${visitor.id}`, text: `${nf.format(visitor.recordings)} ${visitor.recordings > 1 ? 'enregistrements' : 'enregistrement'}` }) : null),
-    h('section', { class: 'slab funnel' },
-      h('h2', { class: 'blank-title', text: visitorName(visitor) }),
-      h('dl', { class: 'facts' },
-        h('div', {}, h('dt', { text: 'Type' }), h('dd', { text: visitor.user ? 'Utilisateur identifié par le site' : 'Visiteur ayant donné son accord' })),
-        h('div', {}, h('dt', { text: 'Première visite' }), h('dd', { text: fullDate.format(new Date(visitor.first_seen)) })),
-        h('div', {}, h('dt', { text: 'Dernière visite' }), h('dd', { text: fullDate.format(new Date(visitor.last_seen)) })),
-        h('div', {}, h('dt', { text: 'Visites' }), h('dd', { text: nf.format(visitor.sessions) })),
-        traits.map(([key, value]) => h('div', {}, h('dt', { text: key }), h('dd', { text: String(value) }))))),
-    h('h2', { class: 'part-title', text: 'Dernières visites' }),
-    h('section', { class: 'slab' }, sessions.length ? h('ul', { class: 'recs' }, sessions) : h('p', { class: 'empty', text: 'Aucune visite.' })),
-    h('h2', { class: 'part-title', text: 'Dernières pages vues et actions' }),
-    h('section', { class: 'slab' }, events.length ? h('ol', { class: 'timeline' }, events) : h('p', { class: 'empty', text: 'Aucune activité.' })),
-    timeline.next_cursor ? h('p', { class: 'hint', text: 'Seules les 100 dernières pages vues et actions sont affichées.' }) : null,
-  ];
 }
 
 // ——— Enregistrements de session ———
@@ -1093,6 +1047,7 @@ const TASKS = {
   salts_purge: ['Renouvellement des sels', 'Efface les sels des jours passés : un visiteur anonyme n’est pas reconnu le lendemain.'],
   retention: ['Conservation des visites', 'Agrège puis supprime les visites détaillées au-delà du délai de chaque site.'],
   recordings_purge: ['Purge des enregistrements', 'Supprime les enregistrements expirés ou au-delà du plafond de stockage.'],
+  people_purge: ['Effacement des personnes', 'Efface par étapes les visites et les enregistrements d’une personne effacée.'],
   projects_purge: ['Effacement des sites supprimés', 'Efface par étapes toutes les données d’un site supprimé.'],
   audit_purge: ['Purge du journal', 'Applique les durées de garde du journal d’audit et de ses adresses IP.'],
 };
@@ -1319,7 +1274,7 @@ function storagePanel(s) {
 
 const AUDIT_FILTERS = [
   ['', 'Toutes les actions'], ['auth.', 'Connexions'], ['support.', 'Support'], ['token.', 'Jetons d’API'], ['project.', 'Sites'],
-  ['member.', 'Rôles'], ['goal.', 'Objectifs'], ['funnel.', 'Entonnoirs'], ['insight.', 'Analyses'], ['dashboard.', 'Tableaux de bord'], ['annotation.', 'Notes'], ['share.', 'Liens de partage'], ['recording.', 'Enregistrements'], ['org.', 'Organisation'],
+  ['member.', 'Rôles'], ['goal.', 'Objectifs'], ['funnel.', 'Entonnoirs'], ['insight.', 'Analyses'], ['dashboard.', 'Tableaux de bord'], ['annotation.', 'Notes'], ['share.', 'Liens de partage'], ['recording.', 'Enregistrements'], ['person.', 'Personnes'], ['org.', 'Organisation'],
   ['account.', 'Comptes'], ['jobs.', 'Tâches de fond'], ['audit.', 'Purges du journal'],
 ];
 const AUDIT_ACTIONS = {
@@ -1335,6 +1290,7 @@ const AUDIT_ACTIONS = {
   'annotation.create': 'Note ajoutée', 'annotation.update': 'Note modifiée', 'annotation.delete': 'Note supprimée',
   'insight.create': 'Analyse créée', 'insight.update': 'Analyse modifiée', 'insight.delete': 'Analyse supprimée',
   'recording.delete': 'Enregistrement supprimé',
+  'person.update': 'Propriétés d’une personne modifiées', 'person.merge': 'Fiches réunies', 'person.export': 'Personne exportée', 'person.erase': 'Personne effacée',
   'support.open': 'Accès du support ouvert', 'support.close': 'Accès du support fermé',
   'support.access': 'Consultation par le support', 'support.denied': 'Action refusée au support',
   'audit.purge': 'Purge du journal', 'jobs.retention': 'Conservation appliquée par commande',
@@ -1343,7 +1299,7 @@ const REFUSED_ACTIONS = ['auth.login_failed', 'auth.login_blocked', 'support.den
 const ACTOR_TYPES = { user: 'Utilisateur', token: 'Jeton d’API', support: 'Support', system: 'Système', anonymous: 'Auteur inconnu' };
 const ROLE_NAMES = { owner: 'propriétaire', admin: 'administrateur', member: 'membre', viewer: 'lecteur', none: 'aucun accès' };
 const IP_MODES = [['full', 'Adresse complète'], ['truncated', 'Adresse tronquée'], ['none', 'Aucune adresse']];
-const TOKEN_SCOPES = { read: 'lecture des analyses', read_personal: 'analyses, personnes et enregistrements', ingest: 'import', admin: 'administration' };
+const TOKEN_SCOPES = { read: 'lecture des analyses', read_personal: 'analyses, personnes et enregistrements', ingest: 'import', erase: 'effacement', admin: 'administration' };
 const AUDIT_FIELDS = {
   name: 'Nom', domains: 'Domaines', timezone: 'Fuseau horaire', matomo_site_id: 'Site Matomo', audience_retention_days: 'Conservation des visites (jours)',
   exempt_mode: 'Mesure sans bandeau',
@@ -1360,6 +1316,7 @@ const AUDIT_FIELDS = {
   retention_days: 'Garde du journal (jours)', ip_days: 'Garde des adresses (jours)',
   instant: 'Instant appliqué', archived_days: 'Jours archivés', rows: 'Lignes supprimées',
   account: 'Compte visé', route: 'Adresse consultée',
+  properties: 'Propriétés', from: 'Fiche disparue',
   started_at: 'Début', duration_ms: 'Durée', bytes: 'Taille',
 };
 /** Ce qui a coupé un lien de partage, quand ce n'est pas quelqu'un. */
@@ -1469,7 +1426,7 @@ function auditEntry(entry, names) {
   const label = (entry.after || entry.before || {}).name;
   const target = {
     token: `Jeton${label ? ` « ${label} »` : ''}`, goal: `Objectif${label ? ` « ${label} »` : ''}`, funnel: `Entonnoir${label ? ` « ${label} »` : ''}`,
-    insight: `Analyse${label ? ` « ${label} »` : ''}`, recording: 'Un enregistrement', visitor: `Visiteur n° ${entry.target.id}`, support_grant: `Accès n° ${entry.target.id}`, route: entry.target.id,
+    insight: `Analyse${label ? ` « ${label} »` : ''}`, recording: 'Un enregistrement', visitor: `Visiteur n° ${entry.target.id}`, erasure: `Effacement n° ${entry.target.id}`, support_grant: `Accès n° ${entry.target.id}`, route: entry.target.id,
   }[entry.target.type] || (entry.target.type === 'user' && !entry.action.startsWith('auth.') ? `Compte n° ${entry.target.id}` : null);
   let changes = null;
   if (REFUSED_ACTIONS.includes(entry.action) && entry.action.startsWith('auth.')) {
@@ -1600,6 +1557,10 @@ function auditSettings(base, settings) {
 
 window.addEventListener('hashchange', () => me && render());
 // Un clic hors d'un menu ouvert le ferme.
+// Une touche Entrée restée enfoncée n'agit qu'une fois : le clavier passe souvent à un autre bouton pendant ce temps.
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' && event.repeat && event.target.closest?.('button, summary, a')) event.preventDefault();
+}, true);
 document.addEventListener('pointerdown', (event) => {
   for (const box of document.querySelectorAll('details.menu[open]')) if (!box.contains(event.target)) box.open = false;
 });

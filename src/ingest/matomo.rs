@@ -90,6 +90,9 @@ async fn receive(state: &AppState, peer: SocketAddr, headers: &HeaderMap, fields
     let hit = LiveHit {
         d: None,
         tr: None,
+        to: None,
+        tu: None,
+        pd: None,
         l: field(fields, "lang").map(str::to_owned),
         sw: field(fields, "res").and_then(|v| v.split_once('x')).and_then(|(width, _)| width.parse().ok()),
         e: vec![raw],
@@ -140,5 +143,5 @@ pub async fn opt_out(RawQuery(query): RawQuery) -> Response {
 }
 
 pub async fn tracker() -> Response {
-    crate::script(include_str!("../../tracker/matomo.js").into())
+    crate::script(crate::light(include_str!("../../tracker/matomo.js")))
 }

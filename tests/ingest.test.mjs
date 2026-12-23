@@ -54,6 +54,7 @@ test('les requêtes mal formées sont refusées', async () => {
   assert.equal((await post(JSON.stringify({ k: 'x', e: [] }))).status, 400);
   assert.equal((await post(JSON.stringify({ k: 'x', e: Array(51).fill({ u: 'https://demo.test/' }) }))).status, 400);
   assert.equal((await post('x'.repeat(70 * 1024))).status, 413);
+  assert.equal((await post(JSON.stringify({ k: 'x', e: [{ t: 'event', n: 'Sans adresse' }] }))).status, 400);
   const preflight = await fetch(`${BASE}/i`, { method: 'OPTIONS' });
   assert.equal(preflight.status, 204);
   assert.match(preflight.headers.get('access-control-allow-methods'), /POST/);
@@ -65,6 +66,6 @@ test('le traceur est servi avec le bon type et peut être mis en cache', async (
   assert.match(res.headers.get('content-type'), /javascript/);
   assert.match(res.headers.get('cache-control'), /max-age/);
   const js = await res.text();
-  assert.ok(js.includes('sendBeacon') && js.length < 8000, 'le traceur reste petit');
+  assert.ok(js.includes('sendBeacon') && js.length < 9000, 'le traceur reste petit');
   new Function(js); // syntaxe valide
 });

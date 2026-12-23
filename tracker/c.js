@@ -24,7 +24,6 @@
   // L'identifiant stable n'existe qu'après synalyse('consent', true) ou synalyse('identify', id).
   var distinct = store('synalyse_id');
   var lastUrl = null;
-  var traits; // propriétés de l'utilisateur identifié, jointes aux envois de cette page
 
   // ——— Refus du visiteur : le même bloc dans c.js, refus.js et matomo.js ———
   // Un cookie le porte à tout le domaine, sous-domaines compris. Il a le nom de celui de Matomo, dont les refus
@@ -57,21 +56,127 @@
   }
   // ——— Fin du refus ———
 
-  function send(event) {
+  // Ce qui part à la fin du tour, en une seule requête s'il y tient : deux requêtes du même instant peuvent arriver dans le
+  // désordre. Une propriété n'est donc jamais dans deux, l'ancienne valeur pourrait rester.
+  var events = [];
+  var weight = 0; // ce qu'elles pèsent, en octets
+  var person = nobody(); // ce qui change à la fiche : posé, posé si elle ne l'a pas, retiré ; un nom n'est que dans une liste
+  var before; // identifiant d'avant une connexion
+  var told = false; // vrai si la personne a quelque chose à dire, même sans page ni action
+  function nobody() {
+    var list = function () { return Object.create(null); };
+    return { tr: list(), to: list(), tu: list() };
+  }
+  // Prend de la fiche ce qu'un envoi porte au plus : trente noms, huit Kio.
+  function take() {
+    var part = nobody();
+    var count = 0;
+    var size = 0;
+    for (var list in person) for (var name in person[list]) {
+      size += bytes([name, person[list][name]]);
+      if (++count > 30 || size > 8000) return part;
+      part[list][name] = person[list][name];
+      delete person[list][name];
+    }
+    return part;
+  }
+
+  // `cut` : le tour n'est pas fini, seules ses premières actions partent. Ce qui décrit la personne reste entier pour la fin.
+  function flush(cut) {
+    if (!events.length && !told) return;
+    var hits = events.length ? events : [{ t: 'person', u: location.href }];
+    events = [];
+    weight = 0;
+    if (!cut) told = false;
+    // Pendant un refus, rien ne part. Ce qui décrit la personne l'attend.
     if (opposed()) return;
+    var part = cut ? nobody() : take();
+    var body = JSON.stringify({
+      k: key,
+      d: distinct || undefined,
+      sw: w.screen && w.screen.width,
+      l: navigator.language,
+      tr: some(part.tr) && part.tr,
+      to: some(part.to) && part.to,
+      tu: some(part.tu) && Object.keys(part.tu),
+      pd: cut ? undefined : before,
+      e: hits
+    });
+    // Une moitié d'emoji, laissée par un texte coupé, ne se lit pas : elle perdrait l'événement qui la porte.
+    body = body.replace(/\\(ud[89a-f]..|.)/g, function (all, half) { return half[1] ? '\\ufffd' : all; });
+    if (!cut) before = undefined;
+    post(body);
+    if (cut || !(some(person.tr) || some(person.to) || some(person.tu))) return;
+    told = true;
+    flush();
+  }
+  function some(list) {
+    return Object.keys(list).length > 0 || undefined;
+  }
+  function post(body) {
     try {
-      var body = JSON.stringify({
-        k: key,
-        d: distinct || undefined,
-        sw: w.screen && w.screen.width,
-        l: navigator.language,
-        tr: distinct ? traits : undefined,
-        e: [event]
-      });
       // sendBeacon envoie en text/plain : pas de requête préalable CORS, et l'envoi survit au changement de page.
-      if (navigator.sendBeacon && navigator.sendBeacon(api, body)) return;
-      fetch(api, { method: 'POST', body: body, keepalive: true }).catch(function () {});
-    } catch (e) {} // Une propriété qui ne s'écrit pas en JSON ne casse pas la page.
+      var beacon = navigator.sendBeacon;
+      if (beacon && navigator.sendBeacon(api, body)) return;
+      // Refusé, c'est que trop d'envois attendent déjà : `keepalive` a la même limite.
+      fetch(api, { method: 'POST', body: body, keepalive: !beacon }).catch(function () {});
+    } catch (e) {}
+  }
+  function forget() {
+    person = nobody();
+    before = undefined;
+  }
+  function leave() {
+    Promise.resolve().then(function () { flush(); });
+  }
+  function send(event) {
+    // Ni le navigateur ni le serveur ne laissent passer plus de 64 Kio d'un coup : 54 000 octets d'actions, 8 000 de fiche.
+    var size = bytes(event);
+    if (size > 54000) {
+      event.p = undefined;
+      size = bytes(event);
+    }
+    if (events.length === 20 || weight + size > 54000) flush(true);
+    weight += size;
+    events.push(event);
+    leave();
+  }
+  function bytes(value) {
+    return new Blob([JSON.stringify(value)]).size;
+  }
+  // Dit quelque chose de la personne, sans page vue ni événement.
+  function tell() {
+    told = true;
+    leave();
+  }
+  function change(list, name, value) {
+    // Une fiche ne tient que des valeurs simples, sous des noms courts.
+    if (typeof value === 'object' || name.length > 200) return;
+    delete person.tr[name];
+    delete person.to[name];
+    delete person.tu[name];
+    person[list][name] = value;
+  }
+  function put(properties) {
+    for (var name in properties) change('tr', name, properties[name]);
+  }
+  // Une copie : l'objet reste celui du site, qui peut le changer. Une valeur qui ne s'écrit pas en JSON est ignorée, et ne
+  // casse ni la page ni les envois suivants.
+  function object(value) {
+    try {
+      // Un objet qui dit lui-même comment s'écrire en tait peut-être une partie.
+      if (value && typeof value.toJSON === 'function') value = value.toJSON('');
+      if (!value || typeof value !== 'object') return;
+      var copy = {};
+      Object.keys(value).forEach(function (name) {
+        try { copy[name] = JSON.parse(JSON.stringify(value[name], short)); } catch (e) {}
+      });
+      return copy;
+    } catch (e) {}
+  }
+  // Le serveur ne garde que 1 024 caractères d'un texte ; un emoji en est un, que JavaScript compte pour deux.
+  function short(name, value) {
+    return typeof value === 'string' && value.length > 1024 ? Array.from(value.slice(0, 2048)).slice(0, 1024).join('') : value;
   }
 
   function page() {
@@ -118,10 +223,17 @@
   }
   // Consentement retiré ou opposition exprimée dans un autre onglet, ou par la case de cette page : le traceur suit.
   w.addEventListener('storage', function (event) {
-    if (event.key === 'synalyse_id') { distinct = event.newValue; if (distinct) record(); else stopRecording(); }
+    if (event.key === 'synalyse_id') {
+      // Ce qui attendait est à la personne d'avant.
+      if (event.newValue !== distinct) forget();
+      distinct = event.newValue;
+      if (distinct) record(); else stopRecording();
+    }
     if (event.key === 'synalyse_optout') follow();
   });
   w.addEventListener('synalyse_optout', follow);
+  // Un cadre retiré de la page n'a pas de fin de tour.
+  w.addEventListener('pagehide', function () { flush(); });
 
   function newId() {
     if (w.crypto && w.crypto.randomUUID) return w.crypto.randomUUID();
@@ -131,17 +243,32 @@
   var commands = {
     page: page,
     event: function (name, props) {
-      if (name) send({ t: 'event', n: String(name), u: location.href, ti: d.title || undefined, p: props || undefined });
+      name = String(name || '');
+      // « $ » commence les noms de Synalyse, que le serveur refuse avec tout ce que porte l'envoi.
+      if (!name || name[0] === '$') return;
+      props = object(props);
+      if (props) {
+        // Ce qu'elle dit de la personne prend sa place parmi les autres changements, dans l'ordre où le site les demande.
+        commands.setOnce(props.$set_once);
+        commands.unset(props.$unset);
+        commands.set(props.$set);
+        delete props.$set_once;
+        delete props.$unset;
+        delete props.$set;
+      }
+      send({ t: 'event', n: name, u: location.href, ti: d.title || undefined, p: props });
     },
     // Consentement du visiteur aux fonctions qui le reconnaissent d'une visite à l'autre.
     consent: function (granted) {
+      // Ce qui a eu lieu avant ce choix part sans lui.
+      if (!granted || !distinct) flush();
       if (granted) {
         if (!distinct) distinct = newId();
         store('synalyse_id', distinct);
         record();
       } else {
         distinct = null;
-        traits = undefined;
+        forget();
         store('synalyse_id', null);
         stopRecording();
       }
@@ -149,10 +276,46 @@
     // Utilisateur connecté d'une application : identifiant stable fourni par le site.
     identify: function (id, properties) {
       if (!id) return;
-      traits = properties && typeof properties === 'object' ? properties : undefined;
-      distinct = 'u:' + String(id);
+      var known = distinct;
+      var user = 'u:' + String(id);
+      if (known !== user) {
+        // Ce qui a eu lieu jusqu'ici est à qui était là.
+        flush();
+        forget();
+      }
+      distinct = user;
       store('synalyse_id', distinct);
+      put(object(properties));
+      // Reconnu jusqu'ici par son seul consentement : sa fiche rejoint celle de l'utilisateur. Un autre utilisateur du même
+      // navigateur garde la sienne.
+      if (known && known.indexOf('u:') !== 0) before = known;
+      // Ses propriétés partent avec la page vue, ou seules si elle est déjà partie.
+      if (before || (some(person.tr) && (manual || lastUrl !== null))) tell();
       record();
+    },
+    // Propriétés de la personne : posées, posées si elle n'en a pas, retirées.
+    set: function (properties) {
+      properties = object(properties);
+      if (!distinct || !properties) return;
+      put(properties);
+      tell();
+    },
+    setOnce: function (properties) {
+      properties = object(properties);
+      if (!distinct || !properties) return;
+      for (var name in properties) {
+        // Retirée dans le même envoi : il n'y a plus rien, la valeur est posée.
+        if (name in person.tu) change('tr', name, properties[name]);
+        else if (!(name in person.tr) && !(name in person.to)) change('to', name, properties[name]);
+      }
+      tell();
+    },
+    unset: function (gone) {
+      // Une liste, un seul nom, ou un objet dont ce sont les clés.
+      gone = Array.isArray(gone) || typeof gone !== 'object' ? [].concat(gone || []) : Object.keys(gone || {});
+      if (!distinct || !gone.length) return;
+      gone.forEach(function (name) { change('tu', String(name), 1); });
+      tell();
     },
     // Opposition du visiteur à toute mesure.
     optout: function (on) {

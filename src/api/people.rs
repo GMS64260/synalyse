@@ -10,6 +10,7 @@ use axum::extract::{Path, Query, State};
 use chrono::{Datelike, NaiveDate, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio_postgres::GenericClient;
 use utoipa::IntoParams;
 
 use super::cursor::{self, Cursor, List};
@@ -20,7 +21,7 @@ use crate::auth::Principal;
 use crate::authz::{self, On, Permission, Resource};
 use crate::error::{AppError, ErrorBody};
 use crate::ids;
-use crate::meta::persons::{self, Person};
+use crate::meta::persons::{self, Person, Search};
 use crate::store::pg::people;
 
 /// Fiche telle que l'API la présente. `sessions` compte les visites détaillées : une visite
@@ -36,7 +37,7 @@ fn visitor_json(person: &Person, sessions: i64) -> Value {
     })
 }
 
-fn parse_visitor(text: &str) -> Result<i64, AppError> {
+pub(super) fn parse_visitor(text: &str) -> Result<i64, AppError> {
     text.parse::<i64>().ok().filter(|id| *id >= 0).ok_or(AppError::NotFound)
 }
 
@@ -49,7 +50,8 @@ pub struct ListQuery {
     /// Curseur rendu par la page précédente (`next_cursor`) ; absent pour la première.
     #[serde(default)]
     cursor: Option<String>,
-    /// Recherche dans l'identifiant d'utilisateur.
+    /// Recherche dans l'identifiant des utilisateurs. Un nombre d'au moins six chiffres trouve aussi la fiche dont le
+    /// numéro finit ainsi, celle d'un visiteur sans nom comprise.
     #[serde(default)]
     q: Option<String>,
     /// `users` : seulement les utilisateurs identifiés par le site.
@@ -68,6 +70,14 @@ fn like_pattern(text: &str) -> String {
     }
     out.push('%');
     out
+}
+
+/// Un visiteur sans nom se montre par les six derniers chiffres de son numéro, « Visiteur 526970 » : on le cherche ainsi.
+fn searched(text: &str) -> Search {
+    let shown =
+        text.get(..9).filter(|start| start.eq_ignore_ascii_case("visiteur ")).map_or(text, |_| &text[9..]).trim();
+    let number = (6..=19).contains(&shown.len()) && shown.bytes().all(|byte| byte.is_ascii_digit());
+    Search { user: like_pattern(text), number: number.then(|| shown.to_string()) }
 }
 
 /// Personnes du projet, de la plus récemment vue à la plus ancienne, par pages.
@@ -99,9 +109,9 @@ pub async fn list(
         Some(c) => Some((c.at, c.int_id()?)),
         None => None,
     };
-    let search = query.q.as_deref().map(str::trim).filter(|q| !q.is_empty()).map(like_pattern);
-    let users_only = query.kind.as_deref() == Some("users") || search.is_some();
-    let rows = persons::list(&**client, project_id, after, users_only, search.as_deref(), limit + 1).await?;
+    let search = query.q.as_deref().map(str::trim).filter(|q| !q.is_empty()).map(searched);
+    let users_only = query.kind.as_deref() == Some("users");
+    let rows = persons::list(&**client, project_id, after, users_only, search.as_ref(), limit + 1).await?;
     // Totaux sur la première page seulement : les recompter à chaque page rendrait la lecture de
     // toute la liste quadratique en nombre de personnes.
     let (total, users) = match after {
@@ -143,9 +153,17 @@ pub async fn get(
     let visitor = parse_visitor(&visitor)?;
     authz::check(&**client, &principal, On::Project(project_id), Permission::ViewPeople, Resource::Visitor(visitor))
         .await?;
-    let person = persons::get(&**client, project_id, visitor).await?.ok_or(AppError::NotFound)?;
-    let counts = people::session_counts(&**client, project_id, &[visitor]).await?;
-    let sessions = people::recent_sessions(&**client, project_id, visitor, 50).await?;
+    Ok(Json(detail(&**client, project_id, visitor).await?))
+}
+
+/// Identifiants montrés sur une fiche.
+const IDENTIFIERS: i64 = 20;
+
+/// Fiche complète d'une personne.
+pub(super) async fn detail(client: &impl GenericClient, project_id: i64, visitor: i64) -> Result<Value, AppError> {
+    let person = persons::get(client, project_id, visitor).await?.ok_or(AppError::NotFound)?;
+    let counts = people::session_counts(client, project_id, &[visitor]).await?;
+    let sessions = people::recent_sessions(client, project_id, visitor, 50).await?;
     let recordings: i64 = client
         .query_one(
             "SELECT count(*)::bigint FROM recordings WHERE project_id = $1 AND actor_id = $2",
@@ -154,6 +172,8 @@ pub async fn get(
         .await?
         .get(0);
     let mut body = visitor_json(&person, counts.get(&visitor).copied().unwrap_or(0));
+    body["identifiers"] = json!(persons::identifiers(client, project_id, visitor, IDENTIFIERS).await?);
+    body["identifiers_count"] = json!(persons::identifiers_count(client, project_id, visitor).await?);
     body["recordings"] = json!(recordings);
     body["recent_sessions"] = sessions
         .iter()
@@ -174,7 +194,7 @@ pub async fn get(
             })
         })
         .collect();
-    Ok(Json(body))
+    Ok(body)
 }
 
 #[derive(Deserialize, IntoParams)]
@@ -495,5 +515,16 @@ mod tests {
     #[test]
     fn search_is_literal() {
         assert_eq!(like_pattern("50%_a\\"), "%50\\%\\_a\\\\%");
+    }
+
+    #[test]
+    fn a_nameless_visitor_is_found_by_the_number_shown() {
+        let number = |text: &str| searched(text).number;
+        assert_eq!(number("Visiteur 526970").as_deref(), Some("526970"));
+        assert_eq!(number("visiteur  7621862625329526970").as_deref(), Some("7621862625329526970"));
+        assert_eq!(number("526970").as_deref(), Some("526970"));
+        for text in ["52697", "client-526970", "Visiteur", "Visiteur é526970", "526970%", "76218626253295269701"] {
+            assert_eq!(number(text), None, "{text}");
+        }
     }
 }

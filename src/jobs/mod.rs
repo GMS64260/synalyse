@@ -20,6 +20,7 @@
 //! `retention` ne retarde ni la purge du sel ni un mois demandé par un import.
 
 pub mod partitions;
+pub mod people;
 pub mod projects;
 pub mod retention;
 
@@ -29,6 +30,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use deadpool_postgres::{Client, Pool, Transaction};
+use tokio_postgres::GenericClient;
 
 use crate::audit;
 use crate::auth::limiter;
@@ -47,6 +49,8 @@ pub enum Task {
     SaltsPurge,
     /// Enregistrements de session expirés et leurs fichiers.
     RecordingsPurge,
+    /// Personnes effacées à la demande : leurs visites, leurs événements et leurs enregistrements, par étapes.
+    PeoplePurge,
     /// Sites supprimés : toutes leurs données, par étapes.
     ProjectsPurge,
     /// Journal d'audit : entrées et adresses IP expirées (§ 8.1), par la connexion propriétaire.
@@ -56,11 +60,12 @@ pub enum Task {
 impl Task {
     /// Ordre d'un passage de `synalyse jobs run` : les partitions, puis le sel (une seule
     /// requête), avant les tâches longues.
-    pub const ALL: [Task; 6] = [
+    pub const ALL: [Task; 7] = [
         Task::Partitions,
         Task::SaltsPurge,
         Task::Retention,
         Task::RecordingsPurge,
+        Task::PeoplePurge,
         Task::ProjectsPurge,
         Task::AuditPurge,
     ];
@@ -71,6 +76,7 @@ impl Task {
             Self::Retention => "retention",
             Self::SaltsPurge => "salts_purge",
             Self::RecordingsPurge => "recordings_purge",
+            Self::PeoplePurge => "people_purge",
             Self::ProjectsPurge => "projects_purge",
             Self::AuditPurge => "audit_purge",
         }
@@ -99,6 +105,23 @@ impl Task {
         }
     }
 }
+
+/// Avance le prochain passage d'une tâche sans l'attendre : si elle tourne, elle revoit d'elle-même ce qui l'attend avant
+/// une minute ([`LOOK`]).
+pub async fn wake(client: &impl GenericClient, task: Task) -> Result<(), AppError> {
+    client
+        .execute(
+            "UPDATE job_state SET next_run = now()
+              WHERE (task, project_id) IN (SELECT task, project_id FROM job_state
+                                            WHERE task = $1 AND project_id = 0 FOR UPDATE SKIP LOCKED)",
+            &[&task.name()],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Délai le plus long entre deux regards d'une tâche qu'une demande peut avancer pendant qu'elle finit.
+pub const LOOK: chrono::Duration = chrono::Duration::minutes(1);
 
 /// Suite d'une étape réussie.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -435,6 +458,7 @@ impl Runner {
                 });
                 Ok(Step { files, ..Step::new(Next::Interval, line) })
             }
+            Task::PeoplePurge => people::step(tx, &self.data_dir).await,
             Task::ProjectsPurge => projects::step(tx, &self.data_dir).await,
             Task::AuditPurge => audit::purge(&**tx, now).await,
             Task::Partitions => Err(AppError::Internal("la tâche « partitions » prend un bail".into())),

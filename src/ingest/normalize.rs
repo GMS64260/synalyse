@@ -32,6 +32,7 @@ use serde_json::{Map, Value};
 use super::{Project, RawEvent, SaltStore, client_ip};
 use crate::error::AppError;
 use crate::exempt;
+use crate::meta::persons::Change;
 use crate::metrics::{self, Rejection};
 use crate::referrer::{self, Acquisition};
 use crate::store::{PAGEVIEW, bridge_name, with_title};
@@ -46,8 +47,10 @@ pub const MAX_PROPS_BYTES: usize = 2048;
 /// tenu après nettoyage (chaînes tronquées, clés retirées) : `$set`, et les propriétés qui
 /// nomment un événement de pont Matomo (`$outlink` redevient `outlink`).
 pub const MAX_RAW_PROPS_BYTES: usize = 64 << 10;
-/// Plafond des propriétés d'un visiteur identifié (`tr`, `traits`, `$set`).
-const MAX_TRAITS_BYTES: usize = 2048;
+/// Plafond des propriétés de la personne dans un envoi (`tr`, `traits`, `$set`) : celui de sa fiche.
+const MAX_TRAITS_BYTES: usize = 8192;
+/// Propriétés d'une personne qu'un envoi change au plus. Sa fiche en garde cent (`person_properties`, migration 0023).
+const MAX_TRAITS: usize = 30;
 /// Longueur maximale d'une chaîne, en caractères, et d'un nom de propriété.
 const MAX_STRING_CHARS: usize = 1024;
 const MAX_KEY_CHARS: usize = 200;
@@ -55,7 +58,7 @@ const MAX_KEY_CHARS: usize = 200;
 const MAX_DEPTH: usize = 5;
 
 /// Propriétés retirées toujours : transport, recalculées, ou recopiées en colonnes (§ 3.2).
-const DROPPED: [&str; 16] = [
+const DROPPED: [&str; 15] = [
     "$ip",
     "token",
     "distinct_id",
@@ -71,7 +74,6 @@ const DROPPED: [&str; 16] = [
     "$is_identified",
     "$process_person_profile",
     "$groups",
-    "$set_once",
 ];
 /// Propriétés dont la valeur est une URL : la chaîne de requête et l'ancre en sont ôtées.
 const URLS: [&str; 3] = ["$referrer", "$session_entry_url", "$session_entry_referrer"];
@@ -92,8 +94,12 @@ pub struct CanonicalEvent {
     pub user: bool,
     /// Identifiant stable sous sa forme canonique (sans « u: »), pour la fiche. None pour un anonyme.
     pub distinct: Option<String>,
-    /// Propriétés de la personne (`$set`) : traits transmis avec identify.
-    pub traits: Option<Value>,
+    /// Propriétés de la personne à poser ou à retirer : traits transmis avec identify, puis ceux de l'événement.
+    pub change: Option<Box<Change>>,
+    /// Identifiant du consentement sous lequel ce visiteur était connu avant de se connecter, sous sa forme canonique.
+    pub before: Option<Box<str>>,
+    /// Message sur la personne : ni visite, ni événement.
+    pub silent: bool,
     /// Nom de l'événement : « $pageview » pour une page vue, « $outlink »… pour le pont Matomo.
     pub name: String,
     pub host: String,
@@ -223,7 +229,7 @@ pub fn import_context(
             let on = |day: NaiveDate| day_visitor(b"import-visitor", project.id, &site, day, visitor);
             (on(day), [day.pred_opt().map(on), None])
         }
-        None => (ingest::stable_visitor(project.id, &format!("import:{visitor}")), [None, None]),
+        None => (ingest::import_visitor(project.id, visitor), [None, None]),
     };
     VisitorContext {
         lang: language(&project, lang),
@@ -233,7 +239,8 @@ pub fn import_context(
         fallbacks,
         identified: identity.is_some(),
         user: identity.is_some(),
-        traits: identity.as_ref().and(clean_traits(traits)),
+        change: identity.as_ref().map_or_else(Change::default, |_| person_change(traits, None, None)),
+        before: None,
         distinct: identity.map(|(d, _)| d),
         agent,
     }
@@ -269,7 +276,8 @@ pub struct VisitorContext {
     pub identified: bool,
     pub user: bool,
     pub distinct: Option<String>,
-    pub traits: Option<Value>,
+    pub change: Change,
+    pub before: Option<Box<str>>,
     pub agent: Agent,
     pub lang: Option<String>,
     pub screen_w: Option<i32>,
@@ -327,9 +335,9 @@ fn url_value(key: &str, value: Value) -> Value {
 }
 
 /// Clé retirée toujours, à toute profondeur et dans les propriétés de la personne : l'adresse
-/// du visiteur et sa géolocalisation.
+/// du visiteur, même prise pour nom, et sa géolocalisation.
 fn private_key(key: &str) -> bool {
-    key == "$ip" || key.starts_with("$geoip_")
+    key == "$ip" || key.starts_with("$geoip_") || is_ip(key)
 }
 
 fn clean_value(value: Value, depth: usize) -> Option<Value> {
@@ -372,8 +380,8 @@ fn clean_map(map: Map<String, Value>, depth: usize) -> Map<String, Value> {
 #[derive(Debug, Default, PartialEq)]
 pub struct Properties {
     pub props: Option<Value>,
-    /// `$set` : propriétés de la personne, pour un événement avec profil seulement.
-    pub set: Option<Value>,
+    /// `$set`, `$set_once` et `$unset` : propriétés de la personne, pour un événement avec profil seulement.
+    pub change: Change,
     /// Vrai si les propriétés ont été abandonnées au-delà du plafond : à compter par l'appelant
     /// (`rejected{reason="properties"}`) s'il garde l'événement.
     pub dropped: bool,
@@ -389,14 +397,20 @@ pub fn title_bytes(title: Option<&str>) -> usize {
 /// abandonnées.
 pub fn properties(raw: Option<Value>, distinct: Option<&str>, reserved: usize) -> Properties {
     let Some(Value::Object(map)) = raw else { return Properties::default() };
-    let mut set = None;
+    let [mut set, mut once, mut unset] = [const { None }; 3];
     let mut kept = Map::new();
     for (key, value) in clean_map(map, 1) {
-        if DROPPED.contains(&key.as_str()) || key == "$unset" {
+        let person = match key.as_str() {
+            "$set" => Some(&mut set),
+            "$set_once" => Some(&mut once),
+            "$unset" => Some(&mut unset),
+            _ => None,
+        };
+        if let Some(person) = person {
+            *person = Some(value);
             continue;
         }
-        if key == "$set" {
-            set = distinct.and(clean_traits(Some(value)));
+        if DROPPED.contains(&key.as_str()) {
             continue;
         }
         // Un identifiant d'appareil égal à l'identifiant de la personne ne dit rien de plus.
@@ -406,12 +420,13 @@ pub fn properties(raw: Option<Value>, distinct: Option<&str>, reserved: usize) -
         let value = url_value(&key, value);
         kept.insert(key, value);
     }
+    let change = distinct.map_or_else(Change::default, |_| person_change(set, once, unset));
     let props = Value::Object(kept);
     let size = serde_json::to_string(&props).map_or(usize::MAX, |s| s.len());
     if size.saturating_add(reserved) > MAX_PROPS_BYTES {
-        return Properties { props: None, set, dropped: true };
+        return Properties { props: None, change, dropped: true };
     }
-    Properties { props: Some(props), set, dropped: false }
+    Properties { props: Some(props), change, dropped: false }
 }
 
 /// Ce qui s'écrit d'un événement, dans le même ordre pour toutes les entrées : ses propriétés, titre de
@@ -442,17 +457,30 @@ pub(super) fn written(
     (name, kept)
 }
 
-/// Propriétés d'un visiteur : un objet de valeurs simples, de taille bornée.
-pub(crate) fn clean_traits(traits: Option<Value>) -> Option<Value> {
-    let Value::Object(object) = traits? else { return None };
-    let kept: Map<String, Value> = object
+/// Ce qu'un envoi change à une personne : trois objets reçus tels quels, chacun de taille bornée. Les noms à retirer
+/// sont une liste, ou les clés d'un objet.
+pub(crate) fn person_change(set: Option<Value>, once: Option<Value>, unset: Option<Value>) -> Change {
+    let names: Vec<String> = match unset {
+        Some(Value::Array(names)) => names.into_iter().filter_map(|n| n.as_str().map(str::to_string)).collect(),
+        Some(Value::Object(names)) => names.into_iter().map(|(name, _)| name).collect(),
+        _ => Vec::new(),
+    };
+    let names = names.into_iter().filter(|name| trait_name(name)).take(MAX_TRAITS);
+    Change::new(clean_traits(set), clean_traits(once), names)
+}
+
+/// Nom de propriété qu'une fiche peut porter.
+pub(crate) fn trait_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().count() <= 60 && !name.chars().any(char::is_control) && !private_key(name)
+}
+
+/// Propriétés d'un visiteur : un objet de valeurs simples, trente au plus. Au-delà du plafond, celles qui tiennent.
+fn clean_traits(traits: Option<Value>) -> Map<String, Value> {
+    let Some(Value::Object(object)) = traits else { return Map::new() };
+    let mut size = 2;
+    object
         .into_iter()
-        .filter(|(key, value)| {
-            key.chars().count() <= 60
-                && !key.chars().any(char::is_control)
-                && !private_key(key)
-                && (value.is_string() || value.is_number() || value.is_boolean())
-        })
+        .filter(|(key, value)| trait_name(key) && (value.is_string() || value.is_number() || value.is_boolean()))
         .map(|(key, value)| match value {
             Value::String(text) => {
                 let value = url_value(&key, Value::String(clean_string(&text)));
@@ -461,11 +489,14 @@ pub(crate) fn clean_traits(traits: Option<Value>) -> Option<Value> {
             other => (key, other),
         })
         .filter(|(_, value)| !value.as_str().is_some_and(is_ip))
-        .take(30)
-        .collect();
-    let value = Value::Object(kept);
-    let size = serde_json::to_string(&value).map(|s| s.len()).unwrap_or(usize::MAX);
-    (size > 2 && size <= MAX_TRAITS_BYTES).then_some(value)
+        .filter(|(key, value)| {
+            let more = serde_json::to_string(&(key, value)).map_or(usize::MAX / 2, |text| text.len());
+            let fits = size + more <= MAX_TRAITS_BYTES;
+            size += if fits { more } else { 0 };
+            fits
+        })
+        .take(MAX_TRAITS)
+        .collect()
 }
 
 /// Transforme un événement brut en événement canonique, ou None s'il est à ignorer. Des propriétés
@@ -492,18 +523,16 @@ pub fn build_event_uncounted(ctx: &VisitorContext, ts: DateTime<Utc>, raw: RawEv
         "pageview" => None,
         // Le préfixe « $ » est réservé aux événements système.
         "event" => Some(clip_opt(raw.n.as_deref(), 100).filter(|name| !name.starts_with('$'))?),
+        // Propriétés changées ou connexion, sans page vue ni événement : pour une personne reconnue seulement.
+        "person" if ctx.distinct.is_some() => None,
         _ => return None,
     };
-    let (name, Properties { props, set, dropped }) =
+    let silent = raw.t.as_deref() == Some("person");
+    let (name, Properties { props, change: later, dropped }) =
         written(&ctx.project, name, raw.ti.as_deref(), raw.p, ctx.distinct.as_deref());
-    // `$set` d'un événement complète les traits de l'envoi.
-    let traits = match (ctx.traits.clone(), set) {
-        (Some(Value::Object(mut traits)), Some(Value::Object(set))) => {
-            traits.extend(set);
-            clean_traits(Some(Value::Object(traits)))
-        }
-        (traits, set) => traits.or(set),
-    };
+    // Ce que change l'événement suit ce que change l'envoi.
+    let mut change = ctx.change.clone();
+    change.then(later);
     let event = CanonicalEvent {
         project_id: ctx.project.id,
         tz: ctx.project.tz,
@@ -513,7 +542,9 @@ pub fn build_event_uncounted(ctx: &VisitorContext, ts: DateTime<Utc>, raw: RawEv
         identified: ctx.identified,
         user: ctx.user,
         distinct: ctx.distinct.clone(),
-        traits,
+        change: (!change.is_empty()).then(|| Box::new(change)),
+        before: ctx.before.clone(),
+        silent,
         name,
         acquisition: referrer::classify(&url, raw.r.as_deref()),
         host: clip(&url.host, 255),
@@ -567,8 +598,7 @@ mod tests {
             "$ip": "203.0.113.7",
             "$geoip_city_name": "Pau",
             "adresse": "2001:db8::1",
-            "token": "phc_x", "$current_url": "https://demo.test/a?b=1", "$insert_id": "x", "$set_once": {"a": 1},
-            "$unset": ["a"],
+            "token": "phc_x", "$current_url": "https://demo.test/a?b=1", "$insert_id": "x",
             "$referrer": "https://ailleurs.test/p?email=a@b.test#x",
             "$initial_referrer": "https://ailleurs.test/?q=1",
             "$initial_utm_campaign": "soldes?printemps#2",
@@ -585,8 +615,8 @@ mod tests {
             "": 1,
             "profond": {"a": {"b": {"c": {"d": {"e": 1}}}}},
         });
-        let Properties { props, set, dropped } = properties(Some(raw), Some("abcdefgh"), 0);
-        assert_eq!((set, dropped), (None, false), "aucun $set");
+        let Properties { props, change, dropped } = properties(Some(raw), Some("abcdefgh"), 0);
+        assert_eq!((change, dropped), (Change::default(), false), "aucun $set");
         assert_eq!(
             props,
             Some(json!({
@@ -604,12 +634,29 @@ mod tests {
 
     #[test]
     fn set_goes_to_the_person_only_with_a_profile() {
-        let raw = json!({"$set": {"offre": "pro", "nul": "a\u{0}b"}, "x": 1});
+        let raw = json!({
+            "$set": {"offre": "pro", "nul": "a\u{0}b"},
+            "$set_once": {"offre": "gratuite", "premier": "2026-12-01", "adresse": "203.0.113.7"},
+            "$unset": ["ancien", "offre", 3, "$ip", ""],
+            "x": 1,
+        });
         let with = properties(Some(raw.clone()), Some("u-42"), 0);
-        assert_eq!(with.set, Some(json!({"offre": "pro", "nul": "ab"})));
+        assert_eq!(Value::Object(with.change.set), json!({"offre": "pro", "nul": "ab"}));
+        assert_eq!(
+            Value::Object(with.change.once),
+            json!({"premier": "2026-12-01"}),
+            "posée, donc plus « si absente »"
+        );
+        assert_eq!(with.change.unset.into_iter().collect::<Vec<_>>(), ["ancien"], "posée, donc plus retirée");
         assert_eq!(with.props, Some(json!({"x": 1})));
         let without = properties(Some(raw), None, 0);
-        assert_eq!((without.set, without.props), (None, Some(json!({"x": 1}))), "anonyme : pas de fiche");
+        assert_eq!(
+            (without.change, without.props),
+            (Change::default(), Some(json!({"x": 1}))),
+            "anonyme : pas de fiche"
+        );
+        let named = person_change(None, None, Some(json!({"a": "", "b": 1})));
+        assert_eq!(named.unset.into_iter().collect::<Vec<_>>(), ["a", "b"], "les clés d'un objet");
     }
 
     #[test]
@@ -652,21 +699,22 @@ mod tests {
             "$initial_referrer": "https://ailleurs.test/p?email=a@b.test",
         })));
         assert_eq!(
-            ok,
-            Some(
-                json!({ "offre": "pro", "sièges": 4, "essai": false, "$initial_referrer": "https://ailleurs.test/p" })
-            )
+            Value::Object(ok),
+            json!({ "offre": "pro", "sièges": 4, "essai": false, "$initial_referrer": "https://ailleurs.test/p" })
         );
-        assert_eq!(clean_traits(Some(json!(["a"]))), None);
-        assert_eq!(clean_traits(Some(json!({}))), None);
-        assert_eq!(
-            clean_traits(Some(json!({ "x": "a".repeat(3000) }))),
-            Some(json!({ "x": "a".repeat(MAX_STRING_CHARS) })),
-            "chaîne tronquée"
-        );
-        let many: Map<String, Value> = (0..30).map(|i| (format!("clé{i}"), json!("v".repeat(100)))).collect();
-        assert_eq!(clean_traits(Some(Value::Object(many))), None, "au-delà de 2 Kio");
-        assert_eq!(clean_traits(None), None);
+        for nothing in [Some(json!(["a"])), Some(json!({})), Some(json!({ "203.0.113.7": "nom" })), None] {
+            assert!(clean_traits(nothing).is_empty());
+        }
+        let long = clean_traits(Some(json!({ "x": "a".repeat(3000) })));
+        assert_eq!(Value::Object(long), json!({ "x": "a".repeat(MAX_STRING_CHARS) }), "chaîne tronquée");
+        let many = |count: usize, size: usize| {
+            let object = (0..count).map(|i| (format!("clé{i:02}"), json!("v".repeat(size)))).collect();
+            clean_traits(Some(Value::Object(object)))
+        };
+        assert_eq!(many(40, 10).len(), MAX_TRAITS);
+        let kept = many(12, 1000);
+        assert_eq!(kept.len(), 8, "ce qui tient dans huit Kio");
+        assert!(Value::Object(kept).to_string().len() <= MAX_TRAITS_BYTES);
     }
 
     pub(super) fn ctx(domains: &[&str]) -> VisitorContext {
@@ -684,7 +732,8 @@ mod tests {
             identified: false,
             user: false,
             distinct: None,
-            traits: None,
+            change: Change::default(),
+            before: None,
             agent: ua::parse("Mozilla/5.0 (Windows NT 10.0) Chrome/130.0 Safari/537.36"),
             lang: None,
             screen_w: None,
@@ -765,7 +814,7 @@ mod tests {
 
         let event = build_event(&exempt(ctx(&[])), Utc::now(), raw(sent)).unwrap();
         assert_eq!((event.name.as_str(), event.path.as_str()), ("Contact", "/a"));
-        assert_eq!((event.props, event.traits), (None, None));
+        assert_eq!((event.props, event.change), (None, None));
         assert_eq!(
             event.acquisition,
             Acquisition { channel: 1, referrer_host: Some("google.com".into()), ..Acquisition::default() },
@@ -829,13 +878,13 @@ mod tests {
         let (before, after) = ("2026-12-05T22:50:00Z", "2026-12-05T23:10:00Z");
         assert_eq!(at(&open, before, None).visitor, at(&open, after, None).visitor);
         let known = at(&open, before, Some("42"));
-        assert!(known.identified && known.user && known.traits.is_some());
+        assert!(known.identified && known.user && known.change.set.len() == 1);
         assert_eq!((known.lang.as_deref(), known.screen_w), (Some("fr-CA"), Some(390)));
 
         let (first, next) = (at(&closed, before, Some("42")), at(&closed, after, Some("42")));
         assert_ne!(first.visitor, next.visitor);
         assert_eq!(next.fallbacks, [Some(first.visitor), None]);
-        assert!(!next.identified && !next.user && next.traits.is_none() && next.distinct.is_none());
+        assert!(!next.identified && !next.user && next.change.is_empty() && next.distinct.is_none());
         assert_eq!((next.lang.as_deref(), next.screen_w), (Some("fr"), None));
         assert_eq!(first.visitor, at(&closed, before, None).visitor, "l'utilisateur n'est pas lu");
 

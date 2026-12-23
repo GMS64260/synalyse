@@ -32,7 +32,8 @@ use tokio_postgres::GenericClient;
 
 use crate::AppState;
 use crate::error::AppError;
-use crate::{ingest, referrer, ua};
+use crate::meta::{erasures, persons};
+use crate::{ids, ingest, referrer, ua};
 
 /// Taille maximale d'un morceau décompressé (palier S) : réservée dans le budget d'admission
 /// avant la décompression.
@@ -46,6 +47,11 @@ const CHUNK_WAIT: Duration = Duration::from_secs(5);
 /// Au-delà, l'enregistrement est clos : le navigateur reçoit 410 et s'arrête.
 const MAX_RECORDING_BYTES: i64 = 64 << 20;
 const MAX_RECORDING_MINUTES: i64 = 120;
+/// Un enregistrement commencé il y a plus d'un jour n'est plus pris : au-delà, un effacement demandé entre-temps est fini,
+/// et rien ne dirait plus qu'il date d'avant.
+const OLDEST_START_MS: i64 = 24 * 3600 * 1000;
+/// Le temps qu'un premier morceau met à arriver, nouveaux essais compris, sans que son âge le dise.
+const ON_ITS_WAY: chrono::Duration = chrono::Duration::minutes(2);
 /// Deux actions séparées de plus de cinq secondes ne comptent pas comme du temps actif.
 const ACTIVE_GAP_MS: f64 = 5_000.0;
 
@@ -350,19 +356,26 @@ fn gunzip_limited(body: &[u8]) -> Result<Vec<u8>, AppError> {
     Ok(out)
 }
 
-/// Compresse un tableau d'événements et l'ajoute au fichier en une seule écriture.
-fn append_chunk(path: &Path, events_json: &str) -> std::io::Result<u64> {
+/// Un morceau compressé, tel qu'il s'ajoute au fichier : un tableau d'événements, sur une ligne.
+fn compress(events_json: &str) -> std::io::Result<Vec<u8>> {
     let mut encoder = GzEncoder::new(Vec::with_capacity(events_json.len() / 6 + 64), Compression::new(6));
     encoder.write_all(events_json.as_bytes())?;
     encoder.write_all(b"\n")?;
-    let frame = encoder.finish()?;
+    encoder.finish()
+}
+
+/// Ajoute un morceau au fichier, en une seule écriture. `fresh` : le premier. Un fichier qui serait déjà là n'a plus
+/// d'enregistrement (effacé, ou jamais inscrit) : rien de lui ne reste.
+fn append_chunk(path: &Path, frame: &[u8], fresh: bool) -> std::io::Result<()> {
     // Lisibles du seul compte du serveur : ces fichiers montrent ce que des visiteurs ont vu.
     if let Some(parent) = path.parent() {
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
     }
     let mut file = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path)?;
-    file.write_all(&frame)?;
-    Ok(frame.len() as u64)
+    if fresh {
+        file.set_len(0)?;
+    }
+    file.write_all(frame)
 }
 
 /// Lit un enregistrement décompressé, par blocs, et les remet à `sink` (faux pour arrêter).
@@ -406,6 +419,10 @@ pub struct WireOptions {
     /// « 1 » : le corps est compressé en gzip.
     #[serde(default)]
     z: Option<String>,
+    /// Âge du premier événement au moment de l'envoi, en millisecondes. Un enregistreur gardé en mémoire par un navigateur
+    /// peut ne pas le dire.
+    #[serde(default)]
+    a: Option<String>,
 }
 
 /// Place occupée par les enregistrements de chaque projet, relue en base une fois par minute
@@ -638,10 +655,12 @@ async fn collect_inner(
     };
     let now = Utc::now();
 
-    let (visitor, existing, used) = {
+    let (visitor, author, existing, used) = {
         let client = state.pool.get().await?;
         // Même personne que celle des événements : sa correspondance si elle existe.
-        let visitor = crate::meta::persons::actor_for(&**client, project.id, &ingest::canonical(&distinct).0).await?;
+        let (distinct, user) = ingest::canonical(&distinct);
+        let visitor = persons::actor_for(&**client, project.id, &distinct, user).await?;
+        let author = (project.id, persons::author(project.id, &distinct, user));
         let existing = client
             .query_opt(
                 "SELECT actor_id, raw_bytes, started_at, last_action_ms FROM recordings
@@ -650,7 +669,7 @@ async fn collect_inner(
             )
             .await?;
         let used = state.usage.used(&client, project.id).await?;
-        (visitor, existing, used)
+        (visitor, author, existing, used)
         // La connexion est rendue ici : la compression et l'écriture sur disque ne la retiennent pas.
     };
     let previous_action = match &existing {
@@ -682,16 +701,39 @@ async fn collect_inner(
 
     let path = file_path(&state.config.data_dir, project.id, rid);
     let raw_len = events_json.len() as i64 + 1;
-    let stored = tokio::task::spawn_blocking(move || append_chunk(&path, &events_json))
+    let frame = tokio::task::spawn_blocking(move || compress(&events_json))
         .await
         .map_err(blocking_failed)?
-        .map_err(blocking_failed)? as i64;
-    state.usage.add(project.id, stored);
+        .map_err(blocking_failed)?;
+    let stored = frame.len() as i64;
 
     let entry = urls.first();
-    let started = now - chrono::Duration::milliseconds(stats.span_ms);
-    let client = state.pool.get().await?;
-    client
+    // Une page restée calme, un envoi refait ou un ordinateur en veille : le morceau dit moins que son âge.
+    let age = options.a.as_deref().and_then(|age| age.parse().ok()).unwrap_or(0).max(stats.span_ms);
+    if existing.is_none() && age > OLDEST_START_MS {
+        return Ok(Outcome::Stop);
+    }
+    let started = now - chrono::Duration::milliseconds(age.min(OLDEST_START_MS));
+    let mut client = state.pool.get().await?;
+    let tx = client.transaction().await?;
+    // D'un serveur à l'autre, les morceaux d'un même enregistrement passent un par un, du fichier à l'inscription : le
+    // premier vide ce qui traînait, jamais ce qu'un autre vient d'écrire.
+    tx.batch_execute("SET LOCAL statement_timeout = '5s'").await?;
+    let lock = ids::hash_to_id(&[b"synalyse:recording", &project.id.to_be_bytes(), rid.as_bytes()]);
+    tx.execute("SELECT pg_advisory_xact_lock($1)", &[&lock]).await?;
+    let known = "SELECT 1 FROM recordings WHERE project_id = $1 AND id = $2";
+    let fresh = tx.query_opt(known, &[&project.id, &rid]).await?.is_none();
+    // Commencé avant que cette personne ne demande son effacement : même revenue depuis, elle ne le retrouve pas.
+    if fresh
+        && erasures::pending(&tx, &[author]).await?.get(&author).is_some_and(|asked| started <= *asked + ON_ITS_WAY)
+    {
+        return Ok(Outcome::Stop);
+    }
+    tokio::task::spawn_blocking(move || append_chunk(&path, &frame, fresh))
+        .await
+        .map_err(blocking_failed)?
+        .map_err(blocking_failed)?;
+    tx
         .execute(
             "INSERT INTO recordings (project_id, id, actor_id, started_at, last_at, active_ms, events, chunks, bytes,
                                      raw_bytes, clicks, pages, entry_host, entry_path, device, browser, os, view_w, view_h,
@@ -732,6 +774,8 @@ async fn collect_inner(
             ],
         )
         .await?;
+    tx.commit().await?;
+    state.usage.add(project.id, stored);
     Ok(Outcome::Stored)
 }
 
@@ -766,6 +810,41 @@ pub async fn of_project(client: &impl GenericClient, project: i64, limit: i64) -
         )
         .await?;
     Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
+}
+
+/// Supprime au plus `limit` enregistrements de ces personnes, commencés avant `until` (tâche `people_purge`) ; renvoie
+/// leurs fichiers, à effacer une fois la transaction validée.
+pub async fn of_people(
+    client: &impl GenericClient,
+    project: i64,
+    people: &[i64],
+    until: chrono::DateTime<Utc>,
+    limit: i64,
+) -> Result<Vec<(i64, String)>, AppError> {
+    let rows = client
+        .query(
+            "DELETE FROM recordings WHERE project_id = $1
+                AND id IN (SELECT id FROM recordings WHERE project_id = $1 AND actor_id = ANY($2) AND started_at <= $3
+                            LIMIT $4)
+             RETURNING project_id, id",
+            &[&project, &people, &until, &limit],
+        )
+        .await?;
+    Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
+}
+
+/// Refuse d'effacer des enregistrements quand leur dossier n'est pas là : sans celui des serveurs qui les ont reçus, leurs
+/// fichiers resteraient, sans que rien ne le dise.
+pub fn within_reach(data_dir: &Path) -> Result<(), AppError> {
+    let dir = data_dir.join("recordings");
+    if dir.is_dir() {
+        return Ok(());
+    }
+    Err(AppError::Internal(format!(
+        "dossier des enregistrements introuvable ({}) : l'effacement attend ; lancez la tâche avec le \
+         SYNALYSE_DATA_DIR des serveurs qui reçoivent les enregistrements",
+        dir.display()
+    )))
 }
 
 /// Âge (dernière écriture) à partir duquel un fichier sans ligne est orphelin. Le fichier est écrit
@@ -1069,7 +1148,12 @@ mod tests {
         let first = r#"[{"type":4,"timestamp":1,"data":{"href":"https://demo.test/"}}]"#;
         let second =
             format!(r#"[{{"type":3,"timestamp":2,"data":{{"source":0,"texts":["{}"]}}}}]"#, "é".repeat(100_000));
-        let stored = append_chunk(&path, first).unwrap() + append_chunk(&path, &second).unwrap();
+        let mut stored = 0;
+        for (chunk, fresh) in [(first, true), (&second, false)] {
+            let frame = compress(chunk).unwrap();
+            append_chunk(&path, &frame, fresh).unwrap();
+            stored += frame.len() as u64;
+        }
         assert_eq!(stored, std::fs::metadata(&path).unwrap().len());
         assert!(stored < second.len() as u64 / 20, "compressé");
         let mut out = Vec::new();

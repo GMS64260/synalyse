@@ -58,7 +58,8 @@ use super::CanonicalEvent;
 use crate::admission::{self, Reserved};
 use crate::error::AppError;
 use crate::jobs::retention::sealed_days;
-use crate::meta::persons::{self, Override, Seen};
+use crate::meta::persons::{self, Change, Links, Override, Seen};
+use crate::meta::{erasures, merges};
 use crate::store::pg::{archive, partitions, write};
 use crate::store::{EventRow, EventStore, NewSession, PreparedBatch, SessionDelta, SessionKey};
 use crate::{db, ids, metrics};
@@ -364,6 +365,8 @@ fn failure(error: &AppError) -> Failure {
         return Failure::Transient;
     }
     match error {
+        // Des personnes du lot changent sans cesse : la moitié d'un lot en porte moitié moins.
+        AppError::Moved => Failure::Capacity,
         AppError::Database { state: Some(state), .. } => {
             let code = state.code();
             if *state == SqlState::T_R_DEADLOCK_DETECTED
@@ -389,9 +392,16 @@ const OUTAGE_TRIES: u8 = 5;
 /// Pause entre deux essais de joindre une base arrêtée.
 const OUTAGE_PAUSE: Duration = Duration::from_secs(1);
 
+/// Essais au plus d'une partie dont une personne change pendant qu'elle prend ses verrous. Rien n'est écrit à ce stade :
+/// recommencer ne coûte que des lectures.
+const MOVED_TRIES: u8 = 20;
+/// Pause avant de recommencer, un peu plus longue à chaque fois.
+const MOVED_PAUSE: Duration = Duration::from_millis(5);
+
 /// Essais au plus d'une partie en échec sur `error`, le premier compris.
 fn tries(error: &AppError, import: bool) -> u8 {
     match failure(error) {
+        _ if matches!(error, AppError::Moved) => MOVED_TRIES,
         Failure::Transient if !import && unreachable(error) => OUTAGE_TRIES,
         Failure::Transient => 2,
         _ => 1,
@@ -471,6 +481,7 @@ async fn write_resilient(
             pause(&error).await;
         }
     }
+    unite_logins(pool, &batch).await;
     let mut total = Written::default();
     // Parties à écrire, la prochaine en dernier : l'ordre chronologique est gardé. Un import s'écrit
     // par tranches (`import_transaction_size`) : ses verrous d'identité restent en nombre borné et
@@ -552,6 +563,49 @@ async fn write_resilient(
     Ok(total)
 }
 
+/// Essais au plus d'une réunion de personnes qu'une erreur passagère interrompt.
+const LOGIN_TRIES: u8 = 3;
+
+/// Visiteurs reconnus qui se connectent dans ce lot : leur fiche d'avant rejoint celle de l'utilisateur avant que rien ne
+/// s'écrive, et leur visite continue. Une réunion qui échoue laisse deux fiches, que l'écran sait réunir : le lot, lui,
+/// s'écrit.
+async fn unite_logins(pool: &Pool, batch: &[CanonicalEvent]) {
+    let mut logins: Vec<merges::Login> = Vec::new();
+    for event in batch {
+        let (Some(before), Some(user)) = (&event.before, &event.distinct) else { continue };
+        let known = logins
+            .iter_mut()
+            .find(|login| login.project_id == event.project_id && login.before == **before && login.user == *user);
+        match known {
+            Some(login) => login.at = login.at.max(event.ts),
+            None => logins.push(merges::Login {
+                project_id: event.project_id,
+                before: before.to_string(),
+                user: user.clone(),
+                at: event.ts,
+            }),
+        }
+    }
+    for login in &logins {
+        let mut done = 0;
+        while let Err(error) = merges::login(pool, login).await {
+            if unreachable(&error) {
+                pause(&error).await;
+                continue;
+            }
+            done += 1;
+            if matches!(error, AppError::Moved) && done < MOVED_TRIES {
+                tokio::time::sleep(MOVED_PAUSE * u32::from(done)).await;
+                continue;
+            }
+            if done >= LOGIN_TRIES || failure(&error) != Failure::Transient {
+                tracing::warn!(%error, projet = login.project_id, "fiches non réunies à la connexion d'un utilisateur");
+                break;
+            }
+        }
+    }
+}
+
 /// Écrit une partie, nouveaux essais compris ([`tries`]). En échec, les visites que la partie avait
 /// mises en cache sont oubliées.
 async fn write_part(
@@ -561,7 +615,8 @@ async fn write_part(
     imported_project: Option<i64>,
 ) -> Result<Written, AppError> {
     let import = imported_project.is_some();
-    let mut done = 0;
+    // Une personne qui change et une panne passagère se comptent à part : l'une n'use pas les essais de l'autre.
+    let (mut done, mut moved) = (0, 0);
     loop {
         state.touched.clear();
         let error = match timed_write(pool, state, part, imported_project).await {
@@ -569,11 +624,16 @@ async fn write_part(
             Err(error) => error,
         };
         state.forget_attempt();
-        done += 1;
-        if done >= tries(&error, import) {
+        let count = if matches!(error, AppError::Moved) { &mut moved } else { &mut done };
+        *count += 1;
+        if *count >= tries(&error, import) {
             return Err(error);
         }
         metrics::retried();
+        if matches!(error, AppError::Moved) {
+            tokio::time::sleep(MOVED_PAUSE * u32::from(moved)).await;
+            continue;
+        }
         tracing::warn!(%error, evenements = part.len(), "lot interrompu par une erreur passagère : nouvel essai");
         // En direct, une validation à l'issue inconnue (connexion perdue pendant le COMMIT) a pu
         // passer : la partie est alors en base, entière. Un import le voit seul, ses événements déjà
@@ -644,7 +704,8 @@ async fn pause(error: &AppError) {
 /// Vrai si la partie est déjà en base : ses événements sont écrits ensemble ou pas du tout, le
 /// premier suffit.
 async fn committed(pool: &Pool, part: &[CanonicalEvent]) -> Result<bool, AppError> {
-    let Some((first, uuid)) = part.first().and_then(|e| Some((e, e.uuid?))) else { return Ok(false) };
+    let written = part.iter().find(|e| !e.silent);
+    let Some((first, uuid)) = written.and_then(|e| Some((e, e.uuid?))) else { return Ok(false) };
     write::event_present(&**pool.get().await?, first.project_id, first.ts, uuid).await
 }
 
@@ -698,18 +759,16 @@ fn transient_trial(batch: &[CanonicalEvent]) -> Result<(), AppError> {
 /// Clés des verrous consultatifs d'un lot : toutes les identités sous lesquelles il peut trouver,
 /// ouvrir ou rattacher une visite ou une fiche (visiteur, empreintes de repli, personnes déjà
 /// connues de ses identifiants). Triées et sans doublon, pour être prises en une seule passe.
-fn lock_keys(batch: &[CanonicalEvent], persons: impl Iterator<Item = (i64, i64)>) -> Vec<i64> {
-    let key =
-        |project: i64, actor: i64| ids::hash_to_id(&[b"synalyse:actor", &project.to_be_bytes(), &actor.to_be_bytes()]);
+fn lock_keys(batch: &[CanonicalEvent], known: &Links) -> Vec<i64> {
     let mut keys: Vec<i64> = batch
         .iter()
         .flat_map(|e| {
             [Some(e.visitor), e.fallbacks[0], e.fallbacks[1]]
                 .into_iter()
                 .flatten()
-                .map(|actor| key(e.project_id, actor))
+                .map(|actor| persons::lock_key(e.project_id, actor))
         })
-        .chain(persons.map(|(project, person)| key(project, person)))
+        .chain(known.iter().map(|((project, _), link)| persons::lock_key(*project, link.person)))
         .collect();
     keys.sort_unstable();
     keys.dedup();
@@ -804,9 +863,7 @@ async fn write_batch(
         batch.iter().filter_map(|e| e.distinct.as_ref().map(|d| (e.project_id, d.clone()))).collect();
     keys.sort();
     keys.dedup();
-    let known = persons::resolve(&tx, &keys).await?;
-    // Verrous des identités du lot, triés, en une passe (§ 3.3).
-    write::lock_actors(&tx, &lock_keys(batch, known.iter().map(|((project, _), person)| (*project, *person)))).await?;
+    let known = locked_links(&tx, batch, &keys).await?;
     let sealed = if let Some(project) = imported_project {
         let busy = |message: &str| AppError::Unavailable { message: message.into(), retry_after: BUSY_RETRY_SECONDS };
         // Verrous des mois d'abord : la tâche ne supprime pas un mois entre la vérification et l'écriture.
@@ -846,50 +903,44 @@ async fn write_batch(
         HashSet::new()
     };
 
-    let actor_of = |event: &CanonicalEvent| match &event.distinct {
-        Some(distinct) => known.get(&(event.project_id, distinct.clone())).copied(),
-        None => Some(event.visitor),
-    };
-    let mut open = open_sessions(&tx, state, batch, |event| actor_of(event).unwrap_or(event.visitor)).await?;
-
+    for (skipped, event) in skipped.iter_mut().zip(batch) {
+        *skipped |= sealed.contains(&event.ts.with_timezone(&event.tz).date_naive());
+    }
     let mut lot = Pending::default();
-    for (event, skipped) in batch.iter().zip(skipped) {
-        let day = event.ts.with_timezone(&event.tz).date_naive();
-        if skipped || sealed.contains(&day) {
+    let (people, erased) = open_people(&tx, batch, &skipped, known, &mut lot).await?;
+    let actor_of = |event: &CanonicalEvent| {
+        let person = event.distinct.as_ref().and_then(|distinct| people.get(&(event.project_id, distinct.clone())));
+        person.copied().unwrap_or(event.visitor)
+    };
+    let mut open = open_sessions(&tx, state, batch, actor_of).await?;
+
+    for (i, event) in batch.iter().enumerate() {
+        if skipped[i] || erased.contains(&i) {
             continue;
         }
-        let actor = match (actor_of(event), &event.distinct) {
-            (Some(actor), _) => actor,
-            (None, Some(distinct)) => {
-                lot.links.push((event.project_id, distinct.clone(), event.visitor));
-                event.visitor
-            }
-            (None, None) => event.visitor,
-        };
-        let session = resolve_session(&tx, state, &mut open, &mut lot, event, actor).await?;
+        let day = event.ts.with_timezone(&event.tz).date_naive();
+        let actor = actor_of(event);
         if event.distinct.is_some() {
             let entry = lot.seen.entry((event.project_id, actor)).or_insert_with(|| Seen {
                 project_id: event.project_id,
                 id: actor,
                 identified: false,
-                properties: None,
+                change: Change::default(),
                 first: event.ts,
                 last: event.ts,
-                first_day: day,
+                first_day: None,
             });
             entry.identified |= event.user;
-            entry.first = entry.first.min(event.ts);
-            entry.last = entry.last.max(event.ts);
-            entry.first_day = entry.first_day.min(day);
-            if let Some(serde_json::Value::Object(traits)) = &event.traits {
-                let mut merged = match entry.properties.take() {
-                    Some(serde_json::Value::Object(map)) => map,
-                    _ => serde_json::Map::new(),
-                };
-                merged.extend(traits.clone());
-                entry.properties = Some(serde_json::Value::Object(merged));
+            entry.absorb(event.ts, (!event.silent).then_some(day));
+            if let Some(change) = &event.change {
+                entry.change.then((**change).clone());
             }
         }
+        // Un message sur la personne n'est ni une visite ni un événement.
+        if event.silent {
+            continue;
+        }
+        let session = resolve_session(&tx, state, &mut open, &mut lot, event, actor).await?;
         let key = session.key(event.project_id);
         lot.deltas.entry(key).or_default().add(event.ts, &event.name, &event.path);
         // Empruntés au lot : un lot refusé se réécrit, en entier ou par moitiés, sans copie.
@@ -926,7 +977,107 @@ async fn write_batch(
     persons::add_overrides(&tx, &lot.overrides).await?;
     transient_trial(batch)?;
     tx.commit().await?;
-    Ok(Written { events: written, duplicates, refused: 0 })
+    metrics::reject(metrics::Rejection::Erased, erased.len() as u64);
+    Ok(Written { events: written, duplicates, refused: erased.len() })
+}
+
+/// Fois où un lot suit, sans rendre ses verrous, une personne réunie à une autre pendant qu'il les attendait.
+const FOLLOWED: usize = 8;
+
+/// Prend les verrous des identités du lot, triés, en une passe (§ 3.3), et rend les personnes de ses identifiants, relues
+/// sous ces verrous : une personne réunie à une autre ou effacée pendant l'attente ne reçoit plus rien.
+async fn locked_links(
+    tx: &Transaction<'_>,
+    batch: &[CanonicalEvent],
+    keys: &[(i64, String)],
+) -> Result<Links, AppError> {
+    let mut known = persons::resolve(tx, keys).await?;
+    let mut held = lock_keys(batch, &known);
+    write::lock_actors(tx, &held).await?;
+    for _ in 0..FOLLOWED {
+        let now = persons::resolve(tx, keys).await?;
+        if now == known {
+            return Ok(known);
+        }
+        let more: Vec<i64> = lock_keys(&[], &now).into_iter().filter(|key| held.binary_search(key).is_err()).collect();
+        if !write::try_lock_actors(tx, &more).await? {
+            break;
+        }
+        held.extend(more);
+        held.sort_unstable();
+        known = now;
+    }
+    Err(AppError::Moved)
+}
+
+/// Un événement du lot, dont l'auteur a une fiche ou va en avoir une.
+struct Named {
+    rank: usize,
+    /// Projet et identifiant distinct.
+    key: (i64, String),
+    /// Projet et [`persons::author`].
+    author: (i64, i64),
+}
+
+/// Personne de chaque identifiant du lot, ouverte s'il n'en a pas, et rangs des événements d'une personne effacée, faits
+/// avant sa demande : ils ne s'écrivent pas.
+///
+/// Une personne s'ouvre sous le numéro que donne son identifiant, sauf s'il est à une autre ([`persons::taken`]).
+async fn open_people(
+    tx: &Transaction<'_>,
+    batch: &[CanonicalEvent],
+    skipped: &[bool],
+    links: Links,
+    lot: &mut Pending<'_>,
+) -> Result<(HashMap<(i64, String), i64>, HashSet<usize>), AppError> {
+    let named = batch.iter().enumerate().filter(|(rank, _)| !skipped[*rank]);
+    let named: Vec<Named> = named
+        .filter_map(|(rank, event)| {
+            let distinct = event.distinct.as_ref()?;
+            let author = (event.project_id, persons::author(event.project_id, distinct, event.user));
+            Some(Named { rank, key: (event.project_id, distinct.clone()), author })
+        })
+        .collect();
+    let mut authors: Vec<(i64, i64)> = named.iter().map(|one| one.author).collect();
+    authors.sort_unstable();
+    authors.dedup();
+    let asked = erasures::pending(tx, &authors).await?;
+    let late = |one: &Named| asked.get(&one.author).is_some_and(|asked| batch[one.rank].ts <= *asked);
+    // L'identifiant d'un consentement ne vaut pas pour l'utilisateur qui s'écrit pareil.
+    let apart = |one: &Named| batch[one.rank].user && links.get(&one.key).is_some_and(|link| link.joined);
+    let number = |one: &Named| (one.key.0, batch[one.rank].visitor);
+    let opening = named.iter().filter(|one| !late(one) && (!links.contains_key(&one.key) || apart(one)));
+    let mut numbers: Vec<(i64, i64)> = opening.map(number).collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    let taken = persons::taken(&**tx, &numbers).await?;
+
+    let mut refused = HashSet::new();
+    let mut opened = Vec::new();
+    let mut people: HashMap<(i64, String), i64> = links.iter().map(|(key, link)| (key.clone(), link.person)).collect();
+    for one in named {
+        if late(&one) {
+            refused.insert(one.rank);
+            continue;
+        }
+        let known = people.get(&one.key).copied();
+        let apart = apart(&one) && known == links.get(&one.key).map(|link| link.person);
+        if known.is_some() && !apart {
+            continue;
+        }
+        let (project, number) = number(&one);
+        let person = if taken.contains(&(project, number)) { ids::random_id() } else { number };
+        if apart {
+            persons::separate(tx, project, &one.key.1, person).await?;
+        } else {
+            lot.links.push((project, one.key.1.clone(), person));
+        }
+        let since = asked.get(&one.author).copied();
+        opened.push(persons::Opened { project, waiting: one.author.1, person, since });
+        people.insert(one.key, person);
+    }
+    persons::claim(tx, &opened).await?;
+    Ok((people, refused))
 }
 
 /// Visites ouvertes lues d'avance : pour chaque (projet, acteur) absent du cache, la visite la

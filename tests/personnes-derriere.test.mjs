@@ -27,7 +27,7 @@ async function behind(query, point, options) {
   return { users: body.people.map((one) => one.user).sort(), anonymous: body.anonymous };
 }
 
-// Facultatif : la commande psql (bin/dev test et la CI la donnent) efface une fiche, ce qu'aucune route ne fait encore.
+// Facultatif : la commande psql (bin/dev test et la CI la donnent) efface une fiche en laissant ses visites, ce qu'aucune route ne fait.
 const PSQL = process.env.SYNALYSE_TEST_PSQL?.split(' ').filter(Boolean);
 const DB = process.env.SYNALYSE_TEST_DB || 'synalyse';
 const SUPER = process.env.SYNALYSE_TEST_SUPERUSER || 'synalyse';

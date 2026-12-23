@@ -8,7 +8,7 @@ pub mod normalize;
 pub mod salts;
 pub mod writer;
 
-pub(crate) use normalize::{Browser, CanonicalEvent, VisitorContext, build_event, clean_traits, clip};
+pub(crate) use normalize::{Browser, CanonicalEvent, VisitorContext, build_event, clip, person_change, trait_name};
 pub use salts::SaltStore;
 
 use std::collections::HashMap;
@@ -25,10 +25,12 @@ use chrono::Utc;
 use chrono_tz::Tz;
 use deadpool_postgres::Pool;
 use serde::Deserialize;
+use serde_json::value::RawValue;
 
 use crate::AppState;
 use crate::error::AppError;
 use crate::ids;
+use crate::meta::persons::Change;
 use crate::metrics::{self, Rejection};
 use crate::recording::RecordingSettings;
 
@@ -216,7 +218,17 @@ impl ProjectCache {
 
 /// Identifiant d'un visiteur qui porte un identifiant stable (consentement, import, utilisateur connecté).
 pub fn stable_visitor(project_id: i64, distinct_id: &str) -> i64 {
-    ids::hash_to_id(&[b"stable", &project_id.to_be_bytes(), distinct_id.as_bytes()])
+    // Un identifiant qui s'écrit comme un visiteur sans nom d'un import n'en prend pas le numéro ([`import_visitor`]).
+    let domain: &[u8] = if distinct_id.starts_with(IMPORTED) { b"stable-named" } else { b"stable" };
+    ids::hash_to_id(&[domain, &project_id.to_be_bytes(), distinct_id.as_bytes()])
+}
+
+/// Ce qui précède, dans un numéro, l'identifiant d'un visiteur sans nom.
+const IMPORTED: &str = "import:";
+
+/// Visiteur sans nom d'un import, d'après l'identifiant que l'import lui donne.
+pub fn import_visitor(project_id: i64, visitor: &str) -> i64 {
+    ids::hash_to_id(&[b"stable", &project_id.to_be_bytes(), format!("{IMPORTED}{visitor}").as_bytes()])
 }
 
 /// Forme canonique d'un identifiant stable : sans le préfixe « u: », que c.js et l'import
@@ -241,6 +253,14 @@ pub(crate) fn stable_id(raw: Option<&str>) -> Option<String> {
     }
     let user = !bare.is_empty() && bare.len() < id.len();
     (user || id.len() >= 8).then_some(id)
+}
+
+/// Identifiant d'avant une connexion, sous sa forme canonique : celui d'un consentement, jamais d'un autre utilisateur, et
+/// seulement pour quelqu'un qui se connecte.
+fn before(now: Option<&(String, bool)>, sent: Option<&str>) -> Option<Box<str>> {
+    let (user, true) = now? else { return None };
+    let (before, false) = canonical(&stable_id(sent)?) else { return None };
+    (before != *user).then(|| before.into_boxed_str())
 }
 
 /// Vrai si le visiteur refuse tout suivi par un réglage de son navigateur (`DNT`, `Sec-GPC`) : son
@@ -336,24 +356,63 @@ pub struct RawEvent {
     pub o: Option<u64>,
 }
 
+/// Corps d'un envoi du traceur. Ce que le site y a mis (propriétés, événements) se lit à part : ce qui n'est pas lisible,
+/// une moitié d'emoji ou des objets emboîtés sans fin, ne perd pas le reste.
 #[derive(Debug, Deserialize)]
-struct Payload {
+struct Payload<'a> {
     k: String,
-    #[serde(flatten)]
-    hit: LiveHit,
-}
-
-#[derive(Debug, Deserialize)]
-struct LiveHit {
     #[serde(default)]
     d: Option<String>,
     #[serde(default)]
     sw: Option<i32>,
     #[serde(default)]
     l: Option<String>,
-    /// Propriétés du visiteur identifié (offre, rôle…).
+    #[serde(default, borrow)]
+    tr: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    to: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    tu: Option<&'a RawValue>,
     #[serde(default)]
+    pd: Option<String>,
+    #[serde(borrow)]
+    e: Vec<&'a RawValue>,
+}
+
+impl Payload<'_> {
+    /// La clé du site, et ce que l'envoi porte de lisible.
+    fn read(self) -> (String, LiveHit) {
+        fn read<T: serde::de::DeserializeOwned>(raw: &RawValue) -> Option<T> {
+            serde_json::from_str(raw.get()).ok()
+        }
+        let hit = LiveHit {
+            d: self.d,
+            sw: self.sw,
+            l: self.l,
+            tr: self.tr.and_then(read),
+            to: self.to.and_then(read),
+            tu: self.tu.and_then(read),
+            pd: self.pd,
+            e: self.e.into_iter().filter_map(read).collect(),
+        };
+        (self.k, hit)
+    }
+}
+
+/// Envoi d'un navigateur, par le traceur ou par `matomo.js`.
+#[derive(Debug)]
+struct LiveHit {
+    d: Option<String>,
+    sw: Option<i32>,
+    l: Option<String>,
+    /// Propriétés du visiteur identifié (offre, rôle…).
     tr: Option<serde_json::Value>,
+    /// Propriétés posées seulement si sa fiche n'en a pas.
+    to: Option<serde_json::Value>,
+    /// Noms des propriétés à retirer.
+    tu: Option<serde_json::Value>,
+    /// Identifiant du consentement que portait ce visiteur avant de se connecter.
+    pd: Option<String>,
     e: Vec<RawEvent>,
 }
 
@@ -389,14 +448,20 @@ pub async fn collect(
 }
 
 async fn collect_inner(state: &AppState, peer: SocketAddr, headers: &HeaderMap, body: &[u8]) -> Result<(), AppError> {
-    let payload: Payload = serde_json::from_slice(body).map_err(|_| {
+    let refused = |why: &'static str| {
         metrics::reject(Rejection::Payload, 1);
-        AppError::bad("Corps de requête illisible.")
-    })?;
-    if payload.hit.e.is_empty() || payload.hit.e.len() > MAX_EVENTS_PER_REQUEST {
-        metrics::reject(Rejection::Payload, 1);
-        return Err(AppError::bad("Nombre d'événements invalide."));
+        AppError::bad(why)
+    };
+    let payload: Payload<'_> = serde_json::from_slice(body).map_err(|_| refused("Corps de requête illisible."))?;
+    let sent = payload.e.len();
+    if sent == 0 || sent > MAX_EVENTS_PER_REQUEST {
+        return Err(refused("Nombre d'événements invalide."));
     }
+    let (key, hit) = payload.read();
+    if hit.e.is_empty() {
+        return Err(refused("Corps de requête illisible."));
+    }
+    let unread = (sent - hit.e.len()) as u64;
     if refuses_tracking(headers) {
         return Ok(());
     }
@@ -404,7 +469,7 @@ async fn collect_inner(state: &AppState, peer: SocketAddr, headers: &HeaderMap, 
         metrics::reject(Rejection::Robot, 1);
         return Ok(());
     };
-    let Some(project) = state.projects.by_key(&state.pool, &payload.k).await? else {
+    let Some(project) = state.projects.by_key(&state.pool, &key).await? else {
         metrics::reject(Rejection::UnknownProject, 1);
         return Ok(());
     };
@@ -412,7 +477,10 @@ async fn collect_inner(state: &AppState, peer: SocketAddr, headers: &HeaderMap, 
         metrics::reject(Rejection::Excluded, 1);
         return Ok(());
     }
-    write_live(state, project, browser, payload.hit).await
+    if unread > 0 {
+        metrics::reject(Rejection::InvalidEvent, unread);
+    }
+    write_live(state, project, browser, hit).await
 }
 
 /// Normalise les événements d'un envoi du navigateur et les met en file, tous ou aucun.
@@ -441,7 +509,8 @@ async fn write_live(
         fallbacks: identity.fallbacks,
         identified: identity.distinct.is_some(),
         user: identity.distinct.as_ref().is_some_and(|(_, user)| *user),
-        traits: identity.distinct.as_ref().and(clean_traits(hit.tr)),
+        change: identity.distinct.as_ref().map_or_else(Change::default, |_| person_change(hit.tr, hit.to, hit.tu)),
+        before: before(identity.distinct.as_ref(), hit.pd.as_deref()),
         distinct: identity.distinct.map(|(d, _)| d),
         agent: browser.agent,
     };
@@ -457,7 +526,12 @@ async fn write_live(
         let delay = raw.o.unwrap_or(0).min(MAX_CLIENT_DELAY_MS);
         let ts = now - chrono::Duration::milliseconds(delay as i64);
         match build_event(&ctx, ts, raw) {
-            Some(event) => events.push(event),
+            Some(event) => {
+                events.push(event);
+                // Ce que l'envoi change à la personne vient avant ses événements, une fois : le deuxième ne défait pas ce
+                // que le premier a changé.
+                ctx.change = Change::default();
+            }
             None => metrics::reject(Rejection::InvalidEvent, 1),
         }
     }
@@ -540,6 +614,39 @@ mod tests {
             stable_visitor(1, "42"),
             "avec ou sans préfixe : une personne"
         );
+        // Un navigateur choisit son identifiant : il ne prend pas le numéro d'un visiteur sans nom d'un import.
+        assert_ne!(stable_visitor(1, "import:v1"), import_visitor(1, "v1"));
+    }
+
+    /// Ce que le site a mis dans un envoi et qui ne se lit pas ne perd que lui-même.
+    #[test]
+    fn an_unreadable_part_does_not_lose_the_rest() {
+        let deep = format!("{}1{}", "[".repeat(300), "]".repeat(300));
+        let body = format!(
+            r#"{{"k":"cle","d":"u:42","tr":{{"offre":"pro"}},"to":{{"nom":"\ud83d"}},"inconnu":{deep},"e":[
+                {{"u":"https://demo.test/a"}},
+                {{"t":"event","n":"Coup\ud83d","u":"https://demo.test/a"}},
+                {{"t":"event","n":"Profond","u":"https://demo.test/a","p":{{"arbre":{deep}}}}},
+                {{"t":"event","n":"Sans adresse"}},
+                {{"t":"event","n":"Suite \ud83d\ude00","u":"https://demo.test/a"}}]}}"#
+        );
+        let payload: Payload<'_> = serde_json::from_str(&body).unwrap();
+        assert_eq!(payload.e.len(), 5);
+        let (key, hit) = payload.read();
+        assert_eq!((key.as_str(), hit.d.as_deref()), ("cle", Some("u:42")));
+        assert_eq!((hit.tr, hit.to), (Some(serde_json::json!({ "offre": "pro" })), None));
+        let names: Vec<_> = hit.e.iter().map(|event| event.n.as_deref()).collect();
+        assert_eq!(names, [None, Some("Suite \u{1f600}")]);
+    }
+
+    /// Le plus grand nombre s'écrit en base, et s'en relit.
+    #[test]
+    fn extreme_numbers_read_back() {
+        for number in [f64::MAX, f64::MIN, f64::MIN_POSITIVE, 5e-324, 0.1 + 0.2] {
+            // PostgreSQL rend un `numeric` en chiffres, sans exposant.
+            let digits = format!("{number}");
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&digits).unwrap().as_f64(), Some(number));
+        }
     }
 
     #[test]

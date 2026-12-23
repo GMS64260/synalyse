@@ -39,12 +39,14 @@ pub enum Rejection {
     Recording,
     /// Envoi refusé faute de place : budget d'admission plein, créneau des enregistrements pris (503).
     Saturated,
-    /// Propriétés d'un événement abandonnées au-delà du plafond (l'événement, lui, est gardé).
+    /// Propriétés d'un événement ou d'une personne abandonnées au-delà du plafond (l'événement, lui, est gardé).
     Properties,
+    /// Événement d'une personne effacée, d'avant sa demande et arrivé après.
+    Erased,
 }
 
 impl Rejection {
-    const ALL: [Rejection; 10] = [
+    const ALL: [Rejection; 11] = [
         Self::Payload,
         Self::Robot,
         Self::UnknownProject,
@@ -55,6 +57,7 @@ impl Rejection {
         Self::Recording,
         Self::Saturated,
         Self::Properties,
+        Self::Erased,
     ];
 
     pub fn name(self) -> &'static str {
@@ -69,6 +72,7 @@ impl Rejection {
             Self::Recording => "recording",
             Self::Saturated => "saturated",
             Self::Properties => "properties",
+            Self::Erased => "erased",
         }
     }
 }
@@ -233,12 +237,14 @@ fn json_bytes(value: &serde_json::Value) -> usize {
         Value::Array(items) => {
             chunk(items.capacity() * std::mem::size_of::<Value>()) + items.iter().map(json_bytes).sum::<usize>()
         }
-        Value::Object(map) => {
-            map.len().div_ceil(MAP_FILL) * MAP_NODE
-                + map.iter().map(|(k, v)| chunk(k.capacity()) + json_bytes(v)).sum::<usize>()
-        }
+        Value::Object(map) => map_bytes(map),
         _ => 0,
     }
+}
+
+fn map_bytes(map: &serde_json::Map<String, serde_json::Value>) -> usize {
+    map.len().div_ceil(MAP_FILL) * MAP_NODE
+        + map.iter().map(|(k, v)| chunk(k.capacity()) + json_bytes(v)).sum::<usize>()
 }
 
 /// Mémoire d'un événement : sa structure et tout ce qu'elle possède, comptés comme l'allocateur
@@ -258,7 +264,15 @@ pub fn event_bytes(event: &CanonicalEvent) -> usize {
         + text(&acq.utm_medium)
         + text(&acq.utm_campaign)
         + event.props.as_ref().map_or(0, json_bytes)
-        + event.traits.as_ref().map_or(0, json_bytes)
+        + event.before.as_ref().map_or(0, |text| chunk(text.len()))
+        + event.change.as_deref().map_or(0, |change| {
+            chunk(std::mem::size_of_val(change))
+                + map_bytes(&change.set)
+                + map_bytes(&change.once)
+                // Un ensemble de noms tient moins de place qu'un objet des mêmes clés.
+                + change.unset.len().div_ceil(MAP_FILL) * MAP_NODE
+                + change.unset.iter().map(|name| chunk(name.capacity())).sum::<usize>()
+        })
 }
 
 /// Pertes et refus de ce processus depuis son démarrage : (genre, raison, nombre).

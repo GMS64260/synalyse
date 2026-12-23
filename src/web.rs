@@ -20,6 +20,7 @@ const ASSETS: &[Asset] = &[
     Asset { path: "index.html", mime: "text/html; charset=utf-8", bytes: include_bytes!("../web/index.html") },
     Asset { path: "app.css", mime: "text/css; charset=utf-8", bytes: include_bytes!("../web/app.css") },
     Asset { path: "app.js", mime: "text/javascript; charset=utf-8", bytes: include_bytes!("../web/app.js") },
+    Asset { path: "fiche.js", mime: "text/javascript; charset=utf-8", bytes: include_bytes!("../web/fiche.js") },
     Asset { path: "analyses.js", mime: "text/javascript; charset=utf-8", bytes: include_bytes!("../web/analyses.js") },
     Asset { path: "answer.js", mime: "text/javascript; charset=utf-8", bytes: include_bytes!("../web/answer.js") },
     Asset {

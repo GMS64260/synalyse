@@ -104,6 +104,46 @@ pub async fn recent_sessions(
         .collect())
 }
 
+/// Visites d'une personne telles qu'elles sont gardées, pour un export : ancre, identifiant et ligne, de la plus ancienne à
+/// la plus récente, après `after`.
+pub async fn session_rows(
+    client: &impl GenericClient,
+    project: i64,
+    actor: i64,
+    after: Option<(DateTime<Utc>, i64)>,
+    limit: i64,
+) -> Result<Vec<(DateTime<Utc>, i64, Value)>, AppError> {
+    let (at, id) = after.unzip();
+    Ok(client
+        .query(
+            "SELECT s.anchor_at, s.id,
+                    to_jsonb(s) - '{project_id,actor_id,anchor_at}'::text[] || jsonb_build_object('id', s.id::text)
+               FROM sessions s
+              WHERE s.project_id = $1 AND s.actor_id = $2
+                AND ($3::timestamptz IS NULL OR (s.anchor_at >= $3 AND (s.anchor_at > $3 OR s.id > $4)))
+              ORDER BY s.anchor_at, s.id LIMIT $5",
+            &[&project, &actor, &at, &id, &limit],
+        )
+        .await?
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect())
+}
+
+/// Enregistrements d'une personne, pour un export, sans leur contenu.
+pub async fn recording_rows(client: &impl GenericClient, project: i64, actor: i64) -> Result<Vec<Value>, AppError> {
+    Ok(client
+        .query(
+            "SELECT to_jsonb(r) - '{project_id,actor_id}'::text[] FROM recordings r
+              WHERE r.project_id = $1 AND r.actor_id = $2 ORDER BY r.started_at, r.id",
+            &[&project, &actor],
+        )
+        .await?
+        .iter()
+        .map(|row| row.get(0))
+        .collect())
+}
+
 /// Événement du fil d'une personne.
 #[derive(Debug, Clone)]
 pub struct FeedEvent {
@@ -135,6 +175,53 @@ pub async fn feed(
     after: Option<(DateTime<Utc>, String)>,
     limit: i64,
 ) -> Result<Vec<FeedEvent>, AppError> {
+    let rows = events_of(client, project, set, after, limit, "e.name, e.path, e.props, e.session_id").await?;
+    Ok(rows
+        .iter()
+        .map(|r| FeedEvent {
+            uuid: r.get(0),
+            ts: r.get(1),
+            name: r.get(3),
+            path: r.get(4),
+            props: r.get(5),
+            session_id: r.get(6),
+        })
+        .collect())
+}
+
+/// Événements d'une personne tels qu'ils sont gardés, pour un export, dans l'ordre du fil : instant, uuid et ligne.
+pub async fn event_rows(
+    client: &impl GenericClient,
+    project: i64,
+    set: &ActorSet,
+    after: Option<(DateTime<Utc>, String)>,
+    limit: i64,
+) -> Result<Vec<(DateTime<Utc>, String, Value)>, AppError> {
+    const WHOLE: &str = "to_jsonb(e) - '{project_id,actor_id,session_id}'::text[]
+                         || jsonb_build_object('session', e.session_id::text) AS whole";
+    let rows = events_of(client, project, set, after, limit, WHOLE).await?;
+    Ok(rows
+        .iter()
+        .map(|row| {
+            let mut whole: Value = row.get(3);
+            if let Some(columns) = whole.as_object_mut() {
+                columns.retain(|_, value| !value.is_null());
+            }
+            (row.get(1), row.get(0), whole)
+        })
+        .collect())
+}
+
+/// Lignes d'événements d'une personne, pour [`feed`] et [`event_rows`] : uuid en texte, instant, uuid, puis `columns`, lues
+/// sur `events e`.
+async fn events_of(
+    client: &impl GenericClient,
+    project: i64,
+    set: &ActorSet,
+    after: Option<(DateTime<Utc>, String)>,
+    limit: i64,
+    columns: &str,
+) -> Result<Vec<tokio_postgres::Row>, AppError> {
     let (old, session): (Vec<i64>, Vec<i64>) = set.visits.iter().copied().unzip();
     let mut actors = set.actors.clone();
     actors.sort_unstable();
@@ -146,37 +233,28 @@ pub async fn feed(
     // Le tri final nomme `fil.uuid` (type uuid) : sans le préfixe, il prendrait la colonne de sortie
     // `uuid::text`, dont l'ordre dépend de la collation.
     let (before, last) = after.unzip();
-    let rows = client
+    Ok(client
         .query(
-            "SELECT ts, uuid::text, name, path, props, session_id FROM (
+            &format!(
+                "SELECT fil.uuid::text, fil.* FROM (
                 (SELECT x.* FROM unnest($2::bigint[]) AS a(actor) CROSS JOIN LATERAL (
-                     SELECT e.ts, e.uuid, e.name, e.path, e.props, e.session_id FROM events e
+                     SELECT e.ts, e.uuid, {columns} FROM events e
                       WHERE e.project_id = $1 AND e.actor_id = a.actor
                         AND e.ts <= COALESCE($3::timestamptz, 'infinity'::timestamptz)
                         AND ($3::timestamptz IS NULL OR e.ts < $3 OR e.uuid < $7::text::uuid)
                       ORDER BY e.ts DESC, e.uuid DESC LIMIT $6) x)
                 UNION ALL
-                (SELECT e.ts, e.uuid, e.name, e.path, e.props, e.session_id
+                (SELECT e.ts, e.uuid, {columns}
                    FROM unnest($4::bigint[], $5::bigint[]) AS o(actor, session)
                    JOIN events e ON e.project_id = $1 AND e.actor_id = o.actor AND e.session_id = o.session
                   WHERE e.actor_id <> ALL($2) AND e.ts <= COALESCE($3::timestamptz, 'infinity'::timestamptz)
                     AND ($3::timestamptz IS NULL OR e.ts < $3 OR e.uuid < $7::text::uuid)
                   ORDER BY e.ts DESC, e.uuid DESC LIMIT $6)
-             ) fil ORDER BY fil.ts DESC, fil.uuid DESC LIMIT $6",
+             ) fil ORDER BY fil.ts DESC, fil.uuid DESC LIMIT $6"
+            ),
             &[&project, &actors, &before, &old, &session, &limit, &last],
         )
-        .await?;
-    Ok(rows
-        .iter()
-        .map(|r| FeedEvent {
-            ts: r.get(0),
-            uuid: r.get(1),
-            name: r.get(2),
-            path: r.get(3),
-            props: r.get(4),
-            session_id: r.get(5),
-        })
-        .collect())
+        .await?)
 }
 
 /// Jours d'activité (jour local de chaque visite identifiée) des personnes arrivées pendant la période.

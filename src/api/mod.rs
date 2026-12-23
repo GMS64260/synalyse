@@ -14,6 +14,7 @@ mod goals;
 mod insights;
 pub mod matomo;
 mod people;
+mod person;
 mod product;
 mod projects;
 mod recordings;
@@ -135,7 +136,10 @@ pub fn router() -> Router<AppState> {
         .route("/projects/{project_id}/paths", get(product::paths))
         .route("/projects/{project_id}/retention", get(people::retention))
         .route("/projects/{project_id}/visitors", get(people::list))
-        .route("/projects/{project_id}/visitors/{visitor_id}", get(people::get))
+        .route("/projects/{project_id}/visitors/{visitor_id}", get(people::get).patch(person::update))
+        .route("/projects/{project_id}/visitors/{visitor_id}/merge", post(person::merge))
+        .route("/projects/{project_id}/visitors/{visitor_id}/export", get(person::export))
+        .route("/projects/{project_id}/erasures", get(person::erasures).post(person::erase))
         .route("/projects/{project_id}/visitors/{visitor_id}/events", get(people::events))
         .route("/projects/{project_id}/recordings", get(recordings::list))
         .route("/projects/{project_id}/recordings/{recording_id}", get(recordings::get).delete(recordings::delete))

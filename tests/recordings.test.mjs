@@ -294,5 +294,5 @@ test('le lecteur est une page à part, seule à pouvoir charger des contenus du 
   assert.match(code, /maskAllInputs: true/);
   assert.ok(code.length > 50000, 'rrweb est embarqué');
   // Le traceur de base ne contient pas l'enregistreur : il n'est téléchargé qu'après consentement.
-  assert.ok((await (await fetch(`${BASE}/c.js`)).text()).length < 8000);
+  assert.ok((await (await fetch(`${BASE}/c.js`)).text()).length < 9000);
 });

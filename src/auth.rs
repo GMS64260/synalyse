@@ -18,6 +18,8 @@ pub enum Scope {
     /// Lecture des analyses, des personnes et des enregistrements.
     ReadPersonal,
     Ingest,
+    /// Effacer des personnes, et rien d'autre.
+    Erase,
     Admin,
 }
 
@@ -27,6 +29,7 @@ impl Scope {
             "read" => Some(Self::Read),
             "read_personal" => Some(Self::ReadPersonal),
             "ingest" => Some(Self::Ingest),
+            "erase" => Some(Self::Erase),
             "admin" => Some(Self::Admin),
             _ => None,
         }

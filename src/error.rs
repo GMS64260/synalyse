@@ -187,6 +187,9 @@ pub enum AppError {
     },
     /// Calcul trop long ou trop gros pour aboutir : le message dit quoi réduire.
     TooHeavy(String),
+    /// Ce qui a été lu avant de prendre un verrou n'est plus vrai une fois qu'il est pris (deux personnes réunies, une
+    /// visite effacée) : rien n'est écrit, tout est à relire.
+    Moved,
     /// Erreur interne : journalisée, jamais renvoyée telle quelle.
     Internal(String),
     /// Erreur de la base, journalisée comme une erreur interne. Son code SQLSTATE dit au
@@ -214,7 +217,7 @@ impl AppError {
             Self::PayloadTooLarge | Self::TooLarge(_) => ErrorCode::PayloadTooLarge,
             Self::RequestTimeout => ErrorCode::RequestTimeout,
             Self::InvalidBody(_) => ErrorCode::InvalidBody,
-            Self::Unavailable { .. } => ErrorCode::Unavailable,
+            Self::Unavailable { .. } | Self::Moved => ErrorCode::Unavailable,
             Self::TooHeavy(_) => ErrorCode::TooHeavy,
             Self::Internal(_) | Self::Database { .. } => ErrorCode::Internal,
         }
@@ -234,6 +237,7 @@ impl std::fmt::Display for AppError {
             | Self::TooLarge(m) => write!(f, "{m}"),
             Self::RequestTimeout => write!(f, "corps reçu trop lentement"),
             Self::Unavailable { message, .. } | Self::Database { message, .. } => write!(f, "{message}"),
+            Self::Moved => write!(f, "une personne ou une visite a changé pendant l'écriture"),
             Self::Unauthorized => write!(f, "authentification requise"),
             Self::Forbidden => write!(f, "accès refusé"),
             Self::NotFound => write!(f, "introuvable"),
@@ -258,6 +262,10 @@ impl IntoResponse for AppError {
                 let mut response = error_response(code, message);
                 response.headers_mut().insert(header::RETRY_AFTER, retry_after.into());
                 response
+            }
+            Self::Moved => {
+                let message = "Une fiche change au même moment : réessayez.".into();
+                Self::Unavailable { message, retry_after: 1 }.into_response()
             }
             Self::Internal(m) | Self::Database { message: m, .. } => {
                 tracing::error!(error = %m, "erreur interne");

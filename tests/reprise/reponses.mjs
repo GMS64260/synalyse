@@ -166,6 +166,11 @@ async function admis(key, diff, ctx) {
     && ((last === 'identifiers' && diff.after.length > 0) || (last === 'identifiers_count' && diff.after > 0))) {
     return 'champ ajouté : les identifiants de la personne';
   }
+  // 7. Le lieu d'une visite, inconnu pour celles d'avant.
+  if (key.includes(' visitor ') && path.length === 3 && path[0] === 'recent_sessions' && ['country', 'region', 'city'].includes(last)
+    && diff.before === undefined && diff.after === null) {
+    return 'champ ajouté : le lieu de la visite';
+  }
   return null;
 }
 

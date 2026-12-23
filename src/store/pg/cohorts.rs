@@ -7,6 +7,8 @@
 use chrono::{DateTime, Duration, NaiveDateTime, Utc};
 use tokio_postgres::GenericClient;
 
+use super::Sql;
+use super::behind::Who;
 use super::goals::Goal;
 use super::journeys::{early, entries};
 use super::trends::{Frame, Scan, ranked};
@@ -37,21 +39,28 @@ fn instant(scan: &mut Scan<'_>) -> String {
     format!("e.x{}", scan.read.len() - 1)
 }
 
-/// Lit les départs de la période de `frame`, et leurs retours sur tous les pas de `grid`.
-pub async fn read(
-    client: &impl GenericClient,
+/// Ce qu'une lecture demande de plus que `frame`.
+pub struct Asked<'a> {
+    pub grid: &'a Grid,
+    pub retention: &'a Retention,
+    /// Objectif du départ, puis du retour.
+    pub goals: &'a [Option<Goal>],
+    pub now: DateTime<Utc>,
+}
+
+/// Les lectures d'une rétention, à écrire après `WITH` : `starts`, tous les départs ; `ranked (who, at, ts, value)`, ceux
+/// des personnes reconnues, `value` étant le rang de leur valeur dans `top` ; `pairs (value, at, who, rank)`, leurs
+/// retours. `only` : la seule valeur à lire. None si la période n'a rien à lire.
+fn lectures(
     scope: &QueryContext,
     frame: &Frame<'_>,
-    grid: &Grid,
-    retention: &Retention,
-    goals: &[Option<Goal>],
-    now: DateTime<Utc>,
-) -> Result<Cohorts, AppError> {
-    let empty = || Table::new(grid);
-    let mut out = Cohorts { labels: Vec::new(), values: Vec::new(), rest: empty(), unknown: 0 };
+    asked: &Asked<'_>,
+    only: Option<&[Vec<String>]>,
+) -> Result<Option<(Sql, String)>, AppError> {
+    let Asked { grid, retention, goals, now } = *asked;
     let known = frame.unknown(false);
     let (Some(departure), Some(first)) = (retention.series.first(), known.iter().position(|unknown| !unknown)) else {
-        return Ok(out);
+        return Ok(None);
     };
     let bad = || AppError::bad("Date invalide.");
     let interval = frame.buckets.interval;
@@ -103,7 +112,7 @@ pub async fn read(
     let (top, on) = if frame.by.is_empty() {
         (String::from("SELECT 0::int4 AS rank WHERE false"), String::from("false"))
     } else {
-        ranked(&mut scan, None, "COUNT(DISTINCT h.who)", false, frame.limit)
+        ranked(&mut scan, only, "COUNT(DISTINCT h.who)", false, frame.limit)
     };
 
     // Les retours : jusqu'à la fin du dernier pas, jamais après l'instant de la lecture.
@@ -127,17 +136,62 @@ pub async fn read(
             format!("({} - {})", month("r.at"), month("h.at"))
         }
     };
-    let most = scan.sql.bind(grid.columns as i32);
-    // Un cumul garde le dernier retour de chacun : la somme des suivants donne le reste.
-    let (last, group) = if retention.cumulative { ("MAX(rank)", " GROUP BY value, at, who") } else { ("rank", "") };
-    let shown = (0..frame.by.len()).map(|rank| format!("t.l{rank}")).collect::<Vec<_>>().join(", ");
-    scan.sql.text = format!(
-        "WITH {starts}, top AS ({top}),
+    let with = format!(
+        "{starts}, top AS ({top}),
               ranked AS (SELECT h.who, h.at, h.ts, COALESCE(t.rank, 0) AS value FROM hits h LEFT JOIN top t ON {on}),
               returns AS (SELECT s.actor_id AS who, {step} AS at, MAX({at}) AS ts FROM {returns}
                              AND s.identified AND s.actor_id IN (SELECT who FROM hits) GROUP BY 1, 2),
               pairs AS (SELECT h.value, h.at, h.who, {rank} AS rank FROM ranked h
-                          JOIN returns r ON r.who = h.who AND r.at >= h.at AND r.ts > h.ts),
+                          JOIN returns r ON r.who = h.who AND r.at >= h.at AND r.ts > h.ts)"
+    );
+    Ok(Some((scan.sql, with)))
+}
+
+/// Qui est de cette cohorte ; à ce pas après le départ s'il est donné, qui y est revenu, ou n'y est pas revenu si
+/// `missed`. `labels` : la valeur de la répartition ; sans elle, `frame` n'en a pas.
+pub fn who(
+    scope: &QueryContext,
+    frame: &Frame<'_>,
+    asked: &Asked<'_>,
+    (cohort, step, missed): (usize, Option<u32>, bool),
+    labels: &[String],
+) -> Result<Who, AppError> {
+    let only = [labels.to_vec()];
+    let labels = (!labels.is_empty()).then_some(&only[..]);
+    let Some((mut sql, with)) = lectures(scope, frame, asked, labels)? else { return Ok(Who::known(Vec::new())) };
+    let mut text =
+        format!("SELECT h.who FROM ranked h WHERE h.at = {}::timestamp", sql.bind(frame.buckets.starts[cohort]));
+    if labels.is_some() {
+        text.push_str(" AND h.value = 1");
+    }
+    if let Some(step) = step {
+        let last = if asked.retention.cumulative { asked.grid.columns as i32 } else { step as i32 };
+        let (step, last) = (sql.bind(step as i32), sql.bind(last));
+        text.push_str(&format!(
+            " AND {}EXISTS (SELECT 1 FROM pairs c WHERE c.who = h.who AND c.at = h.at AND c.rank BETWEEN {step} AND {last})",
+            if missed { "NOT " } else { "" }
+        ));
+    }
+    Ok(Who { sql, with, text })
+}
+
+/// Lit les départs de la période de `frame`, et leurs retours sur tous les pas de la grille.
+pub async fn read(
+    client: &impl GenericClient,
+    scope: &QueryContext,
+    frame: &Frame<'_>,
+    asked: &Asked<'_>,
+) -> Result<Cohorts, AppError> {
+    let Asked { grid, retention, .. } = *asked;
+    let empty = || Table::new(grid);
+    let mut out = Cohorts { labels: Vec::new(), values: Vec::new(), rest: empty(), unknown: 0 };
+    let Some((mut sql, with)) = lectures(scope, frame, asked, None)? else { return Ok(out) };
+    let most = sql.bind(grid.columns as i32);
+    // Un cumul garde le dernier retour de chacun : la somme des suivants donne le reste.
+    let (last, group) = if retention.cumulative { ("MAX(rank)", " GROUP BY value, at, who") } else { ("rank", "") };
+    let shown = (0..frame.by.len()).map(|rank| format!("t.l{rank}")).collect::<Vec<_>>().join(", ");
+    sql.text = format!(
+        "WITH {with},
               cells AS (SELECT value, at, {last} AS rank FROM pairs WHERE rank <= {most}{group})
          SELECT 0 AS what, t.rank AS value, NULL::timestamp AS at, 0 AS rank, 0::int8 AS people, ARRAY[{shown}]::text[] AS labels
            FROM top t
@@ -146,7 +200,7 @@ pub async fn read(
          UNION ALL SELECT 3, 0, NULL, 0, COUNT(DISTINCT who), NULL FROM starts WHERE NOT known
          ORDER BY 1, 2"
     );
-    for row in client.query(&scan.sql.text, &scan.sql.refs()).await? {
+    for row in client.query(&sql.text, &sql.refs()).await? {
         let (what, value): (i32, i32) = (row.get(0), row.get(1));
         let people = row.get::<_, i64>(4).unsigned_abs();
         match what {

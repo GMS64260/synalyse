@@ -10,11 +10,12 @@ use serde::Serialize;
 use tokio_postgres::{GenericClient, Row};
 use utoipa::ToSchema;
 
+use super::behind::Who;
 use super::goals::Goal;
 use super::trends::{At, Frame, Scan, columns, ranked};
 use super::{Sql, session_where};
 use crate::analysis::insight::{Condition, Matching, On, Op, Series, What};
-use crate::analysis::journey::{Calculator, Hit, Outcome, Stop};
+use crate::analysis::journey::{Calculator, Hit, MOST_FOUND, Outcome, Seek, Stop};
 use crate::analysis::steps::{Across, Attribution, Funnel, Order, Window};
 use crate::error::AppError;
 use crate::exempt;
@@ -40,6 +41,8 @@ pub struct Reading<'a> {
     pub stop: Option<usize>,
     /// Avec [`Attribution::Every`], une personne a une suite par valeur : combien la mémoire permet d'en suivre.
     pub tracked: usize,
+    /// Nombre dont on veut les personnes ; avec une répartition, celui de la seule valeur de `labels`.
+    pub seek: Option<Seek>,
 }
 
 impl Reading<'_> {
@@ -211,7 +214,7 @@ async fn pass(
     frame: &Frame<'_>,
     asked: &Reading<'_>,
 ) -> Result<(Vec<Vec<String>>, Calculator), AppError> {
-    let Reading { funnel, goals, labels, now, stop, tracked } = *asked;
+    let Reading { funnel, goals, labels, now, stop, tracked, seek } = *asked;
     let person = funnel.across == Across::Visitor;
     // La base ne sait pas quel chemin sera retenu : elle propose bien plus de valeurs qu'il n'en faut, et le calcul choisit.
     // Les premières se comptent en entier ; des autres, les seules entrées.
@@ -224,6 +227,7 @@ async fn pass(
     let mut calculator =
         Calculator::new(rules, !person, values, frame.buckets.starts.len(), now.timestamp_millis(), scope.exempt)
             .watching(far)
+            .seeking(seek)
             .stopping(stop);
     if frame.buckets.void.len() == frame.buckets.starts.len() {
         return Ok((labels.map(<[_]>::to_vec).unwrap_or_default(), calculator));
@@ -343,6 +347,24 @@ async fn pass(
         calculator.missing();
     }
     Ok((values, calculator))
+}
+
+/// Qui compte dans le nombre que vise `asked.seek`.
+pub async fn who(
+    client: &impl GenericClient,
+    scope: &QueryContext,
+    frame: &Frame<'_>,
+    asked: &Reading<'_>,
+) -> Result<Who, AppError> {
+    let (_, Outcome { mut found, .. }) = read(client, scope, frame, asked).await?;
+    if found.len() >= MOST_FOUND {
+        return Err(AppError::TooHeavy(
+            "Trop de monde derrière ce nombre : choisissez une période plus courte.".into(),
+        ));
+    }
+    found.sort_unstable();
+    found.dedup();
+    Ok(Who::known(found))
 }
 
 /// Où vont ceux qui s'arrêtent à une étape.

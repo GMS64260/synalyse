@@ -27,6 +27,9 @@ pub const MAX_ANY_STEPS: usize = 8;
 const EXACT: usize = 65_536;
 const EXACT_VALUE: usize = 4096;
 
+/// Visiteurs retrouvés, au plus : 8 Mio.
+pub const MOST_FOUND: usize = 1_000_000;
+
 /// Ce qui fait une suite.
 #[derive(Debug, Clone)]
 pub struct Rules {
@@ -436,6 +439,17 @@ pub struct Stop {
     pub ts: i64,
 }
 
+/// Des personnes à retrouver : celles que compte un nombre.
+#[derive(Debug, Clone, Copy)]
+pub struct Seek {
+    /// Rang de l'étape qu'elles ont franchie.
+    pub step: usize,
+    /// Et pas la suivante.
+    pub missed: bool,
+    /// Pas où elles sont entrées ; toute la période si rien n'est dit.
+    pub bucket: Option<usize>,
+}
+
 /// Ce que donne une lecture.
 #[derive(Debug, Clone)]
 pub struct Outcome {
@@ -455,6 +469,8 @@ pub struct Outcome {
     pub valued_at: Vec<u64>,
     /// Vide si aucune étape n'est choisie.
     pub stops: Vec<Stop>,
+    /// Visiteurs retrouvés, plusieurs fois peut-être ([`Calculator::seeking`]).
+    pub found: Vec<i64>,
     /// D'autres valeurs existent, qui ne sont ni montrées ni dans le reste ([`Attribution::Every`]).
     pub more: bool,
 }
@@ -481,6 +497,8 @@ pub struct Calculator {
     /// Étape dont on veut savoir qui s'y arrête.
     stop: Option<usize>,
     stops: Vec<Stop>,
+    seek: Option<Seek>,
+    found: Vec<i64>,
     more: bool,
     current: Option<(i64, bool)>,
     visitor: i64,
@@ -509,6 +527,8 @@ impl Calculator {
             valued_at: vec![0; rules.steps],
             stop: None,
             stops: Vec::new(),
+            seek: None,
+            found: Vec::new(),
             more: false,
             current: None,
             visitor: 0,
@@ -537,6 +557,12 @@ impl Calculator {
     /// Retient aussi qui s'arrête à l'étape de ce rang.
     pub fn stopping(mut self, rank: Option<usize>) -> Self {
         self.stop = rank;
+        self
+    }
+
+    /// Retient aussi qui compte dans ce nombre : de l'ensemble, ou de la première valeur d'une répartition s'il y en a une.
+    pub fn seeking(mut self, seek: Option<Seek>) -> Self {
+        self.seek = seek;
         self
     }
 
@@ -671,6 +697,7 @@ impl Calculator {
                 }
             }
         }
+        self.sought(&path, &done, line);
         let whole = self.rules.steps;
         for one in done.iter().filter(|one| one.len > 0 && !one.out) {
             for tally in self.lines(one.value, line) {
@@ -699,6 +726,26 @@ impl Calculator {
         }
         if let Some(step) = self.rules.valued(&path) {
             self.valued_at[step] += 1;
+        }
+    }
+
+    fn sought(&mut self, path: &Path, done: &[Entry], line: usize) {
+        let Some(Seek { step, missed, bucket }) = self.seek.filter(|_| self.found.len() < MOST_FOUND) else { return };
+        // Avec une même valeur du début à la fin, chaque valeur a sa propre suite.
+        let every = self.split && self.rules.attribution == Attribution::Every;
+        if line != usize::from(every) {
+            return;
+        }
+        let fits = |len: usize, value: Option<usize>| {
+            let deep = if missed { len == step + 1 } else { len > step };
+            deep && (!self.split || every || value == Some(1))
+        };
+        let counted = match bucket {
+            None => fits(path.len, self.value(path)),
+            Some(bucket) => done.iter().any(|one| one.bucket == bucket && !one.out && fits(one.len, one.value)),
+        };
+        if counted {
+            self.found.push(self.visitor);
         }
     }
 
@@ -769,6 +816,7 @@ impl Calculator {
             running: self.running,
             valued_at: self.valued_at,
             stops: self.stops,
+            found: self.found,
             more: self.more,
         }
     }

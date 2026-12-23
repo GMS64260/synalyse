@@ -53,6 +53,9 @@ export function seriesName(one, goals = [], kind = 'trends') {
   }
 }
 
+/** Une valeur d'une répartition, telle qu'elle se lit. */
+export const valueName = (labels, draft) => labels.map((text, i) => displayLabel(draft.by[i].on === 'session' ? draft.by[i].key : '', text)).join(' · ');
+
 const sumOf = (values) => values.reduce((sum, value) => sum + (value ?? 0), 0);
 const known = (value) => value !== null && value !== undefined;
 
@@ -111,7 +114,7 @@ export function viewOf(answer, draft, goals) {
     const formula = draft.formulas.find((one) => one.id === line.id);
     const base = funnel ? 'Vont au bout' : retention ? (look.chart === 'number' ? `Reviennent ${returnTime(answer, draft)}` : 'Reviennent') : lifecycle ? STAGES[line.id][0] : formula ? formula.label || formula.expr : seriesName(series, goals, answer.kind);
     // Un lien de partage peut taire toutes les valeurs d'une rétention : il ne reste que l'ensemble.
-    const label = line.rest ? 'Autres' : !line.labels.length ? 'Ensemble' : line.labels.map((text, i) => displayLabel(draft.by[i].on === 'session' ? draft.by[i].key : '', text)).join(' · ');
+    const label = line.rest ? 'Autres' : !line.labels.length ? 'Ensemble' : valueName(line.labels, draft);
     const name = !split ? base : many ? `${base} : ${label}` : label;
     const format = funnel && answer.rounded ? (value) => share(value / 100, true) : formatter(look, !formulas || Boolean(formula));
     // Sans bandeau, un zéro arrondi veut dire « moins de cinq visiteurs » ; seuls ces totaux-là sont exacts.

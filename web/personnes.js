@@ -1,0 +1,148 @@
+// Les personnes derrière un nombre d'une analyse : la fenêtre qui les liste, et ce qu'on y choisit (docs/analyses.md).
+// Un point du graphique ou une case du tableau ne fait que remplir ces choix : au clavier, on arrive au même endroit.
+
+import { STEP_NAMES, seriesName, valueName } from './answer.js';
+import { dialog } from './dialogue.js';
+import { api, count, csv, dayLabel, download, fr, h, longYear, nf, stepLabel } from './ui.js';
+
+/** Personnes lues d'un coup, à l'écran puis pour un tableur (src/api/insights.rs en permet mille). */
+const PAGE = 50;
+const FILE_PAGE = 1000;
+const FILE_PAGES = 20;
+const known = (value) => value !== null && value !== undefined;
+const seen = new Intl.DateTimeFormat('fr-FR', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+
+/** Comment se nomme un visiteur reconnu : par l'identifiant que donne le site, sinon par la fin du sien. */
+export const visitorName = (visitor) => visitor.user || `Visiteur ${visitor.id.slice(-6)}`;
+export const traitText = (traits) => Object.entries(traits).map(([key, value]) => `${key} : ${value}`).join(', ');
+
+const WHOLE = ['', 'Toute la période'];
+const steps = ({ answer }, starts = answer.axis) => starts.map((start) => [start, stepLabel(start, answer.interval).long]);
+
+/** Les choix qu'offre cette réponse : [nom, libellé, options, valeur de départ]. Le nom est celui d'un champ du point
+ *  que lit le serveur, sauf `labels`, un rang parmi `values`, et `end`, l'issue. */
+function choices(view, start) {
+  const { answer, draft, goals, lines, split } = view;
+  const values = split ? [...new Map(lines.filter((line) => !line.rest).map((line) => [line.labels.join('\0'), line.labels])).values()] : [];
+  const rank = values.findIndex((labels) => labels.join('\0') === start.labels?.join('\0'));
+  const value = values.length ? ['labels', 'Valeur', [['', 'Toutes les valeurs'], ...values.map((labels, i) => [String(i), valueName(labels, draft)])], rank < 0 ? '' : String(rank)] : null;
+  const shown = draft.series.filter((one) => answer.kind !== 'trends' || lines.some((line) => line.id === one.id));
+  const series = shown.length > 1 ? ['id', 'Série', shown.map((one) => [one.id, `${one.id}. ${seriesName(one, goals, answer.kind)}`]), start.id ?? shown[0].id] : null;
+  const list = {
+    trends: () => [series,
+      ['at', 'Date', [WHOLE, ...steps(view)], start.at ?? ''], value],
+    stickiness: () => [series, ['at', 'Présence', answer.axis.map((n) => [n, count(Number(n), ...STEP_NAMES[answer.interval])]), start.at ?? answer.axis[0]]],
+    lifecycle: () => [['id', 'Qui', lines.map((line) => [line.id, line.name]), start.id ?? lines[0].id], ['at', 'Date', [WHOLE, ...steps(view)], start.at ?? '']],
+    funnel: () => [
+      ['id', 'Étape', view.funnel.names.map((name, i) => [answer.funnel.steps[i], `${i + 1}. ${name}`]), start.id ?? answer.funnel.steps[0]],
+      ['end', 'Qui', [['', 'Tous ceux qui l’ont franchie'], ['missed', 'Ceux qui s’arrêtent là']], start.missed ? 'missed' : ''],
+      ['at', 'Date d’entrée', [WHOLE, ...steps(view)], start.at ?? ''], value],
+    retention: () => {
+      const { cohorts, done, whole, from } = view.retention;
+      const full = cohorts.findLast((_, i) => whole.sizes[i] && done[i] > from) ?? cohorts.findLast((_, i) => whole.sizes[i]) ?? cohorts[0];
+      return [
+        ['at', 'Départ', steps(view, cohorts), start.at ?? full],
+        ['step', 'Retour', [['', 'Toute la cohorte'], ...view.steps.map((step, i) => [String(from + i), step.long])], known(start.step) ? String(start.step) : ''],
+        ['end', 'Qui', [['', 'Ceux qui reviennent'], ['missed', 'Ceux qui ne reviennent pas']], start.missed ? 'missed' : ''], value];
+    },
+  }[answer.kind]();
+  return { list: list.filter(Boolean), values };
+}
+
+/** Le point demandé, d'après ce qui est choisi. */
+function pointOf({ id, at, step, end, labels }, values) {
+  return { ...(id ? { id } : {}), ...(at ? { at } : {}), ...(step ? { step: Number(step) } : {}), ...(end ? { missed: true } : {}), ...(labels ? { labels: values[Number(labels)] } : {}) };
+}
+
+const HOW = 'Une personne se reconnaît quand elle a donné son accord, ou quand elle est connectée.';
+/** Combien elles sont, en une phrase ou deux. */
+export function crowdText({ total, anonymous, detailed_from: from }) {
+  const others = anonymous ? count(anonymous, 'visiteur anonyme', 'visiteurs anonymes') : '';
+  const alone = anonymous > 1 ? 'qui ne se consultent pas un à un' : 'qui ne se consulte pas';
+  const said = total ? `${count(total, 'personne reconnue', 'personnes reconnues')}${others ? `, et ${others} ${alone}` : ''}.`
+    : others ? `Aucune personne reconnue ; ${others}, ${alone}. ${HOW}` : 'Personne ne compte dans ce nombre.';
+  return `${said}${from ? ` Avant le ${dayLabel(from, longYear)}, les visites ne sont plus détaillées : ceux d’alors n’y sont pas.` : ''}`;
+}
+
+/**
+ * Ouvre la liste des personnes. `ctx` : le cadre de app.js ; `view` : la réponse à l'écran ; `query` : sa définition ;
+ * `start` : le nombre d'où l'on vient, tel que le serveur le lit ; `file` : le nom du fichier pour un tableur.
+ */
+export function peopleDialog(ctx, view, query, start = {}, file = 'analyse') {
+  const { list, values } = choices(view, start);
+  const url = `${ctx.root}/insights/people`;
+  const body = () => ({ query, point: pointOf(Object.fromEntries(fields.map((field) => [field.name, field.disabled ? '' : field.value])), values) });
+  let request = null; let cursor = null;
+
+  const said = h('p', { class: 'crowd-said', role: 'status' });
+  const rows = h('ul', { class: 'crowd' });
+  const more = h('button', { class: 'link', type: 'button', hidden: true, onclick: () => load(true) });
+  const save = h('button', { class: 'link', type: 'button', hidden: true, text: 'Télécharger la liste (CSV)', onclick: () => toFile() });
+
+  const row = (person) => h('li', {},
+    h('a', { href: `#p/${ctx.project.id}/utilisateurs?v=${person.id}` }, h('strong', { text: visitorName(person) }), h('span', { text: traitText(person.traits) || (person.user ? '' : 'A donné son accord') })),
+    h('span', { class: 'fig', text: count(person.sessions, 'visite', 'visites') }),
+    h('span', { class: 'fig', text: `Vu le ${seen.format(new Date(person.last_seen))}` }),
+    person.recordings ? h('a', { class: 'fig', href: `#p/${ctx.project.id}/enregistrements?visiteur=${person.id}`, text: count(person.recordings, 'enregistrement', 'enregistrements') }) : null);
+
+  async function load(next = false) {
+    request?.abort();
+    const mine = request = new AbortController();
+    const held = document.activeElement === more;
+    said.classList.add('waiting');
+    if (!next) { said.textContent = 'Calcul…'; rows.replaceChildren(); cursor = null; more.hidden = save.hidden = true; }
+    try {
+      const found = await api(`${url}?limit=${PAGE}${next ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, { method: 'POST', body: body(), signal: mine.signal });
+      const from = rows.children.length;
+      said.textContent = fr(crowdText(found));
+      rows.append(...found.people.map(row));
+      cursor = found.next_cursor;
+      more.hidden = !cursor;
+      more.textContent = `Afficher ${count(Math.min(PAGE, found.total - rows.children.length), 'personne', 'personnes')} de plus`;
+      save.hidden = !found.total;
+      // Le bouton a pu disparaître : le clavier reprend à la première ligne ajoutée.
+      if (held) rows.children[from]?.querySelector('a').focus();
+    } catch (error) {
+      if (error.name === 'AbortError') return;
+      said.textContent = error.message;
+    } finally { if (request === mine) { request = null; said.classList.remove('waiting'); } }
+  }
+
+  /** Toute la liste, page après page. */
+  async function toFile() {
+    if (save.getAttribute('aria-disabled')) return;
+    save.setAttribute('aria-disabled', 'true');
+    save.textContent = 'Préparation du fichier…';
+    try {
+      const people = []; let next = null; let pages = 0;
+      const asked = body();
+      do {
+        const found = await api(`${url}?limit=${FILE_PAGE}${next ? `&cursor=${encodeURIComponent(next)}` : ''}`, { method: 'POST', body: asked });
+        people.push(...found.people); next = found.next_cursor; pages += 1;
+      } while (next && pages < FILE_PAGES);
+      const keys = [...new Set(people.flatMap((person) => Object.keys(person.traits)))].sort();
+      download(`${file}-personnes.csv`, csv([['Identifiant', 'Première visite', 'Dernière visite', 'Visites', 'Enregistrements', ...keys],
+        ...people.map((person) => [visitorName(person), person.first_seen, person.last_seen, person.sessions, person.recordings, ...keys.map((key) => person.traits[key] ?? null)])]));
+      save.textContent = next ? `Télécharger la liste (les ${nf.format(people.length)} vues le plus récemment)` : 'Télécharger la liste (CSV)';
+    } catch (error) { save.textContent = 'Télécharger la liste (CSV)'; said.textContent = error.message; } finally { save.removeAttribute('aria-disabled'); }
+  }
+
+  /** L'issue n'a pas toujours de sens : personne ne s'arrête à la dernière étape, et une cohorte entière n'en a pas. */
+  const follow = () => {
+    const named = (name) => fields.find((field) => field.name === name);
+    const end = named('end');
+    if (!end) return;
+    const off = view.retention ? !named('step').value : named('id').value === view.answer.funnel.steps.at(-1);
+    end.disabled = off;
+    end.closest('label').hidden = off;
+  };
+  const fields = list.map(([name, , options, value]) => h('select', { class: 'field', name, onchange: () => { follow(); load(); } },
+    options.map(([key, text]) => h('option', { value: key, selected: key === value, text }))));
+  const settings = h('div', { class: 'crowd-choices' }, list.map(([, label], i) => h('label', { class: 'setting' }, h('span', { text: label }), fields[i])));
+  const { box } = dialog('Les personnes derrière ce nombre', [settings, said, rows, h('div', { class: 'crowd-more' }, more, save)]);
+  box.classList.add('wide');
+  box.addEventListener('close', () => request?.abort());
+  follow();
+  load();
+  return box;
+}

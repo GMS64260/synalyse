@@ -27,6 +27,7 @@ use super::stats::project_scope;
 use crate::AppState;
 use crate::analysis::insight::{self, Property, What};
 use crate::analysis::period::{Period, Preset, Span};
+use crate::analysis::point::Point;
 use crate::audit;
 use crate::auth::Principal;
 use crate::authz::{self, Access, On, Permission, Resource, Shown};
@@ -36,6 +37,7 @@ use crate::ingest::clip;
 use crate::insights::{Answer, Plan, Settings};
 use crate::report::{self, Asked};
 use crate::share::{self, Cut};
+use crate::store::pg::behind::{Crowd, Seen};
 use crate::store::pg::catalog;
 use crate::store::pg::journeys::Next;
 use crate::store::{Filters, QueryContext};
@@ -127,6 +129,69 @@ pub struct EventCatalog {
 #[derive(Serialize, ToSchema)]
 pub struct PropertyCatalog {
     properties: Vec<catalog::Key>,
+}
+
+/// Les personnes derrière un nombre d'une analyse.
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Behind {
+    /// Définition de l'analyse.
+    query: insight::Query,
+    /// Le nombre dont on veut les personnes.
+    #[serde(default)]
+    point: Point,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct PeopleBehind {
+    /// De la plus récemment vue à la plus ancienne.
+    people: Vec<PersonBehind>,
+    /// Personnes reconnues, sur toutes les pages.
+    total: i64,
+    /// Visiteurs anonymes que compte aussi ce nombre, et personnes effacées depuis : ils ne se consultent pas un à un.
+    anonymous: i64,
+    /// Premier jour dont les visites sont encore détaillées, si la période commence avant : personne n'est connu d'avant.
+    detailed_from: Option<NaiveDate>,
+    /// Curseur de la page suivante ; null à la dernière.
+    next_cursor: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct PersonBehind {
+    /// Identifiant interne, en texte : il dépasse la précision des nombres JavaScript.
+    id: String,
+    /// Identifiant d'utilisateur donné par le site, pour une personne identifiée.
+    user: Option<String>,
+    first_seen: DateTime<Utc>,
+    last_seen: DateTime<Utc>,
+    /// Visites détaillées (une visite archivée n'y figure plus).
+    sessions: i64,
+    recordings: i64,
+    /// Propriétés de la personne.
+    traits: Value,
+}
+
+impl From<Crowd> for PeopleBehind {
+    fn from(found: Crowd) -> Self {
+        let last = found.people.last().filter(|_| found.more).map(|one| &one.person);
+        Self {
+            next_cursor: last.map(|person| Cursor::encode(List::Behind, person.last_seen, person.id)),
+            total: found.known,
+            anonymous: found.others,
+            detailed_from: found.detailed_from,
+            people: (found.people.into_iter())
+                .map(|Seen { person, sessions, recordings }| PersonBehind {
+                    id: person.id.to_string(),
+                    user: person.user,
+                    first_seen: person.first_seen,
+                    last_seen: person.last_seen,
+                    sessions,
+                    recordings,
+                    traits: person.properties,
+                })
+                .collect(),
+        }
+    }
 }
 
 /// Valeurs connues d'une propriété.
@@ -748,6 +813,53 @@ pub async fn next(
     let work: Work<Option<Next>> = Box::new(move |client| Box::pin(async move { plan.next(client, rank).await }));
     let body = state.reports.answer(&state.pool, org, asked, work).await?;
     Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
+}
+
+#[utoipa::path(
+    post,
+    path = "/projects/{project_id}/insights/people",
+    operation_id = "insights_behind",
+    tag = "analyses",
+    summary = "Les personnes derrière un nombre",
+    description = "Les personnes que compte un nombre d'une analyse : une série à une date, une étape d'un entonnoir ou \
+                   ceux qui s'y arrêtent, une case d'une rétention, une étape du cycle de vie. Les visiteurs anonymes sont \
+                   comptés, pas listés. Demande le droit de voir les personnes ; fermé sur un site mesuré sans bandeau (403).",
+    params(
+        ("project_id" = i64, Path, description = "Identifiant du projet"),
+        ("limit" = Option<i64>, Query, description = "Personnes par page, de 1 à 1 000 (50 par défaut)."),
+        ("cursor" = Option<String>, Query, description = "`next_cursor` de la page précédente."),
+        AnswerParams,
+        doc::FilterParams,
+    ),
+    request_body = Behind,
+    responses(
+        (status = 200, description = "Une page de personnes, et combien elles sont en tout.", body = PeopleBehind),
+        (status = 400, description = "Définition, nombre, période, filtre ou curseur invalide (`bad_request`).", body = ErrorBody),
+        (status = 503, description = "Calcul trop lourd (`too_heavy`), ou trop de calculs à la fois (`unavailable`).", body = ErrorBody),
+    ),
+    security(("session" = []), ("jeton" = ["read_personal"]), ("jeton" = ["admin"]))
+)]
+pub async fn behind(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(project): Path<i64>,
+    Query(mut params): Query<HashMap<String, String>>,
+    super::JsonBody(Behind { query, point }): super::JsonBody<Behind>,
+) -> Result<Response, AppError> {
+    let client = state.pool.get().await?;
+    let access =
+        authz::check(&**client, &principal, On::Project(project), Permission::ViewPeople, Resource::None).await?;
+    let query = query.checked().map_err(AppError::BadRequest)?;
+    let limit = cursor::limit(params.remove("limit").and_then(|limit| limit.parse().ok()), 50, 1000);
+    let after = match Cursor::decode(List::Behind, params.remove("cursor").as_deref())? {
+        Some(cursor) => Some((cursor.at, cursor.int_id()?)),
+        None => None,
+    };
+    let (org, plan, _) = planned(client, access, query, &params).await?;
+    let work: Work<Crowd> =
+        Box::new(move |client| Box::pin(async move { plan.people(client, &point, after, limit).await }));
+    let found = state.reports.once(&state.pool, org, work).await?;
+    Ok(Json(PeopleBehind::from(found)).into_response())
 }
 
 #[utoipa::path(

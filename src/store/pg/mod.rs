@@ -2,6 +2,7 @@
 
 pub mod archive;
 pub mod audience;
+pub mod behind;
 pub mod catalog;
 pub mod cohorts;
 pub mod erase;

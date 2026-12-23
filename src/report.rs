@@ -182,12 +182,23 @@ impl Reports {
         }
         // Elle ne connaît rien de ce qui est arrivé après cet instant.
         let read = Instant::now();
-        let report = self.begin(pool, org).await?;
-        let out = within(work(report.client())).await?;
-        report.end().await?;
+        let out = self.once(pool, org, work).await?;
         let body = Bytes::from(serde_json::to_vec(&out).expect("réponse sérialisable"));
         self.keep(asked.key, body.clone(), read, asked.settled);
         Ok(body)
+    }
+
+    /// Résultat d'un calcul qu'on ne garde pas : il nomme des personnes, et une fiche effacée n'y doit pas rester.
+    pub async fn once<T>(
+        &self,
+        pool: &Pool,
+        org: i64,
+        work: impl for<'a> FnOnce(&'a tokio_postgres::Client) -> BoxFuture<'a, Result<T, AppError>> + Send,
+    ) -> Result<T, AppError> {
+        let report = self.begin(pool, org).await?;
+        let out = within(work(report.client())).await?;
+        report.end().await?;
+        Ok(out)
     }
 
     /// Réponse à un lien public. Le calcul n'appartient pas à qui le demande : fermer la page ne l'arrête pas, et cent
@@ -239,14 +250,8 @@ impl Reports {
         work: impl for<'a> FnOnce(&'a tokio_postgres::Client) -> BoxFuture<'a, Result<T, AppError>> + Send,
     ) {
         let Ok(_place) = self.public.place.acquire().await else { return };
-        let made = async {
-            let report = self.begin(pool, org).await?;
-            let out = within(work(report.client())).await?;
-            report.end().await?;
-            Ok(Bytes::from(serde_json::to_vec(&out).expect("réponse sérialisable")))
-        };
-        let body = match made.await {
-            Ok(body) => Some(body),
+        let body = match self.once(pool, org, work).await {
+            Ok(out) => Some(Bytes::from(serde_json::to_vec(&out).expect("réponse sérialisable"))),
             // Rien n'y changera d'ici l'échéance.
             Err(AppError::TooHeavy(_) | AppError::BadRequest(_) | AppError::Closed(_)) => None,
             // Pas de place, ou une panne : le lecteur redemandera.

@@ -19,6 +19,7 @@ use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime};
 use tokio_postgres::GenericClient;
 
 use super::audience::{self, Dimension};
+use super::behind::Who;
 use super::goals::{self, Goal};
 use super::{Sql, journeys, session_where};
 use crate::analysis::insight::{self, Condition, Matching, Math, On, Op, Property, Series, What, Where};
@@ -867,6 +868,88 @@ impl Frame<'_> {
     }
 }
 
+/// Jours que lit un pas de la période, ou la période entière.
+fn days_of(scope: &QueryContext, frame: &Frame<'_>, step: Option<usize>) -> Result<DayRange, AppError> {
+    let Some(start) = step.and_then(|step| frame.buckets.starts.get(step)) else { return Ok(frame.range) };
+    let last = (frame.buckets.interval.next(*start) - Duration::minutes(1)).date();
+    let (from, to) = (start.date().max(frame.range.from), last.min(frame.range.to));
+    DayRange::new(from, to, scope.tz).ok_or_else(|| AppError::bad("Date invalide."))
+}
+
+/// Qui compte une série à ce pas, ou sur toute la période. `labels` : la valeur de la répartition ; sans elle, `frame`
+/// n'en a pas.
+pub fn who(
+    scope: &QueryContext,
+    frame: &Frame<'_>,
+    series: &Series,
+    goal: Option<&Goal>,
+    step: Option<usize>,
+    labels: &[String],
+) -> Result<Who, AppError> {
+    let mut range = days_of(scope, frame, step)?;
+    if let Some(days) = series.math.window() {
+        // Les actifs d'un pas sont ceux de la fenêtre qui finit son dernier jour.
+        let from = range.to - Duration::days(days - 1);
+        range = DayRange::new(from, range.to, scope.tz).ok_or_else(|| AppError::bad("Date invalide."))?;
+    }
+    let mut scan = Scan::new(scope, frame, &range, series, goal)?;
+    if series.math.window().is_some() {
+        scan.visits.push("s.identified".into());
+    }
+    if let Some(property) = series.property.as_ref().filter(|_| series.math.on_property()) {
+        let text = scan.text(property.on, &property.key, At::Visit)?;
+        scan.visits.push(format!("{} IS NOT NULL", number_sql(&text)));
+    }
+    if let Some(start) =
+        step.map(|step| frame.buckets.starts[step]).filter(|_| frame.buckets.interval == Interval::Hour)
+    {
+        let at = scan.step();
+        let start = scan.sql.bind(start);
+        scan.visits.push(format!("{at} = {start}::timestamp"));
+    }
+    for (one, label) in frame.by.iter().zip(labels) {
+        let (text, label) = (scan.text(one.on, &one.key, At::Visit)?, scan.sql.bind(label.clone()));
+        scan.visits.push(format!("{text} = {label}::text"));
+    }
+    let text = format!("SELECT s.actor_id AS who FROM {}", scan.source());
+    Ok(Who { sql: scan.sql, with: String::new(), text })
+}
+
+/// Qui est venu pendant ce nombre de pas de la période.
+pub fn who_stuck(
+    scope: &QueryContext,
+    frame: &Frame<'_>,
+    series: &Series,
+    goal: Option<&Goal>,
+    steps: i64,
+) -> Result<Who, AppError> {
+    let mut scan = Scan::new(scope, frame, &frame.range, series, goal)?;
+    scan.visits.push("s.identified".into());
+    let (step, steps, source) = (scan.step(), scan.sql.bind(steps), scan.source());
+    let text = format!(
+        "SELECT s.actor_id AS who FROM {source} GROUP BY s.actor_id HAVING COUNT(DISTINCT {step}) = {steps}::int8"
+    );
+    Ok(Who { sql: scan.sql, with: String::new(), text })
+}
+
+/// Qui est à cette étape de son cycle de vie, à ce pas ou à l'un de ceux de la période.
+pub fn who_lives(
+    scope: &QueryContext,
+    frame: &Frame<'_>,
+    series: &Series,
+    goal: Option<&Goal>,
+    stage: &str,
+    step: Option<usize>,
+) -> Result<Who, AppError> {
+    let Some((first, last)) = lived(frame).1 else { return Ok(Who::known(Vec::new())) };
+    let (mut sql, with) = stages(scope, frame, series, goal, first, last)?;
+    let mut text = format!("SELECT who FROM stages WHERE stage = {}::text", sql.bind(stage.to_string()));
+    if let Some(step) = step {
+        text.push_str(&format!(" AND at = {}::date", sql.bind(frame.buckets.starts[step].date())));
+    }
+    Ok(Who { sql, with, text })
+}
+
 /// Assiduité : combien de personnes reconnues sont venues pendant 1, 2, 3… pas de la période. Le total est celui
 /// des personnes.
 pub async fn stickiness(
@@ -911,17 +994,9 @@ pub struct Stages {
     pub gone: Line,
 }
 
-/// Cycle de vie des personnes reconnues. `frame` commence au début d'un pas ; la lecture remonte un pas plus tôt,
-/// sans quoi personne ne serait fidèle au premier.
-pub async fn lifecycle(
-    client: &impl GenericClient,
-    scope: &QueryContext,
-    frame: &Frame<'_>,
-    series: &Series,
-    goal: Option<&Goal>,
-) -> Result<Stages, AppError> {
-    let interval = frame.buckets.interval;
-    let previous = |day: NaiveDate| interval.start_day(day - Duration::days(1));
+/// Pas d'un cycle de vie que rien ne permet de connaître, puis le premier connu, et le dernier où l'on sait qui est parti.
+fn lived(frame: &Frame<'_>) -> (Vec<bool>, Option<(NaiveDate, NaiveDate)>) {
+    let previous = |day: NaiveDate| frame.buckets.interval.start_day(day - Duration::days(1));
     // Un pas a besoin du précédent, qui doit être entier.
     let unknown: Vec<bool> = frame
         .buckets
@@ -932,48 +1007,86 @@ pub async fn lifecycle(
             unknown || frame.kept.detail_from.is_some_and(|detailed| previous(start.date()) < detailed)
         })
         .collect();
+    let day = |rank: usize| frame.buckets.starts[rank].date();
+    // Au dernier pas, s'il est entamé, elles peuvent encore revenir.
+    let whole = unknown.len() - usize::from(cut(frame));
+    let bounds = unknown.iter().position(|unknown| !unknown).map(|first| {
+        let last = unknown[..whole].iter().rposition(|unknown| !unknown);
+        (day(first), last.map_or(previous(day(first)), day))
+    });
+    (unknown, bounds)
+}
+
+/// Vrai si le dernier pas est entamé.
+fn cut(frame: &Frame<'_>) -> bool {
+    frame.buckets.incomplete.last().is_some_and(|rank| rank + 1 == frame.buckets.starts.len())
+}
+
+/// Lectures d'un cycle de vie, à écrire après `WITH` : `stages (who, at, stage)`. La lecture remonte un pas avant
+/// `frame`, sans quoi personne ne serait fidèle au premier.
+fn stages(
+    scope: &QueryContext,
+    frame: &Frame<'_>,
+    series: &Series,
+    goal: Option<&Goal>,
+    first: NaiveDate,
+    last: NaiveDate,
+) -> Result<(Sql, String), AppError> {
+    let interval = frame.buckets.interval;
+    let early = interval.start_day(frame.range.from - Duration::days(1));
+    let start = day_start(early, scope.tz).ok_or_else(|| AppError::bad("Date invalide."))?;
+    let mut scan = Scan::new(scope, frame, &DayRange { from: early, start, ..frame.range }, series, goal)?;
+    scan.visits.push("s.identified".into());
+    let (step, source) = (scan.step(), scan.source());
+    let (project, first, last) = (scan.sql.bind(scope.id), scan.sql.bind(first), scan.sql.bind(last));
+    let unit = interval.name();
+    let next = format!("(at + interval '1 {unit}')::date");
+    let tz = scan.sql.bind(scope.tz.name().to_string());
+    // `first_seen` vient des seuls événements reconnus : une visite commencée anonyme à 23 h 50 et reconnue après minuit
+    // est active la veille de ce jour. D'où `>=` : personne n'est actif avant son premier jour autrement. `first_day` ne
+    // suit pas le site qui change de fuseau.
+    let with = format!(
+        "active AS (SELECT DISTINCT s.actor_id AS who, ({step})::date AS at FROM {source}),
+         seen AS (SELECT a.who, a.at, date_trunc('{unit}', b.first_seen AT TIME ZONE {tz}::text)::date AS born,
+                         LAG(a.at) OVER w AS earlier, LEAD(a.at) OVER w AS later
+                    FROM active a LEFT JOIN persons b ON b.project_id = {project} AND b.id = a.who
+                  WINDOW w AS (PARTITION BY a.who ORDER BY a.at)),
+         stages AS (SELECT who, at, CASE WHEN earlier = (at - interval '1 {unit}')::date THEN 'returning'
+                                         WHEN earlier IS NULL AND born >= at THEN 'new' ELSE 'back' END AS stage
+                      FROM seen WHERE at >= {first}::date
+                    UNION ALL
+                    SELECT who, {next}, 'gone' FROM seen
+                     WHERE later IS DISTINCT FROM {next} AND {next} BETWEEN {first}::date AND {last}::date)"
+    );
+    Ok((scan.sql, with))
+}
+
+/// Cycle de vie des personnes reconnues. `frame` commence au début d'un pas.
+pub async fn lifecycle(
+    client: &impl GenericClient,
+    scope: &QueryContext,
+    frame: &Frame<'_>,
+    series: &Series,
+    goal: Option<&Goal>,
+) -> Result<Stages, AppError> {
+    let (unknown, bounds) = lived(frame);
     let blank: Vec<Option<f64>> = unknown.iter().map(|unknown| (!unknown).then_some(0.0)).collect();
     let mut lines: BTreeMap<&str, Line> = ["new", "returning", "back", "gone"]
         .into_iter()
         .map(|stage| (stage, Line { values: blank.clone(), since: frame.since(false), ..Line::default() }))
         .collect();
-    let cut = frame.buckets.incomplete.last().is_some_and(|rank| rank + 1 == blank.len());
-    if let Some(last) = lines.get_mut("gone").and_then(|gone| gone.values.last_mut()).filter(|_| cut) {
+    if let Some(last) = lines.get_mut("gone").and_then(|gone| gone.values.last_mut()).filter(|_| cut(frame)) {
         *last = None;
     }
     let known = |line: &Line| line.values.iter().position(Option::is_some);
-    let day = |rank: usize| frame.buckets.starts[rank].date();
-    if let Some(first) = known(&lines["new"]) {
-        let last = lines["gone"].values.iter().rposition(Option::is_some).map_or(previous(day(first)), day);
-        let early = previous(frame.range.from);
-        let start = day_start(early, scope.tz).ok_or_else(|| AppError::bad("Date invalide."))?;
-        let mut scan = Scan::new(scope, frame, &DayRange { from: early, start, ..frame.range }, series, goal)?;
-        scan.visits.push("s.identified".into());
-        let (step, source) = (scan.step(), scan.source());
-        let (project, first, last) = (scan.sql.bind(scope.id), scan.sql.bind(day(first)), scan.sql.bind(last));
-        let unit = interval.name();
-        let next = format!("(at + interval '1 {unit}')::date");
-        let tz = scan.sql.bind(scope.tz.name().to_string());
-        // `first_seen` vient des seuls événements reconnus : une visite commencée anonyme à 23 h 50 et reconnue
-        // après minuit est active la veille de ce jour. D'où `>=` : personne n'est actif avant son premier jour
-        // autrement. `first_day` ne suit pas le site qui change de fuseau.
-        scan.sql.text = format!(
-            "WITH active AS (SELECT DISTINCT s.actor_id AS who, ({step})::date AS at FROM {source}),
-                  seen AS (SELECT a.who, a.at, date_trunc('{unit}', b.first_seen AT TIME ZONE {tz}::text)::date AS born,
-                                  LAG(a.at) OVER w AS earlier, LEAD(a.at) OVER w AS later
-                             FROM active a LEFT JOIN persons b ON b.project_id = {project} AND b.id = a.who
-                           WINDOW w AS (PARTITION BY a.who ORDER BY a.at))
-             SELECT at::timestamp, stage, COUNT(DISTINCT who) FROM (
-                 SELECT who, at, CASE WHEN earlier = (at - interval '1 {unit}')::date THEN 'returning'
-                                      WHEN earlier IS NULL AND born >= at THEN 'new' ELSE 'back' END AS stage
-                   FROM seen WHERE at >= {first}::date
-                 UNION ALL
-                 SELECT who, {next}, 'gone' FROM seen
-                  WHERE later IS DISTINCT FROM {next} AND {next} BETWEEN {first}::date AND {last}::date
-             ) stages GROUP BY GROUPING SETS ((at, stage), (stage))"
+    if let Some((first, last)) = bounds {
+        let (mut sql, with) = stages(scope, frame, series, goal, first, last)?;
+        sql.text = format!(
+            "WITH {with} SELECT at::timestamp, stage, COUNT(DISTINCT who) FROM stages
+              GROUP BY GROUPING SETS ((at, stage), (stage))"
         );
         lines.values_mut().for_each(|line| line.total = known(line).map(|_| 0.0));
-        for row in client.query(&scan.sql.text, &scan.sql.refs()).await? {
+        for row in client.query(&sql.text, &sql.refs()).await? {
             let (at, stage, people): (Option<NaiveDateTime>, String, i64) = (row.get(0), row.get(1), row.get(2));
             let Some(line) = lines.get_mut(stage.as_str()) else { continue };
             match at.map(|at| frame.buckets.rank(at)) {

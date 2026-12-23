@@ -30,6 +30,26 @@ pub async fn session_counts(
         .collect())
 }
 
+/// Nombre d'enregistrements de chaque acteur demandé.
+pub async fn recording_counts(
+    client: &impl GenericClient,
+    project: i64,
+    actors: &[i64],
+) -> Result<HashMap<i64, i64>, AppError> {
+    if actors.is_empty() {
+        return Ok(HashMap::new());
+    }
+    Ok(client
+        .query(
+            "SELECT actor_id, COUNT(*) FROM recordings WHERE project_id = $1 AND actor_id = ANY($2) GROUP BY actor_id",
+            &[&project, &actors],
+        )
+        .await?
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect())
+}
+
 /// Visite telle que la fiche d'une personne la présente.
 #[derive(Debug, Clone)]
 pub struct SessionSummary {

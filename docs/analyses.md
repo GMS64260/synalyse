@@ -9,6 +9,7 @@ Une analyse répond à une question sur un site : combien de commandes par semai
 | `GET`, `PATCH`, `DELETE …/insights/{insight_id}` | Lit, modifie (`name`, `query` ou les deux), supprime |
 | `GET …/insights/{insight_id}/report` | Calcule une analyse enregistrée |
 | `POST …/insights/next?step=B` | Où vont ensuite ceux qui s'arrêtent à une étape d'un [entonnoir](#entonnoirs) |
+| `POST …/insights/people` | [Les personnes](#les-personnes-derrière-un-nombre) que compte un nombre d'une analyse |
 | `GET …/insights/catalog/events`, `…/properties`, `…/values` | Noms d'événements, de propriétés et valeurs que le site a envoyés, pour construire une définition |
 
 ## Cinq sortes d'analyse
@@ -176,6 +177,29 @@ La première série est le **départ**, la seconde le **retour**, chacune avec s
 **Le premier de toujours** se cherche dans ce que le site garde encore. Quand le départ est n'importe quelle visite, il est écrit sur la fiche de chacun, et reste juste après l'effacement du détail. Pour un geste précis, qui l'a fait avant `detail_from` passe pour nouveau.
 
 La route `/retention` reste servie, inchangée ; l'interface ne montre que les analyses.
+
+## Les personnes derrière un nombre
+
+    POST /api/v1/projects/{id}/insights/people?limit=50
+    { "query": { "kind": "funnel", "series": [{ "page": "/panier" }, { "events": ["Commande"] }], "period": "30d" },
+      "point": { "id": "A", "missed": true } }
+
+`query` est une définition d'analyse ; `point` dit lequel de ses nombres on ouvre, avec les mots de la réponse :
+
+| Analyse | `id` | `at` | Autres |
+|---|---|---|---|
+| Tendances | la série, pas un calcul | un pas de `axis`, ou toute la période | `labels` |
+| Assiduité | la série | le nombre de pas, obligatoire | |
+| Cycle de vie | `new`, `returning`, `back`, `gone` | un pas, ou toute la période | |
+| Entonnoir | l'étape | le pas de l'entrée, ou toute la période | `labels` ; `missed` : ceux qui s'arrêtent là |
+| Rétention | | une cohorte, obligatoire | `labels` ; `step` : les pas depuis le départ ; `missed` : ceux qui ne reviennent pas à ce pas |
+
+- `people` va de la personne vue le plus récemment à la plus ancienne, avec ses propriétés, ses visites et ses enregistrements ; `next_cursor` donne la suite, jusqu'à mille à la fois.
+- `total` compte les personnes reconnues de toutes les pages. `anonymous` compte les visiteurs que ce nombre réunit aussi et qui ne se consultent pas un à un : les anonymes, dont l'empreinte change chaque jour, et les personnes effacées depuis.
+- `detailed_from` est donné quand la période commence avant le premier jour encore détaillé : qui n'est venu qu'avant n'y est pas.
+- La liste se recalcule à chaque lecture et ne reste pas en mémoire. Elle demande le droit de voir les personnes, n'est jamais montrée par un lien de partage, et reste fermée sur un site mesuré sans bandeau.
+
+À l'écran, « Voir les personnes » ouvre cette liste sous une analyse ; un point du graphique, une case de cohorte ou « Voir qui s'arrête là » l'ouvrent déjà réglée.
 
 ## Ce que disent les nombres
 

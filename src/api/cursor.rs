@@ -22,6 +22,8 @@ use crate::error::AppError;
 pub enum List {
     /// Personnes d'un projet, par dernière visite.
     Visitors,
+    /// Personnes derrière un nombre d'une analyse, par dernière visite.
+    Behind,
     /// Fil d'une personne, par instant de l'événement.
     Feed,
     /// Enregistrements d'un projet, par début.
@@ -42,6 +44,7 @@ impl List {
     fn tag(self) -> &'static str {
         match self {
             Self::Visitors => "v",
+            Self::Behind => "b",
             Self::Feed => "f",
             Self::Recordings => "r",
             Self::Audit => "a",

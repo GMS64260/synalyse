@@ -16,14 +16,16 @@ use utoipa::ToSchema;
 use crate::analysis::formula::Formula;
 use crate::analysis::insight::{self, Condition, Query, What, letters};
 use crate::analysis::interval::{Buckets, Interval};
-use crate::analysis::journey::{self, Outcome};
+use crate::analysis::journey::{self, Outcome, Seek};
 use crate::analysis::period::{self, Period, Span};
+use crate::analysis::point::Point;
 use crate::analysis::retention::{self, Grid, Retention, Table};
 use crate::analysis::spread::Bin;
 use crate::analysis::steps::{Across, Attribution, Funnel, FunnelChart, Order, Window};
 use crate::error::AppError;
 use crate::exempt;
 use crate::report;
+use crate::store::pg::behind::{self, Crowd, Who};
 use crate::store::pg::cohorts::{self, Cohorts};
 use crate::store::pg::goals::{self, Goal};
 use crate::store::pg::journeys::{self, Next, Reading};
@@ -762,7 +764,7 @@ impl Plan {
 
     async fn lifecycle(&self, client: &impl GenericClient, kept: Kept) -> Result<Answer, AppError> {
         // Des pas entiers : une personne venue la veille d'une période qui commence un mercredi n'est pas partie.
-        let span = Span { from: self.interval.start_day(self.span.from), ..self.span };
+        let span = self.begun();
         let frame = self.frame(self.range(span)?, self.buckets(span), kept);
         let mut answer = self.answer(&frame);
         let goal = self.goals.first().and_then(Option::as_ref);
@@ -778,21 +780,120 @@ impl Plan {
 }
 
 impl Plan {
+    /// Les personnes que compte ce nombre de la réponse, de la plus récemment vue à la plus ancienne, après `after`.
+    pub async fn people(
+        &self,
+        client: &impl GenericClient,
+        point: &Point,
+        after: Option<(DateTime<Utc>, i64)>,
+        limit: i64,
+    ) -> Result<Crowd, AppError> {
+        // Le droit de voir les personnes est déjà fermé dans ce mode.
+        if self.scope.exempt {
+            return Err(exempt::closed("les personnes n'y sont pas suivies."));
+        }
+        let kept = trends::kept(client, &self.scope).await?;
+        let who = self.who(client, point, kept).await?;
+        let found = behind::read(client, self.scope.id, who, after, limit).await?;
+        Ok(Crowd { detailed_from: kept.detail_from.filter(|first| *first > self.span.from), ..found })
+    }
+
+    async fn who(&self, client: &impl GenericClient, point: &Point, kept: Kept) -> Result<Who, AppError> {
+        let labels = point.labels.as_deref().unwrap_or_default();
+        let by = self.query.split().0;
+        if !labels.is_empty() && labels.len() != by.len() {
+            return Err(AppError::bad("« labels » attendu : une valeur par critère de la répartition."));
+        }
+        // Sans valeur choisie, la répartition ne compte pas.
+        let framed = |span: Span| -> Result<Frame<'_>, AppError> {
+            let frame = self.frame(self.range(span)?, self.buckets(span), kept);
+            Ok(if labels.is_empty() { Frame { by: &[], ..frame } } else { frame })
+        };
+        let frame = framed(self.span)?;
+        let step = |frame: &Frame<'_>| match &point.at {
+            None => Ok(None),
+            Some(at) => (frame.buckets.labels().iter().position(|label| label == at).map(Some))
+                .ok_or_else(|| AppError::bad("« at » attendu : le début d'un pas de l'analyse.")),
+        };
+        // Un pas à venir, effacé ou d'avant la mesure n'a personne.
+        let empty = |frame: &Frame<'_>, step: usize| frame.unknown(false)[step];
+        let nobody = || Ok(Who::known(Vec::new()));
+        let rank = |what: &str| match &point.id {
+            None => Ok(0),
+            Some(id) => (self.query.series().iter().position(|one| one.id == *id))
+                .ok_or_else(|| AppError::bad(format!("« id » attendu : la lettre d'une {what}."))),
+        };
+        let goal = |rank: usize| self.goals.get(rank).and_then(Option::as_ref);
+        let scope = &self.scope;
+        match &self.query {
+            Query::Trends(one) => {
+                let (rank, step) = (rank("série")?, step(&frame)?);
+                if step.is_some_and(|step| empty(&frame, step)) {
+                    return nobody();
+                }
+                trends::who(scope, &frame, &one.series[rank], goal(rank), step, labels)
+            }
+            Query::Stickiness(one) => {
+                let rank = rank("série")?;
+                let steps = (point.at.as_deref().and_then(|at| at.parse().ok()))
+                    .filter(|steps| (1..=frame.buckets.starts.len() as i64).contains(steps))
+                    .ok_or_else(|| AppError::bad("« at » attendu : un nombre de pas, à partir de 1."))?;
+                trends::who_stuck(scope, &frame, &one.series[rank], goal(rank), steps)
+            }
+            Query::Lifecycle(_) => {
+                let frame = framed(self.begun())?;
+                let stage = (point.id.as_deref())
+                    .filter(|id| ["new", "returning", "back", "gone"].contains(id))
+                    .ok_or_else(|| AppError::bad("« id » attendu : new, returning, back ou gone."))?;
+                trends::who_lives(scope, &frame, &self.query.series()[0], goal(0), stage, step(&frame)?)
+            }
+            Query::Funnel(funnel) => {
+                let seek = Seek { step: rank("étape")?, missed: point.missed, bucket: step(&frame)? };
+                if seek.bucket.is_some_and(|step| empty(&frame, step)) {
+                    return nobody();
+                }
+                let only = [labels.to_vec()];
+                let labels = (!labels.is_empty()).then_some(&only[..]);
+                let asked = Reading { labels, seek: Some(seek), ..self.reading(funnel) };
+                journeys::who(client, scope, &frame, &asked).await
+            }
+            Query::Retention(retention) => {
+                let frame = framed(self.whole())?;
+                let cohort = step(&frame)?
+                    .ok_or_else(|| AppError::bad("« at » attendu : le début d'une cohorte de la rétention."))?;
+                if point.step.is_some_and(|step| step as usize > retention.columns()) {
+                    return Err(AppError::bad("« step » attendu : un pas que montre la rétention."));
+                }
+                if empty(&frame, cohort) {
+                    return nobody();
+                }
+                let grid = self.grid(retention, frame.unknown(false));
+                let asked = cohorts::Asked { grid: &grid, retention, goals: &self.goals, now: self.now };
+                cohorts::who(scope, &frame, &asked, (cohort, point.step, point.missed), labels)
+            }
+        }
+    }
+
+    /// Ce que demande un entonnoir, sans rien de particulier.
+    fn reading<'a>(&'a self, funnel: &'a Funnel) -> Reading<'a> {
+        let (goals, now, tracked) = (&self.goals[..], self.now, self.tracked());
+        Reading { funnel, goals, labels: None, now, stop: None, tracked, seek: None }
+    }
+
     /// Où vont ceux qui s'arrêtent à l'étape de ce rang ; null si la définition n'est pas un entonnoir.
     pub async fn next(&self, client: &impl GenericClient, rank: usize) -> Result<Option<Next>, AppError> {
         let Query::Funnel(funnel) = &self.query else { return Ok(None) };
         let kept = trends::kept(client, &self.scope).await?;
         // Sans sa répartition : la question porte sur l'ensemble.
         let frame = Frame { by: &[], ..self.frame(self.range(self.span)?, self.buckets(self.span), kept) };
-        let asked = Reading { funnel, goals: &self.goals, labels: None, now: self.now, stop: Some(rank), tracked: 0 };
+        let asked = Reading { stop: Some(rank), ..self.reading(funnel) };
         journeys::next(client, &self.scope, &frame, &asked).await.map(Some)
     }
 
     async fn funnel(&self, client: &impl GenericClient, funnel: &Funnel, kept: Kept) -> Result<Answer, AppError> {
         let range = self.range(self.span)?;
         let frame = self.frame(range, self.buckets(self.span), kept);
-        let tracked = self.tracked();
-        let mut asked = Reading { funnel, goals: &self.goals, labels: None, now: self.now, stop: None, tracked };
+        let mut asked = self.reading(funnel);
         let (labels, current) = journeys::read(client, &self.scope, &frame, &asked).await?;
         let mut answer = self.answer(&frame);
         // Qui est entré il y a peu a encore le temps d'aboutir : le taux de ces pas va monter.
@@ -895,13 +996,18 @@ impl Plan {
 }
 
 impl Plan {
+    /// La période, depuis le début de son premier pas.
+    fn begun(&self) -> Span {
+        Span { from: self.interval.start_day(self.span.from), ..self.span }
+    }
+
     /// Des pas entiers : la première cohorte commence avec le sien, et la dernière va au bout du sien, sans dépasser le
     /// jour de la lecture.
     fn whole(&self) -> Span {
         let start = self.interval.start(self.span.to.and_time(chrono::NaiveTime::MIN));
         let last = (self.interval.next(start) - Duration::days(1)).date();
         let read = (self.now - Duration::seconds(1)).with_timezone(&self.scope.tz).date_naive();
-        Span { from: self.interval.start_day(self.span.from), to: last.min(read).max(self.span.to) }
+        Span { to: last.min(read).max(self.span.to), ..self.begun() }
     }
 
     /// Les cohortes de la période, et les pas qui les suivent. `unknown` : celles dont on ne sait rien.
@@ -922,7 +1028,8 @@ impl Plan {
         let span = self.whole();
         let frame = self.frame(self.range(span)?, self.buckets(span), kept);
         let grid = self.grid(retention, frame.unknown(false));
-        let read = cohorts::read(client, &self.scope, &frame, &grid, retention, &self.goals, self.now).await?;
+        let asked = cohorts::Asked { grid: &grid, retention, goals: &self.goals, now: self.now };
+        let read = cohorts::read(client, &self.scope, &frame, &asked).await?;
         let Cohorts { labels, values, rest, unknown } = read;
         let mut whole = rest.clone();
         values.iter().for_each(|one| whole.add(one));

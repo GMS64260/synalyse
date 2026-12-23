@@ -264,6 +264,22 @@ pub async fn get(client: &impl GenericClient, project: i64, id: i64) -> Result<O
         .map(person))
 }
 
+/// Fiches de ces personnes, de la plus récemment vue à la plus ancienne.
+pub async fn several(client: &impl GenericClient, project: i64, ids: &[i64]) -> Result<Vec<Person>, AppError> {
+    Ok(client
+        .query(
+            &format!(
+                "SELECT {COLUMNS} FROM persons p WHERE p.project_id = $1 AND p.id = ANY($2) AND p.deleted_at IS NULL
+                  ORDER BY p.last_seen DESC, p.id"
+            ),
+            &[&project, &ids],
+        )
+        .await?
+        .iter()
+        .map(person)
+        .collect())
+}
+
 /// Premier jour de chaque personne arrivée pendant la période (cohortes de rétention).
 pub async fn first_days(
     client: &impl GenericClient,

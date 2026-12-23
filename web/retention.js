@@ -80,7 +80,7 @@ function cellOf(row, cohort, column, { answer, draft, retention }) {
   if (!known(value)) return h('td', { class: 'cell pending' }, h('span', { class: 'sr-only', text: known(row.sizes[cohort]) ? 'Pas encore commencé' : retention.said(row, cohort) ? 'Non montré' : 'Inconnu' }));
   const found = partOf(row, cohort, column, draft.against);
   const running = column >= retention.done[cohort];
-  const cell = h('td', { class: `cell${running ? ' running' : ''}`, title: fr(`${nf.format(value)} sur ${nf.format(found?.among ?? 0)}${running ? ` : ${STEP_NAMES[answer.interval][0]} en cours` : ''}`) },
+  const cell = h('td', { class: `cell${running ? ' running' : ''}`, 'data-cohort': cohort, 'data-step': column, title: fr(`${nf.format(value)} sur ${nf.format(found?.among ?? 0)}${running ? ` : ${STEP_NAMES[answer.interval][0]} en cours` : ''}`) },
     found ? share(found.part) : '–', running ? h('span', { class: 'sr-only', text: ', en cours' }) : null);
   if (!running) shade(cell, found?.part ?? 0);
   return cell;
@@ -100,7 +100,7 @@ const heads = (first, view) => h('tr', {}, h('th', { scope: 'col', text: first }
 /** Une ligne par cohorte, une case par pas. */
 function cohortsOf(view, row) {
   const { retention, answer, steps } = view;
-  const body = h('tbody', {}, h('tr', { class: 'mean-row', title: 'Part moyenne' }, h('th', { scope: 'row' }, 'Tous les départs', h('span', { class: 'sr-only', text: ', en moyenne' })), h('td', { class: 'num', text: nf.format(row.people) }), rateCells(row.rates)));
+  const body = h('tbody', { 'data-line': retention.rows.indexOf(row) }, h('tr', { class: 'mean-row', title: 'Part moyenne' }, h('th', { scope: 'row' }, 'Tous les départs', h('span', { class: 'sr-only', text: ', en moyenne' })), h('td', { class: 'num', text: nf.format(row.people) }), rateCells(row.rates)));
   const more = h('button', { class: 'link', type: 'button', onclick: () => further(body, fill) });
   const fill = () => {
     const from = body.children.length - 1;
@@ -109,7 +109,7 @@ function cohortsOf(view, row) {
       const size = row.sizes[cohort];
       const label = stepLabel(start, answer.interval);
       return h('tr', {}, h('th', { scope: 'row', title: label.long, text: answer.interval === 'month' ? label.long : label.short }),
-        h('td', { class: 'num', text: known(size) ? nf.format(size) : retention.said(row, cohort) ?? '—' }),
+        h('td', { class: 'num', ...(size ? { 'data-cohort': cohort } : {}), text: known(size) ? nf.format(size) : retention.said(row, cohort) ?? '—' }),
         steps.map((_, n) => cellOf(row, cohort, retention.from + n, view)));
     }));
     const left = retention.cohorts.length + 1 - body.children.length;
@@ -132,6 +132,14 @@ export function retentionTable(view) {
   return h('div', {}, frame('Part moyenne de ceux qui reviennent, valeur par valeur', heads('Valeur', view),
     h('tbody', {}, rows.map((row) => h('tr', {}, h('th', { scope: 'row' }, h('span', {}, known(row.color) ? h('i', { class: `swatch c${row.color}` }) : null, row.name)), h('td', { class: 'num', text: nf.format(row.people) }), rateCells(row.rates))))),
   choice, box);
+}
+
+/** Le nombre que montre la case touchée, tel que le lit personnes.js ; null ailleurs. */
+export function retentionPoint({ retention }, target) {
+  const cell = target.closest('[data-cohort]');
+  if (!cell) return null;
+  const { labels, whole } = retention.rows[Number(cell.closest('[data-line]').dataset.line)];
+  return { at: retention.cohorts[Number(cell.dataset.cohort)], ...(known(cell.dataset.step) ? { step: Number(cell.dataset.step) } : {}), ...(whole ? {} : { labels }) };
 }
 
 /** Pour un tableur : combien partent et combien reviennent, cohorte par cohorte, puis la moyenne. */

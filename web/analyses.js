@@ -16,7 +16,8 @@ import { shareDialog } from './liens.js';
 import { savedList, signature } from './liste.js';
 import { funnelsFor, retentionsFor } from './modeles.js';
 import { noteBook, noteLinks, readNotes } from './notes.js';
-import { USUAL_STEPS, returns } from './retention.js';
+import { peopleDialog } from './personnes.js';
+import { USUAL_STEPS, retentionPoint, returns } from './retention.js';
 import { api, count, cut, dateRange, daysBetween, download, fileName, fr, h, packed, todayIn, typedDates, unpacked } from './ui.js';
 
 const KINDS = [['trends', 'Tendances : un chiffre qui évolue'], ['stickiness', 'Assiduité : combien de fois chacun est venu'], ['lifecycle', 'Cycle de vie : qui arrive, qui part'], ['funnel', 'Entonnoir : où l’on s’arrête en chemin'], ['retention', 'Rétention : qui revient après une première fois']];
@@ -180,6 +181,8 @@ async function listScreen(ctx, body, goals, kind) {
 function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = null, focus = null, after = {} }) {
   const { root } = ctx;
   const { canWrite } = access;
+  // Un accès du support sans les personnes ne les voit nulle part ; la mesure sans bandeau n'en suit aucune.
+  const seesPeople = !exempt && (!ctx.project.support || ctx.project.support.personal_data);
   const known = catalogue(ctx);
   let reference = saved ? canonical(saved.query) : null;
   let name = saved?.name ?? '';
@@ -430,17 +433,31 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
           ask.remove();
         } catch (error) { said.textContent = error.message; asking = false; }
       } });
-      return [ask, ' ', said];
+      return [ask, ' ', crowd ? h('button', { class: 'link', type: 'button', text: fr('Voir qui s’arrête là'), 'aria-label': fr(`Voir qui s’arrête à l’étape ${rank + 1}`), onclick: () => crowd({ id: on.funnel.steps[rank], missed: true }) }) : null, ' ', said].filter(Boolean);
     };
-    const chart = chartOf(view, titleOf(source, goals), { after: exempt ? null : after, marks, open: (some) => readNotes(book, some, { done: remark }), read: (step) => { lastRead = step; } });
+    /** Les personnes derrière un nombre de cette réponse. */
+    const crowd = seesPeople ? (point) => peopleDialog(ctx, view, queryOf(source).query, point, fileName(name.trim() || titleOf(source, goals)) || 'analyse') : null;
+    /** Le nombre que montre ce point du graphique. */
+    const pointAt = (step, line) => {
+      if (view.retention) return { step: step + view.retention.from, ...(line?.labels.length ? { labels: line.labels } : {}) };
+      const own = line && !line.formula && !line.rest && !view.funnel ? { id: line.id } : {};
+      return { ...own, ...(step === null ? {} : { at: answer.axis[step] }), ...(line?.labels.length ? { labels: line.labels } : {}) };
+    };
+    const chart = chartOf(view, titleOf(source, goals), { after: exempt ? null : after, marks, open: (some) => readNotes(book, some, { done: remark }), read: (step) => { lastRead = step; }, pick: crowd ? (step, line) => crowd(pointAt(step, line)) : null });
     const day = () => (lastRead === null ? todayIn(ctx.project.timezone) : answer.axis[lastRead].slice(0, 10));
     // Les notes sont datées : un axe qui ne suit pas les dates n'en montre aucune.
     const dated = Boolean(chart?.querySelector('.plot')) && !['retention', 'stickiness'].includes(answer.kind);
     const read = notes(view);
+    const table = summaryTable(view);
+    if (crowd && view.retention && table) {
+      table.classList.add('pickable');
+      table.addEventListener('click', (event) => { const point = retentionPoint(view, event.target); if (point) crowd(point); });
+    }
     present(
       draft.look.chart === 'number' ? null : figures(view), chart,
       h('p', { class: 'hint pad', text: legendText(view) }),
-      summaryTable(view), detailTable(view),
+      crowd ? h('div', { class: 'row-actions crowd-open' }, h('button', { class: 'btn quiet', type: 'button', name: 'personnes', text: 'Voir les personnes', onclick: () => crowd(lastRead === null || view.look.chart === 'table' ? {} : pointAt(lastRead, null)) })) : null,
+      table, detailTable(view),
       read.length ? h('ul', { class: 'notes' }, read.map((text) => h('li', { text }))) : null,
       h('p', { class: 'hint pad' }, `Calculé à ${new Intl.DateTimeFormat('fr-FR', { hour: '2-digit', minute: '2-digit' }).format(new Date(answer.computed_at))}. `,
         h('button', { class: 'link', type: 'button', name: 'refaire', text: 'Refaire le calcul', onclick: () => compute(true) }), dated ? noteLinks(book, { day, insight: saved?.id, done: remark }) : null),

@@ -158,6 +158,8 @@ a.metric:hover .label { color: var(--encre); }
 .chart { padding: 16px 12px 10px; position: relative; }
 /* Le doigt lit la courbe de gauche à droite ; de haut en bas, il fait défiler la page, et deux doigts l'agrandissent. */
 .chart .plot { position: relative; min-height: 210px; touch-action: pan-y pinch-zoom; cursor: crosshair; }
+.chart .plot.pickable, .pickable [data-cohort] { cursor: pointer; }
+.pickable [data-cohort]:hover { outline: 2px solid var(--encre); outline-offset: -2px; }
 .chart svg { display: block; overflow: visible; }
 .chart .grid { stroke: var(--schiste); stroke-width: 1; }
 .chart .grid.zero { stroke: var(--granit); opacity: 0.55; }
@@ -727,6 +729,20 @@ div.rec:hover { background: none; }
 
 /* ——— Fenêtres et menus ——— */
 .dialog { border: 1px solid var(--schiste); border-radius: var(--rayon); background: var(--surface); color: var(--encre); box-shadow: var(--ombre); padding: 0; width: min(560px, calc(100vw - 32px)); max-height: min(88vh, 860px); overflow-y: auto; overscroll-behavior: contain; }
+.dialog.wide { width: min(760px, calc(100vw - 32px)); }
+.crowd-choices { display: flex; flex-wrap: wrap; gap: 10px 12px; }
+.crowd-choices .setting { flex: 1 1 180px; }
+.crowd-said { margin: 0; min-height: 1.5em; }
+.crowd-said.waiting { color: var(--granit); }
+.crowd { list-style: none; margin: 0; padding: 0; }
+.crowd:empty { display: none; }
+.crowd li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; gap: 2px 16px; align-items: baseline; padding: 9px 0; border-top: 1px solid var(--schiste); }
+.crowd li > a:first-child { display: grid; min-width: 0; color: var(--encre); text-decoration: none; }
+.crowd li > a:first-child strong { text-decoration: underline; text-decoration-color: var(--terre); text-underline-offset: 3px; }
+.crowd li > a:first-child :is(strong, span) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.crowd li > a:first-child span, .crowd .fig { color: var(--granit); font-size: 14px; }
+.crowd-more { display: flex; flex-wrap: wrap; gap: 4px 18px; }
+.crowd-open { padding: 0 20px 12px; }
 .dialog::backdrop { background: rgba(15, 21, 30, 0.45); }
 .dialog-form { margin: 0; padding: 22px 24px; grid-template-columns: minmax(0, 1fr); }
 .dialog h2 { font-size: 20px; letter-spacing: -0.02em; line-height: 1.25; overflow-wrap: anywhere; }
@@ -842,6 +858,8 @@ textarea.field { font: inherit; line-height: 1.5; resize: vertical; padding: 10p
   .tile.w4 { grid-column: 1 / -1; }
 }
 @media (max-width: 600px) {
+  .crowd li { display: flex; flex-wrap: wrap; }
+  .crowd li > a:first-child { flex: 1 1 100%; }
   .tiles { grid-template-columns: minmax(0, 1fr); }
   .tile, .tile.w2, .tile.w4, .tile.w6 { grid-column: 1; }
   .board-bar { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -852,6 +870,7 @@ textarea.field { font: inherit; line-height: 1.5; resize: vertical; padding: 10p
   .tile-tools summary, .group-head summary { min-width: 44px; min-height: 44px; }
   .menu-items a, .menu-items button { padding-block: 12px; }
   .board-filters .btn, .board-view .link, .models .link, .picks .check, .dialog .link { min-height: 44px; }
+  .crowd li > a { min-height: 44px; align-content: center; }
   .board-tabs a { min-height: 44px; display: inline-flex; align-items: center; }
   .chip button { width: 32px; height: 32px; }
   .dialog .check input, .board-adds .check input { width: 22px; height: 22px; }

@@ -8,6 +8,7 @@ import { KIND_NAMES } from './definition.js';
 import { CHANNELS, DEVICES, FILTER_NAMES, PERIODS, displayLabel, eventLabel } from './labels.js';
 import { siteShares } from './liens.js';
 import { noteBook, noteLinks, readNotes } from './notes.js';
+import { traitText, visitorName } from './personnes.js';
 import { renderDashboards } from './tableaux.js';
 import {
   addDays, api, change, count, cut, dateRange, dayLabel, daysBetween, duration, h, nf, pf, share, stepLabel, svg, todayIn, validDay,
@@ -973,8 +974,6 @@ function drawPaths(container, data, onPick) {
 
 // ——— Utilisateurs ———
 
-const visitorName = (visitor) => visitor.user || `Visiteur ${visitor.id.slice(-6)}`;
-const traitText = (traits) => Object.entries(traits).map(([key, value]) => `${key} : ${value}`).join(', ');
 
 async function renderPeople(project, params) {
   const ctx = shell(project, params, 'utilisateurs', { dated: false });

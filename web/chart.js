@@ -100,7 +100,7 @@ function barPath(left, width, foot, head) {
  */
 export function timeChart({
   steps, series, kind = 'line', goals = [], format = nf.format, axis = axisNumber, whole = true, written = false, height = null,
-  marks = [], open = null, read = null, label, previousLabel = 'Période précédente',
+  marks = [], open = null, read = null, pick = null, label, previousLabel = 'Période précédente',
   say = (value) => (value === null || value === undefined ? '—' : format(value)),
 }) {
   const hidden = new Set();
@@ -108,7 +108,7 @@ export function timeChart({
   const bars = kind === 'bars' || kind === 'stacked';
   const noted = new Map(marks.map(({ step, notes }) => [step, notes.map((note) => note.text)]));
   // Un curseur (« slider ») reçoit les flèches même d'un lecteur d'écran, qui en garde l'usage sur un simple groupe.
-  const plot = h('div', { class: 'plot', tabindex: '0', role: 'slider', 'aria-label': `${label}, valeur par valeur`,
+  const plot = h('div', { class: pick ? 'plot pickable' : 'plot', tabindex: '0', role: 'slider', 'aria-label': `${label}, valeur par valeur${pick ? '. Entrée montre les personnes' : ''}`,
     'aria-valuemin': 1, 'aria-valuemax': steps.length, 'aria-valuenow': steps.length, 'aria-valuetext': phrase(steps.length - 1, series) });
   const tip = h('div', { class: 'tip', 'aria-hidden': 'true', hidden: true });
   const pins = marks.length ? h('div', { class: 'pins', role: 'group', 'aria-label': 'Notes' }) : null;
@@ -125,7 +125,7 @@ export function timeChart({
   function draw() {
     const shown = series.filter((s) => !hidden.has(s));
     const piled = kind === 'stacked' || (kind === 'area' && shown.length > 1) ? stacked(shown.map((s) => s.values)) : null;
-    let min = 0; let max = 0;
+    let min = 0; let max = 0; let columns = null;
     const seen = (value) => { if (Number.isFinite(value)) { min = Math.min(min, value); max = Math.max(max, value); } };
     goals.forEach((goal) => seen(goal.value));
     (piled ? piled.flat(2) : shown.flatMap((s) => s.values)).forEach(seen);
@@ -169,6 +169,7 @@ export function timeChart({
       const gap = band > 6 ? 2 : 0;
       const size = Math.max(1, Math.min(24, (band * 0.72 - gap * (count - 1)) / count));
       const start = (i) => x(i) - (size * count + gap * (count - 1)) / 2;
+      columns = { start, width: size + gap };
       shown.forEach((s, rank) => {
         const group = svg('g', { class: `bar c${s.color}` });
         s.values.forEach((value, i) => {
@@ -240,7 +241,7 @@ export function timeChart({
     });
     pin(x, left, right);
     plot.replaceChildren(root);
-    scene = { shown, x, y, band, left, right, W, cursor, dots };
+    scene = { shown, x, y, band, left, right, W, cursor, dots, piled, columns };
     if (at !== null) show(at);
   }
 
@@ -302,6 +303,18 @@ export function timeChart({
     const px = event.clientX - plot.getBoundingClientRect().left - left;
     return bars ? Math.floor(px / band) : Math.round((px / (right - left)) * (steps.length - 1));
   };
+  /** La courbe, la barre ou la part que vise la souris. */
+  const aimed = (event) => {
+    const { shown, y, piled, columns, dots } = scene;
+    const box = plot.getBoundingClientRect();
+    const [px, py] = [event.clientX - box.left, event.clientY - box.top];
+    if (piled) return shown.find((_, rank) => { const [low, high] = piled[rank][at] ?? []; return py <= Math.max(y(low), y(high)) && py >= Math.min(y(low), y(high)); });
+    if (columns) return shown[Math.floor((px - columns.start(at)) / columns.width)];
+    const far = dots.map(({ tops }) => (given(tops[at]) ? Math.abs(y(tops[at]) - py) : Infinity));
+    return shown[far.indexOf(Math.min(...far))];
+  };
+  // Un doigt choisit d'abord la valeur à lire ; seule la souris, qui l'a déjà sous elle, ouvre la suite.
+  if (pick) plot.addEventListener('click', (event) => { if (scene && at !== null && event.pointerType !== 'touch') pick(at, aimed(event)?.line ?? null); });
   plot.addEventListener('pointermove', (event) => scene && show(nearest(event)));
   plot.addEventListener('pointerdown', (event) => scene && show(nearest(event)));
   // Le doigt qui se lève n'efface pas la valeur qu'il vient de choisir.
@@ -312,6 +325,7 @@ export function timeChart({
     const before = (at ?? last + 1) - 1; const after = (at ?? last - 1) + 1;
     const move = { ArrowLeft: before, ArrowDown: before, ArrowRight: after, ArrowUp: after, Home: 0, End: last }[event.key];
     if (event.key === 'Escape') hide();
+    if (event.key === 'Enter' && pick) { event.preventDefault(); pick(at ?? last, null); }
     if (move === undefined) return;
     event.preventDefault();
     show(move);

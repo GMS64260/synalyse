@@ -19,7 +19,9 @@ const DEFAULT_WINDOW: Window = Window { n: 14, unit: Unit::Day };
 #[serde(deny_unknown_fields)]
 #[schema(as = InsightFunnel)]
 pub struct Funnel {
-    /// Étapes, dans l'ordre : de 2 à 12, ou à 8 quand l'ordre ne compte pas. `math` et `property` n'y ont pas de sens.
+    /// Étapes, dans l'ordre : de 2 à 12, ou à 8 quand l'ordre ne compte pas. `property` n'y a pas de sens, et `math` ne
+    /// peut y être que `first_ever` : l'étape demande alors de le faire pour la première fois de toujours, et seules les
+    /// personnes reconnues la franchissent.
     pub series: Vec<Series>,
     #[serde(default)]
     pub across: Across,
@@ -207,7 +209,7 @@ impl Funnel {
         named(series.iter_mut().map(|one| &mut one.id).collect(), ('A'..='Z').map(String::from))?;
         let step = |(rank, one): (usize, Series)| {
             let name = format!("Étape {}", rank + 1);
-            one.checked().and_then(Series::plain).map_err(|why| renamed(why, &name))
+            one.checked().and_then(Series::step).map_err(|why| renamed(why, &name))
         };
         let series = series.into_iter().enumerate().map(step).collect::<Result<Vec<_>, _>>()?;
         let rank = |letter: &str| series.iter().position(|one| one.id == letter);

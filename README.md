@@ -26,7 +26,7 @@ PostHog répond au besoin, mais son auto-hébergement demande 16 Go de RAM, Clic
 | 2 | Entonnoirs et parcours des visiteurs | Fait |
 | 3 | Utilisateurs identifiés, fiches, rétention | Fait (cohortes enregistrées à venir) |
 | 4 | Enregistrements de session : consentement, masquage, lecteur | Fait |
-| 4 bis | Analyses : tendances, formules, répartitions, conditions, comparaison, assiduité, cycle de vie, fichier CSV | Fait |
+| 4 bis | Analyses : tendances, heures de la semaine, étendue et répartition des valeurs, formules, répartitions, conditions, comparaison, assiduité, cycle de vie, fichier CSV | Fait |
 | 5 | Heatmaps | À venir |
 | 6 | Capture automatique des clics, erreurs JavaScript | À venir |
 | 7 | Feature flags, tests A/B, sondages | À venir |

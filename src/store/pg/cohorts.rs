@@ -9,6 +9,7 @@ use tokio_postgres::GenericClient;
 
 use super::Sql;
 use super::behind::Who;
+use super::firsts::earliest;
 use super::goals::Goal;
 use super::journeys::{early, entries};
 use super::trends::{Frame, Scan, ranked};
@@ -28,15 +29,6 @@ pub struct Cohorts {
     pub rest: Table,
     /// Anonymes qui font le départ pendant la période, laissés de côté.
     pub unknown: u64,
-}
-
-/// Colonnes ajoutées aux textes d'une lecture : l'instant du geste, celui de l'événement ou celui de la visite.
-fn instant(scan: &mut Scan<'_>) -> String {
-    if !scan.on_events() {
-        return "s.anchor_at".into();
-    }
-    scan.read.push("e.ts".into());
-    format!("e.x{}", scan.read.len() - 1)
 }
 
 /// Ce qu'une lecture demande de plus que `frame`.
@@ -75,7 +67,7 @@ fn lectures(
     let start = day_start(from, scope.tz).ok_or_else(bad)?;
     let mut scan =
         Scan::bare(scope, frame).own(&DayRange { from, start, ..frame.range }, departure, goal(0), frame.by)?;
-    let (at, step, labels) = (instant(&mut scan), scan.step(), scan.labels()?);
+    let (at, step, labels, ties) = (scan.instant(), scan.step(), scan.labels()?, scan.ties()?);
     let source = scan.source();
 
     let begin = scan.sql.bind(frame.range.start);
@@ -92,24 +84,23 @@ fn lectures(
     // Du premier de toujours, les conditions de la visite se vérifient après l'avoir trouvé ; des autres, avant.
     let (before, after) = if ever { ("true", within.as_str()) } else { (within.as_str(), "true") };
     let per = if retention.start == Start::Recurring { "h.known, h.who, h.at" } else { "h.known, h.who" };
-    let unit = interval.name();
     let (files, born) = if ever && whole {
         let files = format!(" LEFT JOIN persons b ON b.project_id = {} AND b.id = h.who", scan.sql.bind(scope.id));
-        let tz = scan.sql.bind(scope.tz.name().to_string());
-        (files, format!(" AND (NOT h.known OR date_trunc('{unit}', b.first_seen AT TIME ZONE {tz}::text) >= h.at)"))
+        (files, format!(" AND (NOT h.known OR {})", earliest("b", "h")))
     } else {
         Default::default()
     };
     let names: String = (0..frame.by.len()).map(|rank| format!(", h.l{rank}")).collect();
-    // Deux départs du même instant, sous deux valeurs : toujours le même, sans quoi la liste des personnes ne
-    // répondrait pas au nombre.
-    let tied: String = (0..frame.by.len()).map(|rank| format!(", h.l{rank} COLLATE \"C\"")).collect();
+    // De deux départs du même instant, toujours le même, sans quoi la liste des personnes ne répondrait pas au nombre.
+    let ties: String = ties.iter().enumerate().map(|(rank, text)| format!("{text} AS t{rank}, ")).collect();
+    let tied: String = (0..frame.by.len()).map(|rank| format!(", h.t{rank} COLLATE \"C\"")).collect();
     // `hits` : le départ de chacun, sous le nom qu'attend le classement des valeurs.
     let starts = format!(
-        "all_starts AS (SELECT {labels}s.actor_id AS who, s.identified AS known, s.id AS visit, s.anchor_at AS anchor,
-                               {step} AS at, {at} AS ts FROM {source}),
-         kept_starts AS (SELECT DISTINCT ON ({per}) h.* FROM all_starts h WHERE {before} ORDER BY {per}, h.ts, h.visit{tied}),
-         starts AS (SELECT h.who, h.known, h.at, h.ts{names} FROM kept_starts h{files} WHERE {after}{born}),
+        "all_starts AS (SELECT {labels}{ties}s.actor_id AS who, s.identified AS known, s.id AS visit, s.anchor_at AS anchor,
+                               s.started_at, {step} AS at, {at} AS ts FROM {source}),
+         kept_starts AS (SELECT DISTINCT ON ({per}) h.* FROM all_starts h{files} WHERE {before}{born}
+                          ORDER BY {per}, h.ts, h.visit{tied}),
+         starts AS (SELECT h.who, h.known, h.at, h.ts{names} FROM kept_starts h WHERE {after}),
          hits AS (SELECT * FROM starts WHERE known)"
     );
     let (top, on) = if frame.by.is_empty() {
@@ -128,7 +119,7 @@ fn lectures(
     // La seconde lecture continue les paramètres de la première.
     let mut scan = scan.next().own(&range, back, goal(1), &[])?;
     // Revenir sur le site demande une autre visite, même si une condition porte sur ce qu'on y fait.
-    let at = if back.what() == What::Everything { "s.anchor_at".into() } else { instant(&mut scan) };
+    let at = if back.what() == What::Everything { "s.anchor_at".into() } else { scan.instant() };
     let step = scan.step();
     let returns = scan.source();
     let rank = match interval {

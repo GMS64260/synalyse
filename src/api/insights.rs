@@ -269,6 +269,16 @@ fn traced(name: &str, query: &insight::Query) -> Value {
     if !exclude.is_empty() {
         out["exclude"] = json!(exclude);
     }
+    let properties: BTreeSet<String> =
+        query.counted().filter_map(|one| one.property.as_ref()).map(|one| read(one.on, &one.key)).collect();
+    if !properties.is_empty() {
+        out["properties"] = json!(properties);
+    }
+    if let insight::Query::Trends(one) = query
+        && one.shape != insight::Shape::Series
+    {
+        out["shape"] = json!(one.shape);
+    }
     if let insight::Query::Paths(paths) = query {
         out["through"] = json!({
             "of": paths.through, "start": paths.start, "end": paths.end, "exclude": paths.exclude, "groups": paths.groups,

@@ -440,6 +440,38 @@ pre.snippet { background: var(--surface); border: 1px solid var(--schiste); bord
   .player iframe { height: 62vh; }
 }
 
+/* ——— Heures de la semaine : plus la case est pleine, plus l'heure est active ——— */
+.week { padding: 12px 12px 4px; overflow-x: auto; min-height: 60px; }
+.week table { border-collapse: separate; border-spacing: 2px; width: 100%; table-layout: fixed; font-size: 12px; font-variant-numeric: tabular-nums; }
+/* Au-dessous, un nombre abrégé ne tiendrait plus dans sa case : le cadre défile (formes.js, LEAST). */
+.week:not(.tight) table { min-width: 322px; }
+.week th, .week td { padding: 0; height: 30px; text-align: center; font-weight: 400; overflow: hidden; }
+.week thead th, .week thead td { height: 20px; color: var(--granit); }
+.week tr > :first-child { width: 40px; text-align: left; }
+.week tbody th { font-weight: 600; }
+.week .num { width: 58px; text-align: right; font-weight: 600; }
+.week .sums > * { color: var(--granit); font-weight: 400; }
+.week .sums > .num:not(:last-child) { text-align: center; }
+.week .sums > .num:last-child { color: var(--encre); font-weight: 700; }
+.week .cell { border-radius: 4px; background: color-mix(in srgb, var(--serie) var(--fond, 0%), var(--neve)); }
+.week .cell.pending { background: none; }
+.week .cell .nil { color: transparent; }
+.pickable [data-at] { cursor: pointer; }
+.pickable .cell[data-at]:hover { outline: 2px solid var(--encre); outline-offset: -2px; }
+.pickable tr[data-at]:hover { background: var(--neve); }
+.week.tight { padding: 4px 14px 0; overflow: hidden; }
+.week.tight th, .week.tight td { height: var(--haut, 16px); }
+.week.tight thead th, .week.tight thead td { height: 18px; }
+.week.tight thead th { overflow: visible; white-space: nowrap; }
+.week.tight .cell { border-radius: 3px; }
+.week.tight .cell > span:first-child { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+/* Étendue : la boîte tient la moitié des valeurs, son trait est la médiane. */
+.chart .boxes .half { fill: var(--c); fill-opacity: 0.28; stroke: var(--c); stroke-width: 1; }
+.chart .boxes .half.partial { fill-opacity: 0.08; stroke-dasharray: 3 3; }
+.chart .boxes .middle { fill: none; stroke: var(--c); stroke-width: 3; }
+.chart .boxes .whisker { fill: none; stroke: var(--c); stroke-width: 1.25; }
+.chart .plot.still { cursor: default; }
+
 /* ——— Rétention : plus la case est pleine, plus la cohorte est revenue ——— */
 .retention { padding: 8px; }
 .retention table { border-collapse: separate; border-spacing: 3px; width: 100%; font-size: 14px; }

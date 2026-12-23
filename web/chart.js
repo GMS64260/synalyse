@@ -5,7 +5,11 @@
 import { cut, h, nf, svg } from './ui.js';
 
 const compact = new Intl.NumberFormat('fr-FR', { notation: 'compact', maximumFractionDigits: 1 });
-export const axisNumber = (value) => (Math.abs(value) >= 10000 ? compact : nf).format(value);
+/** Une graduation, au plus court. `gap` : l'écart avec sa voisine, qu'il faut assez de décimales pour lire. */
+export function axisNumber(value, gap = 1) {
+  if (gap >= 0.01 || !(gap > 0)) return (Math.abs(value) >= 10000 ? compact : nf).format(value);
+  return new Intl.NumberFormat('fr-FR', { maximumFractionDigits: Math.min(20, Math.ceil(-Math.log10(gap)) + 1) }).format(value);
+}
 /** Courbes nommées à leur bout, en plus de la légende. */
 const NAMED = 4;
 /** Se lit après une date que la période, ou l'instant présent, coupe. */
@@ -89,23 +93,58 @@ function barPath(left, width, foot, head) {
   return `M${left},${foot}V${head + inward}Q${left},${head} ${left + r},${head}H${left + width - r}Q${left + width},${head} ${left + width},${head + inward}V${foot}Z`;
 }
 
+/** Ce que doit contenir l'axe pour que des boîtes se lisent. Une moustache bien plus longue qu'elles est coupée : `cut`. */
+export function boxRange(boxes) {
+  const some = boxes.filter(Boolean);
+  if (!some.length) return { min: 0, max: 0, cut: false };
+  const [low, high] = [Math.min(...some.map((one) => one.low)), Math.max(...some.map((one) => one.high))];
+  const [least, most] = [Math.min(...some.map((one) => one.least ?? one.low)), Math.max(...some.map((one) => one.most ?? one.high))];
+  const room = 2 * Math.max(high - Math.min(low, 0), high - low) || Infinity;
+  const [min, max] = [Math.max(least, low - room), Math.min(most, high + room)];
+  return { min, max, cut: min > least || max < most };
+}
+
+/** Les boîtes d'une série : la moitié des valeurs, leur médiane, et les moustaches jusqu'aux extrêmes. */
+function boxesOf(s, left, size, y, [bottom, top], steps) {
+  const group = svg('g', { class: `boxes c${s.color}` });
+  const within = (value) => Math.max(top, Math.min(bottom, y(value)));
+  s.boxes.forEach((one, i) => {
+    if (!one) return;
+    const from = left(i); const middle = from + size / 2;
+    const [low, high] = [y(one.low), y(one.high)];
+    const whisker = (near, value) => {
+      if (value === null || value === undefined) return;
+      const far = within(value);
+      // Coupée au bord du dessin, elle n'a pas de bout.
+      const cap = far === y(value) ? `M${middle - size / 4},${far}H${middle + size / 4}` : '';
+      group.append(svg('path', { class: 'whisker', d: `M${middle},${near}V${far}${cap}` }));
+    };
+    whisker(high, one.most);
+    whisker(low, one.least);
+    group.append(svg('rect', { class: steps[i].incomplete ? 'half partial' : 'half', x: from, width: size, y: high, height: Math.max(1, low - high), rx: Math.min(3, size / 4) }),
+      svg('path', { class: 'middle', d: `M${from},${y(one.middle)}H${from + size}` }));
+  });
+  return group;
+}
+
 /**
  * Graphique de séries dans le temps.
- * steps : [{ short, long, incomplete }] ; series : [{ name, color, values, previous? }], une valeur absente vaut null.
- * kind : line, area (empilée au-delà d'une série), bars, stacked. goals : [{ label, value }]. written : écrit les
- * valeurs sur le graphique. axis(value) : une graduation ; say(value, série) : une valeur telle qu'elle se lit.
+ * steps : [{ short, long, incomplete, edge?, open? }] (`edge` : son nom s'écrit sous son bord gauche ; `open` : une tranche sans fin) ; series : [{ name, color, values, previous? }], une valeur absente vaut null.
+ * kind : line, area (empilée au-delà d'une série), bars, stacked, box (`boxes` de chaque série : l'étendue de chaque pas).
+ * tight : des barres qui se touchent, celles d'un histogramme. `detail(pas)` d'une série : ce que l'infobulle ajoute. goals : [{ label, value }]. written : écrit les
+ * valeurs sur le graphique. axis(value, écart) : une graduation ; say(value, série) : une valeur telle qu'elle se lit.
  * height : hauteur du dessin ; sans elle, celle qui va à la largeur.
  * marks : [{ step, notes: [{ text }] }], des notes sous l'axe ; open(notes) : on en choisit une, ou plusieurs trop
  * proches pour deux boutons. read(pas) : la dernière date lue sur le graphique.
  */
 export function timeChart({
   steps, series, kind = 'line', goals = [], format = nf.format, axis = axisNumber, whole = true, written = false, height = null,
-  marks = [], open = null, read = null, pick = null, label, previousLabel = 'Période précédente',
+  marks = [], open = null, read = null, pick = null, tight = false, label, previousLabel = 'Période précédente',
   say = (value) => (value === null || value === undefined ? '—' : format(value)),
 }) {
   const hidden = new Set();
   const compared = series.some((s) => s.previous?.some((value) => value));
-  const bars = kind === 'bars' || kind === 'stacked';
+  const bars = ['bars', 'stacked', 'box'].includes(kind);
   const noted = new Map(marks.map(({ step, notes }) => [step, notes.map((note) => note.text)]));
   // Un curseur (« slider ») reçoit les flèches même d'un lecteur d'écran, qui en garde l'usage sur un simple groupe.
   const plot = h('div', { class: pick ? 'plot pickable' : 'plot', tabindex: '0', role: 'slider', 'aria-label': `${label}, valeur par valeur${pick ? '. Entrée montre les personnes' : ''}`,
@@ -117,7 +156,7 @@ export function timeChart({
   /** Un pas, en une phrase. */
   function phrase(i, shown) {
     if (!steps[i]) return '';
-    const values = shown.map((s) => `${s.name} ${say(s.values[i], s)}${s.previous && compared ? `, avant ${say(s.previous[i], s)}` : ''}`);
+    const values = shown.map((s) => `${s.name} ${say(s.values[i], s)}${s.detail?.(i) ? `, ${s.detail(i)}` : ''}${s.previous && compared ? `, avant ${say(s.previous[i], s)}` : ''}`);
     const notes = noted.has(i) ? `. Note : ${noted.get(i).join(' ; ')}` : '';
     return `${steps[i].long}${steps[i].incomplete ? PARTLY : ''} : ${values.join(' ; ')}${notes}`;
   }
@@ -128,12 +167,13 @@ export function timeChart({
     let min = 0; let max = 0; let columns = null;
     const seen = (value) => { if (Number.isFinite(value)) { min = Math.min(min, value); max = Math.max(max, value); } };
     goals.forEach((goal) => seen(goal.value));
-    (piled ? piled.flat(2) : shown.flatMap((s) => s.values)).forEach(seen);
+    const range = kind === 'box' ? boxRange(shown.flatMap((s) => s.boxes)) : null;
+    (piled ? piled.flat(2) : range ? [range.min, range.max] : shown.flatMap((s) => s.values)).forEach(seen);
     if (!piled) shown.forEach((s) => s.previous?.forEach(seen));
     const ticks = graduations(min, max, whole);
 
     const W = width; const H = height ?? (W < 560 ? 210 : 270);
-    const texts = ticks.map(axis);
+    const texts = ticks.map((value) => axis(value, ticks[1] - ticks[0]));
     // Le nom au bout de chaque courbe, quand il y a la place : l'œil n'a pas à chercher la couleur dans la légende.
     const named = !bars && kind === 'line' && W >= 640 && shown.length > 1 && shown.length <= NAMED;
     const short = (name) => (name.length > 18 ? `${cut(name, 17)}…` : name);
@@ -150,11 +190,18 @@ export function timeChart({
       text.textContent = texts[i];
       root.append(text);
     });
-    // Un libellé sur l'axe tous les 78 points environ, jamais deux qui se touchent en bout de ligne.
-    const every = Math.max(1, Math.ceil(steps.length / Math.max(2, Math.floor((right - left) / 78))));
+    // Un libellé sur l'axe tous les 78 points environ, jamais deux qui se touchent en bout de ligne. Des bornes de tranches
+    // peuvent être plus longues qu'une date.
+    const wide = (step) => step.short.length * 7;
+    const room = tight ? Math.max(78, ...steps.map((step) => wide(step) + 12)) : 78;
+    const every = Math.max(1, Math.ceil(steps.length / Math.max(2, Math.floor((right - left) / room))));
+    // La tranche ouverte d'un histogramme se nomme toujours : rien d'autre ne dit qu'elle n'a pas de fin.
+    const last = steps.at(-1);
+    const kept = (i) => steps[i].open || (i % every === 0 && !(last.open && (steps.length - 1 - i) * band < Math.max(60, (wide(steps[i]) + wide(last)) / 2 + 8)));
     steps.forEach((step, i) => {
-      if (i % every !== 0) return;
-      const text = svg('text', { class: 'axis', x: x(i), y: H - 6, 'text-anchor': !bars && i === 0 && steps.length > 1 ? 'start' : i > steps.length - every / 2 ? 'end' : 'middle' });
+      if (!kept(i)) return;
+      const at = step.edge ? Math.max(x(i) - band / 2, 2 + wide(step) / 2) : step.open ? Math.min(x(i), W - 2 - step.short.length * 3.5) : x(i);
+      const text = svg('text', { class: 'axis', x: at, y: H - 6, 'text-anchor': step.edge || step.open ? 'middle' : !bars && i === 0 && steps.length > 1 ? 'start' : i > steps.length - every / 2 ? 'end' : 'middle' });
       text.textContent = step.short;
       root.append(text);
     });
@@ -167,10 +214,11 @@ export function timeChart({
     if (bars) {
       const count = kind === 'stacked' ? 1 : Math.max(1, shown.length);
       const gap = band > 6 ? 2 : 0;
-      const size = Math.max(1, Math.min(24, (band * 0.72 - gap * (count - 1)) / count));
+      const size = tight ? Math.max(1, band - gap) : Math.max(1, Math.min(kind === 'box' ? 36 : 24, (band * 0.72 - gap * (count - 1)) / count));
       const start = (i) => x(i) - (size * count + gap * (count - 1)) / 2;
       columns = { start, width: size + gap };
-      shown.forEach((s, rank) => {
+      if (kind === 'box') shown.forEach((s, rank) => root.append(boxesOf(s, (i) => start(i) + rank * (size + gap), size, y, [bottom, top], steps)));
+      else shown.forEach((s, rank) => {
         const group = svg('g', { class: `bar c${s.color}` });
         s.values.forEach((value, i) => {
           if (!value) return;
@@ -285,7 +333,7 @@ export function timeChart({
     tip.replaceChildren(
       h('span', { class: 'tip-when', text: `${steps[at].long}${steps[at].incomplete ? PARTLY : ''}` }),
       h('ul', {}, shown.map((s) => h('li', { class: `c${s.color}` }, h('i'), h('strong', { text: say(s.values[at], s) }),
-        h('span', { text: s.name }), s.previous && compared ? h('em', { text: `avant : ${say(s.previous[at], s)}` }) : null))),
+        h('span', { text: s.name }), s.detail?.(at) ? h('em', { text: s.detail(at) }) : null, s.previous && compared ? h('em', { text: `avant : ${say(s.previous[at], s)}` }) : null))),
       ...(noted.get(at) ?? []).map((text) => h('p', { class: 'tip-note', text })));
     tip.hidden = false;
     // À droite du curseur, ou à gauche s'il n'y a plus la place.
@@ -366,4 +414,56 @@ export function shareChart({ items, percent, label }) {
   return h('div', { class: 'shares' }, root, h('ul', { class: 'keys blocks column' }, items.map((item) =>
     h('li', {}, h('span', { class: `key c${item.color}` }, h('i'), h('span', { text: item.name })),
       h('strong', { text: item.text }), h('span', { class: 'pct', text: total && !item.vague ? percent(item.value / total) : '—' })))));
+}
+
+/**
+ * Une pente par série, du premier au dernier pas entier : ce qui a monté et ce qui a baissé, sans le chemin.
+ * items : [{ name, color, from, to, text: [avant, après], vague: [avant, après] }], `vague` si le site ne donne que « moins
+ * de 5 » ; ends : ce que sont ces deux pas.
+ */
+export function slopeChart({ items, ends, label, axis = axisNumber, whole = true, height = null }) {
+  const box = h('div', { class: 'plot still' });
+  const draw = (W) => {
+    const H = height ?? (W < 560 ? 260 : 320);
+    // À gauche, les seules valeurs ; à droite, il faut aussi la place des noms, sept points par lettre.
+    const usual = Math.min(W * (W >= 480 ? 0.3 : 0.24), 230);
+    // Une valeur trop longue pour sa marge s'abrège : le tableau la donne en entier.
+    const large = items.some((one) => one.text[0].length * 7 + 16 > usual || one.text[1].length * 7 + 18 > W * 0.45);
+    const told = [0, 1].map((end) => (one) => (!large ? one.text[end] : one.vague?.[end] ? '< 5' : axis(end ? one.to : one.from)));
+    const wanted = Math.max(...items.map((one) => told[1](one).length + (items.length > 1 ? one.name.length + 1 : 0))) * 7 + 18;
+    const side = Math.min(Math.max(usual, wanted), W * 0.45);
+    const before = W >= 480 ? usual : Math.min(usual, Math.max(40, Math.max(...items.map((one) => told[0](one).length)) * 7 + 16));
+    const [left, right, top, bottom] = [before, W - side, 14, H - 26];
+    const all = items.flatMap((one) => [one.from, one.to]);
+    const ticks = graduations(Math.min(...all), Math.max(...all), whole);
+    const y = (value) => bottom - ((value - ticks[0]) / (ticks.at(-1) - ticks[0])) * (bottom - top);
+    const root = svg('svg', { viewBox: `0 0 ${W} ${H}`, width: W, height: H, role: 'img', 'aria-label': `${label}. ${items.map((one) => `${one.name} : de ${one.text[0]} à ${one.text[1]}`).join(' ; ')}` });
+    const write = (cls, x, at, text, anchor) => { const el = svg('text', { class: cls, x, y: at, 'text-anchor': anchor }); el.textContent = text; root.append(el); };
+    for (const x of [left, right]) root.append(svg('line', { class: 'grid', x1: x, x2: x, y1: top, y2: bottom }));
+    [left, right].forEach((x, i) => write('axis', x, H - 6, ends[i], 'middle'));
+    // Trop de courbes pour cette hauteur : les plus grandes gardent leur nom à côté d'elles, la légende a les autres.
+    const fit = Math.max(1, Math.floor((bottom - top) / 15) + 1);
+    const named = items.length <= fit ? items : items.toSorted((a, b) => Math.max(b.from, b.to) - Math.max(a.from, a.to)).slice(0, fit);
+    const places = [0, 1].map((end) => spread(named.map((one) => y(end ? one.to : one.from) + 4), 15, bottom));
+    items.forEach((one) => {
+      const group = svg('g', { class: `c${one.color}` });
+      group.append(svg('path', { class: 'line', d: `M${left},${y(one.from)}L${right},${y(one.to)}` }), svg('circle', { class: 'point', cx: left, cy: y(one.from), r: 4 }), svg('circle', { class: 'point', cx: right, cy: y(one.to), r: 4 }));
+      root.append(group);
+    });
+    named.forEach((one, i) => {
+      const [from, to] = told.map((say) => say(one));
+      write('end', left - 10, places[0][i], from, 'end');
+      // Le nom tient sur la place qui reste après la valeur.
+      const room = Math.floor((side - 14) / 7) - to.length - 1;
+      write('end', right + 10, places[1][i], items.length > 1 && room > 3 ? `${to} ${one.name.length > room ? `${cut(one.name, room - 1)}…` : one.name}` : to, 'start');
+    });
+    box.replaceChildren(root);
+  };
+  let width = 0;
+  new ResizeObserver(([entry]) => {
+    const now = Math.round(entry.contentRect.width);
+    if (now > 0 && now !== width) { width = now; draw(now); }
+  }).observe(box);
+  const legend = items.length > 1 ? h('ul', { class: 'keys' }, items.map((one) => h('li', {}, h('span', { class: `key c${one.color}` }, h('i'), one.name)))) : null;
+  return h('div', { class: 'chart multi' }, legend, box);
 }

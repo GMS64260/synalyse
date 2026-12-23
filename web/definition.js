@@ -3,6 +3,7 @@
 
 import { STEP_NAMES, propertyName, seriesName } from './answer.js';
 import { conditionsOf } from './entonnoir.js';
+import { formed, spreads } from './formes.js';
 import { displayLabel } from './labels.js';
 import { endsOf } from './parcours.js';
 import { USUAL_STEPS, returns } from './retention.js';
@@ -13,6 +14,8 @@ export const KIND_NAMES = { trends: 'Tendances', stickiness: 'Assiduité', lifec
 const [USUAL_DEPTH, USUAL_NODES] = [5, 6];
 /** Pas suivis par une rétention, au plus (src/analysis/retention.rs). */
 const MOST_STEPS = 31;
+/** Tranches d'une répartition, au plus (src/analysis/insight.rs). */
+export const BINS = [3, 5, 10, 20];
 export const LETTERS = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'];
 export const NUMBERS = [
   ['sum', 'Somme de…'], ['avg', 'Moyenne de…'], ['median', 'Médiane de… (la moitié est en dessous)'], ['min', 'Plus petite valeur de…'], ['max', 'Plus grande valeur de…'],
@@ -80,7 +83,7 @@ export function draftOf(query) {
   if (retention && series.length === 1) series.push(blankStep(series[0].id === 'B' ? 'A' : 'B', 'site'));
   const interval = query.interval ?? (retention ? 'week' : '');
   return {
-    kind: query.kind, series,
+    kind: query.kind, series, shape: query.shape ?? 'series',
     across: query.across ?? 'visit', order: query.order ?? 'loose',
     window: query.window ? { n: String(query.window.n), unit: query.window.unit } : query.across === 'visitor' ? usualWindow() : null,
     exclude: (query.kind === 'paths' ? [] : query.exclude ?? []).map((one) => ({ ...seriesOf(one.what, ''), after: one.after || series[0].id, before: one.before || series.at(-1).id })),
@@ -91,12 +94,15 @@ export function draftOf(query) {
     match: query.where?.match ?? 'all',
     groups: (query.where?.groups ?? []).map((group) => ({ match: group.match ?? 'all', filters: conditions(group.filters) })),
     by: (query.breakdown?.by ?? []).map(({ on, key }) => ({ on, key })),
-    limit: query.breakdown?.limit ?? 10,
+    limit: query.breakdown?.bins ? 10 : query.breakdown?.limit ?? 10, bins: query.breakdown?.bins ?? null,
     formulas: (query.formulas ?? []).map((one, i) => ({ id: one.id || `F${i + 1}`, expr: one.expr.toUpperCase(), label: one.label ?? '' })),
     interval, compare: query.compare ?? '', period: query.period ?? '30d',
     look: { chart: USUAL_CHART[query.kind] ?? 'line', format: 'number', ...query.look, targets: (query.look?.targets ?? []).map((one) => ({ label: one.label ?? '', text: String(one.value).replace('.', ',') })) },
   };
 }
+
+/** Vrai si une répartition peut ranger des nombres en tranches : une seule propriété, d'un événement ou d'une personne. */
+export const binnable = ({ by }) => by.length === 1 && ['event', 'person'].includes(by[0].on);
 
 /** Réglages propres à un parcours. */
 const pathOf = ({ through, start, end, exclude = [], groups = [], depth, nodes, funnel }) => ({
@@ -202,13 +208,16 @@ export function queryOf(draft) {
   if (draft.kind === 'paths') return pathsQuery(draft, ready, missing);
   const funnel = draft.kind === 'funnel';
   const retention = draft.kind === 'retention';
+  // Les heures, l'étendue et la répartition des valeurs n'ont qu'une série ; ce qu'elles n'admettent pas attend dans le
+  // brouillon.
+  const form = formed(draft);
   const read = (one, where) => {
     const out = one.id ? { id: one.id } : {};
     const lacks = (what) => { missing.push(`${what}${where}`); return []; };
     if (one.what === 'page') { if (!one.page.startsWith('/')) return lacks('la page (son adresse commence par /)'); out.page = one.page; }
     if (one.what === 'event') { out.events = one.events.filter(Boolean); if (!out.events.length) return lacks('l’événement'); }
     if (one.what === 'goal') { if (!one.goal) return lacks('l’objectif'); out.goal = Number(one.goal); }
-    if (trends && one.math !== 'total') out.math = one.math;
+    if ((trends && one.math !== 'total') || (funnel && one.math === 'first_ever')) out.math = one.math;
     if (trends && onProperty(one.math)) {
       if (!one.property) return lacks('la propriété à calculer');
       out.property = { on: 'event', key: one.property };
@@ -218,10 +227,11 @@ export function queryOf(draft) {
     if (one.label.trim()) out.label = one.label.trim();
     return out;
   };
-  const asked = draft.kind === 'lifecycle' || (retention && !returns(draft) && !draft.series[1].label.trim()) ? draft.series.slice(0, 1) : draft.series;
+  const asked = form || draft.kind === 'lifecycle' || (retention && !returns(draft) && !draft.series[1].label.trim()) ? draft.series.slice(0, 1) : draft.series;
   const series = asked.flatMap((one, i) => read(one, funnel ? ` de l’étape ${i + 1}` : retention ? [' du départ', ' du retour'][i] : draft.series.length > 1 ? ` de la série ${one.id}` : ''));
   const query = { kind: draft.kind, series, period: draft.period };
-  if (draft.interval) query.interval = draft.interval;
+  if (form) query.shape = draft.shape;
+  if (draft.interval && (!form || draft.shape === 'box')) query.interval = draft.interval;
   const groups = ready();
   if (groups.length) query.where = { ...(draft.match === 'any' ? { match: 'any' } : {}), groups };
   if (funnel) {
@@ -243,7 +253,7 @@ export function queryOf(draft) {
     }
     if (draft.timing && draft.order !== 'any' && steps.indexOf(draft.timing.from) < steps.indexOf(draft.timing.to)) query.timing = draft.timing;
   }
-  if (trends) {
+  if (trends && !form) {
     const ids = series.map((one) => one.id);
     const formulas = draft.formulas.flatMap((one) => {
       const cited = one.expr.match(/[A-Z]/g) ?? [];
@@ -262,24 +272,26 @@ export function queryOf(draft) {
     const steps = Number(plainNumber(draft.steps) ?? NaN);
     if (Number.isInteger(steps) && steps >= 1 && steps <= MOST_STEPS) query.steps = steps; else missing.push(`le nombre de ${STEP_NAMES[draft.interval][1]} à suivre, de 1 à ${MOST_STEPS}`);
   }
-  if (trends || funnel || retention) {
+  if ((trends && (!form || draft.shape === 'box')) || funnel || retention) {
     const by = draft.by.filter((one) => one.key).map(({ on, key }) => ({ on, key }));
     if (by.length < draft.by.length) missing.push('la propriété de la répartition');
-    if (by.length) query.breakdown = { by, limit: draft.limit };
+    if (by.length) query.breakdown = draft.bins && binnable({ by }) ? { by, bins: draft.bins } : { by, limit: draft.limit };
     if (by.length && funnel && attributionOf(draft) !== 'first') {
       query.attribution = draft.attribution;
       if (draft.attribution === 'step') query.at = draft.at;
     }
-    if (draft.compare && !retention) query.compare = draft.compare;
+    if (draft.compare && !retention && !form) query.compare = draft.compare;
   }
   const { chart, format, targets, ...rest } = draft.look;
   // Un entonnoir ou une rétention n'ont ni unité à choisir, ni courbe à lisser.
-  const look = funnel || retention ? { values: rest.values } : rest;
+  const look = funnel || retention ? { values: rest.values } : form ? { figure: draft.shape === 'hours' ? rest.figure : null, ...(draft.shape === 'hours' ? {} : { decimals: rest.decimals, prefix: rest.prefix, suffix: rest.suffix, values: draft.shape === 'histogram' && rest.values }) } : rest;
   const kept = Object.fromEntries(Object.entries(look).filter(([, value]) => value !== null && value !== undefined && value !== '' && value !== false).sort(([a], [b]) => (a < b ? -1 : 1)));
-  const marks = marksOf(draft.look);
+  // Un repère se trace sur une valeur : les heures et les tranches n'ont pas d'axe où le poser.
+  const marked = !form || draft.shape === 'box';
+  const marks = marked ? marksOf(draft.look) : [];
   // Un entonnoir ou une rétention ne tracent leurs repères que sur leur courbe : ailleurs, leur champ n'est pas à l'écran.
-  if (marks.length < targets.length && (!(funnel || retention) || chart === 'line')) missing.push('la valeur du repère');
-  query.look = { ...(chart !== (USUAL_CHART[draft.kind] ?? 'line') ? { chart } : {}), ...(format !== 'number' && !funnel && !retention ? { format } : {}), ...kept, ...(marks.length ? { targets: marks } : {}) };
+  if (marked && marks.length < targets.length && (!(funnel || retention) || chart === 'line')) missing.push('la valeur du repère');
+  query.look = { ...(!form && chart !== (USUAL_CHART[draft.kind] ?? 'line') ? { chart } : {}), ...(format !== 'number' && !funnel && !retention && !(form && draft.shape === 'hours') ? { format } : {}), ...kept, ...(marks.length ? { targets: marks } : {}) };
   if (!Object.keys(query.look).length) delete query.look;
   // Un entonnoir dont une étape manque en serait un autre : il attend. Une rétention aussi.
   const whole = funnel ? series.length === draft.series.length && series.length > 1 && !crowded(draft) : !retention || (series.length === asked.length && Boolean(query.steps));
@@ -302,7 +314,7 @@ export const fitsExempt = (query) => (query.kind === 'paths' ? pathsFitExempt(qu
 const pathsFitExempt = (query) => !(query.start && query.end) && [query.start, query.end].every((one) => !one || (one.page && !one.page.includes('*')))
   && !query.funnel && !query.where && !query.exclude?.length && !query.groups?.length && (query.through ?? 'pages') === 'pages' && (query.nodes ?? USUAL_NODES) === USUAL_NODES;
 
-const seriesFitExempt = (query) => (query.kind === 'funnel' ? funnelFitsExempt(query) : query.kind === 'trends') && !query.where && !query.breakdown && query.interval !== 'hour'
+const seriesFitExempt = (query) => (query.kind === 'funnel' ? funnelFitsExempt(query) : query.kind === 'trends' && !query.shape) && !query.where && !query.breakdown && query.interval !== 'hour'
   && query.series.every((one) => !one.filters?.length && !one.property && ['total', 'visitors', 'sessions'].includes(one.math ?? 'total') && (one.events?.length ?? 0) <= 1);
 
 const funnelFitsExempt = (query) => (query.across ?? 'visit') === 'visit' && (query.order ?? 'loose') === 'loose' && !query.window && !query.exclude?.length && !query.timing
@@ -326,6 +338,11 @@ export function titleOf(draft, goals) {
     const [start, back] = draft.series.map((one) => (one.what !== 'site' ? seriesName(one, goals, 'funnel') : one.filters.length ? `Visite${conditionsOf(one)}` : ''));
     const what = start && back ? (start === back ? `${start}, encore` : `${start} → ${back}`) : start ? `après « ${start} »` : back ? `retour par « ${back} »` : '';
     return cut(`Rétention par ${STEP_NAMES[draft.interval][0]}${what ? ` : ${what}` : ''}${draft.by.length ? `, par ${draft.by.map((one) => propertyName(one).toLowerCase()).join(' et ')}` : ''}`, 100);
+  }
+  if (formed(draft)) {
+    const name = seriesName(draft.series[0], goals, spreads(draft) ? 'spread' : 'trends');
+    const by = draft.shape === 'box' && draft.by.length ? `, par ${draft.by.map((one) => propertyName(one).toLowerCase()).join(' et ')}` : '';
+    return cut({ hours: `${name}, selon l’heure et le jour`, box: `${name} : étendue${by}`, histogram: `${name} : répartition` }[draft.shape], 100);
   }
   const names = draft.formulas.length ? draft.formulas.map((one) => one.label || one.expr) : draft.series.map((one) => seriesName(one, goals, draft.kind));
   const what = names.length > 2 ? `${names[0]} et ${count(names.length - 1, 'autre série', 'autres séries')}` : names.join(' et ');

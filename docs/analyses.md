@@ -72,7 +72,10 @@ Une série compte des événements (`events`, l'un ou l'autre ; `$pageview` est 
 | `sessions` | visites où l'événement a eu lieu |
 | `per_visitor` | événements par visiteur |
 | `active_7d`, `active_30d` | personnes reconnues, actives dans les 7 ou 30 jours qui finissent chaque jour ; à la semaine ou au mois, la valeur du dernier jour |
+| `first_ever` | personnes reconnues qui le font pour la première fois de toujours, au pas de cette première fois |
 | `sum`, `avg`, `min`, `max`, `median`, `p75`, `p90`, `p95`, `p99` | calcul sur `property`, une propriété d'événement |
+
+Une première fois de toujours se cherche dans tout ce que le site garde encore, avant la période aussi. Les conditions de la série disent ce qui compte (« une commande de plus de 100 € ») ; celles de l'analyse se vérifient ensuite, sur cette première fois. Pour tout le site, c'est une visite : la première de la personne, connue même quand son détail est effacé, ou la première qui remplit les conditions de la série, si elles ne portent que sur la visite ou la personne (« la première visite venue d'un téléphone »). Les conditions de l'analyse portent alors sur toute cette visite, dans une tendance comme dans un entonnoir ou une rétention.
 
 Un calcul sur une propriété ne lit que les nombres, y compris écrits en texte avec une virgule (`"12,50"`). Les événements dont la valeur est donnée sans être un nombre sont comptés à part dans `unread`.
 
@@ -89,6 +92,27 @@ Une condition lit une propriété de l'événement (`event`), de sa page (`page`
 ### Répartition
 
 `breakdown` trace une courbe par valeur, pour un à trois critères réunis. La **première série** choisit les valeurs montrées (dix par défaut, cinquante au plus), et les autres séries montrent les mêmes ; le reste est réuni dans une ligne où `rest` vaut `true`.
+
+`bins`, de 2 à 20, range les nombres d'une propriété d'événement ou de personne en tranches, à peu près autant remplies l'une que l'autre : `{"by": [{"on": "event", "key": "montant"}], "bins": 5}`. Leurs bornes sont des nombres ronds, à un huitième de part près, choisis d'après la première série et la période lue ; la période comparée garde les mêmes. Une tranche se nomme `10|20`, de 10 compris à 20 exclu ; `|10` est tout ce qui est en dessous, `20|` tout ce qui suit. Ce qui n'est pas un nombre est sous la valeur vide. Il y en a moins que demandé quand trop peu de nombres diffèrent, ou que l'un d'eux revient très souvent. Un entonnoir et une rétention se répartissent ainsi aussi.
+
+### Heures de la semaine, étendue et répartition des valeurs
+
+Une tendance donne une valeur par pas. `shape` lui fait montrer autre chose d'une seule série, sans formule ni comparaison :
+
+| `shape` | Ce que donne la réponse | `math` |
+|---|---|---|
+| `hours` | `week` : une valeur pour chaque heure de chaque jour de la semaine, à l'heure du site | `total`, `visitors`, `sessions` |
+| `box` | `boxes` : à chaque pas et sur la période, la plus petite valeur, le quart, la médiane, les trois quarts, la plus grande et la moyenne | un calcul sur `property`, `per_visitor`, `sessions` |
+| `histogram` | `histogram` : combien de valeurs dans chaque tranche, toutes de même largeur | les mêmes |
+
+- **Ce qui s'étale** est la propriété de chaque événement ; avec `per_visitor`, le nombre de fois de chaque personne reconnue ; avec `sessions`, celui de chaque visite. Le calcul choisi sur une propriété ne change rien : il est ramené à `avg`. Qui ne l'a jamais fait n'y est pas, plutôt que d'y compter pour zéro.
+- **`hours`** compte chaque visite à l'heure où elle commence, avec tout ce qu'elle contient. `lived` dit combien de fois la période a connu chaque heure : cinq lundis et quatre mardis ne se comparent qu'en moyenne, ce que montre `look.figure` à `average`. Une heure que la période n'a pas connue vaut `null`.
+- **`box`** est seule à se répartir et à avoir un pas. Avec `per_visitor`, l'étendue de la période compte les fois de toute la période, et non celles d'un pas.
+- **`histogram`** met à part, à chaque bout, le centième le plus lointain, et au moins une valeur dès qu'il y en a vingt. Si elles sont loin des autres, une tranche sans borne (`from` ou `to` à `null`) les réunit : une seule commande géante n'écrase pas les autres.
+
+### Affichage
+
+`look` ne change que le dessin, jamais les nombres : `chart` (`line`, `bars`, `area`, `stacked`, `cumulative`, `number`, `totals`, `shares`, `slope`, `table`), l'unité, les repères, le lissage. `slope` relie d'un trait le premier au dernier pas entier de la période. `weekdays` ne dessine ni les samedis ni les dimanches, au pas du jour ; les totaux les comptent toujours.
 
 ### Formules
 
@@ -121,7 +145,7 @@ Sans `interval`, le serveur choisit : l'heure pour un jour, le jour jusqu'à un 
 }
 ```
 
-Une étape est une série sans calcul : une page, des événements, un objectif, ou n'importe quelle action, avec ses conditions. De deux à douze étapes.
+Une étape est une série sans calcul : une page, des événements, un objectif, ou n'importe quelle action, avec ses conditions. De deux à douze étapes. Avec `"math": "first_ever"`, elle ne compte que faite pour la première fois de toujours, par une personne reconnue : « de sa toute première visite à sa première commande ».
 
 - **`across`** dit qui doit aller au bout : une même visite (`visit`, par défaut), ou une même personne d'une visite à l'autre (`visitor`). Seules les personnes reconnues se suivent ainsi ; les anonymes qui ont fait la première étape sont comptés à part, dans `unknown_visitors`.
 - **`order`** : dans l'ordre, avec autre chose permis entre deux étapes (`loose`) ; à la suite, chaque étape étant l'action qui suit la précédente (`strict`) ; dans n'importe quel ordre (`any`, huit étapes au plus). Sans ordre, `reached` donne combien ont fait au moins une étape, deux, trois…
@@ -233,6 +257,8 @@ La route `GET …/paths` reste servie, avec les mêmes nombres ; l'interface ne 
 | Analyse | `id` | `at` | Autres |
 |---|---|---|---|
 | Tendances | la série, pas un calcul | un pas de `axis`, ou toute la période | `labels` |
+| … heures de la semaine | | le jour, 1 pour lundi, et l'heure : `2T14`, obligatoire | |
+| … répartition des valeurs | | une tranche : `10\|20`, obligatoire | |
 | Assiduité | la série | le nombre de pas, obligatoire | |
 | Cycle de vie | `new`, `returning`, `back`, `gone` | un pas, ou toute la période | |
 | Entonnoir | l'étape | le pas de l'entrée, ou toute la période | `labels` ; `missed` : ceux qui s'arrêtent là |
@@ -276,7 +302,7 @@ Une définition qui lit une valeur choisie par le site (propriété d'événemen
 
 Restent ouverts : les tendances sur tout le site, des événements, une page ou un objectif, comptées en nombre de fois, en visiteurs ou en visites, avec les formules et la comparaison ; les entonnoirs par visite, dans l'ordre, dont chaque étape est une page, un événement ou un objectif ; et les parcours d'une page à l'autre, depuis l'arrivée, à partir d'une page ou jusqu'à une page. Le pas le plus fin est le jour, et la période comparée est lue entière. Une série y compte un seul événement : réuni aux pages vues, un événement rare se devinerait à l'arrondi de leur somme. Une formule additionne ce que chacune montre déjà.
 
-Sont fermés (`403`) : les conditions, les répartitions, les autres calculs, l'assiduité, le cycle de vie, la rétention, et, dans un entonnoir, le suivi d'une personne, le délai, les autres ordres, les exclusions, les durées entre deux étapes choisies et « Où vont-ils ensuite ? » ; dans un parcours, les événements, les motifs, les exclusions, deux bouts à la fois, le nombre de pages nommées à chaque étape et le suivi d'un entonnoir ; et le catalogue des propriétés et des valeurs. Une telle définition ne se calcule pas et ne s'enregistre pas.
+Sont fermés (`403`) : les conditions, les répartitions, les autres calculs, les heures de la semaine, l'étendue et la répartition des valeurs, l'assiduité, le cycle de vie, la rétention, et, dans un entonnoir, le suivi d'une personne, le délai, les autres ordres, les exclusions, les durées entre deux étapes choisies et « Où vont-ils ensuite ? » ; dans un parcours, les événements, les motifs, les exclusions, deux bouts à la fois, le nombre de pages nommées à chaque étape et le suivi d'un entonnoir ; et le catalogue des propriétés et des valeurs. Une telle définition ne se calcule pas et ne s'enregistre pas.
 
 Les nombres sont à la dizaine, et nuls sous cinq visiteurs, sauf ceux que l'audience montre aussi exacts : visites, visiteurs et pages vues de tout le site. Le nombre total d'événements est fait des pages vues, exactes, et des autres tels que leur liste les montre. Voir [Mesurer sans bandeau](sans-bandeau.md).
 

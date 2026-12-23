@@ -138,7 +138,7 @@ async fn steps<'a>(
 }
 
 /// Les événements à lire : ceux du site, pendant les visites de la période.
-fn bounds(sql: &mut Sql, scope: &QueryContext, range: &DayRange) -> String {
+pub(super) fn bounds(sql: &mut Sql, scope: &QueryContext, range: &DayRange) -> String {
     let (project, start, end) = (sql.bind(scope.id), sql.bind(range.start), sql.bind(range.events_end()));
     format!("e.project_id = {project} AND e.ts >= {start} AND e.ts < {end}")
 }
@@ -321,11 +321,7 @@ async fn visits(client: &impl GenericClient, scope: &QueryContext, frame: &Frame
     if frame.conditions.is_empty() && frame.extra.is_empty() {
         return Ok(product::visits(client, scope, &frame.range, frame.filters).await?.unsigned_abs());
     }
-    // PostgreSQL refuse un paramètre qui ne sert pas : seules certaines conditions lisent des événements.
-    let mut conditions = frame.conditions.groups.iter().flat_map(|group| &group.filters).chain(frame.extra);
-    let bounds =
-        if conditions.any(journeys::early) { bounds(&mut scan.sql, scope, &frame.range) } else { String::new() };
-    let Some(entries) = journeys::entries(&mut scan, scope, &bounds)? else { return Ok(0) };
+    let Some(entries) = journeys::chosen(&mut scan, scope)? else { return Ok(0) };
     scan.sql.text = format!("SELECT COUNT(*) FROM ({entries}) kept");
     Ok(client.query_one(&scan.sql.text, &scan.sql.refs()).await?.get::<_, i64>(0).unsigned_abs())
 }

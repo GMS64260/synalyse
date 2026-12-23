@@ -3,6 +3,7 @@
 
 import { briefText, chartOf, figures, legendText } from './answer.js';
 import { rulesText, timed } from './entonnoir.js';
+import { SHORT_DAYS, hourNumber, shade } from './formes.js';
 import { PITCH, cutKeys, flowLayout, flowShapes, labelOf, levelName, pathsSaid } from './parcours.js';
 import { retentionTable } from './retention.js';
 import { cut, h, nf, save, share, svg } from './ui.js';
@@ -123,6 +124,35 @@ export async function saveImage(view, { name, site, file }) {
         y = top + (strong === 700 ? 36 : 30);
       }
       if (lines.length > GRID.rows || head.cells.length - 2 > steps) { y += 14; write('La suite est dans le fichier CSV.', PAD, 13, { color: '--granit' }); }
+    } else if (view.form?.week) {
+      const { week } = view.form;
+      const [first, last] = [54, 66];
+      const wide = (inner - first - last) / 24;
+      const middle = (hour) => PAD + first + wide * (hour + 0.5);
+      const fit = (text, size) => Math.min(size, (size * (wide - 3)) / widthOf(text, size));
+      const told = (value) => (value === null ? '—' : hourNumber(value));
+      y += 12;
+      for (let hour = 0; hour < 24; hour += 1) write(String(hour), middle(hour), 12, { color: '--granit', anchor: 'middle' });
+      write(week.average ? 'Moyenne' : 'Total', WIDTH - PAD, 12, { color: '--granit', anchor: 'end' });
+      y += 8;
+      week.cells.forEach((row, day) => {
+        const top = y;
+        row.forEach((value, hour) => {
+          if (value === null) return;
+          const box = { x: middle(hour) - wide / 2 + 1, y: top, width: wide - 2, height: 34, rx: 4 };
+          root.append(svg('rect', { ...box, fill: ink('--neve') }), svg('rect', { ...box, fill: ink('--serie'), 'fill-opacity': shade(value, week.max) / 100 }));
+          y = top + 22;
+          if (value) write(told(value), middle(hour), fit(told(value), 12), { anchor: 'middle' });
+        });
+        y = top + 22;
+        write(SHORT_DAYS[day], PAD, 13, { weight: 600 });
+        write(told(week.days[day]), WIDTH - PAD, 13, { weight: 600, anchor: 'end' });
+        y = top + 36;
+      });
+      y += 16;
+      week.hours.forEach((value, hour) => write(told(value), middle(hour), fit(told(value), 12), { color: '--granit', anchor: 'middle' }));
+      if (!week.average) write(told(week.total), WIDTH - PAD, 13, { weight: 700, anchor: 'end' });
+      y += 6;
     } else if (view.paths) {
       const layout = flowLayout(view.paths, inner, PLOT + 40);
       const { defs, drawn: bands, bars } = flowShapes(layout, ink);

@@ -3,7 +3,7 @@
 
 import { STEP_NAMES, further } from './answer.js';
 import { conditionsOf, stepName } from './entonnoir.js';
-import { count, csv, dayLabel, fr, h, longYear, nf, share, stepLabel } from './ui.js';
+import { count, csv, dayLabel, fr, h, longYear, nf, share, stepLabel, undrawn } from './ui.js';
 
 const ROWS = 60;
 const NEXT = { day: 'le lendemain', week: 'la semaine suivante', month: 'le mois suivant' };
@@ -170,7 +170,7 @@ export function retentionSentence(view) {
 }
 
 /** Ce qu'il faut savoir pour ne pas se tromper en lisant ces nombres. */
-export function retentionNotes({ retention, answer, draft, look, lines, drawn, split }) {
+export function retentionNotes({ retention, answer, draft, look, lines, drawn, split }, table = true) {
   const out = [];
   const [start] = draft.series;
   const plain = start.what === 'site' && !start.filters.length;
@@ -184,7 +184,7 @@ export function retentionNotes({ retention, answer, draft, look, lines, drawn, s
   if (unknown) out.push(`${count(unknown, 'visiteur anonyme a fait', 'visiteurs anonymes ont fait')} le départ sans pouvoir être suivi${unknown > 1 ? 's' : ''} d’une visite à l’autre : ${unknown > 1 ? 'ils ne sont' : 'il n’est'} pas dans ces nombres.`);
   if (retention.quiet(retention.whole)) out.push('Une cohorte de moins de cinq personnes ne se montre pas.');
   if (split && (retention.values.some(retention.quiet) || (retention.whole.people && !retention.values.length))) out.push('Une valeur de moins de cinq personnes ne se montre pas, et d’autres se taisent parfois avec elle, sans quoi une soustraction la donnerait. L’effectif et la moyenne d’une valeur ne comptent que ce qui est montré.');
-  if (look.chart !== 'table' && lines.length > drawn.length) out.push(`${look.chart === 'line' ? 'La courbe montre' : 'Seules se montrent'} les ${drawn.length} valeurs où l’on revient le plus ; ${count(lines.length - drawn.length, 'autre est', 'autres sont')} dans le tableau.`);
+  if (look.chart !== 'table' && lines.length > drawn.length) out.push(`${look.chart === 'line' ? 'La courbe montre' : 'Seules se montrent'} les ${drawn.length} valeurs où l’on revient le plus ; ${undrawn(lines.length - drawn.length, table)}.`);
   return out;
 }
 

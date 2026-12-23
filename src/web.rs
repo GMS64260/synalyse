@@ -28,6 +28,7 @@ const ASSETS: &[Asset] = &[
         bytes: include_bytes!("../web/definition.js"),
     },
     Asset { path: "fields.js", mime: "text/javascript; charset=utf-8", bytes: include_bytes!("../web/fields.js") },
+    Asset { path: "formes.js", mime: "text/javascript; charset=utf-8", bytes: include_bytes!("../web/formes.js") },
     Asset { path: "ajout.js", mime: "text/javascript; charset=utf-8", bytes: include_bytes!("../web/ajout.js") },
     Asset { path: "dialogue.js", mime: "text/javascript; charset=utf-8", bytes: include_bytes!("../web/dialogue.js") },
     Asset { path: "liste.js", mime: "text/javascript; charset=utf-8", bytes: include_bytes!("../web/liste.js") },

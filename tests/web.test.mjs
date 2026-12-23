@@ -85,7 +85,7 @@ test('la série F n\'est pas une formule, et un maximum ne donne pas d\'écart',
 test('le fichier dit « moins de 5 » où l\'écran le dit, et neutralise les formules', () => {
   const view = viewOf(answer([{ id: 'A', values: [0, 10], total: 10 }, { id: 'B', values: [0, 4], total: 4 }], { rounded: true }), draft([{ id: 'A', what: 'event', math: 'total', events: ['Devis'] }, { id: 'B' }]), []);
   assert.deepEqual(csvOf(view).trimEnd().split('\r\n'), ['\ufeffDate;Devis;Visites', '2026-12-01;moins de 5;0', '2026-12-02;10;4', 'Total;10;4']);
-  assert.equal(csv([['=1+1', 'x,=1+1', 'x\t=1+1', 'a;b', 1.5]]).trimEnd(), '\ufeff\'=1+1;"x,=1+1";"x\t=1+1";"a;b";1,5');
+  assert.equal(csv([['=1+1', 'x,=1+1', 'x\t=1+1', 'a;b', 1.5, 39.75499999999999]]).trimEnd(), '\ufeff\'=1+1;"x,=1+1";"x\t=1+1";"a;b";1,5;39,755');
 });
 
 test('ce qui est inconnu ne se dit pas zéro', () => {

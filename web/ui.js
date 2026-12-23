@@ -35,6 +35,9 @@ export function duration(seconds) {
   return m < 60 ? `${m} min ${String(s % 60).padStart(2, '0')} s` : `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, '0')}`;
 }
 
+/** Ce qu'un graphique ne montre pas : « 3 autres sont dans le tableau », si ce tableau est sous les yeux. */
+export const undrawn = (n, table) => (table ? `${count(n, 'autre est', 'autres sont')} dans le tableau` : `${count(n, 'autre n’y est', 'autres n’y sont')} pas`);
+
 /** Phrase française composée ici : ses signes doubles et ses guillemets ne passent pas seuls à la ligne. */
 export const fr = (text) => text.replace(/« /g, '«\u00a0').replace(/ (?=[»:;?!%])/g, '\u00a0');
 
@@ -106,7 +109,8 @@ export function change(now, before, { format = nf.format, weight = [now, before]
 export function csv(rows) {
   const cell = (value) => {
     if (value === null || value === undefined) return '';
-    if (typeof value === 'number') return String(value).replace('.', ',');
+    // Le reste d'un calcul binaire (0,1 + 0,2) ne s'écrit pas ; un entier sort tel quel.
+    if (typeof value === 'number') return String(Number.isInteger(value) ? value : Number(value.toPrecision(15))).replace('.', ',');
     const text = /^[\s]*[=+\-@]/.test(value) ? `'${value}` : value;
     return /[;,\t"\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
   };

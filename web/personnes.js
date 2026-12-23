@@ -3,6 +3,7 @@
 
 import { STEP_NAMES, seriesName, valueName } from './answer.js';
 import { dialog } from './dialogue.js';
+import { hourChoices, rangeName, spreads } from './formes.js';
 import { linkPoint, levelName, nodePoint } from './parcours.js';
 import { api, count, csv, dayLabel, download, fr, h, longYear, nf, stepLabel } from './ui.js';
 
@@ -25,11 +26,13 @@ const steps = ({ answer }, starts = answer.axis) => starts.map((start) => [start
 function choices(view, start) {
   if (view.paths) return pathChoices(view, start);
   const { answer, draft, goals, lines, split } = view;
+  if (view.form?.week) return { list: hourChoices(view, start), values: [] };
+  if (view.form?.histogram) return { list: [['at', 'Tranche', view.form.histogram.bins.map((bin) => [rangeName(bin), bin.text]), start.at ?? rangeName(view.form.histogram.bins.reduce((best, bin) => (bin.count > best.count ? bin : best)))]], values: [] };
   const values = split ? [...new Map(lines.filter((line) => !line.rest).map((line) => [line.labels.join('\0'), line.labels])).values()] : [];
   const rank = values.findIndex((labels) => labels.join('\0') === start.labels?.join('\0'));
   const value = values.length ? ['labels', 'Valeur', [['', 'Toutes les valeurs'], ...values.map((labels, i) => [String(i), valueName(labels, draft)])], rank < 0 ? '' : String(rank)] : null;
   const shown = draft.series.filter((one) => answer.kind !== 'trends' || lines.some((line) => line.id === one.id));
-  const series = shown.length > 1 ? ['id', 'Série', shown.map((one) => [one.id, `${one.id}. ${seriesName(one, goals, answer.kind)}`]), start.id ?? shown[0].id] : null;
+  const series = shown.length > 1 ? ['id', 'Série', shown.map((one) => [one.id, `${one.id}. ${seriesName(one, goals, spreads(draft) ? 'spread' : answer.kind)}`]), start.id ?? shown[0].id] : null;
   const list = {
     trends: () => [series,
       ['at', 'Date', [WHOLE, ...steps(view)], start.at ?? ''], value],
@@ -73,7 +76,8 @@ function pathChoices(view, start) {
 }
 
 /** Le point demandé, d'après ce qui est choisi. */
-function pointOf({ id, at, step, end, labels, place, then }, values) {
+function pointOf({ id, at, step, end, labels, place, then, day, hour }, values) {
+  if (day) return { at: `${day}T${hour}` };
   if (place) return JSON.parse(then || place);
   return { ...(id ? { id } : {}), ...(at ? { at } : {}), ...(step ? { step: Number(step) } : {}), ...(end ? { missed: true } : {}), ...(labels ? { labels: values[Number(labels)] } : {}) };
 }

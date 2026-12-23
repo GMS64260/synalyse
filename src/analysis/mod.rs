@@ -4,6 +4,7 @@
 //! décrit les autres analyses, que `store::pg::trends` calcule en SQL ; `interval` et `period` en posent le temps,
 //! `formula` les calculs entre séries, et `pattern` les motifs de ses conditions. `board` décrit un tableau de bord.
 
+pub mod bins;
 pub mod board;
 pub mod contrast;
 pub mod formula;

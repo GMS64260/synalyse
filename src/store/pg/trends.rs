@@ -16,12 +16,14 @@
 use std::collections::BTreeMap;
 
 use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime};
-use tokio_postgres::GenericClient;
+use tokio_postgres::{GenericClient, Row};
 
 use super::audience::{self, Dimension};
 use super::behind::Who;
+use super::firsts;
 use super::goals::{self, Goal};
 use super::{Sql, journeys, session_where};
+use crate::analysis::bins::{self, Mark, Mass};
 use crate::analysis::insight::{self, Condition, Matching, Math, On, Op, Property, Series, What, Where};
 use crate::analysis::interval::{Buckets, Interval};
 use crate::analysis::pattern;
@@ -40,6 +42,8 @@ pub struct Frame<'a> {
     pub by: &'a [Property],
     /// Valeurs montrées par une répartition ; le reste est réuni.
     pub limit: i64,
+    /// Bornes des tranches où la répartition range des nombres ; None : chaque valeur est la sienne.
+    pub cuts: Option<Vec<f64>>,
     pub kept: Kept,
 }
 
@@ -131,13 +135,13 @@ impl Frame<'_> {
 /// Lecture en construction : les visites, avec leurs événements si une expression les demande, et la fiche de
 /// leurs personnes.
 pub(super) struct Scan<'a> {
-    scope: &'a QueryContext,
+    pub(super) scope: &'a QueryContext,
     pub(super) frame: &'a Frame<'a>,
     pub(super) sql: Sql,
     /// Conditions sur l'événement, vérifiées avant la jointure. None : les visites suffisent.
     events: Option<Vec<String>>,
     /// Conditions vérifiées après la jointure.
-    visits: Vec<String>,
+    pub(super) visits: Vec<String>,
     /// Textes lus sur l'événement (`e.x0`…) et sur la personne (`p.x0`…) pour servir après la jointure.
     pub(super) read: Vec<String>,
     pub(super) person: Vec<String>,
@@ -171,7 +175,7 @@ impl<'a> Scan<'a> {
     }
 
     /// Lecture de ce que vise une série, avec toutes ses conditions. `goal` : son objectif, déjà lu.
-    fn new(
+    pub(super) fn new(
         scope: &'a QueryContext,
         frame: &'a Frame<'a>,
         range: &DayRange,
@@ -223,6 +227,57 @@ impl<'a> Scan<'a> {
         Ok(scan)
     }
 
+    /// Lecture de tout ce que vise une série sur `range`, avec ses seules conditions ; celles de l'analyse se vérifient
+    /// ensuite ([`Self::holds`]), les textes qu'elles demandent étant lus. D'une visite, elles se vérifient sur elle tout
+    /// entière (`journeys::chosen`) : elle n'a pas à lire ses événements.
+    pub(super) fn before_conditions(
+        self,
+        range: &DayRange,
+        series: &Series,
+        goal: Option<&Goal>,
+    ) -> Result<Self, AppError> {
+        let on_visits = series.what() == What::Everything && beside(series, self.frame.by);
+        let mut scan = self.aimed(range, series, goal, on_visits, &Filters::default())?;
+        for one in &series.filters {
+            scan.require(&[(std::slice::from_ref(one), Matching::All)], Matching::All)?;
+        }
+        Ok(scan)
+    }
+
+    /// Vrai pour une ligne de la période de `frame` qui remplit les conditions de l'analyse et les filtres.
+    pub(super) fn holds(&mut self) -> Result<String, AppError> {
+        let frame = self.frame;
+        let mut clauses = vec![session_where(&mut self.sql, self.scope, &frame.range, frame.filters)];
+        let word = |matching: Matching| if matching == Matching::Any { " OR " } else { " AND " };
+        let mut groups = Vec::new();
+        for group in frame.conditions.groups.iter().filter(|group| !group.filters.is_empty()) {
+            let inner =
+                group.filters.iter().map(|one| self.condition(one, At::Visit)).collect::<Result<Vec<_>, _>>()?;
+            groups.push(format!("({})", inner.join(word(group.matching))));
+        }
+        if !groups.is_empty() {
+            clauses.push(format!("({})", groups.join(word(frame.conditions.matching))));
+        }
+        for one in frame.extra {
+            clauses.push(self.condition(one, At::Visit)?);
+        }
+        Ok(clauses.join(" AND "))
+    }
+
+    /// Vrai si les visites suffisent.
+    pub(super) fn on_visits(&self) -> bool {
+        self.events.is_none()
+    }
+
+    /// Instant de chaque geste : celui de l'événement, ou celui de la visite quand elle suffit.
+    pub(super) fn instant(&mut self) -> String {
+        if self.events.is_none() {
+            return "s.anchor_at".into();
+        }
+        self.read.push("e.ts".into());
+        format!("e.x{}", self.read.len() - 1)
+    }
+
     /// Les visites de `range`, avec les événements que vise la série si les visites ne suffisent pas (`on_visits`).
     fn aimed(
         mut self,
@@ -251,11 +306,6 @@ impl<'a> Scan<'a> {
         Ok(self)
     }
 
-    /// Vrai si la lecture passe par les événements.
-    pub(super) fn on_events(&self) -> bool {
-        self.events.is_some()
-    }
-
     /// Ce que vise la série, sur l'événement `e`.
     pub(super) fn target(&mut self, series: &Series, goal: Option<&Goal>) -> Result<String, AppError> {
         Ok(match series.what() {
@@ -273,7 +323,7 @@ impl<'a> Scan<'a> {
     }
 
     /// Texte d'une propriété, vide quand elle manque.
-    fn text(&mut self, on: On, key: &str, at: At) -> Result<String, AppError> {
+    pub(super) fn text(&mut self, on: On, key: &str, at: At) -> Result<String, AppError> {
         let kept = |list: &mut Vec<String>, alias: &str, text: String| {
             let rank = list.iter().position(|known| *known == text).unwrap_or_else(|| {
                 list.push(text);
@@ -376,11 +426,30 @@ impl<'a> Scan<'a> {
         format!("date_trunc('{}', s.anchor_at AT TIME ZONE {tz}::text)", self.frame.buckets.interval.name())
     }
 
+    /// Valeur d'un critère de la répartition, ou sa tranche.
+    fn label(&mut self, one: &Property) -> Result<String, AppError> {
+        let text = self.text(one.on, &one.key, At::Visit)?;
+        let Some(cuts) = &self.frame.cuts else { return Ok(text) };
+        let (names, cuts) = (self.sql.bind(bins::names(cuts)), self.sql.bind(cuts.clone()));
+        let number = number_sql(&text);
+        // Sans borne, tous les nombres vont ensemble ; `width_bucket` refuse une liste vide.
+        Ok(format!(
+            "COALESCE(CASE WHEN cardinality({cuts}::float8[]) = 0 THEN CASE WHEN {number} IS NOT NULL THEN ({names}::text[])[1] END
+                           ELSE ({names}::text[])[width_bucket({number}, {cuts}::float8[]) + 1] END, '')"
+        ))
+    }
+
+    /// Valeurs de la répartition telles que lues, pour toujours ranger dans le même ordre deux gestes du même instant. Le nom
+    /// d'une tranche ne le peut pas : il n'est pas le même dans la réponse et dans la liste des personnes.
+    pub(super) fn ties(&mut self) -> Result<Vec<String>, AppError> {
+        self.frame.by.iter().map(|one| self.text(one.on, &one.key, At::Visit)).collect()
+    }
+
     /// Valeurs de la répartition : `… AS l0, … AS l1, `.
     pub(super) fn labels(&mut self) -> Result<String, AppError> {
         let mut out = String::new();
         for (rank, one) in self.frame.by.iter().enumerate() {
-            let text = self.text(one.on, &one.key, At::Visit)?;
+            let text = self.label(one)?;
             out.push_str(&format!("{text} AS l{rank}, "));
         }
         Ok(out)
@@ -419,7 +488,7 @@ pub(super) fn columns(list: &[String]) -> String {
 }
 
 /// Vrai si une propriété se lit sans les événements.
-fn alone(on: On) -> bool {
+pub(super) fn alone(on: On) -> bool {
     matches!(on, On::Session | On::Person)
 }
 
@@ -429,7 +498,7 @@ fn beside(series: &Series, by: &[Property]) -> bool {
 }
 
 /// Colonne d'une visite qui compte déjà ce que vise la série : tous ses événements, ou ses pages vues.
-fn visit_count(series: &Series) -> Option<&'static str> {
+pub(super) fn visit_count(series: &Series) -> Option<&'static str> {
     match series.what() {
         What::Everything => Some("s.events"),
         What::Events([name]) if name == PAGEVIEW => Some("s.pageviews"),
@@ -459,6 +528,9 @@ pub fn open(scope: &QueryContext, query: &insight::Query, extra: &[Condition]) -
     }
     let refused = |why: &str| Err(exempt::closed(why));
     match query {
+        insight::Query::Trends(trends) if trends.shape != insight::Shape::Series => {
+            return refused("l'activité par heure et l'étendue des valeurs y laisseraient voir des visites une à une.");
+        }
         insight::Query::Trends(_) => {}
         insight::Query::Funnel(funnel) => return journeys::open(funnel, extra),
         insight::Query::Paths(paths) if paths.precise() && extra.is_empty() => return Ok(()),
@@ -529,6 +601,14 @@ struct Shape {
     score: String,
 }
 
+impl Shape {
+    /// Une ligne, une personne.
+    fn one() -> Self {
+        let count = || String::from("COUNT(h.who)");
+        Self { apart: Vec::new(), kept: String::new(), grouped: true, value: count(), score: count() }
+    }
+}
+
 fn shape(scan: &mut Scan<'_>, series: &Series) -> Result<Shape, AppError> {
     let counted = visit_count(series).filter(|_| scan.events.is_none());
     if series.math.on_property() {
@@ -584,6 +664,58 @@ fn from_list(scope: &QueryContext, series: &Series) -> bool {
     scope.exempt && series.math == Math::Total && series.what() == What::Everything
 }
 
+/// Bornes des tranches où ranger les nombres que lit la répartition de `frame`, à peu près autant remplies l'une que
+/// l'autre ; None si la série n'en a aucun.
+pub async fn cuts(
+    client: &impl GenericClient,
+    scope: &QueryContext,
+    frame: &Frame<'_>,
+    series: &Series,
+    goal: Option<&Goal>,
+    wanted: u8,
+) -> Result<Option<Vec<f64>>, AppError> {
+    let [one] = frame.by else { return Ok(None) };
+    let (mut scan, read) = if series.math == Math::FirstEver {
+        // Seules les premières fois se rangent : les suivantes ne disent rien de leurs nombres.
+        let (scan, hits) = firsts::hits(scope, frame, series, goal)?;
+        (scan, format!("SELECT {} AS v FROM ({hits}) f", number_sql("f.l0")))
+    } else {
+        let mut scan = Scan::new(scope, frame, &frame.range, series, goal)?;
+        let number = number_sql(&scan.text(one.on, &one.key, At::Visit)?);
+        // Une personne n'a qu'une valeur, quel que soit le nombre de fois où elle revient.
+        let each = if one.on == On::Person { "DISTINCT ON (s.actor_id) " } else { "" };
+        let source = scan.source();
+        (scan, format!("SELECT {each}{number} AS v FROM {source}"))
+    };
+    let slots = scan.sql.bind(i64::from(wanted) * bins::SLOTS);
+    // Chaque nombre, combien de fois il vient, et combien il y en a jusqu'à lui ; puis celui où s'arrête chaque fraction de
+    // part, un seul : la fin d'une part, et les fractions juste avant et juste après elle.
+    scan.sql.text = format!(
+        "WITH each AS (SELECT h.v, COUNT(*) AS n FROM ({read}) h WHERE h.v IS NOT NULL GROUP BY h.v),
+              laid AS (SELECT v, n, (SUM(n) OVER (ORDER BY v))::int8 AS upto, (SUM(n) OVER ())::int8 AS total,
+                              LAG(v) OVER (ORDER BY v) AS v0, LAG(n) OVER (ORDER BY v) AS n0,
+                              LEAD(v) OVER (ORDER BY v) AS v1, LEAD(n) OVER (ORDER BY v) AS n1 FROM each)
+         SELECT v, n, upto, total, v0, n0, v1, n1, slot
+           FROM laid, generate_series((upto - n) * {slots}::int8 / total + 1, LEAST(upto * {slots}::int8 / total, {slots}::int8 - 1)) slot
+          WHERE slot % {around} IN (0, 1, {around} - 1) AND slot BETWEEN {around} - 1 AND {slots}::int8 - {around} + 1
+          ORDER BY slot",
+        around = bins::SLOTS,
+    );
+    let rows = client.query(&scan.sql.text, &scan.sql.refs()).await?;
+    let Some(first) = rows.first() else { return Ok(None) };
+    let mass = |row: &Row, at: usize| {
+        let (value, count) = (row.get::<_, Option<f64>>(at), row.get::<_, Option<i64>>(at + 1));
+        value.zip(count).map(|(value, count)| Mass { value, count })
+    };
+    let mark = |around: &[Row]| {
+        let [sooner, row, later] = around else { return None };
+        let (upto, before, after) = (row.get(2), mass(row, 4), mass(row, 6));
+        Some(Mark { own: mass(row, 0)?, upto, before, after, sooner: sooner.get(0), later: later.get(0) })
+    };
+    let marks: Vec<Mark> = rows.chunks(3).filter_map(mark).collect();
+    Ok(Some(bins::cuts(&marks, first.get(3))))
+}
+
 /// Les valeurs montrées d'une répartition, en SQL : celles qu'on donne, ou les premières de `hits` d'après
 /// `score` ; `counted` : sans celles dont il vaut zéro. Rend aussi la jointure qui range une ligne `h` sous l'une d'elles.
 pub(super) fn ranked(
@@ -611,10 +743,15 @@ pub(super) fn ranked(
         }
         None => {
             let order = (0..count).map(|rank| format!("l{rank} COLLATE \"C\"")).collect::<Vec<_>>().join(", ");
+            // Des tranches se suivent dans l'ordre des nombres, et ce qui n'en est pas un vient après elles.
+            let first = match &scan.frame.cuts {
+                Some(_) => "l0 = '', NULLIF(split_part(l0, '|', 1), '')::float8 NULLS FIRST",
+                None => "score DESC NULLS LAST",
+            };
             let limit = scan.sql.bind(limit);
             let counted = if counted { " WHERE score > 0" } else { "" };
             format!(
-                "SELECT {names}, (ROW_NUMBER() OVER (ORDER BY score DESC NULLS LAST, {order}))::int4 AS rank
+                "SELECT {names}, (ROW_NUMBER() OVER (ORDER BY {first}, {order}))::int4 AS rank
                    FROM (SELECT {names}, {score} AS score FROM hits h GROUP BY {names}) scored{counted}
                   ORDER BY rank LIMIT {limit}"
             )
@@ -658,6 +795,18 @@ async fn read(client: &impl GenericClient, sql: &Sql) -> Result<Read, AppError> 
     Ok(out)
 }
 
+/// Lignes lues, réunies par valeur de la répartition, par pas, et selon ce que demande le calcul.
+fn hits(scan: &mut Scan<'_>, shape: &Shape) -> Result<String, AppError> {
+    let (split, step) = (scan.labels()?, scan.step());
+    let apart = shape.apart.iter().map(|column| format!(", {column}")).collect::<String>();
+    // Les lignes d'un même groupe se réunissent dès la lecture : il en reste une par personne ou par visite et
+    // par pas, au lieu d'une par événement.
+    let keys = (1..=scan.frame.by.len() + 1 + shape.apart.len()).map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
+    let grouped = if shape.grouped { format!("GROUP BY {keys}") } else { String::new() };
+    let source = scan.source();
+    Ok(format!("SELECT {split}{step} AS at{apart}, {} FROM {source} {grouped}", shape.kept))
+}
+
 /// Une série de l'analyse sur les jours de `frame`. `labels` : les valeurs de la répartition déjà choisies par
 /// une série d'avant, ou par la période que celle-ci compare ; sans elles, la série choisit les siennes.
 pub async fn lines(
@@ -678,17 +827,16 @@ pub async fn lines(
     if let Some(days) = series.math.window() {
         return rolling(client, scope, frame, series, goal, labels, days).await;
     }
-    let mut scan = Scan::new(scope, frame, &frame.range, series, goal)?;
     let archives = from_archives(frame, series);
-    let shape = shape(&mut scan, series)?;
-    let (split, step) = (scan.labels()?, scan.step());
-    let apart = shape.apart.iter().map(|column| format!(", {column}")).collect::<String>();
-    // Les lignes d'un même groupe se réunissent dès la lecture : il en reste une par personne ou par visite et
-    // par pas, au lieu d'une par événement.
-    let keys = (1..=frame.by.len() + 1 + shape.apart.len()).map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
-    let grouped = if shape.grouped { format!("GROUP BY {keys}") } else { String::new() };
-    let source = scan.source();
-    let hits = format!("SELECT {split}{step} AS at{apart}, {} FROM {source} {grouped}", shape.kept);
+    let (mut scan, hits, shape) = if series.math == Math::FirstEver {
+        let (scan, hits) = firsts::hits(scope, frame, series, goal)?;
+        (scan, hits, Shape::one())
+    } else {
+        let mut scan = Scan::new(scope, frame, &frame.range, series, goal)?;
+        let shape = shape(&mut scan, series)?;
+        let hits = hits(&mut scan, &shape)?;
+        (scan, hits, shape)
+    };
     let crowd = if scope.exempt { "COUNT(DISTINCT h.who) FILTER (WHERE h.n > 0)" } else { "0::int8" };
     let unread = if shape.grouped { "0::int8" } else { "COUNT(*) FILTER (WHERE h.given AND h.v IS NULL)" };
     let cells = format!("h.at, ({})::float8, {crowd}, {unread}, NULL::text[]", shape.value);
@@ -899,6 +1047,22 @@ pub fn who(
         let from = range.to - Duration::days(days - 1);
         range = DayRange::new(from, range.to, scope.tz).ok_or_else(|| AppError::bad("Date invalide."))?;
     }
+    if series.math == Math::FirstEver {
+        let (mut scan, hits) = firsts::hits(scope, frame, series, goal)?;
+        let mut clauses = Vec::new();
+        if let Some(step) = step {
+            clauses.push(format!("h.at = {}::timestamp", scan.sql.bind(frame.buckets.starts[step])));
+        }
+        for (rank, label) in labels.iter().enumerate() {
+            clauses.push(format!("h.l{rank} = {}::text", scan.sql.bind(label.clone())));
+        }
+        let kept = if clauses.is_empty() { String::from("true") } else { clauses.join(" AND ") };
+        return Ok(Who {
+            sql: scan.sql,
+            with: String::new(),
+            text: format!("SELECT h.who FROM ({hits}) h WHERE {kept}"),
+        });
+    }
     let mut scan = Scan::new(scope, frame, &range, series, goal)?;
     if series.math.window().is_some() {
         scan.visits.push("s.identified".into());
@@ -915,7 +1079,7 @@ pub fn who(
         scan.visits.push(format!("{at} = {start}::timestamp"));
     }
     for (one, label) in frame.by.iter().zip(labels) {
-        let (text, label) = (scan.text(one.on, &one.key, At::Visit)?, scan.sql.bind(label.clone()));
+        let (text, label) = (scan.label(one)?, scan.sql.bind(label.clone()));
         scan.visits.push(format!("{text} = {label}::text"));
     }
     let text = format!("SELECT s.actor_id AS who FROM {}", scan.source());
@@ -1130,6 +1294,7 @@ mod tests {
             conditions,
             by: &[],
             limit: 10,
+            cuts: None,
             kept: Kept { measured_from: Some(day("2020-01-01")), detail_from: None },
         }
     }

@@ -11890,6 +11890,39 @@
               }
             ]
           },
+          "week": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WeekAnswer",
+                "description": "L'activité d'une tendance à chaque heure de la semaine (`shape` : `hours`), sinon null. `lines` et `axis` sont vides."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "boxes": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BoxesAnswer",
+                "description": "L'étendue des valeurs d'une tendance (`shape` : `box`), sinon null. `lines` donne leur moitié, la médiane."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "histogram": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HistogramAnswer",
+                "description": "Comment les valeurs d'une tendance se rangent (`shape` : `histogram`), sinon null. `lines` et `axis` sont vides."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "unread": {
             "type": "array",
             "items": {
@@ -12186,6 +12219,131 @@
           }
         }
       },
+      "BoxLine": {
+        "type": "object",
+        "required": [
+          "labels",
+          "rest",
+          "steps"
+        ],
+        "properties": {
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "rest": {
+            "type": "boolean"
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/BoxPlot"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "description": "Une par pas ; null s'il n'y a rien."
+          },
+          "whole": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BoxPlot",
+                "description": "Sur toute la période, calculée à part."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "BoxPlot": {
+        "type": "object",
+        "description": "L'étendue d'un ensemble de nombres.",
+        "required": [
+          "low",
+          "middle",
+          "high",
+          "count"
+        ],
+        "properties": {
+          "least": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Le plus petit et le plus grand. Null dans un lien de partage : ce sont les nombres d'une seule personne."
+          },
+          "most": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "low": {
+            "type": "number",
+            "format": "double",
+            "description": "Un quart des nombres sont en dessous, puis la moitié, puis les trois quarts."
+          },
+          "middle": {
+            "type": "number",
+            "format": "double"
+          },
+          "high": {
+            "type": "number",
+            "format": "double"
+          },
+          "average": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Null dans un lien de partage : multipliée par `count`, elle rendrait les extrêmes, ou ce qu'un pas tait."
+          },
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "BoxesAnswer": {
+        "type": "object",
+        "required": [
+          "lines",
+          "hushed"
+        ],
+        "properties": {
+          "lines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BoxLine"
+            },
+            "description": "Une par ligne de `lines`, dans le même ordre."
+          },
+          "unknown_visitors": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Visiteurs anonymes laissés de côté, quand on compte par personne : seules les reconnues se suivent d'un jour à l'autre."
+          },
+          "hushed": {
+            "type": "boolean",
+            "description": "Vrai si un lien de partage tait une étendue de moins de cinq nombres : là, null ne veut pas dire « rien »."
+          }
+        }
+      },
       "Breakdown": {
         "type": "object",
         "required": [
@@ -12350,6 +12508,7 @@
           "number",
           "totals",
           "shares",
+          "slope",
           "table"
         ]
       },
@@ -13888,6 +14047,76 @@
         },
         "additionalProperties": false
       },
+      "HistogramAnswer": {
+        "type": "object",
+        "required": [
+          "id",
+          "bins",
+          "whole",
+          "count"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Lettre de la série."
+          },
+          "bins": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HistogramBin"
+            },
+            "description": "Tranches de même largeur. La première et la dernière peuvent réunir les nombres les plus rares."
+          },
+          "whole": {
+            "type": "boolean",
+            "description": "Vrai si tous les nombres sont entiers : la tranche de 5 à 10 se lit alors « 5 à 9 »."
+          },
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Combien de nombres : des événements, des personnes ou des visites.",
+            "minimum": 0
+          },
+          "unknown_visitors": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Visiteurs anonymes laissés de côté, quand on compte par personne."
+          }
+        }
+      },
+      "HistogramBin": {
+        "type": "object",
+        "description": "Une tranche d'un histogramme.",
+        "required": [
+          "count"
+        ],
+        "properties": {
+          "from": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Borne comprise ; null : tout ce qui est en dessous."
+          },
+          "to": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Borne exclue ; null : tout ce qui suit."
+          },
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "HourPoint": {
         "type": "object",
         "required": [
@@ -14181,6 +14410,15 @@
             "type": "integer",
             "format": "int64",
             "description": "Valeurs montrées (10 par défaut, 50 au plus) ; le reste est réuni."
+          },
+          "bins": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Range des nombres en tranches, de 2 à 20, à peu près autant remplies l'une que l'autre. Un seul critère, une\npropriété d'événement ou de personne. Une tranche s'écrit `10|20` : de 10 compris à 20 exclu ; `|10` est tout ce\nqui est en dessous, `20|` tout ce qui suit. Ce qui n'est pas un nombre compte comme non renseigné.",
+            "minimum": 0
           }
         },
         "additionalProperties": false
@@ -14221,7 +14459,7 @@
             "items": {
               "$ref": "#/components/schemas/Series"
             },
-            "description": "Étapes, dans l'ordre : de 2 à 12, ou à 8 quand l'ordre ne compte pas. `math` et `property` n'y ont pas de sens."
+            "description": "Étapes, dans l'ordre : de 2 à 12, ou à 8 quand l'ordre ne compte pas. `property` n'y a pas de sens, et `math` ne\npeut y être que `first_ever` : l'étape demande alors de le faire pour la première fois de toujours, et seules les\npersonnes reconnues la franchissent."
           },
           "across": {
             "$ref": "#/components/schemas/FunnelAcross"
@@ -14436,7 +14674,7 @@
               "string",
               "null"
             ],
-            "description": "Début d'un pas, tel que `axis` le donne ; toute la période si rien n'est dit. Pour l'assiduité, le nombre de pas ;\npour une rétention, le début de la cohorte, tel que `cohorts` le donne. Ces deux-là le demandent."
+            "description": "Début d'un pas, tel que `axis` le donne ; toute la période si rien n'est dit. Pour l'assiduité, le nombre de pas ;\npour une rétention, le début de la cohorte, tel que `cohorts` le donne ; pour les heures de la semaine, le jour et\nl'heure (`2T14`) ; pour une répartition des valeurs, une tranche (`10|20`). Ces quatre-là le demandent."
           },
           "labels": {
             "type": [
@@ -14895,6 +15133,10 @@
           "values": {
             "type": "boolean",
             "description": "Écrit les valeurs sur le graphique."
+          },
+          "weekdays": {
+            "type": "boolean",
+            "description": "Au pas du jour, sans les samedis ni les dimanches. Les totaux les comptent toujours."
           }
         },
         "additionalProperties": false
@@ -14925,6 +15167,7 @@
           "active_7d",
           "active_30d",
           "per_visitor",
+          "first_ever",
           "sum",
           "avg",
           "min",
@@ -17355,6 +17598,38 @@
               }
             ]
           },
+          "week": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WeekAnswer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "boxes": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BoxesAnswer",
+                "description": "Sans le plus petit ni le plus grand nombre, et sans ce qui en réunit moins de cinq."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "histogram": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HistogramAnswer",
+                "description": "Ses tranches de moins de cinq sont réunies à leurs voisines."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "rounded": {
             "type": "boolean",
             "description": "Les nombres sont à la dizaine, et zéro veut dire moins de cinq : un parcours, ou un site mesuré sans bandeau."
@@ -18426,6 +18701,10 @@
             },
             "description": "De 1 à 10 séries."
           },
+          "shape": {
+            "$ref": "#/components/schemas/TrendsShape",
+            "description": "Ce que l'analyse mesure de ses séries. Tout autre choix que `series` n'en prend qu'une, sans formule ni comparaison."
+          },
           "interval": {
             "oneOf": [
               {
@@ -18475,6 +18754,16 @@
           }
         },
         "additionalProperties": false
+      },
+      "TrendsShape": {
+        "type": "string",
+        "description": "Ce qu'une tendance mesure.",
+        "enum": [
+          "series",
+          "hours",
+          "box",
+          "histogram"
+        ]
       },
       "Unread": {
         "type": "object",
@@ -18658,6 +18947,82 @@
             ],
             "format": "int64",
             "description": "Personnes identifiées par le site ; sur la première page seulement, null ensuite."
+          }
+        }
+      },
+      "WeekAnswer": {
+        "type": "object",
+        "description": "Activité par heure de la semaine, à l'heure du site. Une visite y compte à l'heure où elle commence.",
+        "required": [
+          "id",
+          "cells",
+          "lived",
+          "days",
+          "hours",
+          "adds"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Lettre de la série."
+          },
+          "cells": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "format": "double"
+              }
+            },
+            "description": "Du lundi au dimanche, vingt-quatre valeurs chacun ; null pour une heure que la période n'a pas connue."
+          },
+          "lived": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              }
+            },
+            "description": "Combien de fois la période a vécu chacune de ces heures : cinq lundis et quatre mardis ne se comparent qu'en moyenne."
+          },
+          "days": {
+            "type": "array",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            },
+            "description": "Par jour, toutes heures réunies, puis par heure, tous jours réunis. Des visiteurs ne s'additionnent pas."
+          },
+          "hours": {
+            "type": "array",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            }
+          },
+          "total": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "adds": {
+            "type": "boolean",
+            "description": "Ses valeurs s'additionnent : une moyenne par jour a un sens."
           }
         }
       },

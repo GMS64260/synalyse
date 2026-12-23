@@ -4,6 +4,8 @@
 //!
 //! Les conditions communes choisissent la visite où l'on entre ; celles d'une étape portent sur son événement.
 
+use std::cmp::Ordering;
+
 use chrono::{DateTime, Duration, NaiveDateTime, Utc};
 use futures_util::{TryStreamExt, pin_mut};
 use serde::Serialize;
@@ -11,15 +13,17 @@ use tokio_postgres::{GenericClient, Row};
 use utoipa::ToSchema;
 
 use super::behind::Who;
+use super::firsts::{self, First};
 use super::goals::Goal;
 use super::trends::{At, Frame, Scan, columns, ranked};
-use super::{Sql, session_where};
-use crate::analysis::insight::{Condition, Matching, On, Op, Series, What};
+use super::{Sql, session_where, walks};
+use crate::analysis::bins;
+use crate::analysis::insight::{Condition, Matching, Math, On, Op, Series, What};
 use crate::analysis::journey::{Calculator, Halt, Hit, MOST_FOUND, MOST_STOPS, Outcome, Seek, Stop};
 use crate::analysis::steps::{Across, Attribution, Funnel, Order, Window};
 use crate::error::AppError;
 use crate::exempt;
-use crate::store::{PAGEVIEW, QueryContext, action_sql};
+use crate::store::{DayRange, PAGEVIEW, QueryContext, action_sql};
 
 /// Pages montrées à la suite d'une étape.
 const NEXT_PAGES: i64 = 5;
@@ -79,6 +83,9 @@ pub(super) fn open(funnel: &Funnel, extra: &[Condition]) -> Result<(), AppError>
         return refused(
             "les conditions, les exclusions et les répartitions sont fermées, un croisement pourrait isoler un visiteur.",
         );
+    }
+    if funnel.series.iter().any(|one| one.math != Math::Total) {
+        return refused("une première fois demande de suivre une personne d'une visite à l'autre.");
     }
     let precise = |one: &Series| match one.what() {
         What::Everything => false,
@@ -140,15 +147,25 @@ pub(super) fn entries(scan: &mut Scan<'_>, scope: &QueryContext, bounds: &str) -
     Ok(Some(format!("SELECT s.id FROM sessions s{people} WHERE {}", clauses.join(" AND "))))
 }
 
+/// Les mêmes, pour une lecture qui n'a pas déjà borné les événements.
+pub(super) fn chosen(scan: &mut Scan<'_>, scope: &QueryContext) -> Result<Option<String>, AppError> {
+    let frame = scan.frame;
+    // PostgreSQL refuse un paramètre qui ne sert pas : seules certaines conditions lisent des événements.
+    let mut conditions = frame.conditions.groups.iter().flat_map(|group| &group.filters).chain(frame.extra);
+    let bounds = if conditions.any(early) { walks::bounds(&mut scan.sql, scope, &frame.range) } else { String::new() };
+    entries(scan, scope, &bounds)
+}
+
 /// Vrai si l'événement `e` remplit une des étapes, sans regarder ce qu'elle demande à la visite.
 pub(super) fn fits(scan: &mut Scan<'_>, funnel: &Funnel, goals: &[Option<Goal>]) -> Result<String, AppError> {
     let bare = |one: &Series| {
         let mut one = one.clone();
         one.filters.retain(early);
+        one.math = Math::Total;
         one
     };
     let steps: Vec<Series> = funnel.series.iter().map(bare).collect();
-    Ok(format!("(({}) <> 0)", mask(scan, &steps.iter().collect::<Vec<_>>(), goals)?.text))
+    Ok(format!("(({}) <> 0)", mask(scan, &steps.iter().collect::<Vec<_>>(), goals, scan.frame.range.end)?.text))
 }
 
 /// Un bit par série, sur l'événement `e`, et ce que vise au moins l'une d'elles. Les conditions sur la visite se
@@ -159,13 +176,22 @@ struct Mask {
     later: Vec<(i32, Vec<String>)>,
 }
 
-fn mask(scan: &mut Scan<'_>, series: &[&Series], goals: &[Option<Goal>]) -> Result<Mask, AppError> {
+/// `end` : la fin de ce qui se lit.
+fn mask(scan: &mut Scan<'_>, series: &[&Series], goals: &[Option<Goal>], end: DateTime<Utc>) -> Result<Mask, AppError> {
     let mut out = Mask { text: String::from("0"), targets: Vec::new(), later: Vec::new() };
     for (rank, one) in series.iter().enumerate() {
         let bit = 1 << rank;
-        let target = scan.target(one, goals.get(rank).and_then(Option::as_ref))?;
+        let goal = goals.get(rank).and_then(Option::as_ref);
+        let target = scan.target(one, goal)?;
         let mut clauses = vec![format!("({target})")];
         let mut later = Vec::new();
+        if one.math == Math::FirstEver {
+            let range = DayRange { end, ..scan.frame.range };
+            match firsts::step(&mut scan.sql, scan.scope, scan.frame, range, one, goal)? {
+                First::Event(clause) => clauses.push(clause),
+                First::Visit(clause) => later.push(clause),
+            }
+        }
         for condition in &one.filters {
             if early(condition) {
                 clauses.push(scan.condition(condition, At::Event)?);
@@ -208,7 +234,15 @@ pub async fn read(
     if asked.labels.is_some() || frame.by.is_empty() {
         return Ok((values, calculator.finish()));
     }
-    let best = calculator.best(frame.limit as usize);
+    let mut best = calculator.best(frame.limit as usize);
+    if frame.cuts.is_some() {
+        // Des tranches se suivent dans l'ordre des nombres ; ce qui n'en est pas un vient après elles.
+        let from = |rank: &usize| values.get(*rank).and_then(|labels| bins::bounds(labels.first()?));
+        best.sort_by(|a, b| match (from(a), from(b)) {
+            (Some((a, _)), Some((b, _))) => a.partial_cmp(&b).unwrap_or(Ordering::Equal),
+            (a, b) => b.is_some().cmp(&a.is_some()),
+        });
+    }
     let chosen: Vec<Vec<String>> = best.iter().filter_map(|rank| values.get(*rank).cloned()).collect();
     if calculator.knows(&best) {
         calculator.keep(&best);
@@ -254,9 +288,10 @@ async fn pass(
     let bounds = format!("e.project_id = {project} AND e.ts >= {start} AND e.ts < {last}");
     let started = entries(&mut scan, scope, &bounds)?.map(|visits| format!("s.id IN ({visits})"));
 
-    let steps = mask(&mut scan, &funnel.series.iter().collect::<Vec<_>>(), goals)?;
+    let read = asked.end(frame);
+    let steps = mask(&mut scan, &funnel.series.iter().collect::<Vec<_>>(), goals, read)?;
     let excluded = funnel.exclude.iter().map(|one| &one.what).collect::<Vec<_>>();
-    let barred = mask(&mut scan, &excluded, goals.get(funnel.series.len()..).unwrap_or_default())?;
+    let barred = mask(&mut scan, &excluded, goals.get(funnel.series.len()..).unwrap_or_default(), read)?;
     let mut targets = [&steps.targets[..], &barred.targets[..]].concat();
     if funnel.order == Order::Strict {
         targets.push(action_sql("e.name"));

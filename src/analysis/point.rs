@@ -16,7 +16,8 @@ pub struct Point {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     /// Début d'un pas, tel que `axis` le donne ; toute la période si rien n'est dit. Pour l'assiduité, le nombre de pas ;
-    /// pour une rétention, le début de la cohorte, tel que `cohorts` le donne. Ces deux-là le demandent.
+    /// pour une rétention, le début de la cohorte, tel que `cohorts` le donne ; pour les heures de la semaine, le jour et
+    /// l'heure (`2T14`) ; pour une répartition des valeurs, une tranche (`10|20`). Ces quatre-là le demandent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<String>,
     /// Valeur de chaque critère de la répartition ; toutes si rien n'est dit.

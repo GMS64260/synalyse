@@ -34,6 +34,7 @@ pub const MAX_CONDITIONS: usize = 30;
 pub const MAX_VALUES: usize = 20;
 pub const MAX_CRITERIA: usize = 3;
 pub const MAX_LABELS: i64 = 50;
+const MAX_BINS: u8 = 20;
 const DEFAULT_LABELS: i64 = 10;
 pub const MAX_NAME_CHARS: usize = 200;
 const MAX_LABEL_CHARS: usize = 100;
@@ -61,6 +62,9 @@ pub enum Query {
 pub struct Trends {
     /// De 1 à 10 séries.
     pub series: Vec<Series>,
+    /// Ce que l'analyse mesure de ses séries. Tout autre choix que `series` n'en prend qu'une, sans formule ni comparaison.
+    #[serde(default, skip_serializing_if = "Shape::is_series")]
+    pub shape: Shape,
     /// Absent : le pas qui donne une courbe lisible, d'après la longueur de la période.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interval: Option<Interval>,
@@ -77,6 +81,30 @@ pub struct Trends {
     pub period: Period,
     #[serde(default)]
     pub look: Look,
+}
+
+/// Ce qu'une tendance mesure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[schema(as = TrendsShape)]
+pub enum Shape {
+    /// Une valeur par pas.
+    #[default]
+    Series,
+    /// Une valeur par heure de chaque jour de la semaine, toute la période réunie : un nombre de fois, des visiteurs ou
+    /// des visites, sans répartition.
+    Hours,
+    /// L'étendue des valeurs à chaque pas : la plus petite, le quart, la moitié, les trois quarts et la plus grande. Ce sont
+    /// celles d'une propriété (`avg`), le nombre de fois par personne reconnue (`per_visitor`) ou par visite (`sessions`).
+    Box,
+    /// Combien d'événements, de personnes ou de visites par tranche de ces mêmes valeurs, sans répartition.
+    Histogram,
+}
+
+impl Shape {
+    fn is_series(&self) -> bool {
+        *self == Self::Series
+    }
 }
 
 /// Assiduité : combien de personnes reconnues ont fait un événement pendant 1, 2, 3… pas de la période.
@@ -160,6 +188,9 @@ pub enum Math {
     Active30d,
     /// Événements par visiteur.
     PerVisitor,
+    /// Personnes reconnues qui le font pour la première fois de toujours, au pas de cette première fois. Les conditions de
+    /// l'analyse se vérifient sur elle.
+    FirstEver,
     Sum,
     Avg,
     Min,
@@ -267,6 +298,11 @@ pub struct Breakdown {
     /// Valeurs montrées (10 par défaut, 50 au plus) ; le reste est réuni.
     #[serde(default = "default_labels")]
     pub limit: i64,
+    /// Range des nombres en tranches, de 2 à 20, à peu près autant remplies l'une que l'autre. Un seul critère, une
+    /// propriété d'événement ou de personne. Une tranche s'écrit `10|20` : de 10 compris à 20 exclu ; `|10` est tout ce
+    /// qui est en dessous, `20|` tout ce qui suit. Ce qui n'est pas un nombre compte comme non renseigné.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bins: Option<u8>,
 }
 
 fn default_labels() -> i64 {
@@ -320,6 +356,9 @@ pub struct Look {
     /// Écrit les valeurs sur le graphique.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub values: bool,
+    /// Au pas du jour, sans les samedis ni les dimanches. Les totaux les comptent toujours.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub weekdays: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -348,6 +387,8 @@ pub enum Chart {
     /// Totaux, une barre par série ou par valeur.
     Totals,
     Shares,
+    /// Du premier au dernier pas entier de la période, une pente par courbe.
+    Slope,
     Table,
 }
 
@@ -398,7 +439,16 @@ impl Math {
 
     /// Un compte : zéro quand rien n'a eu lieu, là où une moyenne ou un extrême n'existe pas.
     pub fn counts(self) -> bool {
-        matches!(self, Self::Total | Self::Visitors | Self::Sessions | Self::Active7d | Self::Active30d | Self::Sum)
+        matches!(
+            self,
+            Self::Total
+                | Self::Visitors
+                | Self::Sessions
+                | Self::Active7d
+                | Self::Active30d
+                | Self::FirstEver
+                | Self::Sum
+        )
     }
 }
 
@@ -589,10 +639,11 @@ impl Series {
 
     /// Vrai si ses valeurs s'additionnent, d'un pas à l'autre et d'une valeur ventilée à l'autre : c'est ce que
     /// font un cumul, des barres empilées ou des parts. Une même personne compte dans plusieurs pas, et une
-    /// moyenne ne s'additionne pas du tout ; une visite n'a qu'un jour, et qu'une valeur de chacun de ses traits.
+    /// moyenne ne s'additionne pas du tout ; une visite n'a qu'un jour, et qu'une valeur de chacun de ses traits ; une
+    /// première fois n'a lieu qu'une fois.
     pub fn adds(&self, by: &[Property]) -> bool {
         match self.math {
-            Math::Total | Math::Sum => true,
+            Math::Total | Math::Sum | Math::FirstEver => true,
             Math::Sessions => by.iter().all(|one| matches!(one.on, On::Session | On::Person)),
             _ => false,
         }
@@ -641,6 +692,11 @@ impl Series {
         self.what() == What::Everything
     }
 
+    /// Une étape d'entonnoir : ce qu'on y fait, ou ce qu'on y fait pour la première fois de toujours.
+    pub(super) fn step(self) -> Result<Self, String> {
+        if self.math == Math::FirstEver { Ok(self) } else { self.plain() }
+    }
+
     /// Refuse un calcul là où il n'a pas de sens : l'assiduité, le cycle de vie et un entonnoir comptent des personnes
     /// ou des visites.
     pub(super) fn plain(self) -> Result<Self, String> {
@@ -660,7 +716,15 @@ impl Breakdown {
         if by.iter().collect::<HashSet<_>>().len() < by.len() {
             return Err("Un critère de répartition est répété.".to_string());
         }
-        Ok(Self { by, limit: self.limit.clamp(1, MAX_LABELS) })
+        let numbers = by.len() == 1 && matches!(by[0].on, On::Event | On::Person);
+        if self.bins.is_some_and(|bins| !(2..=MAX_BINS).contains(&bins) || !numbers) {
+            return Err(format!(
+                "Des tranches rangent les nombres d'une seule propriété, d'événement ou de personne : de 2 à {MAX_BINS}."
+            ));
+        }
+        // Toutes les tranches se montrent, avec ce qui n'est pas un nombre.
+        let limit = self.bins.map_or(self.limit.clamp(1, MAX_LABELS), |bins| i64::from(bins) + 1);
+        Ok(Self { by, limit, ..self })
     }
 }
 
@@ -727,6 +791,27 @@ fn series_checked(mut series: Vec<Series>) -> Result<Vec<Series>, String> {
     series.into_iter().map(Series::checked).collect()
 }
 
+/// Refuse un calcul qui ne va pas à cet affichage.
+fn shaped(shape: Shape, series: &mut Series) -> Result<(), String> {
+    let spread = series.math.on_property() || matches!(series.math, Math::PerVisitor | Math::Sessions);
+    match shape {
+        Shape::Hours if !matches!(series.math, Math::Total | Math::Visitors | Math::Sessions) => {
+            Err("L'activité par heure compte un nombre de fois, des visiteurs ou des visites.".into())
+        }
+        Shape::Box | Shape::Histogram if !spread => {
+            Err("Choisissez ce qui s'étale : une propriété, le nombre de fois par personne ou par visite.".into())
+        }
+        Shape::Box | Shape::Histogram => {
+            // Seule la propriété compte : garder le calcul ferait deux définitions d'un même résultat.
+            if series.math.on_property() {
+                series.math = Math::Avg;
+            }
+            Ok(())
+        }
+        Shape::Series | Shape::Hours => Ok(()),
+    }
+}
+
 fn people_checked(series: Vec<Series>) -> Result<Vec<Series>, String> {
     series_checked(series)?.into_iter().map(Series::plain).collect()
 }
@@ -783,9 +868,22 @@ impl Query {
                         let label = bounded(one.label.as_ref(), MAX_LABEL_CHARS);
                         Ok(FormulaDef { id: one.id, expr: one.expr.trim().to_string(), label })
                     })
-                    .collect::<Result<_, String>>()?;
+                    .collect::<Result<Vec<_>, String>>()?;
                 let breakdown = trends.breakdown.map(Breakdown::checked).transpose()?;
+                let mut series = series;
+                if trends.shape != Shape::Series {
+                    if series.len() > 1 || !formulas.is_empty() || trends.compare.is_some() {
+                        return Err("Cet affichage montre une seule série, sans formule ni comparaison.".into());
+                    }
+                    if breakdown.is_some() && trends.shape != Shape::Box {
+                        return Err("Cet affichage ne se répartit pas.".into());
+                    }
+                    shaped(trends.shape, &mut series[0])?;
+                }
+                // Le pas n'y compte pas : le garder ferait deux définitions d'un même calcul.
+                let interval = trends.interval.filter(|_| matches!(trends.shape, Shape::Series | Shape::Box));
                 Self::Trends(Trends {
+                    interval,
                     series,
                     formulas,
                     breakdown,
@@ -921,6 +1019,16 @@ impl Query {
         breakdown.as_ref().map_or((&[], 0), |breakdown| (&breakdown.by, breakdown.limit))
     }
 
+    /// Tranches demandées à la répartition.
+    pub fn bins(&self) -> Option<u8> {
+        match self {
+            Self::Trends(one) => one.breakdown.as_ref()?.bins,
+            Self::Funnel(one) => one.breakdown.as_ref()?.bins,
+            Self::Retention(one) => one.breakdown.as_ref()?.bins,
+            Self::Stickiness(_) | Self::Lifecycle(_) | Self::Paths(_) => None,
+        }
+    }
+
     pub fn formulas(&self) -> &[FormulaDef] {
         match self {
             Self::Trends(one) => &one.formulas,
@@ -1008,18 +1116,27 @@ impl Query {
             }
         };
         match self {
-            Self::Trends(Trends { series, interval, conditions: _, breakdown, formulas, compare, period, look }) => {
-                Self::Trends(Trends {
-                    series: bare(series),
-                    interval,
-                    conditions: open(),
-                    breakdown,
-                    formulas,
-                    compare,
-                    period,
-                    look,
-                })
-            }
+            Self::Trends(Trends {
+                series,
+                shape,
+                interval,
+                conditions: _,
+                breakdown,
+                formulas,
+                compare,
+                period,
+                look,
+            }) => Self::Trends(Trends {
+                series: bare(series),
+                shape,
+                interval,
+                conditions: open(),
+                breakdown,
+                formulas,
+                compare,
+                period,
+                look,
+            }),
             Self::Stickiness(Stickiness { series, interval, conditions: _, period, look }) => {
                 Self::Stickiness(Stickiness { series: bare(series), interval, conditions: open(), period, look })
             }

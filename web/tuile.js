@@ -38,6 +38,7 @@ const CLOSED = {
 function partial(insight, view) {
   const some = (id) => insight.partial?.includes(id);
   const { series, order } = view.draft;
+  if (view.form) return insight.partial?.length ? [`« ${view.form.name} »`] : [];
   if (view.paths) return (view.draft.funnel?.series ?? []).filter((one) => some(one.id)).map((one) => `« ${stepName(one, view.goals)} »`);
   if (view.retention) return ['le départ', 'le retour'].filter((_, i) => series[i] && some(series[i].id));
   const names = view.funnel ? series.map((one, i) => [one.id, order === 'any' ? stepName(one, view.goals) : view.funnel.names[i]]) : view.lines.map((line) => [line.id, line.name]);
@@ -51,7 +52,7 @@ function scope({ query, filtered, ...insight }, filters, view) {
   if (view.lifecycle && insight.partial?.length) return 'Une partie des visites seulement.';
   if (filtered) return `Une partie des visites seulement${some ? `, et moins encore pour ${some}` : ''}.`;
   if (view.paths && some) return `Seulement ceux qui remplissent les conditions de ${some}.`;
-  if (some) return view.lines.length === 1 && !view.funnel && !view.retention ? 'Une partie des visites seulement.' : `Une partie des visites seulement pour ${some}.`;
+  if (some) return view.form || (view.lines.length === 1 && !view.funnel && !view.retention) ? 'Une partie des visites seulement.' : `Une partie des visites seulement pour ${some}.`;
   const groups = query.where?.groups ?? [];
   const all = [...groups.flatMap((group) => group.filters), ...filters];
   if (!all.length) return '';
@@ -203,7 +204,7 @@ export function tileCard({ ask, queue, goalsOf, marksOf, open, href, done, lost 
   }
 
   /** Ce qu'il faut savoir pour lire la tuile sans se tromper. */
-  card.notes = () => (card.view && !emptiness(card.view) ? notes(card.view) : []);
+  card.notes = () => (card.view && !emptiness(card.view) ? notes(card.view, false) : []);
   /** Relit ses notes, sans refaire son calcul. */
   card.mark = async () => {
     const { answer, insight } = card;

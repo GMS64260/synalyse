@@ -3,7 +3,7 @@
 
 import { conditionText, wavers } from './definition.js';
 import { eventLabel } from './labels.js';
-import { change, count, csv, duration, fr, h, nf, share } from './ui.js';
+import { change, count, csv, duration, fr, h, nf, share, undrawn } from './ui.js';
 
 export const ACROSS = { visit: ['visite', 'visites'], visitor: ['personne', 'personnes'] };
 const UNITS = { minute: ['minute', 'minutes'], hour: ['heure', 'heures'], day: ['jour', 'jours'] };
@@ -37,7 +37,7 @@ export function stepName(one, goals = []) {
     : pages ? (filters.length ? 'Page' : one.partial ? 'Certaines pages' : 'N’importe quelle page')
       : one.what === 'event' ? (one.events ?? []).filter(Boolean).map(eventLabel).join(' ou ') || 'Événement à choisir'
         : one.what === 'goal' ? goals.find((goal) => String(goal.id) === String(one.goal))?.name ?? (one.goal ? 'Objectif supprimé' : 'Objectif à choisir') : one.partial ? 'Certaines actions' : 'N’importe quelle action';
-  return `${what}${conditionsOf(one)}`;
+  return `${what}${one.math === 'first_ever' ? ', la toute première fois' : ''}${conditionsOf(one)}`;
 }
 
 /** Ce qu'il faut pour montrer un entonnoir. `lines` : celles de `viewOf`, qui ont leur nom et leur couleur. */
@@ -220,7 +220,7 @@ export function funnelSentence({ funnel: { whole, unit }, answer }) {
 }
 
 /** Ce qu'il faut savoir pour ne pas se tromper en lisant ces nombres. */
-export function funnelNotes({ funnel, answer, draft, look, split, drawn, lines }) {
+export function funnelNotes({ funnel, answer, draft, look, split, drawn, lines }, table = true) {
   const { whole, unit, running, unknown_visitors: unknown, excluded, valued_at: valued } = funnel;
   const out = [];
   if (running) {
@@ -239,7 +239,7 @@ export function funnelNotes({ funnel, answer, draft, look, split, drawn, lines }
     if (unit[0] === 'personne') out.push('Une personne qui entre à plusieurs dates compte à chacune : les dates ne s’additionnent pas.');
     if (lines.some((line) => line.values.some((value, i) => value === null && (whole.entered[i] ?? 0) > 0))) out.push('Une date de moins de cinq entrées n’a pas de taux.');
   }
-  if (lines.length > drawn.length) out.push(`Le graphique montre les ${drawn.length} plus grandes valeurs ; ${count(lines.length - drawn.length, 'autre est', 'autres sont')} dans le tableau.`);
+  if (lines.length > drawn.length) out.push(`Le graphique montre les ${drawn.length} plus grandes valeurs ; ${undrawn(lines.length - drawn.length, table)}.`);
   if (answer.rounded) out.push('Site mesuré sans bandeau : les nombres sont à la dizaine, « moins de 5 » veut dire moins de cinq visiteurs, et les taux se calculent sur eux.');
   return out;
 }

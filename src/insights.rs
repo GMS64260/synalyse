@@ -8,20 +8,21 @@
 use std::cmp::Reverse;
 use std::collections::HashSet;
 
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, Timelike, Utc};
 use serde::Serialize;
 use tokio_postgres::GenericClient;
 use utoipa::ToSchema;
 
+use crate::analysis::bins::{self, Slice};
 use crate::analysis::contrast::{Among, Contrast};
 use crate::analysis::formula::Formula;
-use crate::analysis::insight::{self, Condition, Query, What, letters};
+use crate::analysis::insight::{self, Condition, Math, Query, Shape, Trends, What, letters};
 use crate::analysis::interval::{Buckets, Interval};
 use crate::analysis::journey::{self, Halt, Outcome, Seek};
 use crate::analysis::paths::{Paths, Side};
 use crate::analysis::period::{self, Period, Span};
 use crate::analysis::point::{Passage, Point};
-use crate::analysis::retention::{self, Grid, Retention, Table};
+use crate::analysis::retention::{self, Grid, Retention, Start, Table};
 use crate::analysis::spread::Bin;
 use crate::analysis::steps::{Across, Attribution, Funnel, FunnelChart, Order, Window};
 use crate::analysis::walk::{self, Walk};
@@ -33,6 +34,7 @@ use crate::store::pg::cohorts::{self, Cohorts};
 use crate::store::pg::contrasts;
 use crate::store::pg::goals::{self, Goal};
 use crate::store::pg::journeys::{self, Next, Reading};
+use crate::store::pg::shapes::{self, Extent};
 use crate::store::pg::trends::{self, Drawn, Frame, Kept, Line};
 use crate::store::pg::walks;
 use crate::store::{DayRange, Filters, QueryContext, day_start};
@@ -105,6 +107,12 @@ pub struct Answer {
     retention: Option<RetentionAnswer>,
     /// Ce que compte un parcours ; null pour une autre analyse.
     paths: Option<PathsAnswer>,
+    /// L'activité d'une tendance à chaque heure de la semaine (`shape` : `hours`), sinon null. `lines` et `axis` sont vides.
+    week: Option<WeekAnswer>,
+    /// L'étendue des valeurs d'une tendance (`shape` : `box`), sinon null. `lines` donne leur moitié, la médiane.
+    boxes: Option<BoxesAnswer>,
+    /// Comment les valeurs d'une tendance se rangent (`shape` : `histogram`), sinon null. `lines` et `axis` sont vides.
+    histogram: Option<HistogramAnswer>,
     /// Événements laissés de côté : leur propriété à calculer est donnée, mais n'est pas un nombre.
     unread: Vec<Unread>,
     /// Site mesuré sans bandeau : hors totaux du site, les nombres sont à la dizaine la plus proche, et nuls sous
@@ -333,7 +341,11 @@ impl RetentionAnswer {
         // Une valeur dont rien ne se montre ne dit pas non plus son nom.
         let shown = |line: &RetentionLine| line.sizes.iter().flatten().any(|size| *size > 0);
         self.lines.retain(|line| line.labels.is_empty() && !line.rest || shown(line));
-        // De la plus grande à la plus petite, d'après ce qui se lit : leur ordre d'avant comparerait ce qui se tait.
+        // De la plus grande à la plus petite, d'après ce qui se lit : leur ordre d'avant comparerait ce qui se tait. Des
+        // tranches gardent le leur, celui des nombres.
+        if self.query.breakdown.as_ref().is_some_and(|breakdown| breakdown.bins.is_some()) {
+            return self.rated();
+        }
         self.lines[1..].sort_by_cached_key(|line| {
             (line.rest, Reverse(line.sizes.iter().flatten().sum::<u64>()), line.labels.clone())
         });
@@ -395,6 +407,141 @@ impl PathsAnswer {
     }
 }
 
+/// Activité par heure de la semaine, à l'heure du site. Une visite y compte à l'heure où elle commence.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct WeekAnswer {
+    /// Lettre de la série.
+    id: String,
+    /// Du lundi au dimanche, vingt-quatre valeurs chacun ; null pour une heure que la période n'a pas connue.
+    cells: Vec<Vec<Option<f64>>>,
+    /// Combien de fois la période a vécu chacune de ces heures : cinq lundis et quatre mardis ne se comparent qu'en moyenne.
+    lived: Vec<Vec<u32>>,
+    /// Par jour, toutes heures réunies, puis par heure, tous jours réunis. Des visiteurs ne s'additionnent pas.
+    days: Vec<Option<f64>>,
+    hours: Vec<Option<f64>>,
+    total: Option<f64>,
+    /// Ses valeurs s'additionnent : une moyenne par jour a un sens.
+    adds: bool,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct BoxesAnswer {
+    /// Une par ligne de `lines`, dans le même ordre.
+    lines: Vec<BoxLine>,
+    /// Visiteurs anonymes laissés de côté, quand on compte par personne : seules les reconnues se suivent d'un jour à l'autre.
+    unknown_visitors: Option<i64>,
+    /// Vrai si un lien de partage tait une étendue de moins de cinq nombres : là, null ne veut pas dire « rien ».
+    hushed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct BoxLine {
+    labels: Vec<String>,
+    rest: bool,
+    /// Une par pas ; null s'il n'y a rien.
+    steps: Vec<Option<BoxPlot>>,
+    /// Sur toute la période, calculée à part.
+    whole: Option<BoxPlot>,
+}
+
+/// L'étendue d'un ensemble de nombres.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct BoxPlot {
+    /// Le plus petit et le plus grand. Null dans un lien de partage : ce sont les nombres d'une seule personne.
+    least: Option<f64>,
+    most: Option<f64>,
+    /// Un quart des nombres sont en dessous, puis la moitié, puis les trois quarts.
+    low: f64,
+    middle: f64,
+    high: f64,
+    /// Null dans un lien de partage : multipliée par `count`, elle rendrait les extrêmes, ou ce qu'un pas tait.
+    average: Option<f64>,
+    count: u64,
+}
+
+impl BoxPlot {
+    fn new(one: &Extent) -> Self {
+        let Extent { least, low, middle, high, most, average, count } = *one;
+        Self { least: Some(least), most: Some(most), low, middle, high, average: Some(average), count }
+    }
+
+    /// Ce qui en sort par un lien de partage.
+    fn shared(self) -> Option<Self> {
+        let few = self.count < exempt::MIN_COUNT.unsigned_abs();
+        (!few).then_some(Self { least: None, most: None, average: None, ..self })
+    }
+}
+
+impl BoxesAnswer {
+    fn shared(mut self) -> Self {
+        for one in self.lines.iter_mut().flat_map(|line| line.steps.iter_mut().chain([&mut line.whole])) {
+            let known = one.is_some();
+            *one = one.take().and_then(BoxPlot::shared);
+            self.hushed |= known && one.is_none();
+        }
+        for line in &mut self.lines {
+            // La période moins les pas montrés rendrait ce qu'un autre tait, et souvent sa valeur exacte.
+            let shown: u64 = line.steps.iter().flatten().map(|one| one.count).sum();
+            let few = 1..exempt::MIN_COUNT.unsigned_abs();
+            if line.whole.as_ref().is_some_and(|whole| few.contains(&whole.count.saturating_sub(shown))) {
+                line.whole = None;
+                self.hushed = true;
+            }
+        }
+        // Une valeur trop rare ne dit pas non plus son nom.
+        self.lines
+            .retain(|line| line.labels.is_empty() || line.whole.is_some() || line.steps.iter().any(Option::is_some));
+        self
+    }
+
+    /// La médiane de chaque ligne.
+    fn medians(&self, id: &str) -> Vec<AnswerLine> {
+        let middle = |one: &Option<BoxPlot>| one.as_ref().map(|one| one.middle);
+        let line = |line: &BoxLine| AnswerLine {
+            id: id.to_string(),
+            labels: line.labels.clone(),
+            rest: line.rest,
+            adds: false,
+            estimated: false,
+            values: line.steps.iter().map(middle).collect(),
+            total: middle(&line.whole),
+            previous: None,
+        };
+        self.lines.iter().map(line).collect()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct HistogramAnswer {
+    /// Lettre de la série.
+    id: String,
+    /// Tranches de même largeur. La première et la dernière peuvent réunir les nombres les plus rares.
+    bins: Vec<Slice>,
+    /// Vrai si tous les nombres sont entiers : la tranche de 5 à 10 se lit alors « 5 à 9 ».
+    whole: bool,
+    /// Combien de nombres : des événements, des personnes ou des visites.
+    count: u64,
+    /// Visiteurs anonymes laissés de côté, quand on compte par personne.
+    unknown_visitors: Option<i64>,
+}
+
+impl HistogramAnswer {
+    /// Ce qui en sort par un lien de partage : aucune tranche de moins de cinq, dont les bornes diraient le nombre de
+    /// quelqu'un. Celles des bouts ne disent pas non plus jusqu'où elles vont, quand peu de monde y est.
+    fn shared(mut self) -> Self {
+        let few = exempt::MIN_COUNT.unsigned_abs();
+        let [first, last] = [self.bins.first(), self.bins.last()].map(|one| one.is_some_and(|one| one.count < few));
+        self.bins = bins::gathered(self.bins, few);
+        if let Some(one) = self.bins.first_mut().filter(|_| first) {
+            one.from = None;
+        }
+        if let Some(one) = self.bins.last_mut().filter(|_| last) {
+            one.to = None;
+        }
+        self
+    }
+}
+
 /// Réponse d'une analyse à qui suit un lien de partage. Ses champs sont cités un par un : ce qui s'ajoute à
 /// [`Answer`] ne sort pas sans qu'on en décide ici.
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -415,6 +562,11 @@ pub struct SharedAnswer {
     /// À la dizaine, sans les passages de moins de cinq visites ; les pages qu'aussi peu de visites voient sont réunies
     /// aux autres.
     paths: Option<PathsAnswer>,
+    week: Option<WeekAnswer>,
+    /// Sans le plus petit ni le plus grand nombre, et sans ce qui en réunit moins de cinq.
+    boxes: Option<BoxesAnswer>,
+    /// Ses tranches de moins de cinq sont réunies à leurs voisines.
+    histogram: Option<HistogramAnswer>,
     /// Les nombres sont à la dizaine, et zéro veut dire moins de cinq : un parcours, ou un site mesuré sans bandeau.
     rounded: bool,
     measured_from: Option<NaiveDate>,
@@ -436,6 +588,9 @@ impl From<Answer> for SharedAnswer {
             funnel,
             retention,
             paths,
+            week,
+            boxes,
+            histogram,
             unread: _,
             rounded,
             measured_from,
@@ -450,6 +605,10 @@ impl From<Answer> for SharedAnswer {
         if let Some(retention) = &retention {
             lines = retention.rates();
         }
+        let boxes = boxes.map(BoxesAnswer::shared);
+        if let (Some(boxes), Some(line)) = (&boxes, lines.first()) {
+            lines = boxes.medians(&line.id);
+        }
         Self {
             kind,
             from,
@@ -463,6 +622,9 @@ impl From<Answer> for SharedAnswer {
             retention,
             rounded: rounded || paths.is_some(),
             paths: paths.map(PathsAnswer::shared),
+            week,
+            boxes,
+            histogram: histogram.map(HistogramAnswer::shared),
             measured_from,
             detail_from,
             computed_at,
@@ -623,13 +785,48 @@ impl Plan {
     fn frame(&self, range: DayRange, buckets: Buckets, kept: Kept) -> Frame<'_> {
         let (by, limit) = self.query.split();
         let (filters, extra, conditions) = (&self.filters, &self.extra[..], self.query.common());
-        Frame { range, buckets, filters, extra, conditions, by, limit, kept }
+        Frame { range, buckets, filters, extra, conditions, by, limit, cuts: None, kept }
+    }
+
+    /// La même lecture, avec les tranches où sa répartition range des nombres. La première série qui en a les choisit. Pour un
+    /// entonnoir ou une rétention, dont les conditions choisissent une visite, elles se choisissent sans ces conditions.
+    async fn cut<'a>(&'a self, client: &impl GenericClient, frame: Frame<'a>) -> Result<Frame<'a>, AppError> {
+        let Some(wanted) = self.query.bins() else { return Ok(frame) };
+        let everything = insight::Where::default();
+        let open = matches!(self.query, Query::Trends(_));
+        let buckets = frame.buckets.clone();
+        let read = Frame {
+            conditions: if open { frame.conditions } else { &everything },
+            extra: if open { frame.extra } else { &[] },
+            buckets,
+            cuts: None,
+            ..frame
+        };
+        let mut found = None;
+        let ever = matches!(&self.query, Query::Retention(one) if one.start == Start::FirstEver);
+        for (series, goal) in self.query.series().iter().zip(&self.goals) {
+            let mut series = series.clone();
+            // D'une rétention, seul le premier départ de toujours se range.
+            if ever {
+                series.math = Math::FirstEver;
+            }
+            found = trends::cuts(client, &self.scope, &read, &series, goal.as_ref(), wanted).await?;
+            if found.is_some() {
+                break;
+            }
+        }
+        Ok(Frame { cuts: Some(found.unwrap_or_default()), ..frame })
     }
 
     pub async fn compute(&self, client: &impl GenericClient) -> Result<Answer, AppError> {
         let kept = trends::kept(client, &self.scope).await?;
         match &self.query {
-            Query::Trends(_) => self.trends(client, kept).await,
+            Query::Trends(one) => match one.shape {
+                Shape::Series => self.trends(client, kept).await,
+                Shape::Hours => self.week(client, one, kept).await,
+                Shape::Box => self.boxes(client, one, kept).await,
+                Shape::Histogram => self.histogram(client, one, kept).await,
+            },
             Query::Stickiness(_) => self.stickiness(client, kept).await,
             Query::Lifecycle(_) => self.lifecycle(client, kept).await,
             Query::Funnel(funnel) => self.funnel(client, funnel, kept).await,
@@ -663,6 +860,9 @@ impl Plan {
             funnel: None,
             retention: None,
             paths: None,
+            week: None,
+            boxes: None,
+            histogram: None,
             unread: Vec::new(),
             rounded: self.scope.exempt,
             measured_from: frame.kept.measured_from,
@@ -705,7 +905,7 @@ impl Plan {
 
     async fn trends(&self, client: &impl GenericClient, kept: Kept) -> Result<Answer, AppError> {
         let range = self.range(self.span)?;
-        let frame = self.frame(range, self.buckets(self.span), kept);
+        let frame = self.cut(client, self.frame(range, self.buckets(self.span), kept)).await?;
         let current = self.draw(client, &frame, None).await?;
         let mut answer = self.answer(&frame);
         let mut before = None;
@@ -714,7 +914,8 @@ impl Plan {
             let whole = self.range(span)?;
             let cut = period::cut(whole, &range, self.scope.tz, self.now, self.scope.exempt)
                 .ok_or_else(|| AppError::bad("Date invalide."))?;
-            let frame = self.frame(cut, self.buckets(span), kept);
+            let cuts = frame.cuts.clone();
+            let frame = Frame { cuts, ..self.frame(cut, self.buckets(span), kept) };
             let labels = current.first().map(|drawn| drawn.labels.as_slice());
             before = Some(self.draw(client, &frame, labels).await?);
             let until = (cut.end < whole.end).then_some(cut.end);
@@ -803,6 +1004,74 @@ impl Plan {
         Ok(answer)
     }
 
+    /// Activité par heure de la semaine.
+    async fn week(&self, client: &impl GenericClient, one: &Trends, kept: Kept) -> Result<Answer, AppError> {
+        let frame = self.frame(self.range(self.span)?, self.buckets(self.span), kept);
+        let mut lived = vec![vec![0; shapes::HOURS]; shapes::DAYS];
+        if let Some(from) = frame.since(false) {
+            let hours = Buckets::new(Interval::Hour, from, self.span.to, self.scope.tz, self.now);
+            for (_, at) in hours.starts.iter().enumerate().filter(|(rank, _)| !hours.void.contains(rank)) {
+                lived[at.weekday().num_days_from_monday() as usize][at.hour() as usize] += 1;
+            }
+        }
+        let series = &one.series[0];
+        let read = shapes::week(client, &self.scope, &frame, series, self.goals[0].as_ref()).await?;
+        let known = |lived: u32, value: f64| (lived > 0).then_some(value);
+        let row = |(lived, values): (&Vec<u32>, &Vec<f64>)| {
+            lived.iter().zip(values).map(|(lived, value)| known(*lived, *value)).collect()
+        };
+        let week = WeekAnswer {
+            id: series.id.clone(),
+            cells: lived.iter().zip(&read.cells).map(row).collect(),
+            days: lived.iter().zip(&read.days).map(|(lived, value)| known(lived.iter().sum(), *value)).collect(),
+            hours: (read.hours.iter().enumerate())
+                .map(|(hour, value)| known(lived.iter().map(|day| day[hour]).sum(), *value))
+                .collect(),
+            total: known(lived.iter().flatten().sum(), read.total),
+            adds: series.adds(&[]),
+            lived,
+        };
+        Ok(Answer { axis: Vec::new(), incomplete: Vec::new(), week: Some(week), ..self.answer(&frame) })
+    }
+
+    /// Étendue des valeurs.
+    async fn boxes(&self, client: &impl GenericClient, one: &Trends, kept: Kept) -> Result<Answer, AppError> {
+        let frame = self.cut(client, self.frame(self.range(self.span)?, self.buckets(self.span), kept)).await?;
+        let series = &one.series[0];
+        let read = shapes::boxes(client, &self.scope, &frame, series, self.goals[0].as_ref()).await?;
+        let plot = |one: &Option<Extent>| one.as_ref().map(BoxPlot::new);
+        let line = |labels: Vec<String>, rest, one: shapes::Extents| BoxLine {
+            labels,
+            rest,
+            steps: one.steps.iter().map(plot).collect(),
+            whole: plot(&one.whole),
+        };
+        let mut lines: Vec<BoxLine> =
+            read.labels.into_iter().zip(read.lines).map(|(labels, one)| line(labels, false, one)).collect();
+        lines.extend(read.rest.map(|one| line(Vec::new(), true, one)));
+        let person = series.math == insight::Math::PerVisitor;
+        let boxes = BoxesAnswer { lines, unknown_visitors: person.then_some(read.aside.anonymous), hushed: false };
+        let unread = self.unread(series, read.aside.unread);
+        Ok(Answer { lines: boxes.medians(&series.id), boxes: Some(boxes), unread, ..self.answer(&frame) })
+    }
+
+    /// Valeurs rangées par tranches.
+    async fn histogram(&self, client: &impl GenericClient, one: &Trends, kept: Kept) -> Result<Answer, AppError> {
+        let frame = self.frame(self.range(self.span)?, self.buckets(self.span), kept);
+        let series = &one.series[0];
+        let shapes::Histogram { bins, whole, count, aside } =
+            shapes::histogram(client, &self.scope, &frame, series, self.goals[0].as_ref()).await?;
+        let person = series.math == insight::Math::PerVisitor;
+        let unknown_visitors = person.then_some(aside.anonymous);
+        let histogram = Some(HistogramAnswer { id: series.id.clone(), bins, whole, count, unknown_visitors });
+        let unread = self.unread(series, aside.unread);
+        Ok(Answer { axis: Vec::new(), incomplete: Vec::new(), histogram, unread, ..self.answer(&frame) })
+    }
+
+    fn unread(&self, series: &insight::Series, events: i64) -> Vec<Unread> {
+        if events > 0 { vec![Unread { id: series.id.clone(), events }] } else { Vec::new() }
+    }
+
     async fn stickiness(&self, client: &impl GenericClient, kept: Kept) -> Result<Answer, AppError> {
         let frame = self.frame(self.range(self.span)?, self.buckets(self.span), kept);
         let mut answer = self.answer(&frame);
@@ -855,10 +1124,23 @@ impl Plan {
     async fn who(&self, client: &impl GenericClient, point: &Point, kept: Kept) -> Result<(Who, NaiveDate), AppError> {
         let labels = point.labels.as_deref().unwrap_or_default();
         point.checked(&self.query).map_err(AppError::BadRequest)?;
+        // Une tranche se retrouve d'après son nom.
+        let cuts =
+            match (labels, self.query.bins()) {
+                ([label], Some(_)) if !label.is_empty() => {
+                    // Écrite autrement que ne l'écrit la réponse, elle ne se retrouverait pas.
+                    let cuts = bins::bounds(label).map(|(from, to)| from.into_iter().chain(to).collect::<Vec<_>>());
+                    let cuts = cuts.filter(|cuts| bins::names(cuts).contains(label));
+                    Some(cuts.ok_or_else(|| {
+                        AppError::bad("« labels » attendu : une tranche, telle que l'écrit la réponse.")
+                    })?)
+                }
+                (_, bins) => bins.map(|_| Vec::new()),
+            };
         // Sans valeur choisie, la répartition ne compte pas.
         let framed = |span: Span| -> Result<Frame<'_>, AppError> {
             let frame = self.frame(self.range(span)?, self.buckets(span), kept);
-            Ok(if labels.is_empty() { Frame { by: &[], ..frame } } else { frame })
+            Ok(if labels.is_empty() { Frame { by: &[], ..frame } } else { Frame { cuts: cuts.clone(), ..frame } })
         };
         let frame = framed(self.span)?;
         let step = |frame: &Frame<'_>| match &point.at {
@@ -882,10 +1164,35 @@ impl Plan {
         let scope = &self.scope;
         match &self.query {
             Query::Trends(one) => {
-                let (rank, step) = (rank("série")?, step(&frame)?);
+                let rank = rank("série")?;
+                let series = &one.series[rank];
+                let place = |what: &str| {
+                    (point.at.as_deref()).ok_or_else(|| AppError::bad(format!("« at » attendu : {what}.")))
+                };
+                match one.shape {
+                    Shape::Hours => {
+                        let what = "un jour de 1 à 7 et une heure, comme 2T14";
+                        let (day, hour) = place(what)?.split_once('T').unwrap_or_default();
+                        let read = |text: &str, known: std::ops::RangeInclusive<i32>| {
+                            (text.parse::<i32>().ok().filter(|number| known.contains(number)))
+                                .ok_or_else(|| AppError::bad(format!("« at » attendu : {what}.")))
+                        };
+                        let at = (read(day, 1..=7)?, read(hour, 0..=23)?);
+                        return Ok((shapes::who_at(scope, &frame, series, goal(rank), at)?, first(&frame, None)));
+                    }
+                    Shape::Histogram => {
+                        let what = "une tranche, comme 10|20";
+                        let bounds = bins::bounds(place(what)?)
+                            .ok_or_else(|| AppError::bad(format!("« at » attendu : {what}.")))?;
+                        let who = shapes::who_within(scope, &frame, series, goal(rank), None, bounds)?;
+                        return Ok((who, first(&frame, None)));
+                    }
+                    Shape::Series | Shape::Box => {}
+                }
+                let step = step(&frame)?;
                 let mut from = first(&frame, step);
                 let mut void = step.is_some_and(|step| empty(&frame, step));
-                if let Some(days) = one.series[rank].math.window() {
+                if let Some(days) = series.math.window() {
                     // Les actifs se comptent sur une fenêtre, qui peut remonter à des jours effacés : le nombre est alors nul.
                     from = trends::days_of(scope, &frame, step)?.to - Duration::days(days - 1);
                     void |= kept.detail_from.is_some_and(|detailed| from < detailed);
@@ -893,7 +1200,7 @@ impl Plan {
                 if void {
                     return nobody(from);
                 }
-                Ok((trends::who(scope, &frame, &one.series[rank], goal(rank), step, labels)?, from))
+                Ok((trends::who(scope, &frame, series, goal(rank), step, labels)?, from))
             }
             Query::Stickiness(one) => {
                 let rank = rank("série")?;
@@ -1007,7 +1314,7 @@ impl Plan {
 
     async fn funnel(&self, client: &impl GenericClient, funnel: &Funnel, kept: Kept) -> Result<Answer, AppError> {
         let range = self.range(self.span)?;
-        let frame = self.frame(range, self.buckets(self.span), kept);
+        let frame = self.cut(client, self.frame(range, self.buckets(self.span), kept)).await?;
         let mut asked = self.reading(funnel);
         let (labels, current) = journeys::read(client, &self.scope, &frame, &asked).await?;
         let mut answer = self.answer(&frame);
@@ -1034,7 +1341,8 @@ impl Plan {
             let today = self.now.with_timezone(&self.scope.tz).date_naive();
             asked.now = period::same_time(today - (self.span.to - span.to), self.scope.tz, self.now).ok_or_else(bad)?;
             asked.labels = (!frame.by.is_empty()).then_some(&labels[..]);
-            let frame = self.frame(cut, self.buckets(span), kept);
+            let cuts = frame.cuts.clone();
+            let frame = Frame { cuts, ..self.frame(cut, self.buckets(span), kept) };
             let (_, outcome) = journeys::read(client, &self.scope, &frame, &asked).await?;
             // Un écart avec une période dont une partie est effacée, ou d'avant la mesure, serait faux.
             let known = frame.since(false) == Some(span.from);
@@ -1141,7 +1449,7 @@ impl Plan {
         kept: Kept,
     ) -> Result<Answer, AppError> {
         let span = self.whole();
-        let frame = self.frame(self.range(span)?, self.buckets(span), kept);
+        let frame = self.cut(client, self.frame(self.range(span)?, self.buckets(span), kept)).await?;
         let grid = self.grid(retention, frame.unknown(false));
         let asked = cohorts::Asked { grid: &grid, retention, goals: &self.goals, now: self.now };
         let read = cohorts::read(client, &self.scope, &frame, &asked).await?;

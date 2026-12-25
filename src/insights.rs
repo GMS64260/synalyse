@@ -29,6 +29,7 @@ use crate::analysis::walk::{self, Walk};
 use crate::error::AppError;
 use crate::exempt;
 use crate::meta;
+use crate::meta::groups::Kind;
 use crate::report;
 use crate::store::pg::behind::{self, Crowd, Who};
 use crate::store::pg::cohorts::{self, Cohorts};
@@ -55,6 +56,8 @@ pub struct Plan {
     goals: Vec<Option<Goal>>,
     /// Cohortes qu'elle lit, et l'édition de leurs personnes.
     cohorts: Vec<meta::cohorts::Content>,
+    /// Types de groupes qu'elle cite, tels qu'ils sont au moment de la demande.
+    kinds: Vec<Kind>,
     filters: Filters,
     extra: Vec<Condition>,
     interval: Interval,
@@ -673,6 +676,15 @@ impl Plan {
         if cohorts.len() < wanted.len() {
             return Err(AppError::bad("Cette cohorte n'existe pas, ou plus, sur le site de cette analyse."));
         }
+        let mut cited = query.group_kinds();
+        cited.extend(extra.iter().filter_map(Condition::group_kind));
+        let mut kinds = if cited.is_empty() { Vec::new() } else { meta::groups::kinds(client, scope.id).await? };
+        kinds.retain(|kind| cited.contains(kind.key.as_str()));
+        if let Some(gone) = cited.iter().find(|key| kinds.iter().all(|kind| kind.key != **key)) {
+            return Err(AppError::bad(format!(
+                "Le site n'a pas de groupe de type « {gone} ». Choisissez-en un autre."
+            )));
+        }
         let asked = interval.or(query.interval().filter(|_| period.is_none()));
         let period = period.unwrap_or(query.period());
         let today = now.with_timezone(&scope.tz).date_naive();
@@ -696,8 +708,20 @@ impl Plan {
             now
         };
         let now = (until, now);
-        let plan =
-            Self { scope, query, goals, cohorts, filters, extra, interval, span, reference, now: now.0, asked: now.1 };
+        let plan = Self {
+            scope,
+            query,
+            goals,
+            cohorts,
+            kinds,
+            filters,
+            extra,
+            interval,
+            span,
+            reference,
+            now: now.0,
+            asked: now.1,
+        };
         plan.bounded()?;
         Ok(plan)
     }
@@ -793,14 +817,14 @@ impl Plan {
         report::key(&(
             (self.scope.id, self.scope.tz.name(), self.scope.exempt),
             (self.span, self.reference, self.interval),
-            (&self.query, &self.goals, format!("{:?}", self.filters), &self.extra, cohorts),
+            (&self.query, &self.goals, format!("{:?}", self.filters), &self.extra, cohorts, &self.kinds),
         ))
     }
 
     fn frame(&self, range: DayRange, buckets: Buckets, kept: Kept) -> Frame<'_> {
         let (by, limit) = self.query.split();
         let (filters, extra, conditions) = (&self.filters, &self.extra[..], self.query.common());
-        Frame { range, buckets, filters, extra, conditions, by, limit, cuts: None, kept }
+        Frame { range, buckets, filters, extra, conditions, by, limit, cuts: None, kept, kinds: &self.kinds }
     }
 
     /// La même lecture, avec les tranches où sa répartition range des nombres. La première série qui en a les choisit. Pour un
@@ -1121,6 +1145,9 @@ impl Plan {
     /// Numéros des fiches des personnes que compte ce nombre de la réponse, `most` au plus.
     pub async fn actors(&self, client: &impl GenericClient, point: &Point, most: i64) -> Result<Vec<i64>, AppError> {
         meta::cohorts::known(&self.cohorts)?;
+        if self.counts_groups(point) {
+            return Err(AppError::bad("Ce nombre compte des groupes : une cohorte réunit des personnes."));
+        }
         let kept = trends::kept(client, &self.scope).await?;
         let (who, _) = self.who(client, point, kept).await?;
         behind::ids(client, self.scope.id, who, most).await
@@ -1141,8 +1168,14 @@ impl Plan {
         meta::cohorts::known(&self.cohorts)?;
         let kept = trends::kept(client, &self.scope).await?;
         let (who, from) = self.who(client, point, kept).await?;
-        let found = behind::read(client, self.scope.id, who, after, limit).await?;
+        let found = behind::read(client, self.scope.id, who, self.counts_groups(point), after, limit).await?;
         Ok(Crowd { detailed_from: kept.detail_from.filter(|first| *first > from), ..found })
+    }
+
+    /// Vrai si ce nombre compte des groupes, pas des personnes.
+    fn counts_groups(&self, point: &Point) -> bool {
+        let named = |id: &String| self.query.series().iter().position(|one| one.id == *id);
+        self.query.unit(point.id.as_ref().and_then(named).unwrap_or_default()).is_some()
     }
 
     /// Qui compte dans ce nombre, et le premier jour où on le cherche.

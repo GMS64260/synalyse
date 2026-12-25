@@ -4,7 +4,7 @@
 import { STEP_NAMES, propertyName, propertyWord, seriesName } from './answer.js';
 import { conditionsOf } from './entonnoir.js';
 import { formed, spreads } from './formes.js';
-import { valueLabel } from './labels.js';
+import { groupTypeName, valueLabel } from './labels.js';
 import { endsOf } from './parcours.js';
 import { USUAL_STEPS, returns } from './retention.js';
 import { count, cut, dayLabel, longYear, validDay } from './ui.js';
@@ -33,7 +33,7 @@ export const PRESENCE_OPS = [['set', 'est renseigné'], ['not_set', 'n’est pas
 export const listing = (op) => op === 'is' || op === 'is_not';
 export const kindOf = (op) => ([['number', NUMBER_OPS], ['date', DATE_OPS], ['none', PRESENCE_OPS]].find(([, ops]) => ops.some(([key]) => key === op))?.[0] ?? 'text');
 
-export const blankSeries = (id) => ({ id, what: 'site', page: '', events: [''], goal: '', math: 'sessions', property: '', filters: [], label: '' });
+export const blankSeries = (id) => ({ id, what: 'site', page: '', events: [''], goal: '', math: 'sessions', group: '', property: '', filters: [], label: '' });
 /** Étape d'un entonnoir, ou ce que vise une exclusion. */
 export const blankStep = (id, what = 'page') => ({ ...blankSeries(id), what, math: 'total' });
 /** Délai d'une personne pour aller au bout, celui que le serveur prend quand rien n'est dit. */
@@ -59,7 +59,7 @@ export function conditionText({ on, key, op, values = [] }) {
 /** Une série de l'API, telle qu'un éditeur la tient. */
 export const seriesOf = (one, id) => ({
   id: one.id || id, what: one.events ? 'event' : one.page !== undefined ? 'page' : one.goal ? 'goal' : 'site', page: one.page ?? '', events: [...(one.events ?? [''])],
-  goal: String(one.goal ?? ''), math: one.math ?? 'total', property: one.property?.key ?? '', filters: conditions(one.filters), label: one.label ?? '',
+  goal: String(one.goal ?? ''), math: one.math ?? 'total', group: one.group ?? '', property: one.property?.key ?? '', filters: conditions(one.filters), label: one.label ?? '',
 });
 
 /** Affichage d'un type quand sa définition n'en dit rien ; les autres sont en courbe. */
@@ -86,7 +86,7 @@ export function draftOf(query) {
   const interval = query.interval ?? (retention ? 'week' : '');
   return {
     kind: query.kind, series, shape: query.shape ?? 'series',
-    across: query.across ?? 'visit', order: query.order ?? 'loose',
+    group: query.group ?? '', across: query.across ?? 'visit', order: query.order ?? 'loose',
     window: query.window ? { n: String(query.window.n), unit: query.window.unit } : query.across === 'visitor' ? usualWindow() : null,
     exclude: (query.kind === 'paths' ? [] : query.exclude ?? []).map((one) => ({ ...seriesOf(one.what, ''), after: one.after || series[0].id, before: one.before || series.at(-1).id })),
     attribution: query.attribution ?? 'first', at: query.at ?? '', timing: query.timing ? { ...query.timing } : null,
@@ -108,7 +108,9 @@ export const mappable = ({ kind, by, shape }) => kind === 'trends' && ['series',
 /** Vrai si elle montre des lieux : la base dont ils viennent se nomme alors à côté. */
 export const showsPlaces = ({ by }) => by.some((one) => one.on === 'session' && ['country', 'region', 'city'].includes(one.key));
 /** Vrai si une répartition peut ranger des nombres en tranches : une seule propriété, d'un événement ou d'une personne. */
-export const binnable = ({ by }) => by.length === 1 && ['event', 'person'].includes(by[0].on);
+export const binnable = ({ by }) => by.length === 1 && ['event', 'person', 'group'].includes(by[0].on);
+/** Mesures d'une série qui comptent des personnes, et peuvent compter des groupes à leur place. */
+export const COUNTED = ['visitors', 'per_visitor', 'active_7d', 'active_30d'];
 
 /** Réglages propres à un parcours. */
 const pathOf = ({ through, start, end, exclude = [], groups = [], depth, nodes, funnel }) => ({
@@ -224,6 +226,7 @@ export function queryOf(draft) {
     if (one.what === 'event') { out.events = one.events.filter(Boolean); if (!out.events.length) return lacks('l’événement'); }
     if (one.what === 'goal') { if (!one.goal) return lacks('l’objectif'); out.goal = Number(one.goal); }
     if ((trends && one.math !== 'total') || (funnel && one.math === 'first_ever')) out.math = one.math;
+    if (one.group && ((trends && COUNTED.includes(one.math)) || !(trends || funnel || retention))) out.group = one.group;
     if (trends && onProperty(one.math)) {
       if (!one.property) return lacks('la propriété à calculer');
       out.property = { on: 'event', key: one.property };
@@ -245,6 +248,7 @@ export function queryOf(draft) {
     if (crowded(draft)) missing.push(`la liste des étapes (${ANY_ORDER} au plus dans n’importe quel ordre)`);
     const steps = draft.series.map((one) => one.id);
     if (draft.across !== 'visit') query.across = draft.across;
+    if (draft.across === 'visitor' && draft.group) query.group = draft.group;
     if (draft.order !== 'loose') query.order = draft.order;
     if (draft.window) {
       const n = Number(plainNumber(draft.window.n) ?? NaN);
@@ -272,6 +276,7 @@ export function queryOf(draft) {
   }
   if (retention) {
     query.start = draft.start;
+    if (draft.group) query.group = draft.group;
     if (draft.cumulative) query.cumulative = true;
     if (draft.against !== 'start') query.against = draft.against;
     if (draft.average !== 'weighted') query.average = draft.average;
@@ -343,7 +348,7 @@ export function titleOf(draft, goals) {
   if (draft.kind === 'retention') {
     const [start, back] = draft.series.map((one) => (one.what !== 'site' ? seriesName(one, goals, 'funnel') : one.filters.length ? `Visite${conditionsOf(one)}` : ''));
     const what = start && back ? (start === back ? `${start}, encore` : `${start} → ${back}`) : start ? `après « ${start} »` : back ? `retour par « ${back} »` : '';
-    return cut(`Rétention par ${STEP_NAMES[draft.interval][0]}${what ? ` : ${what}` : ''}${draft.by.length ? `, par ${draft.by.map(propertyWord).join(' et ')}` : ''}`, 100);
+    return cut(`Rétention${draft.group ? ` des groupes « ${groupTypeName(draft.group)} »` : ''} par ${STEP_NAMES[draft.interval][0]}${what ? ` : ${what}` : ''}${draft.by.length ? `, par ${draft.by.map(propertyWord).join(' et ')}` : ''}`, 100);
   }
   if (formed(draft)) {
     const name = seriesName(draft.series[0], goals, spreads(draft) ? 'spread' : 'trends');

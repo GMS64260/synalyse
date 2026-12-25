@@ -5,7 +5,10 @@ import { conditionText, wavers } from './definition.js';
 import { eventLabel } from './labels.js';
 import { change, count, csv, duration, fr, h, nf, share, undrawn } from './ui.js';
 
-export const ACROSS = { visit: ['visite', 'visites'], visitor: ['personne', 'personnes'] };
+/** Ce que suit un entonnoir, au singulier et au pluriel, et le « e » qui l'accorde. */
+export const ACROSS = { visit: ['visite', 'visites', 'e'], visitor: ['personne', 'personnes', 'e'], group: ['groupe', 'groupes', ''] };
+/** « 12 visites entrées », « 1 groupe entré ». */
+export const entries = (n, [one, many, e], done = 'entré') => count(n, `${one} ${done}${e}`, `${many} ${done}${e}s`);
 const UNITS = { minute: ['minute', 'minutes'], hour: ['heure', 'heures'], day: ['jour', 'jours'] };
 const known = (value) => value !== null && value !== undefined;
 
@@ -60,7 +63,7 @@ export function funnelOf(answer, draft, goals, lines) {
   const say = (n) => (answer.rounded && n === 0 ? 'moins de 5' : nf.format(n));
   /** La part de `among` que fait `n` ; elle ne se dit pas d'un nombre tu. */
   const rate = (n, among) => (among && !(answer.rounded && n === 0) ? share(n / among, answer.rounded) : '—');
-  return { ...funnel, say, rate, names, whole: rows.find((row) => row.whole), values: rows.filter((row) => !row.whole), unit: ACROSS[draft.across] ?? ACROSS.visit };
+  return { ...funnel, say, rate, names, whole: rows.find((row) => row.whole), values: rows.filter((row) => !row.whole), unit: ACROSS[draft.across === 'visitor' && draft.group ? 'group' : draft.across] ?? ACROSS.visit };
 }
 
 const rateOf = (reached) => (reached[0] ? (reached.at(-1) / reached[0]) * 100 : null);
@@ -72,10 +75,10 @@ function headline(view) {
   const { funnel: { whole, unit }, answer } = view;
   const { gap } = whole;
   const [entered, done] = [whole.reached[0], whole.reached.at(-1)];
-  if (answer.rounded && !done) return h('p', { class: 'funnel-summary', text: `Moins de cinq visiteurs vont au bout${entered ? `, sur ${count(entered, `${unit[0]} entrée`, `${unit[1]} entrées`)}` : ''}.` });
-  if (!entered) return h('p', { class: 'funnel-summary', text: `Aucune ${unit[0]} entrée sur cette période.` });
+  if (answer.rounded && !done) return h('p', { class: 'funnel-summary', text: `Moins de cinq visiteurs vont au bout${entered ? `, sur ${entries(entered, unit)}` : ''}.` });
+  if (!entered) return h('p', { class: 'funnel-summary', text: `Aucun${unit[2]} ${unit[0]} entré${unit[2]} sur cette période.` });
   return h('p', { class: 'funnel-summary' }, h('strong', { text: share(part(done, entered), answer.rounded) }),
-    fr(` des ${unit[1]} entrées vont au bout : ${nf.format(done)} sur ${nf.format(entered)}${gap ? ' · ' : '.'}`),
+    fr(` des ${unit[1]} entré${unit[2]}s vont au bout : ${nf.format(done)} sur ${nf.format(entered)}${gap ? ' · ' : '.'}`),
     gap ? h('span', { class: `delta ${gap.tone}`, text: gap.text }) : null);
 }
 
@@ -147,7 +150,7 @@ export function durationsChart(view) {
   const durations = bins.slice(filled.indexOf(true), filled.lastIndexOf(true) + 1);
   const max = Math.max(...durations.map((bin) => bin.count), 1);
   // Par un lien, celles de moins de cinq visites se taisent.
-  if (!durations.length) return h('p', { class: 'empty', text: whole.reached[to < 0 ? whole.reached.length - 1 : to] ? `Moins de cinq ${unit[1]} sont allées jusque-là : leurs durées ne se donnent pas.` : 'Personne n’est allé au bout : il n’y a pas de durée à montrer.' });
+  if (!durations.length) return h('p', { class: 'empty', text: whole.reached[to < 0 ? whole.reached.length - 1 : to] ? `Moins de cinq ${unit[1]} sont allé${unit[2]}s jusque-là : leurs durées ne se donnent pas.` : 'Personne n’est allé au bout : il n’y a pas de durée à montrer.' });
   return h('div', {}, h('p', { class: 'hint pad', text: fr(`${timed(view)}, en nombre de ${unit[1]}.`) }), h('ul', { class: 'rows ranking' }, durations.map((bin) => {
     const row = h('div', { class: 'row c1' }, h('span', { class: 'name', text: binText(bin) }), h('span', { class: 'num', text: nf.format(bin.count) }));
     row.style.setProperty('--part', `${(bin.count / max) * 100}%`);
@@ -206,7 +209,7 @@ export function funnelCsv(view) {
 
 /** Ce que veut dire « aller au bout », en une phrase. */
 export function rulesText({ draft }) {
-  const who = draft.across === 'visitor' ? 'par une même personne reconnue' : 'dans une même visite';
+  const who = draft.across !== 'visitor' ? 'dans une même visite' : draft.group ? 'dans un même groupe' : 'par une même personne reconnue';
   const how = { loose: 'dans l’ordre', strict: 'l’une juste après l’autre', any: 'dans n’importe quel ordre' }[draft.order] ?? 'dans l’ordre';
   return `Étapes franchies ${who}, ${how}${draft.window ? `, en ${windowText(draft.window)} au plus` : ''}.`;
 }
@@ -214,9 +217,9 @@ export function rulesText({ draft }) {
 export function funnelSentence({ funnel: { whole, unit }, answer }) {
   const [entered, done] = [whole.reached[0], whole.reached.at(-1)];
   if (answer.rounded && !entered) return 'Moins de cinq visiteurs sont entrés.';
-  if (!entered) return `Aucune ${unit[0]} entrée.`;
-  if (answer.rounded && !done) return `${count(entered, `${unit[0]} entrée`, `${unit[1]} entrées`)}, moins de 5 au bout.`;
-  return `${count(entered, `${unit[0]} entrée`, `${unit[1]} entrées`)}, ${nf.format(done)} au bout, soit ${share(part(done, entered), answer.rounded)}.`;
+  if (!entered) return `Aucun${unit[2]} ${unit[0]} entré${unit[2]}.`;
+  if (answer.rounded && !done) return `${entries(entered, unit)}, moins de 5 au bout.`;
+  return `${entries(entered, unit)}, ${nf.format(done)} au bout, soit ${share(part(done, entered), answer.rounded)}.`;
 }
 
 /** Ce qu'il faut savoir pour ne pas se tromper en lisant ces nombres. */
@@ -225,18 +228,18 @@ export function funnelNotes({ funnel, answer, draft, look, split, drawn, lines }
   const out = [];
   if (running) {
     const [entered, done] = [whole.settled[0], whole.settled.at(-1)];
-    out.push(`${count(running, `${unit[0]} entrée`, `${unit[1]} entrées`)} depuis peu ${running > 1 ? 'ont' : 'a'} encore le temps d’aller au bout.${entered ? ` Parmi les entrées dont le délai est passé, ${share(done / entered, false)} vont au bout.` : ''}`);
+    out.push(`${entries(running, unit)} depuis peu ${running > 1 ? 'ont' : 'a'} encore le temps d’aller au bout.${entered ? ` Parmi les entrées dont le délai est passé, ${share(done / entered, false)} vont au bout.` : ''}`);
   }
   if (unknown) out.push(`${count(unknown, 'visiteur anonyme a fait', 'visiteurs anonymes ont fait')} la première étape sans pouvoir être suivi${unknown > 1 ? 's' : ''} d’une visite à l’autre : ${unknown > 1 ? 'ils ne sont' : 'il n’est'} pas dans ces nombres.`);
-  if (excluded) out.push(`${count(excluded, `${unit[0]} écartée`, `${unit[1]} écartées`)} par une exclusion.`);
+  if (excluded) out.push(`${entries(excluded, unit, 'écarté')} par une exclusion.`);
   const late = valued.slice(1).reduce((n, one) => n + one, 0);
   if (split && late && draft.attribution === 'last') {
     // Une visite n'a qu'un appareil ou qu'un canal : ses taux se comparent quand même.
-    if (wavers(draft)) out.push(`Chaque ${unit[0]} compte sous la dernière valeur connue, celle de l’étape où elle s’arrête ou d’avant : les taux de deux valeurs ne se comparent pas.`);
-  } else if (split && late) out.push(`Pour ${count(late, unit[0], unit[1])}, la valeur vient d’une étape après la première. ${unit[1] === 'visites' ? 'Les visites' : 'Les personnes'} qui s’arrêtent avant n’en ont pas : le taux de ces valeurs est donc trop haut.`);
-  if (funnel.more_values) out.push(`Seules les valeurs les plus suivies sont montrées. Une même ${unit[0]} peut compter sous plusieurs : le reste ne se réunit pas.`);
+    if (wavers(draft)) out.push(`Chaque ${unit[0]} compte sous la dernière valeur connue, celle de l’étape où ${unit[2] ? 'elle' : 'il'} s’arrête ou d’avant : les taux de deux valeurs ne se comparent pas.`);
+  } else if (split && late) out.push(`Pour ${count(late, unit[0], unit[1])}, la valeur vient d’une étape après la première. Les ${unit[1]} qui s’arrêtent avant n’en ont pas : le taux de ces valeurs est donc trop haut.`);
+  if (funnel.more_values) out.push(`Seules les valeurs les plus suivies sont montrées. ${unit[2] ? 'Une' : 'Un'} même ${unit[0]} peut compter sous plusieurs : le reste ne se réunit pas.`);
   if (look.chart === 'line') {
-    if (unit[0] === 'personne') out.push('Une personne qui entre à plusieurs dates compte à chacune : les dates ne s’additionnent pas.');
+    if (unit[0] !== 'visite') out.push(`${unit[2] ? 'Une' : 'Un'} ${unit[0]} qui entre à plusieurs dates compte à chacune : les dates ne s’additionnent pas.`);
     if (lines.some((line) => line.values.some((value, i) => value === null && (whole.entered[i] ?? 0) > 0))) out.push('Une date de moins de cinq entrées n’a pas de taux.');
   }
   if (lines.length > drawn.length) out.push(`Le graphique montre les ${drawn.length} plus grandes valeurs ; ${undrawn(lines.length - drawn.length, table)}.`);
@@ -251,11 +254,12 @@ export function funnelSilence({ funnel: { whole, names, unit, excluded, unknown_
   if (answer.rounded) return { text: `Moins de cinq visiteurs ont franchi ${first} : sans bandeau, ces nombres ne se donnent pas.`, actions: ['year'] };
   if (excluded) {
     const many = excluded > 1;
-    return { text: `${count(excluded, ...unit)} ${many ? 'ont' : 'a'} franchi ${first}, mais une exclusion ${many ? 'les a toutes écartées' : 'l’a écartée'}.`, actions: ['include', 'year'] };
+    return { text: `${count(excluded, unit[0], unit[1])} ${many ? 'ont' : 'a'} franchi ${first}, mais une exclusion ${many ? `les a tou${unit[2] ? 'tes' : 's'} écarté${unit[2]}s` : `l’a écarté${unit[2]}`}.`, actions: ['include', 'year'] };
   }
   if (unknown) {
     return { brief: 'Aucune personne reconnue à la première étape.', text: `${count(unknown, 'visiteur a', 'visiteurs ont')} franchi ${first}, mais aucun n’est reconnu d’une visite à l’autre. Suivez plutôt les étapes d’une même visite.`, actions: ['visits', 'year'] };
   }
   const filtered = draft.groups.some((group) => group.filters.length) || draft.series.some((one) => one.filters.length);
+  if (unit === ACROSS.group) return { text: `Aucun groupe n’a franchi ${first} sur cette période${filtered ? ', avec ces conditions' : ''}. Seules comptent les actions faites dans un groupe.`, actions: [...(filtered ? ['unfilter'] : []), 'year'] };
   return { text: `Personne n’a franchi ${first} sur cette période${filtered ? ', avec ces conditions' : ''}.`, actions: [...(filtered ? ['unfilter'] : []), 'year'] };
 }

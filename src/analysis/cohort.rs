@@ -271,7 +271,14 @@ pub fn last(today: NaiveDate, days: u32) -> Span {
 /// Ce que vise une règle, sans calcul : elle compte des fois.
 fn deed(what: Series) -> Result<Series, String> {
     let bare = Series { id: String::new(), ..what };
-    let checked = bare.checked().and_then(Series::plain).map_err(|why| steps::renamed(why, "Règle"))?;
+    let checked = bare
+        .checked()
+        .and_then(Series::ungrouped)
+        .and_then(Series::plain)
+        .map_err(|why| steps::renamed(why, "Règle"))?;
+    if checked.filters.iter().any(|one| one.on == On::Group) {
+        return Err("Une règle ne porte pas de condition de groupe.".into());
+    }
     if checked.filters.iter().any(|one| one.on == On::Cohort) {
         return Err("Une règle ne porte pas de condition de cohorte : ajoutez une règle « dans une cohorte ».".into());
     }

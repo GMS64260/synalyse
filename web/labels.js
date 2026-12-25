@@ -43,6 +43,18 @@ const cohorts = new Map();
 export const nameCohorts = (list) => { for (const { id, name } of list) cohorts.set(String(id), name); };
 export const cohortName = (id) => cohorts.get(String(id)) ?? `n° ${id}`;
 
+/** Noms des types de groupes, par clé, à mesure que l'écran les lit : ceux de tous les sites, un même type s'y nomme pareil. */
+const groupTypes = new Map();
+export const nameGroupTypes = (list) => { for (const { key, name } of list) groupTypes.set(key, name || key); };
+export const groupTypeName = (key) => groupTypes.get(key) ?? key;
+/** Type et propriété que nomme « entreprise:offre ». */
+export function groupKey(key) {
+  const at = key.indexOf(':');
+  return { type: key.slice(0, at), property: key.slice(at + 1) };
+}
+const GROUP_PROPERTIES = { $key: 'identifiant', $name: 'nom' };
+export const groupPropertyName = (key) => { const { type, property } = groupKey(key); return `${groupTypeName(type)} : ${GROUP_PROPERTIES[property] ?? (property || '…')}`; };
+
 /** Valeur d'une dimension : un canal et un appareil sont des numéros, et une valeur vide se dit. */
 export function displayLabel(dim, label) {
   if (dim === 'channel') return CHANNELS[label] ?? label;

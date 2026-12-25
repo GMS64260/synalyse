@@ -8,7 +8,9 @@ pub mod normalize;
 pub mod salts;
 pub mod writer;
 
-pub(crate) use normalize::{Browser, CanonicalEvent, VisitorContext, build_event, clip, person_change, trait_name};
+pub(crate) use normalize::{
+    Browser, CanonicalEvent, GroupTraits, VisitorContext, build_event, clip, person_change, trait_name,
+};
 pub use salts::SaltStore;
 
 use std::collections::HashMap;
@@ -375,6 +377,10 @@ struct Payload<'a> {
     tu: Option<&'a RawValue>,
     #[serde(default)]
     pd: Option<String>,
+    #[serde(default, borrow)]
+    g: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    gs: Option<&'a RawValue>,
     #[serde(borrow)]
     e: Vec<&'a RawValue>,
 }
@@ -393,6 +399,8 @@ impl Payload<'_> {
             to: self.to.and_then(read),
             tu: self.tu.and_then(read),
             pd: self.pd,
+            g: self.g.and_then(read),
+            gs: self.gs.and_then(read),
             e: self.e.into_iter().filter_map(read).collect(),
         };
         (self.k, hit)
@@ -413,6 +421,10 @@ struct LiveHit {
     tu: Option<serde_json::Value>,
     /// Identifiant du consentement que portait ce visiteur avant de se connecter.
     pd: Option<String>,
+    /// Groupes du visiteur : la clé de chacun, par type.
+    g: Option<serde_json::Value>,
+    /// Propriétés de ces groupes, par type.
+    gs: Option<serde_json::Value>,
     e: Vec<RawEvent>,
 }
 
@@ -501,7 +513,10 @@ async fn write_live(
     };
     let mut site = hit.e.first().map_or_else(String::new, |event| normalize::site(&project, &event.u));
     let identity = identify(hit.d.as_deref(), &site).await?;
+    let (groups, group_traits) = normalize::groups(&project, hit.g, hit.gs);
     let mut ctx = VisitorContext {
+        groups,
+        group_traits,
         lang: normalize::language(&project, hit.l.as_deref()),
         screen_w: normalize::screen_width(&project, hit.sw),
         place: browser.place(&project, &state.geoip),
@@ -532,6 +547,7 @@ async fn write_live(
                 // Ce que l'envoi change à la personne vient avant ses événements, une fois : le deuxième ne défait pas ce
                 // que le premier a changé.
                 ctx.change = Change::default();
+                ctx.group_traits = GroupTraits::new();
             }
             None => metrics::reject(Rejection::InvalidEvent, 1),
         }

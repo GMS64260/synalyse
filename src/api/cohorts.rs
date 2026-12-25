@@ -522,7 +522,7 @@ pub async fn preview(
     let work: Work<Crowd> = Box::new(move |client| {
         Box::pin(async move {
             let who = members::chosen(client, &scope, &rules, Utc::now()).await?;
-            behind::read(client, project, who, None, 10).await
+            behind::read(client, project, who, false, None, 10).await
         })
     });
     Ok(Json(state.reports.once(&state.pool, org, work).await?.into()))

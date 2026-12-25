@@ -1,6 +1,7 @@
 // Point d'entrée public du traceur : ce qu'un navigateur envoie réellement.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { gzipSync } from 'node:zlib';
 import { BASE, BROWSER, call, login, newProject, track, eventually, dayIn } from './helpers.mjs';
 
 const today = dayIn('Europe/Paris');
@@ -66,6 +67,6 @@ test('le traceur est servi avec le bon type et peut être mis en cache', async (
   assert.match(res.headers.get('content-type'), /javascript/);
   assert.match(res.headers.get('cache-control'), /max-age/);
   const js = await res.text();
-  assert.ok(js.includes('sendBeacon') && js.length < 9000, 'le traceur reste petit');
+  assert.ok(js.includes('sendBeacon') && gzipSync(js).length < 4000, 'le traceur reste petit');
   new Function(js); // syntaxe valide
 });

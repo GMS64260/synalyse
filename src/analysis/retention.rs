@@ -7,7 +7,7 @@ use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use super::insight::{Breakdown, Series, Target, Where, named, targets_checked};
+use super::insight::{Breakdown, Series, Target, Where, kind_fits, named, targets_checked};
 use super::interval::{Buckets, Interval};
 use super::period::Period;
 
@@ -24,6 +24,10 @@ pub struct Retention {
     pub series: Vec<Series>,
     #[serde(default)]
     pub start: Start,
+    /// Type de groupe, par sa clé : suit alors des groupes de ce type au lieu de personnes, sur les seuls événements qui
+    /// en ont un.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     /// Compte à chaque pas qui revient à ce pas ou à un suivant, jusqu'au dernier montré. Une cohorte n'entre dans la
     /// moyenne qu'une fois ce dernier pas fini.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -141,9 +145,12 @@ impl Retention {
                 Some((_, why)) => format!("{name} : {why}"),
                 None => why,
             };
-            one.checked().and_then(Series::plain).map_err(why)
+            one.checked().and_then(Series::ungrouped).and_then(Series::plain).map_err(why)
         };
         let series = series.into_iter().zip(["Départ", "Retour"]).map(gesture).collect::<Result<Vec<_>, _>>()?;
+        if self.group.as_ref().is_some_and(|kind| !kind_fits(kind)) {
+            return Err("Type de groupe inconnu.".into());
+        }
         let interval = self.interval.unwrap_or(Interval::Week);
         let usual = match interval {
             Interval::Hour => return Err("Une rétention se compte par jour, par semaine ou par mois.".into()),

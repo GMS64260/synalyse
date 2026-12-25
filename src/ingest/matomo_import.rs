@@ -304,6 +304,7 @@ async fn save(
             session_id: Some(session_id),
             host: clip(&url.host, 255).into(),
             path: path.into(),
+            groups: Default::default(),
             props: kept.props.map(Cow::Owned),
         });
     }

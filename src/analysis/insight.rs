@@ -163,6 +163,10 @@ pub struct Series {
     /// pas des nombres ne comptent pas. Seules les propriétés d'événement s'y prêtent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub property: Option<Property>,
+    /// Type de groupe, par sa clé : compte alors des groupes de ce type au lieu de personnes, sur les seuls événements qui en
+    /// ont un. Pour `visitors`, `per_visitor`, `active_7d` et `active_30d`, une assiduité ou un cycle de vie.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     /// Conditions propres à la série, toutes à remplir.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub filters: Vec<Condition>,
@@ -259,6 +263,9 @@ pub enum On {
     Person,
     /// Une cohorte du site, par son numéro : `in` si la personne en est, `out` sinon. Un visiteur anonyme n'est d'aucune.
     Cohort,
+    /// Propriété du groupe de l'événement, d'un type donné : `entreprise:offre`. `entreprise:$key` est la clé du groupe,
+    /// `entreprise:$name` son nom.
+    Group,
 }
 
 /// Comparaison. `is` et `is_not` comparent à l'identique ; les autres ne regardent pas la casse. Une
@@ -496,15 +503,20 @@ pub(super) fn bounded(text: Option<&String>, max: usize) -> Option<String> {
 }
 
 /// Vrai si une valeur lue là est un texte que le site a choisi : propriété d'une personne ou d'un événement, titre
-/// d'une page. Elle peut nommer quelqu'un. Une cohorte aussi : elle peut n'en réunir qu'un.
+/// d'une page. Elle peut nommer quelqu'un. Une cohorte et un groupe aussi : ils peuvent n'en réunir qu'un.
 pub fn names_people(on: On, key: &str) -> bool {
-    matches!(on, On::Event | On::Person | On::Cohort) || (on == On::Page && key == "title")
+    matches!(on, On::Event | On::Person | On::Cohort | On::Group) || (on == On::Page && key == "title")
 }
 
 impl Property {
     /// Numéro de la cohorte qu'elle désigne.
     pub fn cohort(&self) -> Option<i64> {
         cohort_of(self.on, &self.key)
+    }
+
+    /// Type du groupe dont elle est.
+    pub fn group_kind(&self) -> Option<&str> {
+        group_property(&self.key).filter(|_| self.on == On::Group).map(|(kind, _)| kind)
     }
 
     /// Trait d'une visite que son éditeur montre d'ordinaire, et qui ne nomme personne : il sort par un lien de
@@ -515,7 +527,7 @@ impl Property {
                 matches!(self.key.as_str(), "channel" | "device" | "browser" | "os" | "lang" | "referrer" | "country")
             }
             On::Page => self.key == "host",
-            On::Event | On::Person | On::Cohort => false,
+            On::Event | On::Person | On::Cohort | On::Group => false,
         }
     }
 
@@ -527,7 +539,8 @@ impl Property {
             On::Page => PAGE_KEYS.contains(&key),
             On::Cohort => self.cohort().is_some(),
             // Le nom d'une propriété est celui que le site a envoyé : il se compare tel quel.
-            On::Event | On::Person => !key.is_empty() && !key.contains('\0') && key.chars().count() <= MAX_NAME_CHARS,
+            On::Event | On::Person => name_fits(key),
+            On::Group => group_property(key).is_some(),
         };
         if known {
             return Ok(self);
@@ -535,6 +548,25 @@ impl Property {
         Err(format!("« {} » n'est pas une propriété connue.", key.chars().take(40).collect::<String>()))
     }
 }
+
+fn name_fits(name: &str) -> bool {
+    !name.is_empty() && !name.contains('\0') && name.chars().count() <= MAX_NAME_CHARS
+}
+
+/// Vrai pour une clé possible de type de groupe.
+pub(super) fn kind_fits(kind: &str) -> bool {
+    name_fits(kind) && !kind.contains(':')
+}
+
+/// Type et propriété d'un groupe : « entreprise:offre ».
+pub fn group_property(key: &str) -> Option<(&str, &str)> {
+    let (kind, name) = key.split_once(':')?;
+    (name_fits(kind) && name_fits(name)).then_some((kind, name))
+}
+
+/// Clé et nom d'un groupe, là où se lisent ses propriétés.
+pub const GROUP_KEY: &str = "$key";
+pub const GROUP_NAME: &str = "$name";
 
 /// Numéro de la cohorte, écrit d'une seule façon.
 fn cohort_of(on: On, key: &str) -> Option<i64> {
@@ -563,6 +595,11 @@ fn spoken(on: On, key: &str) -> &str {
         (On::Session, "entry") => "Page d'entrée",
         (On::Session, "exit") => "Page de sortie",
         (On::Cohort, _) => "Cohorte",
+        (On::Group, key) => match group_property(key) {
+            Some((kind, GROUP_KEY | GROUP_NAME)) => kind,
+            Some((_, name)) => name,
+            None => key,
+        },
         _ => key,
     }
 }
@@ -583,6 +620,11 @@ impl Condition {
     /// Numéro de la cohorte qu'elle demande.
     pub fn cohort(&self) -> Option<i64> {
         cohort_of(self.on, &self.key)
+    }
+
+    /// Type du groupe sur lequel elle porte.
+    pub fn group_kind(&self) -> Option<&str> {
+        group_property(&self.key).filter(|_| self.on == On::Group).map(|(kind, _)| kind)
     }
 
     pub(super) fn checked(self) -> Result<Self, String> {
@@ -739,6 +781,9 @@ impl Series {
         if self.property.as_ref().is_some_and(|property| property.on != On::Event) {
             return Err(named("un calcul porte sur une propriété d'événement"));
         }
+        if self.group.as_ref().is_some_and(|kind| !kind_fits(kind)) {
+            return Err(named("type de groupe inconnu"));
+        }
         let mut seen = HashSet::new();
         let events =
             self.events.map(|names| names.into_iter().filter(|name| seen.insert(name.clone())).collect::<Vec<_>>());
@@ -749,6 +794,26 @@ impl Series {
 
     pub(super) fn is_everything(&self) -> bool {
         self.what() == What::Everything
+    }
+
+    /// Refuse de compter des groupes là où ce ne sont pas des personnes qui se comptent.
+    fn counted(self) -> Result<Self, String> {
+        let people = matches!(self.math, Math::Visitors | Math::PerVisitor | Math::Active7d | Math::Active30d);
+        if self.group.is_none() || people {
+            return Ok(self);
+        }
+        Err(format!(
+            "Série {} : des groupes se comptent à la place de visiteurs, en tout, actifs ou en moyenne.",
+            self.id
+        ))
+    }
+
+    /// Refuse un type de groupe sur une série seule, là où il se choisit pour toute l'analyse.
+    pub(super) fn ungrouped(self) -> Result<Self, String> {
+        if self.group.is_none() {
+            return Ok(self);
+        }
+        Err(format!("Série {} : le type de groupe se choisit pour toute l'analyse.", self.id))
     }
 
     /// Une étape d'entonnoir : ce qu'on y fait, ou ce qu'on y fait pour la première fois de toujours.
@@ -775,10 +840,10 @@ impl Breakdown {
         if by.iter().collect::<HashSet<_>>().len() < by.len() {
             return Err("Un critère de répartition est répété.".to_string());
         }
-        let numbers = by.len() == 1 && matches!(by[0].on, On::Event | On::Person);
+        let numbers = by.len() == 1 && matches!(by[0].on, On::Event | On::Person | On::Group);
         if self.bins.is_some_and(|bins| !(2..=MAX_BINS).contains(&bins) || !numbers) {
             return Err(format!(
-                "Des tranches rangent les nombres d'une seule propriété, d'événement ou de personne : de 2 à {MAX_BINS}."
+                "Des tranches rangent les nombres d'une seule propriété, d'événement, de personne ou de groupe : de 2 à {MAX_BINS}."
             ));
         }
         // Toutes les tranches se montrent, avec ce qui n'est pas un nombre.
@@ -914,6 +979,7 @@ impl Query {
         let query = match self {
             Self::Trends(trends) => {
                 let series = series_checked(trends.series)?;
+                let series = series.into_iter().map(Series::counted).collect::<Result<Vec<_>, _>>()?;
                 let mut formulas = trends.formulas;
                 if formulas.len() > MAX_FORMULAS {
                     return Err(format!("{MAX_FORMULAS} formules au plus."));
@@ -1089,6 +1155,27 @@ impl Query {
         split.chain(self.conditions().filter_map(Condition::cohort)).collect()
     }
 
+    /// Type de groupe que toute l'analyse suit à la place de personnes.
+    pub fn followed(&self) -> Option<&str> {
+        match self {
+            Self::Funnel(one) => one.group.as_deref(),
+            Self::Retention(one) => one.group.as_deref(),
+            Self::Trends(_) | Self::Stickiness(_) | Self::Lifecycle(_) | Self::Paths(_) => None,
+        }
+    }
+
+    /// Type de groupe que compte la série de ce rang à la place de personnes.
+    pub fn unit(&self, rank: usize) -> Option<&str> {
+        self.followed().or_else(|| self.series().get(rank)?.group.as_deref())
+    }
+
+    /// Types de groupes qu'elle lit ou qu'elle compte.
+    pub fn group_kinds(&self) -> BTreeSet<&str> {
+        let units = (0..self.series().len()).filter_map(|rank| self.unit(rank));
+        let split = self.split().0.iter().filter_map(Property::group_kind);
+        units.chain(split).chain(self.conditions().filter_map(Condition::group_kind)).collect()
+    }
+
     /// Tranches demandées à la répartition.
     pub fn bins(&self) -> Option<u8> {
         match self {
@@ -1121,13 +1208,14 @@ impl Query {
     }
 
     /// Vrai si l'analyse ne peut sortir par un lien de partage qu'avec l'accord d'un administrateur : elle lit ce qui
-    /// peut nommer quelqu'un, montre des pages dont elle donne l'adresse, ou se répartit par une valeur que le site
+    /// peut nommer quelqu'un, montre des pages dont elle donne l'adresse, compte des groupes, ou se répartit par une valeur que le site
     /// n'a pas choisi de montrer (page, campagne).
     pub fn sensitive(&self) -> bool {
         self.reads_people()
             || matches!(self, Self::Paths(_))
             || self.counted().any(|one| one.page.is_some())
             || self.split().0.iter().any(|one| !one.common())
+            || !self.group_kinds().is_empty()
     }
 
     /// Vrai si des pages ou des événements y sont passés sous silence.
@@ -1145,8 +1233,8 @@ impl Query {
     pub fn disclosed(self) -> Self {
         let bare = |series: Vec<Series>| {
             let bare = |one: Series| {
-                let Series { id, events, page, goal, math, property, filters: _, label } = one;
-                Series { id, events, page, goal, math, property, filters: Vec::new(), label }
+                let Series { id, events, page, goal, math, property, group, filters: _, label } = one;
+                Series { id, events, page, goal, math, property, group, filters: Vec::new(), label }
             };
             series.into_iter().map(bare).collect()
         };
@@ -1155,6 +1243,7 @@ impl Query {
             let Funnel {
                 series,
                 across,
+                group,
                 order,
                 window,
                 exclude: _,
@@ -1171,6 +1260,7 @@ impl Query {
             Funnel {
                 series: bare(series),
                 across,
+                group,
                 order,
                 window,
                 exclude: Vec::new(),
@@ -1217,6 +1307,7 @@ impl Query {
             Self::Retention(Retention {
                 series,
                 start,
+                group,
                 cumulative,
                 against,
                 average,
@@ -1229,6 +1320,7 @@ impl Query {
             }) => Self::Retention(Retention {
                 series: bare(series),
                 start,
+                group,
                 cumulative,
                 against,
                 average,

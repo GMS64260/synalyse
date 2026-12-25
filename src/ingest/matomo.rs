@@ -93,6 +93,8 @@ async fn receive(state: &AppState, peer: SocketAddr, headers: &HeaderMap, fields
         to: None,
         tu: None,
         pd: None,
+        g: None,
+        gs: None,
         l: field(fields, "lang").map(str::to_owned),
         sw: field(fields, "res").and_then(|v| v.split_once('x')).and_then(|(width, _)| width.parse().ok()),
         e: vec![raw],

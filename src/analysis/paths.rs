@@ -277,6 +277,9 @@ impl Around {
             ..*self.of
         };
         let of = of.checked()?;
+        if of.group.is_some() {
+            return Err("Un parcours suit des visites ou des personnes, pas des groupes.".into());
+        }
         let rank = of.series.iter().position(|one| one.id == self.step);
         let open = match self.side {
             Side::Before | Side::After => rank.is_some(),

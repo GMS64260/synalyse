@@ -148,10 +148,11 @@ export function personProfile(ctx, visitor, timeline, rights, reload) {
         fact('Vu pour la dernière fois le', when(visitor.last_seen)),
         fact('Visites', nf.format(visitor.sessions)),
         visitor.cohorts.length ? fact(visitor.cohorts.length > 1 ? 'Dans les cohortes' : 'Dans la cohorte', ...visitor.cohorts.map((one) => h('a', { class: 'known-as', href: ctx.href({ vue: 'cohortes', c: one.id, v: null, q: null }), text: one.name }))) : null,
+        visitor.groups.length ? fact(visitor.groups.length > 1 ? 'Dans les groupes' : 'Dans le groupe', ...visitor.groups.map((one) => h('a', { class: 'known-as', href: ctx.href({ vue: 'groupes', g: one.id, v: null, q: null }), text: `${one.name} (${one.type_name})` }))) : null,
         visitor.user && others.length ? fact(others.length > 1 ? 'Connu aussi sous' : 'Connu aussi comme', ...others.map((id) => h('span', { class: 'known-as', text: id })),
           unseen > 0 ? h('span', { class: 'known-as sub', text: `et ${count(unseen, 'autre', 'autres')}, dans le fichier à télécharger` }) : null) : null)),
     h('div', { class: 'part-head' }, h('h2', { class: 'part-title', text: 'Propriétés' }),
-      rights.edit ? h('button', { class: 'btn quiet', type: 'button', name: 'proprietes', text: traits.length ? 'Modifier' : 'Ajouter', 'aria-label': traits.length ? 'Modifier les propriétés' : 'Ajouter une propriété', onclick: () => traitsDialog(ctx, visitor, reload) }) : null),
+      rights.edit ? h('button', { class: 'btn quiet', type: 'button', name: 'proprietes', text: traits.length ? 'Modifier' : 'Ajouter', 'aria-label': traits.length ? 'Modifier les propriétés' : 'Ajouter une propriété', onclick: () => traitsDialog(visitorName(visitor), visitor.traits, 'Votre site peut les changer à son tour, dès la prochaine page de cette personne.', (body) => there(api(`${ctx.root}/visitors/${visitor.id}`, { method: 'PATCH', body })), reload) }) : null),
     h('section', { class: 'slab funnel' }, traits.length
       ? h('dl', { class: 'facts' }, traits.map(([key, value]) => fact(key, traitValue(value))))
       : h('p', { class: 'hint', text: 'Aucune propriété. Votre site peut en joindre avec synalyse(\'identify\', …) ou synalyse(\'set\', …).' })),
@@ -207,8 +208,9 @@ async function copy(ctx, visitor, told, refused) {
 
 const KINDS = [['string', 'Texte'], ['number', 'Nombre'], ['boolean', 'Oui ou non']];
 
-function traitsDialog(ctx, visitor, done) {
-  const held = Object.entries(visitor.traits).sort(([a], [b]) => a.localeCompare(b, 'fr'));
+/** Fenêtre des propriétés d'une fiche. `traits` : celles qu'elle a ; `save({ set, unset })` les change ; `hint` : ce qu'il faut savoir. */
+export function traitsDialog(name, traits, hint, send, done) {
+  const held = Object.entries(traits).sort(([a], [b]) => a.localeCompare(b, 'fr'));
   const lines = [];
   const list = h('div', { class: 'traits' });
   /** Une propriété : son nom ne change pas une fois posée, sa valeur garde son genre. */
@@ -245,8 +247,8 @@ function traitsDialog(ctx, visitor, done) {
   };
   for (const [name, value] of held) line(name, value);
   const add = h('button', { class: 'btn quiet', type: 'button', text: 'Ajouter une propriété', onclick: () => line(null, '').label.focus() });
-  const opened = dialog(`Propriétés de ${visitorName(visitor)}`, [list, h('div', {}, add),
-    h('p', { class: 'hint', text: 'Votre site peut les changer à son tour, dès la prochaine page de cette personne.' })], { submit: 'Enregistrer', run: async () => {
+  const opened = dialog(`Propriétés de ${name}`, [list, h('div', {}, add),
+    h('p', { class: 'hint', text: hint })], { submit: 'Enregistrer', run: async () => {
     const set = {};
     const gone = new Set(lines.filter((one) => one.gone).map((one) => one.name));
     for (const one of lines) {
@@ -254,14 +256,14 @@ function traitsDialog(ctx, visitor, done) {
       const { name, value } = one.read();
       if (one.name === null && !name && (value === '' || Number.isNaN(value))) continue;
       if (!name) throw new Error('Donnez un nom à la nouvelle propriété.');
-      if (one.name === null && ((Object.hasOwn(visitor.traits, name) && !gone.has(name)) || Object.hasOwn(set, name))) throw new Error(fr(`« ${name} » existe déjà : changez sa valeur plus haut.`));
+      if (one.name === null && ((Object.hasOwn(traits, name) && !gone.has(name)) || Object.hasOwn(set, name))) throw new Error(fr(`« ${name} » existe déjà : changez sa valeur plus haut.`));
       if (Number.isNaN(value)) throw new Error(fr(`« ${name} » attend un nombre.`));
       // Seulement ce qui a été touché : le reste a pu changer entre-temps, ou ne pas tenir tel quel dans un champ.
       if (one.name === null || one.field.value !== one.start) set[name] = value;
     }
     const unset = [...gone].filter((name) => !Object.hasOwn(set, name));
     if (!Object.keys(set).length && !unset.length) return null;
-    await there(api(`${ctx.root}/visitors/${visitor.id}`, { method: 'PATCH', body: { set, unset } }));
+    await send({ set, unset });
     return () => done('proprietes');
   } });
   if (!held.length) line(null, '').label.focus();

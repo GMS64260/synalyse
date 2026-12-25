@@ -10,11 +10,11 @@ import { addToBoard } from './ajout.js';
 import { nextText, stepName } from './entonnoir.js';
 import { FORMS, formPoint, formed, rangeName, spreads } from './formes.js';
 import { contrastDialog } from './contraste.js';
-import { ANY_ORDER, BINS, KIND_NAMES, bareFunnel, binnable, blankStage, fewestSteps, mappable, showsPlaces, stageQuery, LETTERS, NUMBERS, attributionOf, blankCondition, blankSeries, blankStep, canonical, draftOf, marksOf, onProperty, proposed, queryOf, titleOf, usualWindow, wavers } from './definition.js';
+import { ANY_ORDER, BINS, COUNTED, KIND_NAMES, bareFunnel, binnable, blankStage, fewestSteps, mappable, showsPlaces, stageQuery, LETTERS, NUMBERS, attributionOf, blankCondition, blankSeries, blankStep, canonical, draftOf, marksOf, onProperty, proposed, queryOf, titleOf, usualWindow, wavers } from './definition.js';
 import { entry, menu } from './dialogue.js';
 import { SESSION_KEYS, catalogue, conditionFields, formFields, nameCited, suggestions, targetFields as targets } from './fields.js';
 import { saveImage } from './image.js';
-import { FILTER_NAMES, INTERVALS, PERIODS } from './labels.js';
+import { FILTER_NAMES, INTERVALS, PERIODS, groupTypeName } from './labels.js';
 import { shareDialog } from './liens.js';
 import { savedList, signature } from './liste.js';
 import { funnelsFor, pathsFor, retentionsFor } from './modeles.js';
@@ -41,6 +41,8 @@ const STAGES = [['page', 'Une page'], ['event', 'Un événement']];
 const SIDES = [['before', 'Ce qui mène à cette étape'], ['between', 'De l’étape d’avant à celle-ci'], ['after', 'Ce qui la suit'], ['stopped', 'Ce que font ceux qui s’arrêtent là']];
 const STARTS = [['first_in_period', 'La première fois de la période'], ['first_ever', 'La toute première fois'], ['recurring', 'Chaque fois']];
 const ACROSS_CHOICES = [['visit', 'Une même visite'], ['visitor', 'Une personne reconnue']];
+/** Un type de groupe dans un choix qui offre aussi autre chose. */
+const GROUPED = 'groupe:';
 const ORDERS = [['loose', 'Dans l’ordre'], ['strict', 'À la suite, sans rien entre deux'], ['any', 'Dans n’importe quel ordre']];
 const WINDOW_UNITS = [['minute', 'minutes'], ['hour', 'heures'], ['day', 'jours']];
 const LIMITS = { steps: 12, anyOrder: ANY_ORDER, exclude: 5, series: 10, formulas: 5, conditions: 30, criteria: 3, values: 20, targets: 5, rules: 20 };
@@ -256,6 +258,7 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
   const lists = h('div', { hidden: true });
   const suggest = suggestions(lists);
   const properties = { event: [], person: [] };
+  let types = []; // types de groupes du site
   const form = formFields(touched);
   const { pick, type, amount, act, remove, several } = form;
   const { property, condition } = conditionFields(form, { known, suggest, properties });
@@ -494,8 +497,10 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
     };
     /** Les personnes derrière un nombre de cette réponse. */
     const crowd = seesPeople ? (point) => peopleDialog(ctx, view, queryOf(source).query, point, { file: fileName(name.trim() || titleOf(source, goals)) || 'analyse', keep: canWrite }) : null;
+    /** Vrai si tous les nombres de cette réponse comptent des groupes. */
+    const counted = () => { const { group, series = [] } = queryOf(source).query; return Boolean(group) || (series.length > 0 && series.every((one) => one.group)); };
     /** Ce qui distingue ceux qui vont au bout de cet entonnoir. */
-    const contrast = view.funnel && !exempt && view.funnel.whole.reached[0] ? () => contrastDialog(ctx, queryOf(source).query, { unit: view.funnel.unit, people: seesPeople, events: known.events, split: (one) => { draft.by = [one]; draft.limit ||= 5; open = true; touched('par.0', { shape: true, focus: 'par.0' }); } }) : null;
+    const contrast = view.funnel && !exempt && !source.group && view.funnel.whole.reached[0] ? () => contrastDialog(ctx, queryOf(source).query, { unit: view.funnel.unit, people: seesPeople, events: known.events, split: (one) => { draft.by = [one]; draft.limit ||= 5; open = true; touched('par.0', { shape: true, focus: 'par.0' }); } }) : null;
     /** Le nombre que montre ce point du graphique. */
     const pointAt = (step, line) => {
       if (view.form?.histogram) return step === null ? {} : { at: rangeName(view.form.histogram.bins[step]) };
@@ -503,7 +508,7 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
       const own = line && !line.formula && !line.rest && !view.funnel ? { id: line.id } : {};
       return { ...own, ...(step === null ? {} : { at: answer.axis[step] }), ...(line?.labels.length ? { labels: line.labels } : {}) };
     };
-    const chart = chartOf(view, titleOf(source, goals), { after: exempt ? null : after, ways: exempt || source.order === 'any' ? null : ways, node: (one) => nodeDialog(view, one, nodeActs(view, one, crowd)), flow: crowd, marks, open: (some) => readNotes(book, some, { done: remark }), read: (step) => { lastRead = step; }, pick: crowd ? (step, line) => crowd(pointAt(step, line)) : null });
+    const chart = chartOf(view, titleOf(source, goals), { after: exempt || source.group ? null : after, ways: exempt || source.group || source.order === 'any' ? null : ways, node: (one) => nodeDialog(view, one, nodeActs(view, one, crowd)), flow: crowd, marks, open: (some) => readNotes(book, some, { done: remark }), read: (step) => { lastRead = step; }, pick: crowd ? (step, line) => crowd(pointAt(step, line)) : null });
     const day = () => (lastRead === null || !answer.axis.length ? todayIn(ctx.project.timezone) : answer.axis[lastRead].slice(0, 10));
     // Les notes sont datées : un axe qui ne suit pas les dates n'en montre aucune.
     const dated = Boolean(chart?.querySelector('.plot')) && (!view.form || view.form.boxes) && view.look.chart !== 'slope' && !['retention', 'stickiness', 'paths'].includes(answer.kind);
@@ -528,7 +533,7 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
       view.look.chart === 'number' ? null : figures(view), chart,
       h('p', { class: 'hint pad', text: legendText(view) }),
       crowd || contrast ? h('div', { class: 'row-actions crowd-open' },
-        crowd ? h('button', { class: 'btn quiet', type: 'button', name: 'personnes', text: 'Voir les personnes', onclick: () => crowd(lastRead === null || view.look.chart === 'table' ? {} : pointAt(lastRead, null)) }) : null,
+        crowd ? h('button', { class: 'btn quiet', type: 'button', name: 'personnes', text: counted() ? 'Voir les groupes' : 'Voir les personnes', onclick: () => crowd(lastRead === null || view.look.chart === 'table' ? {} : pointAt(lastRead, null)) }) : null,
         contrast ? h('button', { class: 'btn quiet', type: 'button', name: 'distinguer', text: 'Qu’est-ce qui distingue ceux qui vont au bout ?', onclick: contrast }) : null) : null,
       table, detailTable(view),
       read.length ? h('ul', { class: 'notes' }, read.map((text) => h('li', { text }))) : null,
@@ -670,6 +675,21 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
     one.what = value;
   } });
 
+  /** Les types de groupes du site, à offrir ; celui que cite l'analyse y reste, même retiré depuis. */
+  function groupChoices(current, prefix) {
+    const list = types.map((one) => [one.key, `${prefix} : ${one.name || one.key}`]);
+    if (current && !types.some((one) => one.key === current)) list.push([current, `${prefix} : ${groupTypeName(current)}`]);
+    return list;
+  }
+  /** Compter des personnes, ou des groupes à leur place. Rien à choisir tant que le site n'en envoie pas. */
+  function followed(owner, at = 'suivi', about = '') {
+    const choices = groupChoices(owner.group, 'Groupes');
+    if (exempt || !choices.length) return null;
+    return pick(`${at}.unite`, 'Compter des', [['', 'Personnes'], ...choices], owner.group, (value) => {
+      owner.group = value;
+    }, { about });
+  }
+
   function seriesBlock(one, i) {
     const about = draft.series.length > 1 && !formed(draft) ? `, série ${one.id}` : '';
     const at = `serie.${one.id}`;
@@ -689,6 +709,7 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
         }, 'serie.ajouter')) : null,
       targetFields(one, at, about, TARGETS),
       trends ? pick(`${at}.compter`, 'Compter', maths, one.math, (value) => Object.assign(one, { math: value, lent: false }), { about }) : null,
+      !trends || COUNTED.includes(one.math) ? followed(one, at, about) : null,
       trends && onProperty(one.math) ? type(`${at}.propriete`, 'Propriété numérique', one.property, (value) => { one.property = value; }, {
         about, placeholder: 'montant…', maxlength: 200, list: suggest('numbers', async () => { await loaded; return numbers(); }),
       }) : null,
@@ -725,7 +746,7 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
       i ? act(`${at}.monter`, 'Monter', () => { draft.series.splice(i - 1, 2, one, draft.series[i - 1]); mendSteps(); }, i > 1 ? `${at}.monter` : `${at}.quoi`, { 'aria-label': `Monter l’étape ${i + 1}` }) : null,
       draft.series.length > 2 ? remove(`${at}.retirer`, `l’étape ${i + 1}`, () => { draft.series.splice(i, 1); mendSteps(); }, 'serie.ajouter') : null),
     targetFields(one, at, about, STEP_TARGETS, 'Ce qu’on y fait'),
-    exempt ? null : h('label', { class: 'check' }, h('input', { type: 'checkbox', name: `${at}.premiere`, checked: one.math === 'first_ever', 'aria-label': `Seulement la toute première fois${about}`, onchange: (event) => { one.math = event.target.checked ? 'first_ever' : 'total'; touched(`${at}.premiere`); } }), h('span', { text: 'Seulement la toute première fois' })),
+    exempt || (draft.group && draft.across === 'visitor') ? null : h('label', { class: 'check' }, h('input', { type: 'checkbox', name: `${at}.premiere`, checked: one.math === 'first_ever', 'aria-label': `Seulement la toute première fois${about}`, onchange: (event) => { one.math = event.target.checked ? 'first_ever' : 'total'; touched(`${at}.premiere`); } }), h('span', { text: 'Seulement la toute première fois' })),
     one.filters.length ? h('ul', { class: 'conditions' }, one.filters.map((_, n) => condition(`${at}.si`, one.filters, n, about, `${at}.si.ajouter`))) : null,
     !exempt && conditionCount() < LIMITS.conditions
       ? act(`${at}.si.ajouter`, 'Seulement si…', () => one.filters.push(blankCondition()), `${at}.si.${one.filters.length}.quoi`, { 'aria-label': `Ajouter une condition à l’étape ${i + 1}` }) : null);
@@ -963,10 +984,16 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
         h('ol', { class: 'series-list' }, draft.series.map(stepBlock)),
         draft.series.length < (draft.order === 'any' ? LIMITS.anyOrder : LIMITS.steps) ? h('div', { class: 'adds' }, h('button', { class: 'btn quiet', type: 'button', name: 'serie.ajouter', text: 'Ajouter une étape', onclick: () => { const id = addStep(); touched('serie.ajouter', { shape: true, gesture: true, focus: `serie.${id}.quoi` }); } })) : null) : null,
       funnel && !exempt ? part('Qui doit aller au bout',
-        pick('qui', 'Suivre', ACROSS_CHOICES, draft.across, follow),
+        pick('qui', 'Suivre', [...ACROSS_CHOICES, ...groupChoices(draft.group, 'Un groupe').map(([key, name]) => [`${GROUPED}${key}`, name])], draft.across === 'visitor' && draft.group ? `${GROUPED}${draft.group}` : draft.across, (value) => {
+          draft.group = value.startsWith(GROUPED) ? value.slice(GROUPED.length) : '';
+          // La toute première fois est celle d'une personne.
+          if (draft.group) for (const one of draft.series) one.math = 'total';
+          follow(draft.group ? 'visitor' : value);
+        }),
         draft.across === 'visitor' ? windowFields('En moins de') : null) : null,
       retention ? part('Départ',
         gestureFields(draft.series[0], 'départ', [['site', 'Une visite'], ...TARGETS.slice(1)], 'Ce qu’on y fait'),
+        followed(draft),
         pick('depart', 'Quel départ compte', STARTS, draft.start, (value) => { draft.start = value; })) : null,
       retention ? part('Retour',
         gestureFields(draft.series[1], 'retour', [['site', 'Toute nouvelle visite'], ...TARGETS.slice(1)], 'Ce qui compte comme un retour'),
@@ -1146,7 +1173,7 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
     if (held) (actions.querySelector(`[name="${held}"]`) ?? actions.querySelector('[name="modifier"]')).focus();
   }
 
-  const loaded = Promise.all(['event', 'person', 'cohort'].map((on) => known.properties(on).then((list) => { properties[on] = list; }))).then(() => {
+  const loaded = Promise.all([known.types().then((list) => { types = list; }), ...['event', 'person', 'cohort', 'group'].map((on) => known.properties(on).then((list) => { properties[on] = list; }))]).then(() => {
     if (!ctx.stale() && open && !exempt) redraw();
   });
   drawControls();

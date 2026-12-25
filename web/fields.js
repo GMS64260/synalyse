@@ -4,7 +4,7 @@
 
 import { propertyName } from './answer.js';
 import { DATE_OPS, NUMBER_OPS, PRESENCE_OPS, TEXT_OPS, kindOf, listing, plainNumber } from './definition.js';
-import { CHANNELS, DEVICES, countries, nameCohorts } from './labels.js';
+import { CHANNELS, DEVICES, countries, groupKey, nameCohorts, nameGroupTypes } from './labels.js';
 import { api, h } from './ui.js';
 
 /** Valeurs d'une comparaison, au plus. */
@@ -16,9 +16,15 @@ export const SESSION_KEYS = ['channel', 'referrer', 'utm_source', 'utm_medium', 
 
 /** Les cohortes du site ; leurs noms servent ensuite partout où une définition en cite une. */
 export const cohortsOf = (root) => api(`${root}/cohorts`).then(({ cohorts }) => { nameCohorts(cohorts); return cohorts; });
-/** Lit les noms des cohortes que citent ces définitions, s'il y en a : l'écran les montre par leur nom. */
+/** Les types de groupes du site ; leurs noms servent ensuite de même. */
+export const groupTypesOf = (root) => api(`${root}/groups/types`).then(({ types }) => { nameGroupTypes(types); return types; });
+/** Lit les noms des cohortes et des types de groupes que citent ces définitions, s'il y en a : l'écran les montre par leur nom. */
 export async function nameCited(root, ...definitions) {
-  if (JSON.stringify(definitions).includes('"on":"cohort"')) await cohortsOf(root).catch(() => {});
+  const text = JSON.stringify(definitions);
+  await Promise.all([
+    text.includes('"on":"cohort"') ? cohortsOf(root).catch(() => {}) : null,
+    /"on":"group"|"group":"/.test(text) ? groupTypesOf(root).catch(() => {}) : null,
+  ]);
 }
 
 /** De même pour les analyses d'un tableau, qui peuvent venir de plusieurs sites. */
@@ -37,11 +43,22 @@ export function catalogue({ root, project }) {
   };
   let gathered = null;
   const cohorts = () => { gathered ??= cohortsOf(root).then((list) => list.map(({ id, name }) => ({ key: String(id), name }))).catch(() => []); return gathered; };
+  let typed = null;
+  const types = () => { typed ??= (project.exempt_mode ? Promise.resolve([]) : groupTypesOf(root)).catch(() => []); return typed; };
+  /** Ce qu'on sait des groupes, type par type : leur nom, leur clé, puis leurs propriétés. */
+  let joined = null;
+  const ofGroups = () => { joined ??= readGroups(); return joined; };
+  const readGroups = async () => (await Promise.all((await types()).map(async ({ key }) => {
+    const own = await api(`${root}/insights/catalog/properties?on=group&group=${encodeURIComponent(key)}`).then((data) => data.properties, () => []);
+    // « name » se lit déjà sous « nom », qui vaut la clé pour un groupe qui n'en a pas.
+    return [{ key: '$name' }, { key: '$key' }, ...own.filter((one) => one.key !== 'name')].map((one) => ({ ...one, key: `${key}:${one.key}` }));
+  }))).flat();
   const recent = { to: new Date().toISOString().slice(0, 10), from: new Date(Date.now() - 90 * 86_400_000).toISOString().slice(0, 10) };
   return {
+    types,
     pages: once(`stats/breakdown?dim=page&limit=100&from=${recent.from}&to=${recent.to}`, (data) => data.rows.map((row) => row.label)),
     events: once('insights/catalog/events', (data) => data.events.map((event) => event.name)),
-    properties: (on) => (project.exempt_mode ? Promise.resolve([]) : on === 'cohort' ? cohorts() : once(`insights/catalog/properties?on=${on}`, (data) => data.properties)()),
+    properties: (on) => (project.exempt_mode ? Promise.resolve([]) : on === 'cohort' ? cohorts() : on === 'group' ? ofGroups() : once(`insights/catalog/properties?on=${on}`, (data) => data.properties)()),
     values: (on, key) => once(`insights/catalog/values?on=${on}&key=${encodeURIComponent(key)}`, (data) => data.values.map((one) => one.value).filter(Boolean))(),
   };
 }
@@ -50,7 +67,7 @@ export function catalogue({ root, project }) {
 function opsOf(one) {
   const listed = one.on === 'session' ? { channel: () => Object.entries(CHANNELS), device: () => Object.entries(DEVICES), country: countries }[one.key]?.() : null;
   if (listed) return { listed, ops: [['Texte', TEXT_OPS.slice(0, 2)], ...(one.key === 'country' ? [['Présence', PRESENCE_OPS]] : [])] };
-  const free = ['event', 'person'].includes(one.on);
+  const free = ['event', 'person'].includes(one.on) || (one.on === 'group' && !groupKey(one.key).property.startsWith('$'));
   return { listed: null, ops: [['Texte', TEXT_OPS], ...(free ? [['Nombre', NUMBER_OPS], ['Date', DATE_OPS]] : []), ['Présence', PRESENCE_OPS]] };
 }
 
@@ -141,7 +158,7 @@ export function targetFields({ pick, type, several }, { known, suggest, goals },
 /** Conditions sur une propriété. `known` : le catalogue du site ; `suggest` : ses listes ([`suggestions`]) ;
  *  `properties` : propriétés connues des événements et des personnes, et cohortes, remplies quand le catalogue arrive ;
  *  `only` : ce sur quoi elles peuvent porter. */
-export function conditionFields({ touched, pick, type, amount, remove, several }, { known, suggest, properties, only = ['session', 'page', 'event', 'person', 'cohort'] }) {
+export function conditionFields({ touched, pick, type, amount, remove, several }, { known, suggest, properties, only = ['session', 'page', 'event', 'person', 'cohort', 'group'] }) {
   function propertyChoices(current) {
     const encode = (on, key) => `${on}:${key}`;
     const group = (on, keys) => keys.map((key) => [encode(on, key), propertyName({ on, key })]);
@@ -156,7 +173,12 @@ export function conditionFields({ touched, pick, type, amount, remove, several }
       if (current?.on === 'cohort' && !list.some(([key]) => key === encode('cohort', current.key))) list.unshift([encode('cohort', current.key), properties.cohort ? 'Cohorte supprimée' : propertyName(current)]);
       return list;
     };
-    const groups = { session: ['Visite', group('session', SESSION_KEYS)], page: ['Page', group('page', PAGE_KEYS)], event: ['Événement', own('event')], person: ['Personne', own('person')], cohort: ['Cohorte', gathered()] };
+    const joined = () => {
+      const list = (properties.group ?? []).map((one) => one.key);
+      if (current?.on === 'group' && current.key && !list.includes(current.key)) list.unshift(current.key);
+      return group('group', list);
+    };
+    const groups = { session: ['Visite', group('session', SESSION_KEYS)], page: ['Page', group('page', PAGE_KEYS)], event: ['Événement', own('event')], person: ['Personne', own('person')], cohort: ['Cohorte', gathered()], group: ['Groupe', joined()] };
     const choices = only.map((on) => groups[on]).filter(([, list]) => list.length);
     return choices.length > 1 ? choices : choices[0][1];
   }

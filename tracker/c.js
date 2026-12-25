@@ -63,9 +63,27 @@
   var person = nobody(); // ce qui change à la fiche : posé, posé si elle ne l'a pas, retiré ; un nom n'est que dans une liste
   var before; // identifiant d'avant une connexion
   var told = false; // vrai si la personne a quelque chose à dire, même sans page ni action
+  // Groupes où il est (une entreprise, un club…) : une clé par type. Comme l'identifiant, ils ne s'écrivent dans le navigateur
+  // que s'il est reconnu, et valent d'ici là pour la page.
+  var named = blank(); // types dits par la page elle-même : un autre onglet, ouvert sur une autre entreprise, n'y change rien
+  var groups = joined(named);
+  var described = blank(); // propriétés de ces groupes, qui partent avec le prochain envoi
+  // Ce que retient le navigateur, avec ces types tels que la page les a dits.
+  function joined(types) {
+    var all = blank();
+    try { Object.assign(all, JSON.parse(store('synalyse_groups'))); } catch (e) {}
+    for (var type in types) if (groups[type]) all[type] = groups[type]; else delete all[type];
+    return all;
+  }
+  function join(types) {
+    var all = joined(types);
+    store('synalyse_groups', distinct && some(all) ? JSON.stringify(all) : null);
+  }
   function nobody() {
-    var list = function () { return Object.create(null); };
-    return { tr: list(), to: list(), tu: list() };
+    return { tr: blank(), to: blank(), tu: blank() };
+  }
+  function blank() {
+    return Object.create(null);
   }
   // Prend de la fiche ce qu'un envoi porte au plus : trente noms, huit Kio.
   function take() {
@@ -81,14 +99,17 @@
     return part;
   }
 
-  // `cut` : le tour n'est pas fini, seules ses premières actions partent. Ce qui décrit la personne reste entier pour la fin.
+  // `cut` : le tour n'est pas fini, seules ses premières actions partent, avec ce qui décrit leurs groupes. Ce qui décrit la
+  // personne reste entier pour la fin.
   function flush(cut) {
-    if (!events.length && !told) return;
+    if (!events.length && !(cut ? some(described) : told)) return;
     var hits = events.length ? events : [{ t: 'person', u: location.href }];
     events = [];
     weight = 0;
     if (!cut) told = false;
-    // Pendant un refus, rien ne part. Ce qui décrit la personne l'attend.
+    var about = described;
+    described = blank();
+    // Pendant un refus, rien ne part. Ce qui décrit la personne l'attend ; un groupe, le site le redira.
     if (opposed()) return;
     var part = cut ? nobody() : take();
     var body = JSON.stringify({
@@ -100,6 +121,8 @@
       to: some(part.to) && part.to,
       tu: some(part.tu) && Object.keys(part.tu),
       pd: cut ? undefined : before,
+      g: some(groups) && groups,
+      gs: some(about) && about,
       e: hits
     });
     // Une moitié d'emoji, laissée par un texte coupé, ne se lit pas : elle perdrait l'événement qui la porte.
@@ -126,17 +149,24 @@
     person = nobody();
     before = undefined;
   }
+  function quit() {
+    named = blank();
+    groups = blank();
+    described = blank();
+    store('synalyse_groups', null);
+  }
   function leave() {
     Promise.resolve().then(function () { flush(); });
   }
   function send(event) {
-    // Ni le navigateur ni le serveur ne laissent passer plus de 64 Kio d'un coup : 54 000 octets d'actions, 8 000 de fiche.
+    // Ni le navigateur ni le serveur ne laissent passer plus de 64 Kio d'un coup : 48 000 octets d'actions, 8 000 de fiche,
+    // 6 000 de groupes.
     var size = bytes(event);
-    if (size > 54000) {
+    if (size > 48000) {
       event.p = undefined;
       size = bytes(event);
     }
-    if (events.length === 20 || weight + size > 54000) flush(true);
+    if (events.length === 20 || weight + size > 48000) flush(true);
     weight += size;
     events.push(event);
     leave();
@@ -224,11 +254,17 @@
   // Consentement retiré ou opposition exprimée dans un autre onglet, ou par la case de cette page : le traceur suit.
   w.addEventListener('storage', function (event) {
     if (event.key === 'synalyse_id') {
-      // Ce qui attendait est à la personne d'avant.
+      // Ce qui attendait est à la personne d'avant, et ses groupes aussi si elle était connectée.
       if (event.newValue !== distinct) forget();
+      if (!event.newValue || (distinct && distinct.indexOf('u:') === 0)) {
+        named = blank();
+        described = blank();
+      }
       distinct = event.newValue;
+      groups = joined(named);
       if (distinct) record(); else stopRecording();
     }
+    if (event.key === 'synalyse_groups') groups = joined(named);
     if (event.key === 'synalyse_optout') follow();
   });
   w.addEventListener('synalyse_optout', follow);
@@ -265,10 +301,12 @@
       if (granted) {
         if (!distinct) distinct = newId();
         store('synalyse_id', distinct);
+        join(named);
         record();
       } else {
         distinct = null;
         forget();
+        quit();
         store('synalyse_id', null);
         stopRecording();
       }
@@ -282,9 +320,12 @@
         // Ce qui a eu lieu jusqu'ici est à qui était là.
         flush();
         forget();
+        // Les groupes d'un autre utilisateur ne sont pas les siens.
+        if (known && known.indexOf('u:') === 0) quit();
       }
       distinct = user;
       store('synalyse_id', distinct);
+      join(named);
       put(object(properties));
       // Reconnu jusqu'ici par son seul consentement : sa fiche rejoint celle de l'utilisateur. Un autre utilisateur du même
       // navigateur garde la sienne.
@@ -316,6 +357,31 @@
       if (!distinct || !gone.length) return;
       gone.forEach(function (name) { change('tu', String(name), 1); });
       tell();
+    },
+    // Groupe où il est, d'un type donné, et ce qu'on sait de ce groupe. Une clé vide l'en fait sortir.
+    group: function (type, id, properties) {
+      type = String(type || '');
+      id = id === undefined || id === null ? '' : String(id);
+      if (!type || type[0] === '$') return;
+      if ((groups[type] || '') !== id) {
+        // Ce qui a eu lieu jusqu'ici s'est fait dans le groupe d'avant.
+        flush(true);
+        if (id) groups[type] = id; else delete groups[type];
+        delete described[type];
+      }
+      var said = blank();
+      named[type] = said[type] = 1;
+      join(said);
+      properties = object(properties);
+      if (!id || !some(properties || {})) return;
+      for (var name in properties) {
+        if (typeof properties[name] === 'object' || name.length > 200) continue;
+        // Un envoi porte trente noms par groupe.
+        if (Object.keys(described[type] || {}).length > 29 || bytes([described, name, properties[name]]) > 6000) flush(true);
+        (described[type] = described[type] || blank())[name] = properties[name];
+      }
+      // Elles partent avec la page vue, ou seules si elle est déjà partie.
+      if (manual || lastUrl !== null) tell();
     },
     // Opposition du visiteur à toute mesure.
     optout: function (on) {

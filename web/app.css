@@ -541,6 +541,8 @@ pre.snippet { background: var(--surface); border: 1px solid var(--schiste); bord
 /* ——— Utilisateurs ——— */
 .rec.person { grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1.2fr) minmax(0, 1.1fr); }
 .rec.person .rec-when { overflow: hidden; text-overflow: ellipsis; }
+/* Un groupe, ou l'une de ses personnes : trois cases. */
+.rec.person.group { grid-template-columns: minmax(0, 1.2fr) minmax(0, 2fr) minmax(0, 1fr); }
 /* L'appareil, puis le lieu : coupé, le second ne se lirait jamais. */
 .rec.person .rec-place { white-space: normal; overflow-wrap: anywhere; }
 div.rec:hover { background: none; }
@@ -559,8 +561,8 @@ div.rec:hover { background: none; }
 .part-head .part-title { margin: 0; }
 .part-head .btn { min-height: 36px; padding: 6px 14px; }
 .known-as { display: block; font-weight: 400; }
-a.known-as, .gather a { color: var(--encre); text-decoration-color: var(--terre); text-underline-offset: 3px; }
-a.known-as:hover, .gather a:hover { color: var(--terre); }
+a.known-as, .gather a, .tl-where a { color: var(--encre); text-decoration-color: var(--terre); text-underline-offset: 3px; }
+a.known-as:hover, .gather a:hover, .tl-where a:hover { color: var(--terre); }
 .known-as + .known-as { margin-top: 2px; }
 .following { margin: 12px 2px 0; }
 .following .problem, .problem.alone { color: var(--prune); font-size: 14px; margin: 8px 2px 0; overflow-wrap: anywhere; }
@@ -582,6 +584,7 @@ a.known-as:hover, .gather a:hover { color: var(--terre); }
   .trait.fresh .trait-value { grid-row: 3; }
   .trait.fresh select:not(.trait-value select) { grid-column: 1 / -1; grid-row: 2; }
   .rec.person { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .rec.person.group { grid-template-columns: minmax(0, 1fr); }
   .with-act .rec.person { grid-template-columns: minmax(0, 1fr); }
   .tl { grid-template-columns: minmax(0, 1fr); }
 }

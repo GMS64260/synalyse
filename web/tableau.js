@@ -525,7 +525,7 @@ export function board(ctx, body, saved, access, { editing = ctx.params.has('modi
         list.length < LIMITS.filters ? form.act('si.ajouter', 'Ajouter une condition', () => list.push(blankCondition()), `si.${list.length}.quoi`) : '');
       if (focus) box.querySelector(`[name="${CSS.escape(focus)}"]`)?.focus();
     }
-    Promise.all(['event', 'person', 'cohort'].map((on) => known.properties(on).then((found) => { properties[on] = found; }))).then(() => { if (box.isConnected) redraw(document.activeElement?.getAttribute('name')); });
+    Promise.all(['event', 'person', 'cohort', 'group'].map((on) => known.properties(on).then((found) => { properties[on] = found; }))).then(() => { if (box.isConnected) redraw(document.activeElement?.getAttribute('name')); });
     redraw();
     return { box, add: () => { list.push(blankCondition()); redraw(); }, read: () => {
       const ready = list.map(conditionOf);

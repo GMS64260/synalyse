@@ -15,7 +15,10 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 
-use crate::ingest::CanonicalEvent;
+use serde_json::{Map, Value};
+
+use crate::ingest::{CanonicalEvent, GroupTraits};
+use crate::meta::groups::Group;
 use crate::{AppState, status};
 
 /// Raison d'un refus à l'entrée : la requête ou l'événement n'est pas pris, sans être une perte.
@@ -43,10 +46,12 @@ pub enum Rejection {
     Properties,
     /// Événement d'une personne effacée, d'avant sa demande et arrivé après.
     Erased,
+    /// Groupe d'un sixième type (l'événement, lui, est gardé).
+    Group,
 }
 
 impl Rejection {
-    const ALL: [Rejection; 11] = [
+    const ALL: [Rejection; 12] = [
         Self::Payload,
         Self::Robot,
         Self::UnknownProject,
@@ -58,6 +63,7 @@ impl Rejection {
         Self::Saturated,
         Self::Properties,
         Self::Erased,
+        Self::Group,
     ];
 
     pub fn name(self) -> &'static str {
@@ -73,6 +79,7 @@ impl Rejection {
             Self::Saturated => "saturated",
             Self::Properties => "properties",
             Self::Erased => "erased",
+            Self::Group => "group",
         }
     }
 }
@@ -242,7 +249,7 @@ fn json_bytes(value: &serde_json::Value) -> usize {
     }
 }
 
-fn map_bytes(map: &serde_json::Map<String, serde_json::Value>) -> usize {
+fn map_bytes(map: &Map<String, Value>) -> usize {
     map.len().div_ceil(MAP_FILL) * MAP_NODE
         + map.iter().map(|(k, v)| chunk(k.capacity()) + json_bytes(v)).sum::<usize>()
 }
@@ -272,6 +279,7 @@ pub fn event_bytes(event: &CanonicalEvent) -> usize {
         })
         + event.props.as_ref().map_or(0, json_bytes)
         + event.before.as_ref().map_or(0, |text| chunk(text.len()))
+        + groups_bytes(event)
         + event.change.as_deref().map_or(0, |change| {
             chunk(std::mem::size_of_val(change))
                 + map_bytes(&change.set)
@@ -279,6 +287,23 @@ pub fn event_bytes(event: &CanonicalEvent) -> usize {
                 // Un ensemble de noms tient moins de place qu'un objet des mêmes clés.
                 + change.unset.len().div_ceil(MAP_FILL) * MAP_NODE
                 + change.unset.iter().map(|name| chunk(name.capacity())).sum::<usize>()
+        })
+}
+
+/// Groupes d'un événement, et les propriétés que son envoi leur pose. Les premiers sont partagés par tout l'envoi, et
+/// comptés pour chacun de ses événements.
+fn groups_bytes(event: &CanonicalEvent) -> usize {
+    let group = |group: &Group| chunk(group.kind.capacity()) + chunk(group.key.capacity());
+    let shared = match event.groups.len() {
+        0 => 0,
+        _ => chunk(std::mem::size_of_val(&*event.groups) + 2 * std::mem::size_of::<usize>()),
+    };
+    shared
+        + event.groups.iter().map(group).sum::<usize>()
+        + event.group_traits.as_deref().map_or(0, |list| {
+            chunk(std::mem::size_of::<GroupTraits>())
+                + chunk(list.capacity() * std::mem::size_of::<(Group, Map<String, Value>)>())
+                + list.iter().map(|(one, traits)| group(one) + map_bytes(traits)).sum::<usize>()
         })
 }
 
@@ -625,6 +650,17 @@ mod tests {
         let event = crate::ingest::normalize::test_event(json!({ "plan": "pro", "n": 3, "texte": "x".repeat(300) }));
         let (copy, held) = measured(|| event.clone());
         let counted = event_bytes(&copy) - std::mem::size_of::<CanonicalEvent>();
+        assert!(counted >= held && counted <= held * 3 / 2 + 64, "{counted} pour {held}");
+        // Avec ses groupes : partagés par l'envoi, ils se mesurent ici avec l'événement qui les porte.
+        let named = |key: &str| Group { kind: "entreprise".into(), key: key.into() };
+        let (full, held) = measured(|| {
+            let traits = json!({ "name": "Boulangerie Durand", "offre": "pro", "postes": 12 });
+            let mut full = event.clone();
+            full.groups = vec![named("e-1"), named("un numéro plus long que les autres")].into();
+            full.group_traits = Some(Box::new(vec![(named("e-1"), traits.as_object().cloned().unwrap())]));
+            full
+        });
+        let counted = event_bytes(&full) - std::mem::size_of::<CanonicalEvent>();
         assert!(counted >= held && counted <= held * 3 / 2 + 64, "{counted} pour {held}");
     }
 

@@ -23,6 +23,7 @@ use utoipa::{IntoParams, ToSchema};
 
 use super::cursor::{self, Cursor, List};
 use super::doc;
+use super::groups::GroupBody;
 use super::stats::project_scope;
 use crate::AppState;
 use crate::analysis::contrast::{Among, Contrast};
@@ -157,11 +158,14 @@ pub struct Contrasted {
 
 #[derive(Serialize, ToSchema)]
 pub struct PeopleBehind {
-    /// De la plus récemment vue à la plus ancienne.
+    /// De la plus récemment vue à la plus ancienne ; vide quand ce nombre compte des groupes.
     people: Vec<PersonBehind>,
-    /// Personnes reconnues, sur toutes les pages.
+    /// Les groupes que compte ce nombre, du plus récemment vu au plus ancien ; null quand il compte des personnes.
+    groups: Option<Vec<GroupBody>>,
+    /// Personnes reconnues, ou groupes, sur toutes les pages.
     total: i64,
-    /// Visiteurs anonymes que compte aussi ce nombre, et personnes effacées depuis : ils ne se consultent pas un à un.
+    /// Visiteurs anonymes que compte aussi ce nombre, et personnes effacées depuis : ils ne se consultent pas un à un. Pour des
+    /// groupes : ceux dont la fiche a été supprimée.
     anonymous: i64,
     /// Premier jour dont les visites sont encore détaillées, si la période commence avant : personne n'est connu d'avant.
     detailed_from: Option<NaiveDate>,
@@ -186,9 +190,12 @@ pub struct PersonBehind {
 
 impl From<Crowd> for PeopleBehind {
     fn from(found: Crowd) -> Self {
-        let last = found.people.last().filter(|_| found.more).map(|one| &one.person);
+        let person = found.people.last().map(|one| (one.person.last_seen, one.person.id));
+        let group = found.groups.as_ref().and_then(|groups| groups.last()).map(|one| (one.last_seen, one.id));
+        let last = person.or(group).filter(|_| found.more);
         Self {
-            next_cursor: last.map(|person| Cursor::encode(List::Behind, person.last_seen, person.id)),
+            next_cursor: last.map(|(at, id)| Cursor::encode(List::Behind, at, id)),
+            groups: found.groups.map(|groups| groups.into_iter().map(GroupBody::from).collect()),
             total: found.known,
             anonymous: found.others,
             detailed_from: found.detailed_from,
@@ -467,20 +474,26 @@ struct Wanted {
     on: insight::On,
     key: Option<String>,
     event: Option<String>,
+    group: Option<String>,
     search: Option<String>,
 }
 
 impl Wanted {
-    /// Lit `on`, `event` et, pour des valeurs, `key` et `q`.
+    /// Lit `on`, `event`, et `key` et `q` pour des valeurs, `group` pour des propriétés.
     fn parse(params: &HashMap<String, String>, values: bool) -> Result<Self, AppError> {
-        let known = |param: &str| matches!(param, "on" | "event") || (values && matches!(param, "key" | "q"));
+        let known = |param: &str| match param {
+            "on" | "event" => true,
+            "key" | "q" => values,
+            "group" => !values,
+            _ => false,
+        };
         if let Some(param) = params.keys().find(|param| !known(param)) {
             return Err(AppError::bad(format!("Paramètre « {} » inconnu.", clip(param, 40))));
         }
         let text = |key: &str| params.get(key).map(|text| clip(text, 200)).filter(|text| !text.is_empty());
         let on = serde_json::from_value(json!(params.get("on")))
-            .map_err(|_| AppError::bad("« on » vaut event, page, session ou person."))?;
-        Ok(Self { on, key: params.get("key").cloned(), event: text("event"), search: text("q") })
+            .map_err(|_| AppError::bad("« on » vaut event, page, session, person ou group."))?;
+        Ok(Self { on, key: params.get("key").cloned(), event: text("event"), group: text("group"), search: text("q") })
     }
 }
 
@@ -983,13 +996,14 @@ pub async fn events(
     operation_id = "insights_properties",
     tag = "analyses",
     summary = "Propriétés connues du site",
-    description = "Lues sur les 5 000 derniers événements ou les 5 000 dernières personnes : des suggestions, pas une \
-                   mesure. Les propriétés des personnes demandent la portée `read_personal`. Fermé (403) pour un site \
+    description = "Lues sur les 5 000 derniers événements, personnes ou groupes : des suggestions, pas une mesure. Les \
+                   propriétés des personnes et des groupes demandent la portée `read_personal`. Fermé (403) pour un site \
                    mesuré sans bandeau.",
     params(
         ("project_id" = i64, Path, description = "Identifiant du projet"),
-        ("on" = String, Query, description = "`event` ou `person`."),
+        ("on" = String, Query, description = "`event`, `person` ou `group`."),
         ("event" = Option<String>, Query, description = "Seulement celles de cet événement."),
+        ("group" = Option<String>, Query, description = "Avec `group` : la clé du type de groupe."),
     ),
     responses(
         (status = 200, description = "Propriétés, de la plus fréquente à la plus rare.", body = PropertyCatalog),
@@ -1006,17 +1020,18 @@ pub async fn properties(
     let client = state.pool.get().await?;
     let access =
         authz::check(&**client, &principal, On::Project(project), Permission::ReadAnalytics, Resource::None).await?;
-    let Wanted { on, event, .. } = Wanted::parse(&params, false)?;
+    let Wanted { on, event, group, .. } = Wanted::parse(&params, false)?;
     let scope = project_scope(&**client, project).await?;
     described(&scope)?;
-    if on == insight::On::Person {
+    if matches!(on, insight::On::Person | insight::On::Group) {
         people(&**client, &principal, project, Resource::None).await?;
     }
     drop(client);
-    let key = report::key(&("properties", project, on, &event));
+    let key = report::key(&("properties", project, on, &event, &group));
     let work: Work<PropertyCatalog> = Box::new(move |client| {
         Box::pin(async move {
-            let properties = catalog::properties(client, &scope, on, event.as_deref(), Utc::now()).await?;
+            let (event, group) = (event.as_deref(), group.as_deref());
+            let properties = catalog::properties(client, &scope, on, event, group, Utc::now()).await?;
             Ok(PropertyCatalog { properties })
         })
     });
@@ -1029,13 +1044,13 @@ pub async fn properties(
     operation_id = "insights_values",
     tag = "analyses",
     summary = "Valeurs connues d'une propriété",
-    description = "Lues sur les 5 000 derniers événements, visites ou personnes. Les valeurs d'une propriété d'événement \
-                   ou de personne, et les titres de page, demandent la portée `read_personal`. Fermé (403) pour un \
+    description = "Lues sur les 5 000 derniers événements, visites, personnes ou groupes. Les valeurs d'une propriété \
+                   d'événement, de personne ou de groupe, et les titres de page, demandent la portée `read_personal`. Fermé (403) pour un \
                    site mesuré sans bandeau.",
     params(
         ("project_id" = i64, Path, description = "Identifiant du projet"),
-        ("on" = String, Query, description = "`event`, `page`, `session` ou `person`."),
-        ("key" = String, Query, description = "Propriété, ou trait de la page ou de la visite."),
+        ("on" = String, Query, description = "`event`, `page`, `session`, `person` ou `group`."),
+        ("key" = String, Query, description = "Propriété, ou trait de la page ou de la visite. D'un groupe : `type:propriété`."),
         ("event" = Option<String>, Query, description = "Seulement celles de cet événement."),
         ("q" = Option<String>, Query, description = "Seulement celles qui contiennent ce texte."),
     ),
@@ -1054,7 +1069,7 @@ pub async fn values(
     let client = state.pool.get().await?;
     let access =
         authz::check(&**client, &principal, On::Project(project), Permission::ReadAnalytics, Resource::None).await?;
-    let Wanted { on, key, event, search } = Wanted::parse(&params, true)?;
+    let Wanted { on, key, event, search, .. } = Wanted::parse(&params, true)?;
     let property = Property { on, key: key.unwrap_or_default() }.checked().map_err(AppError::BadRequest)?;
     let scope = project_scope(&**client, project).await?;
     described(&scope)?;

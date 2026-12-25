@@ -103,10 +103,15 @@ pub(super) fn early(one: &Condition) -> bool {
     matches!(one.on, On::Event | On::Page)
 }
 
+/// Vrai si une condition porte sur ce que dit un événement : lui-même, sa page ou son groupe.
+pub(super) fn on_event(one: &Condition) -> bool {
+    early(one) || one.on == On::Group
+}
+
 /// Condition sur une visite entière. Celle qui porte sur un événement est remplie si l'un des siens la remplit ;
 /// négative, si aucun ne la contredit.
 fn on_visit(scan: &mut Scan<'_>, one: &Condition, bounds: &str) -> Result<String, AppError> {
-    if !early(one) {
+    if !on_event(one) {
         return scan.condition(one, At::Visit);
     }
     let (op, none) = match one.op {
@@ -127,32 +132,96 @@ pub(super) fn entries(scan: &mut Scan<'_>, scope: &QueryContext, bounds: &str) -
     if frame.conditions.is_empty() && frame.extra.is_empty() && frame.filters.is_empty() {
         return Ok(None);
     }
-    let read = std::mem::take(&mut scan.person);
+    let common = asked(frame).map(|(conditions, matching)| (conditions.iter().collect(), matching)).collect();
+    let extra = vec![(frame.extra.iter().collect(), Matching::All)];
+    visits(scan, scope, bounds, &[(common, frame.conditions.matching), (extra, Matching::All)]).map(Some)
+}
+
+fn word(matching: Matching) -> &'static str {
+    if matching == Matching::Any { " OR " } else { " AND " }
+}
+
+/// Groupes de conditions d'une analyse, sans les vides.
+fn asked<'a>(frame: &Frame<'a>) -> impl Iterator<Item = (&'a [Condition], Matching)> + use<'a> {
+    let groups = frame.conditions.groups.iter().filter(|group| !group.filters.is_empty());
+    groups.map(|group| (&group.filters[..], group.matching))
+}
+
+/// Des groupes de conditions, chacun avec ce qui réunit les siennes, et ce qui les réunit.
+type Asked<'a> = (Vec<(Vec<&'a Condition>, Matching)>, Matching);
+
+/// Visites de la période qui passent les filtres et remplissent toutes ces exigences.
+fn visits(scan: &mut Scan<'_>, scope: &QueryContext, bounds: &str, required: &[Asked<'_>]) -> Result<String, AppError> {
+    let frame = scan.frame;
+    // Une visite y est celle d'une personne, même quand des groupes se comptent. Les fiches lues ne servent qu'ici : le reste
+    // de la lecture joint les siennes.
+    let read = (std::mem::take(&mut scan.person), std::mem::take(&mut scan.groups), scan.unit.take());
     let mut clauses = vec![session_where(&mut scan.sql, scope, &frame.range, frame.filters)];
-    let word = |matching: Matching| if matching == Matching::Any { " OR " } else { " AND " };
-    let mut groups = Vec::new();
-    for group in frame.conditions.groups.iter().filter(|group| !group.filters.is_empty()) {
-        let inner = group.filters.iter().map(|one| on_visit(scan, one, bounds)).collect::<Result<Vec<_>, _>>()?;
-        groups.push(format!("({})", inner.join(word(group.matching))));
+    for (groups, outer) in required {
+        let mut parts = Vec::new();
+        for (conditions, matching) in groups.iter().filter(|(conditions, _)| !conditions.is_empty()) {
+            let inner = conditions.iter().map(|one| on_visit(scan, one, bounds)).collect::<Result<Vec<_>, _>>()?;
+            parts.push(format!("({})", inner.join(word(*matching))));
+        }
+        if !parts.is_empty() {
+            clauses.push(format!("({})", parts.join(word(*outer))));
+        }
     }
-    if !groups.is_empty() {
-        clauses.push(format!("({})", groups.join(word(frame.conditions.matching))));
-    }
-    for one in frame.extra {
-        clauses.push(on_visit(scan, one, bounds)?);
-    }
-    // Ces fiches ne servent qu'ici : le reste de la lecture joint les siennes.
     let people = scan.people();
-    scan.person = read;
-    Ok(Some(format!("SELECT s.id FROM sessions s{people} WHERE {}", clauses.join(" AND "))))
+    (scan.person, scan.groups, scan.unit) = read;
+    Ok(format!("SELECT s.id FROM sessions s{people} WHERE {}", clauses.join(" AND ")))
+}
+
+/// Ce que doit remplir un départ : sa visite, dont `visit` est le numéro, et quand des groupes se comptent, celui qui part
+/// pour ce qu'on demande à son type ; un autre groupe de la même visite ne le remplit pas à sa place. `own` reçoit une
+/// condition sur ce groupe, écrite sur la lecture de `scan`, et rend de quoi la lire.
+pub(super) fn departs(
+    scan: &mut Scan<'_>,
+    scope: &QueryContext,
+    bounds: &str,
+    visit: &str,
+    mut own: impl FnMut(String) -> String,
+) -> Result<Option<String>, AppError> {
+    let frame = scan.frame;
+    let extra = (!frame.extra.is_empty()).then_some((frame.extra, Matching::All));
+    if !asked(frame).chain(extra).any(|(conditions, _)| conditions.iter().any(|one| scan.on_unit(one))) {
+        return Ok(entries(scan, scope, bounds)?.map(|visits| format!("{visit} IN ({visits})")));
+    }
+    let mut split = |(conditions, matching): (&[Condition], Matching)| -> Result<String, AppError> {
+        let (its, others): (Vec<&Condition>, Vec<&Condition>) = conditions.iter().partition(|one| scan.on_unit(one));
+        let mut parts = Vec::new();
+        if !its.is_empty() {
+            let inner = its.iter().map(|one| scan.condition(one, At::Visit)).collect::<Result<Vec<_>, _>>()?;
+            parts.push(own(format!("({})", inner.join(word(matching)))));
+        }
+        if !others.is_empty() {
+            let visits = visits(scan, scope, bounds, &[(vec![(others, matching)], Matching::All)])?;
+            parts.push(format!("{visit} IN ({visits})"));
+        }
+        Ok(format!("({})", parts.join(word(matching))))
+    };
+    let common = asked(frame).map(&mut split).collect::<Result<Vec<_>, _>>()?;
+    let mut clauses = extra.map(&mut split).transpose()?.into_iter().collect::<Vec<_>>();
+    if !common.is_empty() {
+        clauses.push(format!("({})", common.join(word(frame.conditions.matching))));
+    }
+    if !frame.filters.is_empty() {
+        clauses.push(format!("{visit} IN ({})", visits(scan, scope, bounds, &[])?));
+    }
+    Ok(Some(clauses.join(" AND ")))
+}
+
+/// Vrai si une des conditions de l'analyse se cherche parmi les événements des visites.
+pub(super) fn reads_events(scan: &Scan<'_>) -> bool {
+    let common = scan.frame.conditions.groups.iter().flat_map(|group| &group.filters);
+    common.chain(scan.frame.extra).any(|one| on_event(one) && !scan.on_unit(one))
 }
 
 /// Les mêmes, pour une lecture qui n'a pas déjà borné les événements.
 pub(super) fn chosen(scan: &mut Scan<'_>, scope: &QueryContext) -> Result<Option<String>, AppError> {
-    let frame = scan.frame;
     // PostgreSQL refuse un paramètre qui ne sert pas : seules certaines conditions lisent des événements.
-    let mut conditions = frame.conditions.groups.iter().flat_map(|group| &group.filters).chain(frame.extra);
-    let bounds = if conditions.any(early) { walks::bounds(&mut scan.sql, scope, &frame.range) } else { String::new() };
+    let range = &scan.frame.range;
+    let bounds = if reads_events(scan) { walks::bounds(&mut scan.sql, scope, range) } else { String::new() };
     entries(scan, scope, &bounds)
 }
 
@@ -281,12 +350,12 @@ async fn pass(
         return Ok((labels.map(<[_]>::to_vec).unwrap_or_default(), calculator));
     }
 
-    let mut scan = Scan::bare(scope, frame);
+    let mut scan = Scan::bare(scope, frame).counting(funnel.group.as_deref())?;
     let (project, start) = (scan.sql.bind(scope.id), scan.sql.bind(frame.range.start));
     let end = scan.sql.bind(frame.range.end);
     let last = scan.sql.bind(asked.end(frame));
     let bounds = format!("e.project_id = {project} AND e.ts >= {start} AND e.ts < {last}");
-    let started = entries(&mut scan, scope, &bounds)?.map(|visits| format!("s.id IN ({visits})"));
+    let started = departs(&mut scan, scope, &bounds, "s.id", |own| own)?;
 
     let read = asked.end(frame);
     let steps = mask(&mut scan, &funnel.series.iter().collect::<Vec<_>>(), goals, read)?;
@@ -310,12 +379,13 @@ async fn pass(
         step
     };
     let people = scan.people();
+    let grouped = scan.in_group().map_or_else(String::new, |clause| format!(" AND {clause}"));
     let hits = format!(
         "SELECT {split}{who} AS who, s.actor_id AS visitor, {visit} AS visit, {event} AS event, {known} AS known, e.ts, e.uuid, {mask} AS mask,
                 {barred} AS barred, {entry} AS at
-           FROM (SELECT e.session_id, e.ts, e.uuid, {steps} AS mask, {out} AS barred{texts}
-                   FROM events e WHERE {bounds} AND ({targets}) OFFSET 0) e
-           JOIN sessions s ON s.id = e.session_id{people}
+           FROM (SELECT e.session_id, e.ts, e.uuid, {steps} AS mask, {out} AS barred{texts}{unit}
+                   FROM events e WHERE {bounds} AND ({targets}){grouped} OFFSET 0) e
+           {visit_of}{people}
           WHERE {visits}",
         who = if person { "s.actor_id" } else { "s.id" },
         visit = if stop.is_some() || trace > 0 { "s.id" } else { "0::int8" },
@@ -326,6 +396,8 @@ async fn pass(
         steps = steps.text,
         out = barred.text,
         texts = columns(&scan.read),
+        unit = scan.group_column(),
+        visit_of = scan.visit(),
         targets = targets.join(" OR "),
         visits = visits.join(" AND "),
     );
@@ -506,7 +578,7 @@ fn score(funnel: &Funnel, every: i32) -> String {
     let by = funnel.breakdown.as_ref().map(|one| &one.by[..]).unwrap_or_default();
     // Ce qui ne change pas d'une étape à l'autre se lit à la première.
     let fixed = by.iter().all(|one| match one.on {
-        On::Event => false,
+        On::Event | On::Group => false,
         // Une page a toujours une adresse, pas toujours un titre.
         On::Page => funnel.attribution == Attribution::First && one.key != "title",
         On::Session => funnel.across == Across::Visit,

@@ -78,6 +78,7 @@ fn write(reading: &Reading<'_>, kept: Kept, rules: &Rules) -> Result<Who, AppErr
         limit: 0,
         cuts: None,
         kept,
+        kinds: &[],
     };
     let mut scan = Scan::bare(scope, &frame);
     let (mut with, mut cohorts) = (Vec::new(), Vec::new());

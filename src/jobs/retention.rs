@@ -13,7 +13,7 @@ use tokio_postgres::error::SqlState;
 
 use super::{Next, Step};
 use crate::error::AppError;
-use crate::meta::persons;
+use crate::meta::{groups, persons};
 use crate::store::pg::archive;
 use crate::store::{ProjectScope, QueryContext, day_start};
 
@@ -79,11 +79,16 @@ pub async fn step(tx: &Transaction<'_>, project: i64, now: DateTime<Utc>) -> Res
         });
     }
     let purged = match inactive_before(cutoff, tz) {
-        Some(before) => persons::purge_inactive(&**tx, project, before).await?,
-        None => 0,
+        Some(before) => (
+            persons::purge_inactive(&**tx, project, before).await?,
+            groups::purge_inactive(&**tx, project, before).await?,
+        ),
+        None => (0, 0),
     };
-    let line =
-        (purged > 0).then(|| format!("retention : projet {project}, {purged} personne(s) inactive(s) purgée(s)"));
+    let line = (purged != (0, 0)).then(|| {
+        let (people, groups) = purged;
+        format!("retention : projet {project}, {people} personne(s) et {groups} groupe(s) sans visite purgé(s)")
+    });
     Ok(Step::new(Next::Interval, line))
 }
 

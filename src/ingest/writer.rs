@@ -45,7 +45,7 @@
 //! une seule requête pour tout le lot.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -58,6 +58,7 @@ use super::CanonicalEvent;
 use crate::admission::{self, Reserved};
 use crate::error::AppError;
 use crate::jobs::retention::sealed_days;
+use crate::meta::groups::{self, Group, Place};
 use crate::meta::persons::{self, Change, Links, Override, Seen};
 use crate::meta::{erasures, merges};
 use crate::store::pg::{archive, partitions, write};
@@ -142,6 +143,8 @@ impl Queues {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Written {
     pub events: usize,
+    /// Messages sur une personne ou ses groupes, pris en compte sans rien ajouter aux visites.
+    pub told: usize,
     /// Événements d'import déjà présents (même uuid au même instant), non réécrits.
     pub duplicates: usize,
     /// Événements que la base refuse, isolés par la bissection et écartés.
@@ -151,6 +154,7 @@ pub struct Written {
 impl Written {
     fn add(&mut self, other: Written) {
         self.events += other.events;
+        self.told += other.told;
         self.duplicates += other.duplicates;
         self.refused += other.refused;
     }
@@ -270,6 +274,8 @@ struct Pending<'a> {
     seen: HashMap<(i64, i64), Seen>,
     links: Vec<(i64, String, i64)>,
     overrides: Vec<Override>,
+    /// Fiches de groupes, par projet et par numéro.
+    groups: BTreeMap<(i64, i64), groups::Seen>,
     events: Vec<EventRow<'a>>,
 }
 
@@ -640,7 +646,8 @@ async fn write_part(
         // présents comptant comme doublons.
         if !import && await_database(pool, part).await {
             tracing::warn!(evenements = part.len(), "lot validé malgré l'erreur passagère");
-            return Ok(Written { events: part.len(), duplicates: 0, refused: 0 });
+            let told = part.iter().filter(|event| event.silent).count();
+            return Ok(Written { events: part.len() - told, told, ..Written::default() });
         }
     }
 }
@@ -913,9 +920,12 @@ async fn write_batch(
         person.copied().unwrap_or(event.visitor)
     };
     let mut open = open_sessions(&tx, state, batch, actor_of).await?;
+    let kept = |i: usize| !skipped[i] && !erased.contains(&i);
+    let places = group_places(&tx, batch, kept).await?;
+    let (mut placeless, mut told) = (0, 0);
 
     for (i, event) in batch.iter().enumerate() {
-        if skipped[i] || erased.contains(&i) {
+        if !kept(i) {
             continue;
         }
         let day = event.ts.with_timezone(&event.tz).date_naive();
@@ -936,8 +946,11 @@ async fn write_batch(
                 entry.change.then((**change).clone());
             }
         }
-        // Un message sur la personne n'est ni une visite ni un événement.
+        let groups = lot.join(event, &places);
+        placeless += event.groups.len() - groups.iter().flatten().count();
+        // Un message sur la personne ou ses groupes n'est ni une visite ni un événement.
         if event.silent {
+            told += 1;
             continue;
         }
         let session = resolve_session(&tx, state, &mut open, &mut lot, event, actor).await?;
@@ -954,6 +967,7 @@ async fn write_batch(
             session_id: Some(session.id),
             host: if poisoned(&event.path) { Cow::Borrowed("\0") } else { Cow::Borrowed(&event.host) },
             path: Cow::Borrowed(&event.path),
+            groups,
             props: event.props.as_ref().map(Cow::Borrowed),
         });
     }
@@ -975,10 +989,66 @@ async fn write_batch(
     persons::upsert(&tx, &seen).await?;
     persons::link(&tx, &lot.links).await?;
     persons::add_overrides(&tx, &lot.overrides).await?;
+    groups::upsert(&tx, &lot.groups).await?;
     transient_trial(batch)?;
     tx.commit().await?;
     metrics::reject(metrics::Rejection::Erased, erased.len() as u64);
-    Ok(Written { events: written, duplicates, refused: erased.len() })
+    metrics::reject(metrics::Rejection::Group, placeless as u64);
+    Ok(Written { events: written, told, duplicates, refused: erased.len() })
+}
+
+impl Pending<'_> {
+    /// Numéros des groupes d'un événement, à la place de leur type, une fois leurs fiches complétées. Un groupe dont le type
+    /// n'a pas de place n'y est pas.
+    fn join(&mut self, event: &CanonicalEvent, places: &groups::Places) -> [Option<i64>; groups::TYPES] {
+        let mut numbers = [None; groups::TYPES];
+        let place = |group: &Group| places.get(&(event.project_id, group.kind.clone())).copied();
+        for group in event.groups.iter() {
+            let Some(place) = place(group) else { continue };
+            numbers[place.rank] = Some(group.number(event.project_id, place));
+            self.group(event, group, place);
+        }
+        for (group, traits) in event.group_traits.as_deref().into_iter().flatten() {
+            let Some(place) = place(group) else { continue };
+            self.group(event, group, place).change.then(Change { set: traits.clone(), ..Change::default() });
+        }
+        numbers
+    }
+
+    fn group(&mut self, event: &CanonicalEvent, group: &Group, place: Place) -> &mut groups::Seen {
+        let id = (event.project_id, group.number(event.project_id, place));
+        let seen = self.groups.entry(id).or_insert_with(|| groups::Seen {
+            place: place.rank,
+            key: group.key.clone(),
+            change: Change::default(),
+            first: None,
+            last: event.ts,
+        });
+        seen.last = seen.last.max(event.ts);
+        // Un message sur lui n'est pas une première fois.
+        if !event.silent {
+            seen.first = Some(seen.first.map_or(event.ts, |first| first.min(event.ts)));
+        }
+        seen
+    }
+}
+
+/// Places des types de groupes que nomment les événements gardés d'un lot.
+async fn group_places(
+    tx: &Transaction<'_>,
+    batch: &[CanonicalEvent],
+    kept: impl Fn(usize) -> bool,
+) -> Result<groups::Places, AppError> {
+    let events = batch.iter().enumerate().filter(|(rank, event)| !event.groups.is_empty() && kept(*rank));
+    let mut wanted: Vec<(i64, &str)> = events
+        .flat_map(|(_, event)| event.groups.iter().map(|group| (event.project_id, group.kind.as_str())))
+        .collect();
+    if wanted.is_empty() {
+        return Ok(groups::Places::new());
+    }
+    wanted.sort_unstable();
+    wanted.dedup();
+    groups::places(tx, &wanted).await
 }
 
 /// Fois où un lot suit, sans rendre ses verrous, une personne réunie à une autre pendant qu'il les attendait.

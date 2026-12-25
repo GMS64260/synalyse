@@ -8,6 +8,7 @@ use deadpool_postgres::Transaction;
 
 use crate::error::AppError;
 use crate::ids::{self, Uuid};
+use crate::meta::groups::TYPES;
 use crate::store::{EventRow, NewSession, SessionDelta, SessionKey};
 
 /// Sérialise les imports datés d'un même projet, d'un serveur à l'autre, jusqu'à la fin de la
@@ -98,7 +99,11 @@ pub async fn insert_events(tx: &Transaction<'_>, events: &[EventRow<'_>]) -> Res
         Vec::with_capacity(n),
         Vec::with_capacity(n),
     );
+    let mut groups = [const { Vec::<Option<i64>>::new() }; TYPES];
     for e in events {
+        for (column, group) in groups.iter_mut().zip(e.groups) {
+            column.push(group);
+        }
         project.push(e.project_id);
         ts.push(e.ts);
         uuid.push(e.uuid);
@@ -112,13 +117,19 @@ pub async fn insert_events(tx: &Transaction<'_>, events: &[EventRow<'_>]) -> Res
     }
     let insert = tx
         .prepare_cached(
-            "INSERT INTO events (project_id, ts, uuid, name, actor_id, distinct_id, session_id, host, path, props)
-             SELECT p, t, u, n, a, d, s, h, pa, pr
+            "INSERT INTO events (project_id, ts, uuid, name, actor_id, distinct_id, session_id, host, path, props,
+                                 group_0, group_1, group_2, group_3, group_4)
+             SELECT p, t, u, n, a, d, s, h, pa, pr, g0, g1, g2, g3, g4
                FROM unnest($1::bigint[], $2::timestamptz[], $3::uuid[], $4::text[], $5::bigint[], $6::text[],
-                           $7::bigint[], $8::text[], $9::text[], $10::jsonb[]) AS r(p, t, u, n, a, d, s, h, pa, pr)",
+                           $7::bigint[], $8::text[], $9::text[], $10::jsonb[], $11::bigint[], $12::bigint[],
+                           $13::bigint[], $14::bigint[], $15::bigint[])
+                    AS r(p, t, u, n, a, d, s, h, pa, pr, g0, g1, g2, g3, g4)",
         )
         .await?;
-    Ok(tx.execute(&insert, &[&project, &ts, &uuid, &name, &actor, &distinct, &session, &host, &path, &props]).await?)
+    let [g0, g1, g2, g3, g4] = &groups;
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 15] =
+        [&project, &ts, &uuid, &name, &actor, &distinct, &session, &host, &path, &props, g0, g1, g2, g3, g4];
+    Ok(tx.execute(&insert, &params).await?)
 }
 
 /// Crée des visites, triées par clé. Les compteurs sont ceux de la création (zéro pour le direct,

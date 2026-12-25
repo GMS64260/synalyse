@@ -61,6 +61,7 @@ const ASSETS: &[Asset] = &[
     },
     Asset { path: "carte.js", mime: "text/javascript; charset=utf-8", bytes: include_bytes!("../web/carte.js") },
     Asset { path: "cohortes.js", mime: "text/javascript; charset=utf-8", bytes: include_bytes!("../web/cohortes.js") },
+    Asset { path: "groupes.js", mime: "text/javascript; charset=utf-8", bytes: include_bytes!("../web/groupes.js") },
     Asset { path: "regles.js", mime: "text/javascript; charset=utf-8", bytes: include_bytes!("../web/regles.js") },
     Asset { path: "monde.js", mime: "text/javascript; charset=utf-8", bytes: include_bytes!("../web/monde.js") },
     Asset { path: "tuile.js", mime: "text/javascript; charset=utf-8", bytes: include_bytes!("../web/tuile.js") },

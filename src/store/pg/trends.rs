@@ -14,6 +14,7 @@
 //! emporterait dans ses fichiers temporaires toutes les propriétés de chaque événement.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime};
 use tokio_postgres::{GenericClient, Row};
@@ -25,11 +26,14 @@ use super::goals::{self, Goal};
 use super::{Sql, journeys, session_where};
 use crate::analysis::bins::{self, Mark, Mass};
 use crate::analysis::cohort::{IN, OUT};
-use crate::analysis::insight::{self, Condition, Matching, Math, On, Op, Property, Series, What, Where};
+use crate::analysis::insight::{
+    self, Condition, GROUP_KEY, GROUP_NAME, Matching, Math, On, Op, Property, Series, What, Where, group_property,
+};
 use crate::analysis::interval::{Buckets, Interval};
 use crate::analysis::pattern;
 use crate::error::AppError;
 use crate::exempt;
+use crate::meta::groups::Kind;
 use crate::store::{DayRange, Filters, PAGE_TITLE, PAGEVIEW, QueryContext, day_start};
 
 /// Ce que lit une analyse : ses jours, ses pas, et ce que ses séries ont en commun.
@@ -46,6 +50,8 @@ pub struct Frame<'a> {
     /// Bornes des tranches où la répartition range des nombres ; None : chaque valeur est la sienne.
     pub cuts: Option<Vec<f64>>,
     pub kept: Kept,
+    /// Types de groupes du site, si l'analyse en cite.
+    pub kinds: &'a [Kind],
 }
 
 /// Ce que le site a gardé.
@@ -146,6 +152,11 @@ pub(super) struct Scan<'a> {
     /// Textes lus sur l'événement (`e.x0`…) et sur la personne (`p.x0`…) pour servir après la jointure.
     pub(super) read: Vec<String>,
     pub(super) person: Vec<String>,
+    /// Textes lus sur les groupes de l'événement (`g0.x0`…), par place de leur type ; `e.x…` y porte le numéro du groupe.
+    pub(super) groups: BTreeMap<usize, (String, Vec<String>)>,
+    /// Type de groupe qui se compte à la place des personnes : `s.actor_id` est alors le numéro du groupe, et `s.person_id`
+    /// celui de la personne ([`Self::visit`]).
+    pub(super) unit: Option<&'a Kind>,
 }
 
 /// Où s'écrit une expression : dans la lecture des événements, ou après la jointure des visites.
@@ -166,13 +177,48 @@ pub fn number_sql(text: &str) -> String {
 impl<'a> Scan<'a> {
     /// Lecture vide, à construire.
     pub(super) fn bare(scope: &'a QueryContext, frame: &'a Frame<'a>) -> Self {
-        let (events, visits, read, person) = (None, Vec::new(), Vec::new(), Vec::new());
-        Self { scope, frame, sql: Sql::new(), events, visits, read, person }
+        let (visits, read, person) = (Vec::new(), Vec::new(), Vec::new());
+        Self { scope, frame, sql: Sql::new(), events: None, visits, read, person, groups: BTreeMap::new(), unit: None }
     }
 
     /// Une autre lecture vide, dont les paramètres suivent ceux de celle-ci : les deux tiennent dans une requête.
     pub(super) fn next(self) -> Self {
-        Self { sql: self.sql, ..Self::bare(self.scope, self.frame) }
+        Self { sql: self.sql, unit: self.unit, ..Self::bare(self.scope, self.frame) }
+    }
+
+    /// La même lecture, qui compte des groupes de ce type au lieu de personnes.
+    pub(super) fn counting(mut self, kind: Option<&str>) -> Result<Self, AppError> {
+        self.unit = kind.map(|key| self.kind(key)).transpose()?;
+        Ok(self)
+    }
+
+    fn kind(&self, key: &str) -> Result<&'a Kind, AppError> {
+        let known = self.frame.kinds.iter().find(|kind| kind.key == key);
+        known.ok_or_else(|| AppError::bad(format!("Type de groupe « {key} » inconnu.")))
+    }
+
+    /// Vrai si l'événement `e` porte un groupe de ce type.
+    fn has_group(&mut self, kind: &Kind) -> String {
+        let number = format!("e.group_{}", kind.place);
+        let Some(since) = kind.since else { return format!("{number} IS NOT NULL") };
+        // Avant que la place se libère, seuls sont de ce type les groupes d'un historique importé, qui ont leur fiche ; les
+        // autres sont du type retiré, qui n'en a plus.
+        format!(
+            "{number} IS NOT NULL AND (e.ts >= {} OR EXISTS (SELECT 1 FROM groups k WHERE k.project_id = e.project_id AND k.id = {number}))",
+            self.sql.bind(since)
+        )
+    }
+
+    /// Numéro du groupe de ce type, sur l'événement `e` ; NULL s'il n'en a pas.
+    fn grouped(&mut self, kind: &Kind) -> String {
+        let number = format!("e.group_{}", kind.place);
+        if kind.since.is_none() { number } else { format!("CASE WHEN {} THEN {number} END", self.has_group(kind)) }
+    }
+
+    /// Vrai si cette condition porte sur le type de groupe qui se compte.
+    pub(super) fn on_unit(&self, one: &Condition) -> bool {
+        let named = (one.on == On::Group).then(|| group_property(&one.key)).flatten();
+        self.unit.zip(named).is_some_and(|(kind, (key, _))| kind.key == key)
     }
 
     /// Lecture de ce que vise une série, avec toutes ses conditions. `goal` : son objectif, déjà lu.
@@ -188,7 +234,8 @@ impl<'a> Scan<'a> {
             && !series.math.on_property()
             && beside(series, frame.by)
             && common.all(|one| alone(one.on));
-        let mut scan = Scan::bare(scope, frame).aimed(range, series, goal, on_visits, frame.filters)?;
+        let scan = Scan::bare(scope, frame).counting(series.group.as_deref())?;
+        let mut scan = scan.aimed(range, series, goal, on_visits, frame.filters)?;
         // Des conditions toutes à remplir se vérifient une par une, chacune au plus tôt.
         for one in series.filters.iter().chain(frame.extra) {
             scan.require(&[(std::slice::from_ref(one), Matching::All)], Matching::All)?;
@@ -290,7 +337,8 @@ impl<'a> Scan<'a> {
     ) -> Result<Self, AppError> {
         let filter = session_where(&mut self.sql, self.scope, range, filters);
         self.visits.push(filter);
-        if on_visits {
+        // Le groupe est écrit sur l'événement.
+        if on_visits && self.unit.is_none() {
             if visit_count(series) == Some("s.pageviews") {
                 self.visits.push("s.pageviews > 0".into());
             }
@@ -302,9 +350,14 @@ impl<'a> Scan<'a> {
                 self.sql.bind(range.start),
                 self.sql.bind(range.events_end()),
             );
-            self.events = Some(vec![bounds]);
+            self.events = Some(std::iter::once(bounds).chain(self.in_group()).collect());
         }
         Ok(self)
+    }
+
+    /// Condition d'un événement `e` qui compte pour un groupe, quand ce sont eux qui se comptent.
+    pub(super) fn in_group(&mut self) -> Option<String> {
+        self.unit.map(|kind| self.has_group(kind))
     }
 
     /// Ce que vise la série, sur l'événement `e`.
@@ -351,14 +404,42 @@ impl<'a> Scan<'a> {
                 format!("COALESCE({}, '')", kept(&mut self.person, "p", text))
             }
             On::Cohort => format!("CASE WHEN {} THEN '{IN}' ELSE '{OUT}' END", self.member(key)?),
+            On::Group => {
+                let (kind, name) = group_property(key).ok_or_else(|| AppError::bad("Propriété de groupe inconnue."))?;
+                let kind = self.kind(kind)?;
+                let number = self.grouped(kind);
+                let text = match name {
+                    GROUP_KEY => "q.key".to_string(),
+                    GROUP_NAME => GROUP_NAMED.to_string(),
+                    _ => format!("q.properties->>{}::text", self.sql.bind(name.to_string())),
+                };
+                if at == At::Event {
+                    let project = self.sql.bind(self.scope.id);
+                    let row = format!("groups q WHERE q.project_id = {project} AND q.id = {number}");
+                    return Ok(format!("COALESCE((SELECT {text} FROM {row}), '')"));
+                }
+                let (_, texts) = match self.groups.entry(kind.place) {
+                    Entry::Occupied(known) => known.into_mut(),
+                    Entry::Vacant(place) => place.insert((kept(&mut self.read, "e", number), Vec::new())),
+                };
+                format!("COALESCE({}, '')", kept(texts, &format!("g{}", kind.place), text))
+            }
         })
+    }
+
+    /// Numéro de la personne de la visite.
+    pub(super) fn person_id(&self) -> &'static str {
+        if self.unit.is_some() { "s.person_id" } else { "s.actor_id" }
     }
 
     /// Vrai si la personne de la visite est de cette cohorte.
     fn member(&mut self, cohort: &str) -> Result<String, AppError> {
         let id = cohort.parse::<i64>().map_err(|_| AppError::bad("Cohorte inconnue."))?;
         let id = self.sql.bind(id);
-        Ok(format!("EXISTS (SELECT 1 FROM cohort_people c WHERE c.cohort_id = {id} AND c.person_id = s.actor_id)"))
+        Ok(format!(
+            "EXISTS (SELECT 1 FROM cohort_people c WHERE c.cohort_id = {id} AND c.person_id = {})",
+            self.person_id()
+        ))
     }
 
     pub(super) fn condition(&mut self, condition: &Condition, at: At) -> Result<String, AppError> {
@@ -474,9 +555,11 @@ impl<'a> Scan<'a> {
     pub(super) fn source(&mut self) -> String {
         let mut out = match &self.events {
             Some(events) => format!(
-                "(SELECT e.session_id{} FROM events e WHERE {} OFFSET 0) e JOIN sessions s ON s.id = e.session_id",
+                "(SELECT e.session_id{}{} FROM events e WHERE {} OFFSET 0) e {}",
                 columns(&self.read),
-                events.join(" AND ")
+                self.group_column(),
+                events.join(" AND "),
+                self.visit()
             ),
             None => "sessions s".into(),
         };
@@ -484,17 +567,85 @@ impl<'a> Scan<'a> {
         format!("{out} WHERE {}", self.visits.join(" AND "))
     }
 
-    /// Jointure des fiches de personne dont une expression a lu une propriété ; vide s'il n'y en a pas.
-    pub(super) fn people(&mut self) -> String {
-        if self.person.is_empty() {
-            return String::new();
+    /// Ce que la lecture des événements garde du groupe qui se compte.
+    pub(super) fn group_column(&self) -> String {
+        self.unit.map_or_else(String::new, |kind| format!(", e.group_{} AS unit", kind.place))
+    }
+
+    /// Jointure de la visite `s` de l'événement lu. Quand des groupes se comptent, elle en est une vue où le groupe tient la
+    /// place de la personne : tout le calcul reste le même.
+    pub(super) fn visit(&self) -> String {
+        if self.unit.is_none() {
+            return "JOIN sessions s ON s.id = e.session_id".into();
         }
-        let project = self.sql.bind(self.scope.id);
+        let kept: String = VISIT.iter().map(|column| format!("v.{column}, ")).collect();
         format!(
-            " LEFT JOIN (SELECT q.id{} FROM persons q WHERE q.project_id = {project} OFFSET 0) p ON p.id = s.actor_id",
-            columns(&self.person)
+            "JOIN sessions v ON v.id = e.session_id
+             CROSS JOIN LATERAL (SELECT {kept}e.unit AS actor_id, v.actor_id AS person_id, true AS identified) s"
         )
     }
+
+    /// Jointure des fiches de personne et de groupe dont une expression a lu une propriété ; vide s'il n'y en a pas.
+    pub(super) fn people(&mut self) -> String {
+        let mut out = String::new();
+        if self.person.is_empty() && self.groups.is_empty() {
+            return out;
+        }
+        let project = self.sql.bind(self.scope.id);
+        if !self.person.is_empty() {
+            out = format!(
+                " LEFT JOIN (SELECT q.id{} FROM persons q WHERE q.project_id = {project} OFFSET 0) p ON p.id = {}",
+                columns(&self.person),
+                self.person_id()
+            );
+        }
+        for (place, (number, texts)) in &self.groups {
+            out.push_str(&format!(
+                " LEFT JOIN (SELECT q.id{} FROM groups q WHERE q.project_id = {project} AND q.type_idx = {place} OFFSET 0) g{place}
+                         ON g{place}.id = {number}",
+                columns(texts)
+            ));
+        }
+        out
+    }
+}
+
+/// Nom d'un groupe `q` : sa propriété « name », ou à défaut sa clé.
+pub const GROUP_NAMED: &str = "COALESCE(NULLIF(q.properties->>'name', ''), q.key)";
+
+/// Colonnes d'une visite, sauf celles qui disent qui l'a faite.
+const VISIT: [&str; 26] = [
+    "id",
+    "project_id",
+    "anchor_at",
+    "started_at",
+    "last_at",
+    "pageviews",
+    "actions",
+    "events",
+    "entry_host",
+    "entry_path",
+    "entry_at",
+    "exit_path",
+    "exit_at",
+    "channel",
+    "referrer_host",
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "device",
+    "browser",
+    "os",
+    "lang",
+    "screen_w",
+    "country",
+    "region",
+    "city",
+];
+
+/// Fiches de ce qui se compte : des personnes, ou des groupes. Les deux ont leur numéro (`id`) et leur première fois.
+pub(super) fn files(group: Option<&String>) -> &'static str {
+    if group.is_some() { "groups" } else { "persons" }
 }
 
 /// Textes à lire d'avance, nommés `x0`, `x1`…
@@ -533,6 +684,7 @@ fn from_archives(frame: &Frame<'_>, series: &Series) -> bool {
         && frame.extra.is_empty()
         && frame.conditions.is_empty()
         && series.filters.is_empty()
+        && series.group.is_none()
 }
 
 /// Ce que le mode sans bandeau ferme, et qui n'a donc jamais à être calculé. `extra` : conditions en plus de
@@ -558,6 +710,9 @@ pub fn open(scope: &QueryContext, query: &insight::Query, extra: &[Condition]) -
         insight::Query::Stickiness(_) | insight::Query::Lifecycle(_) | insight::Query::Retention(_) => {
             return refused("l'assiduité, la rétention et le cycle de vie suivent des personnes d'un jour à l'autre.");
         }
+    }
+    if !query.group_kinds().is_empty() {
+        return refused("un groupe pourrait ne réunir qu'un visiteur.");
     }
     if query.conditions().chain(extra).next().is_some() || !query.split().0.is_empty() {
         return refused("les conditions et les répartitions sont fermées, un croisement pourrait isoler un visiteur.");
@@ -697,8 +852,16 @@ pub async fn cuts(
     } else {
         let mut scan = Scan::new(scope, frame, &frame.range, series, goal)?;
         let number = number_sql(&scan.text(one.on, &one.key, At::Visit)?);
-        // Une personne n'a qu'une valeur, quel que soit le nombre de fois où elle revient.
-        let each = if one.on == On::Person { "DISTINCT ON (s.actor_id) " } else { "" };
+        // Une personne ou un groupe n'a qu'une valeur, quel que soit le nombre de fois où il revient.
+        let owner = match one.on {
+            On::Person => Some(scan.person_id().to_string()),
+            On::Group => {
+                let kind = group_property(&one.key).and_then(|(kind, _)| scan.kind(kind).ok());
+                kind.and_then(|kind| scan.groups.get(&kind.place)).map(|(number, _)| number.clone())
+            }
+            _ => None,
+        };
+        let each = owner.map_or_else(String::new, |owner| format!("DISTINCT ON ({owner}) "));
         let source = scan.source();
         (scan, format!("SELECT {each}{number} AS v FROM {source}"))
     };
@@ -1227,6 +1390,7 @@ fn stages(
     let (project, first, last) = (scan.sql.bind(scope.id), scan.sql.bind(first), scan.sql.bind(last));
     let unit = interval.name();
     let next = format!("(at + interval '1 {unit}')::date");
+    let files = files(series.group.as_ref());
     let tz = scan.sql.bind(scope.tz.name().to_string());
     // `first_seen` vient des seuls événements reconnus : une visite commencée anonyme à 23 h 50 et reconnue après minuit
     // est active la veille de ce jour. D'où `>=` : personne n'est actif avant son premier jour autrement. `first_day` ne
@@ -1235,7 +1399,7 @@ fn stages(
         "active AS (SELECT DISTINCT s.actor_id AS who, ({step})::date AS at FROM {source}),
          seen AS (SELECT a.who, a.at, date_trunc('{unit}', b.first_seen AT TIME ZONE {tz}::text)::date AS born,
                          LAG(a.at) OVER w AS earlier, LEAD(a.at) OVER w AS later
-                    FROM active a LEFT JOIN persons b ON b.project_id = {project} AND b.id = a.who
+                    FROM active a LEFT JOIN {files} b ON b.project_id = {project} AND b.id = a.who
                   WINDOW w AS (PARTITION BY a.who ORDER BY a.at)),
          stages AS (SELECT who, at, CASE WHEN earlier = (at - interval '1 {unit}')::date THEN 'returning'
                                          WHEN earlier IS NULL AND born >= at THEN 'new' ELSE 'back' END AS stage
@@ -1311,6 +1475,7 @@ mod tests {
             limit: 10,
             cuts: None,
             kept: Kept { measured_from: Some(day("2020-01-01")), detail_from: None },
+            kinds: &[],
         }
     }
 

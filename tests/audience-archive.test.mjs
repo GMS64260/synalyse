@@ -85,10 +85,10 @@ test('la purge conserve les rapports, retire les détails et refuse de rouvrir u
   const older = dateAgo(4), newer = dateAgo(0);
   const day = (date) => Date.parse(`${date}T00:03:00Z`);
   const events = [
-    { user: 'expiré', visitor: 'a', ts: day(older), u: 'https://demo.test/archive', ua: BROWSER },
+    { user: 'expiré', visitor: 'a', ts: day(older), u: 'https://demo.test/archive', ua: BROWSER, groups: { club: 'dissous' } },
     { user: 'expiré', visitor: 'a', ts: day(older) + 1000, u: 'https://demo.test/archive', t: 'event', n: 'Achat' },
     { user: 'expiré', visitor: 'a', ts: Date.parse(`${older}T23:50:00Z`), u: 'https://demo.test/archive', ua: BROWSER },
-    { user: 'actif', visitor: 'b', ts: day(newer), u: 'https://demo.test/recente', ua: BROWSER },
+    { user: 'actif', visitor: 'b', ts: day(newer), u: 'https://demo.test/recente', ua: BROWSER, groups: { club: 'vivant' } },
   ];
   const patch = (body) => call('PATCH', root, { cookie, body });
   const data = (events) => importEvents({ cookie }, project.id, events);
@@ -121,6 +121,8 @@ test('la purge conserve les rapports, retire les détails et refuse de rouvrir u
   const visitors = (await call('GET', `${root}/visitors`, { cookie })).body.visitors;
   assert.equal(visitors.length, 1);
   assert.equal(visitors[0].user, 'actif');
+  const { groups } = (await call('GET', `${root}/groups?type=club`, { cookie })).body;
+  assert.deepEqual(groups.map((one) => one.key), ['vivant'], 'un groupe sans visite gardée part avec elles');
   assert.deepEqual((await data([events[0]])).body, { accepted: 0, rejected: 1, duplicates: 0 });
   const { token } = await newToken(cookie, project.id, 'read');
   const report = await matomo('Events.getAction', token, { idSite, period: 'range', date: 'last7' });

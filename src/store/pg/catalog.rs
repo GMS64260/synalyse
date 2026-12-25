@@ -14,7 +14,8 @@ use utoipa::ToSchema;
 
 use super::Sql;
 use super::audience::Dimension;
-use crate::analysis::insight::{MAX_VALUE_CHARS, On, Property};
+use super::trends::GROUP_NAMED;
+use crate::analysis::insight::{self, GROUP_KEY, GROUP_NAME, MAX_VALUE_CHARS, On, Property};
 use crate::error::AppError;
 use crate::exempt::MIN_COUNT;
 use crate::store::{PAGE_TITLE, PAGEVIEW, QueryContext, day_start};
@@ -108,20 +109,35 @@ fn people(sql: &mut Sql, scope: &QueryContext, columns: &str) -> String {
     )
 }
 
-/// Propriétés vues sur les événements, d'un nom précis ou de tous, ou sur les personnes.
+/// `FROM` d'un échantillon de groupes d'un type, les derniers venus.
+fn groups(sql: &mut Sql, scope: &QueryContext, kind: &str, columns: &str) -> String {
+    let (project, kind) = (sql.bind(scope.id), sql.bind(kind.to_string()));
+    format!(
+        "(SELECT {columns} FROM groups q JOIN group_types t ON t.project_id = q.project_id AND t.idx = q.type_idx
+           WHERE q.project_id = {project} AND t.key = {kind}::text AND q.key IS NOT NULL
+           ORDER BY q.last_seen DESC LIMIT {SAMPLE}) sample"
+    )
+}
+
+/// Propriétés vues sur les événements, d'un nom précis ou de tous, sur les personnes, ou sur les groupes du type `group`.
 pub async fn properties(
     client: &impl GenericClient,
     scope: &QueryContext,
     on: On,
     event: Option<&str>,
+    group: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<Vec<Key>, AppError> {
     let mut sql = Sql::new();
     let from = match on {
         On::Event => recent(&mut sql, scope, event, "e.props AS props", now),
         On::Person => people(&mut sql, scope, "q.properties AS props"),
+        On::Group => {
+            let kind = group.ok_or_else(|| AppError::bad("« group » attendu : la clé d'un type de groupe."))?;
+            groups(&mut sql, scope, kind, "q.properties AS props")
+        }
         On::Page | On::Session | On::Cohort => {
-            return Err(AppError::bad("Seuls les événements et les personnes ont des propriétés."));
+            return Err(AppError::bad("Seuls les événements, les personnes et les groupes ont des propriétés."));
         }
     };
     let title = sql.bind(PAGE_TITLE.to_string());
@@ -160,6 +176,16 @@ pub async fn values(
         On::Person => {
             let key = sql.bind(property.key.clone());
             people(&mut sql, scope, &format!("q.properties->>{key}::text AS value"))
+        }
+        On::Group => {
+            let (kind, name) = insight::group_property(&property.key)
+                .ok_or_else(|| AppError::bad("Propriété de groupe inconnue : « type:propriété » attendu."))?;
+            let value = match name {
+                GROUP_KEY => "q.key".to_string(),
+                GROUP_NAME => GROUP_NAMED.to_string(),
+                _ => format!("q.properties->>{}::text", sql.bind(name.to_string())),
+            };
+            groups(&mut sql, scope, kind, &format!("{value} AS value"))
         }
         On::Cohort => return Err(AppError::bad("Une personne est dans une cohorte (`in`), ou n'y est pas (`out`).")),
         On::Event => {

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use chrono::{Datelike, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_postgres::GenericClient;
@@ -15,6 +15,7 @@ use utoipa::IntoParams;
 
 use super::cursor::{self, Cursor, List};
 use super::doc;
+use super::groups;
 use super::stats::{parse_period, project_scope};
 use crate::AppState;
 use crate::auth::Principal;
@@ -64,7 +65,7 @@ pub struct ListQuery {
 }
 
 /// Échappe les caractères spéciaux de LIKE : la recherche est littérale.
-fn like_pattern(text: &str) -> String {
+pub(super) fn like_pattern(text: &str) -> String {
     let mut out = String::from("%");
     for c in text.chars().take(100) {
         if matches!(c, '%' | '_' | '\\') {
@@ -185,6 +186,7 @@ pub(super) async fn detail(client: &impl GenericClient, project_id: i64, visitor
     let named = |(id, name): (i64, String)| json!({ "id": id, "name": name });
     let cohorts = cohorts::of_person(client, project_id, visitor).await?;
     body["cohorts"] = cohorts.into_iter().map(named).collect();
+    body["groups"] = json!(groups::of_person(client, project_id, visitor).await?);
     body["recent_sessions"] = sessions
         .iter()
         .map(|s| {
@@ -221,6 +223,22 @@ pub struct EventsQuery {
     cursor: Option<String>,
 }
 
+/// Dernière ligne lue d'un fil : son instant et son uuid ; None au début.
+type FeedPlace = Option<(DateTime<Utc>, String)>;
+
+/// Page demandée d'un fil : combien de lignes, et l'instant et l'uuid de la dernière déjà lue.
+pub(super) fn feed_after(query: EventsQuery) -> Result<(i64, FeedPlace), AppError> {
+    let after = match Cursor::decode(List::Feed, query.cursor.as_deref())? {
+        // L'uuid relu sous sa forme canonique : la requête le compare comme uuid.
+        Some(c) => match ids::Uuid::parse(&c.id) {
+            Some(_) => Some((c.at, c.id)),
+            None => return Err(AppError::bad("Curseur invalide : reprenez la valeur de next_cursor telle quelle.")),
+        },
+        None => None,
+    };
+    Ok((cursor::limit(query.limit, 100, 500), after))
+}
+
 /// Fil des pages vues et des événements d'un visiteur, du plus récent au plus ancien. Les
 /// événements de sa visite anonyme rattachée en font partie.
 #[utoipa::path(
@@ -248,15 +266,7 @@ pub async fn events(
     let visitor = parse_visitor(&visitor)?;
     authz::check(&**client, &principal, On::Project(project_id), Permission::ViewPeople, Resource::Visitor(visitor))
         .await?;
-    let limit = cursor::limit(query.limit, 100, 500);
-    let after = match Cursor::decode(List::Feed, query.cursor.as_deref())? {
-        // L'uuid relu sous sa forme canonique : la requête le compare comme uuid.
-        Some(c) => match ids::Uuid::parse(&c.id) {
-            Some(_) => Some((c.at, c.id)),
-            None => return Err(AppError::bad("Curseur invalide : reprenez la valeur de next_cursor telle quelle.")),
-        },
-        None => None,
-    };
+    let (limit, after) = feed_after(query)?;
     // Pas de fiche, pas de fil : un anonyme n'en a pas, un identifiant d'un autre projet non plus.
     if persons::get(&**client, project_id, visitor).await?.is_none() {
         return Ok(Json(json!({ "events": [], "next_cursor": null })));
@@ -273,7 +283,7 @@ pub async fn events(
 
 /// Forme historique du fil : « page » ou « event », le titre à part, `session` absente (null)
 /// pour un événement hors visite.
-fn feed_json(event: &people::FeedEvent) -> Value {
+pub(super) fn feed_json(event: &people::FeedEvent) -> Value {
     let pageview = event.name == crate::store::PAGEVIEW;
     // Le titre de page est rangé dans `props` sous `$title` depuis 0009 : il en ressort ici. Une
     // propriété `title` envoyée par le site reste dans les propriétés.

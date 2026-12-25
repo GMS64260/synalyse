@@ -6,7 +6,7 @@ import { PARTLY, axisNumber, shareChart, slopeChart, timeChart } from './chart.j
 import { mappable } from './definition.js';
 import { datedColumns, durationsChart, funnelCsv, funnelNotes, funnelOf, funnelSentence, funnelSilence, rulesText, stepName, stepsChart, stepsTable } from './entonnoir.js';
 import { boxDetail, formChart, formCsv, formEmpty, formHeadline, formHushed, formNotes, formOf, formRules, formSentence, formTable, formed, rangeOf, rangeText, spreads } from './formes.js';
-import { FILTER_NAMES, cohortName, eventLabel, valueLabel } from './labels.js';
+import { FILTER_NAMES, cohortName, eventLabel, groupPropertyName, groupTypeName, valueLabel } from './labels.js';
 import { pathsCsv, pathsHeadline, pathsNotes, pathsOf, pathsRules, pathsSentence, pathsSilence, pathsTable, flowChart } from './parcours.js';
 import { retentionCsv, retentionHeadline, retentionNotes, retentionOf, retentionRules, retentionSentence, retentionSilence, retentionTable, returnTime, returns, stepsAfter } from './retention.js';
 import { change, count, csv, dayLabel, duration, fr, h, longYear, nf, share, stepLabel, undrawn } from './ui.js';
@@ -32,7 +32,7 @@ const PAGE_NAMES = { path: 'Page', host: 'Domaine', title: 'Titre de la page' };
 const SESSION_NAMES = { ...FILTER_NAMES, entry: "Page d'entrée", exit: 'Page de sortie' };
 
 /** Nom d'une propriété, tel que l'écran l'écrit. */
-export const propertyName = ({ on, key }) => (on === 'page' ? PAGE_NAMES[key] : on === 'session' ? SESSION_NAMES[key] : on === 'cohort' ? `« ${cohortName(key)} »` : null) ?? key;
+export const propertyName = ({ on, key }) => (on === 'page' ? PAGE_NAMES[key] : on === 'session' ? SESSION_NAMES[key] : on === 'cohort' ? `« ${cohortName(key)} »` : on === 'group' ? groupPropertyName(key) : null) ?? key;
 
 /** Le même au milieu d'une phrase. Un nom donné par le site ou par quelqu'un garde ses majuscules. */
 export const propertyWord = (one) => (['page', 'session'].includes(one.on) ? propertyName(one).toLowerCase() : propertyName(one));
@@ -49,16 +49,18 @@ export function seriesName(one, goals = [], kind = 'trends') {
   const where = one.what === 'page' ? ` sur ${what}` : what ? ` avec « ${what} »` : '';
   if (kind === 'spread' && NUMBER_MATHS[one.math]) return `Valeurs de « ${one.property || '…'} »${what ? `, ${what}` : ''}`;
   if (NUMBER_MATHS[one.math]) return `${NUMBER_MATHS[one.math]} « ${one.property || '…'} »${what ? `, ${what}` : ''}`;
-  if (!['trends', 'spread'].includes(kind) && one.what === 'site') return 'Tout le site';
+  if (!['trends', 'spread'].includes(kind) && one.what === 'site') return one.group ? `Groupes « ${groupTypeName(one.group)} »` : 'Tout le site';
+  // Des groupes se comptent à la place des personnes : leur type se nomme, tel que le site l'a appelé.
+  const unit = one.group ? `« ${groupTypeName(one.group)} »` : '';
   const base = one.what === 'site' ? 'Événements' : views ? 'Pages vues' : one.what === 'page' ? `Pages vues${where}` : what || 'Événement à choisir';
-  if (kind === 'spread') return `${base}, par ${one.math === 'per_visitor' ? 'personne' : 'visite'}`;
+  if (kind === 'spread') return `${base}, par ${one.math === 'per_visitor' ? (unit ? `groupe ${unit}` : 'personne') : 'visite'}`;
   switch (one.math) {
-    case 'visitors': return `Visiteurs${where}`;
+    case 'visitors': return unit ? `Groupes ${unit}${where}` : `Visiteurs${where}`;
     case 'sessions': return `Visites${where}`;
-    case 'active_7d': return `Utilisateurs actifs sur 7 jours${where}`;
-    case 'active_30d': return `Utilisateurs actifs sur 30 jours${where}`;
+    case 'active_7d': return `${unit ? `Groupes ${unit}` : 'Utilisateurs'} actifs sur 7 jours${where}`;
+    case 'active_30d': return `${unit ? `Groupes ${unit}` : 'Utilisateurs'} actifs sur 30 jours${where}`;
     case 'first_ever': return one.what === 'site' ? 'Toute première visite' : `Première fois : ${what || 'événement à choisir'}`;
-    default: return one.math === 'per_visitor' ? `${base}, par visiteur` : base;
+    default: return one.math === 'per_visitor' ? `${base}, par ${unit ? `groupe ${unit}` : 'visiteur'}` : base;
   }
 }
 
@@ -382,7 +384,7 @@ export function summaryTable(view) {
   fill();
   return h('div', { class: 'table-scroll' }, h('table', { class: 'figures-table' },
     h('caption', { class: 'sr-only', text: 'Total de chaque série sur la période' }),
-    h('thead', {}, h('tr', {}, h('th', { scope: 'col', text: people ? 'Personnes reconnues' : 'Série' }), h('th', { scope: 'col', text: 'Total' }),
+    h('thead', {}, h('tr', {}, h('th', { scope: 'col', text: people ? (view.draft.series[0].group ? 'Groupes' : 'Personnes reconnues') : 'Série' }), h('th', { scope: 'col', text: 'Total' }),
       average ? h('th', { class: 'mean', scope: 'col', text: `Moyenne ${PER_STEP[answer.interval]}` }) : null,
       compared ? h('th', { scope: 'col', text: 'Avant' }) : null, compared ? h('th', { scope: 'col', text: 'Écart' }) : null)),
     body), more);
@@ -459,7 +461,7 @@ export function legendText(view) {
   const until = compared?.until ? ', à la même heure' : '';
   if (answer.kind === 'stickiness') {
     const three = `3 ${STEP_NAMES[answer.interval][1]}`;
-    return fr(`${text[0].toUpperCase()}${text.slice(1)}. « ${three} » compte les personnes venues au cours de ${three} ${answer.interval === 'week' ? 'différentes' : 'différents'}.`);
+    return fr(`${text[0].toUpperCase()}${text.slice(1)}. « ${three} » compte les ${view.draft.series.every((one) => one.group) ? 'groupes venus' : 'personnes venues'} au cours de ${three} ${answer.interval === 'week' ? 'différentes' : 'différents'}.`);
   }
   return `${text[0].toUpperCase()}${fr(text.slice(1))}${compared ? `. Comparé à la période ${periodText(compared.from, compared.to).replace(/^le /, 'du ')}${until}` : ''}.`;
 }
@@ -514,12 +516,12 @@ export function notes(view, table = true) {
   if (lines.some((line) => line.formula && !known(line.total) && line.values.some(known))) out.push('Le calcul n’a pas de total : ses séries ne sont pas connues sur les mêmes jours.');
   if (answer.compared && lines.some((line) => known(line.total) && line.previous && !known(line.previous.total))) out.push('Écart non calculé : la période d’avant n’est pas entièrement connue.');
   if (lines.some((line) => line.estimated || line.previous?.estimated)) out.push('Les visiteurs de plusieurs jours archivés sont additionnés : leur nombre est un maximum.');
-  if (view.lifecycle) out.push('Le total compte chaque personne une seule fois par état, même si elle y est passée plusieurs fois.');
+  if (view.lifecycle) out.push(`Le total compte chaque ${draft.series[0].group ? 'groupe' : 'personne'} une seule fois par état, même s${draft.series[0].group ? '’il' : 'i elle'} y est passé${draft.series[0].group ? '' : 'e'} plusieurs fois.`);
   for (const { id, events } of answer.unread) {
     const series = draft.series.find((one) => one.id === id);
     out.push(`${count(events, 'événement laissé', 'événements laissés')} de côté : « ${series?.property} » n’y est pas un nombre.`);
   }
-  const visitors = draft.kind === 'trends' && draft.series.some((one) => ['visitors', 'per_visitor'].includes(one.math));
+  const visitors = draft.kind === 'trends' && draft.series.some((one) => !one.group && ['visitors', 'per_visitor'].includes(one.math));
   if (visitors && answer.from !== answer.to) out.push('Sans accord ni compte, une même personne compte une fois par jour.');
   const left = view.map ? 0 : view.main.length - view.drawn.length;
   if (left > 0) out.push(`Le graphique montre les ${DRAWN} plus grandes séries ; ${undrawn(left, table)}.`);
@@ -554,6 +556,7 @@ function silence(view) {
   const filtered = draft.groups.some((group) => group.filters.length) || draft.series.some((one) => one.filters.length);
   const ever = answer.kind === 'trends' && draft.series.every((one) => one.math === 'first_ever');
   const people = answer.kind !== 'trends' || ever || draft.series.every((one) => one.math.startsWith('active_') || one.math === 'first_ever') || (spreads(draft) && draft.series[0].math === 'per_visitor');
+  if (people && draft.series.every((one) => one.group)) return { text: `Aucun groupe actif sur cette période${filtered ? ', avec ces conditions' : ''}. Seules comptent les actions faites dans un groupe.`, actions: [...(filtered ? ['unfilter'] : []), 'year'] };
   if (people) {
     const site = draft.series.every((one) => one.what === 'site');
     const brief = `${ever && !site ? 'Personne ne l’a fait pour la première fois' : `Aucune personne reconnue${site ? ever ? ' n’est venue pour la première fois' : '' : ' ne l’a fait'}`} sur cette période${filtered ? ', avec ces conditions' : ''}.`;

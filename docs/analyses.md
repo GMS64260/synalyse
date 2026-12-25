@@ -28,6 +28,8 @@ Une analyse répond à une question sur un site : combien de commandes par semai
 
 L'assiduité, le cycle de vie, la rétention et les actifs glissants (`active_7d`, `active_30d`) ne comptent que des **personnes reconnues**, celles que le site a nommées par `identify`. L'empreinte d'un visiteur anonyme change chaque jour : il y compterait comme un nouveau venu à chaque visite.
 
+Ces analyses, un entonnoir suivi d'une visite à l'autre et les mesures `visitors` et `per_visitor` d'une tendance savent compter des [groupes](groupes.md), des entreprises par exemple, à la place des personnes : `"group": "entreprise"`, sur la série, ou à la racine d'un entonnoir et d'une rétention.
+
 ## Une définition complète
 
 ```json
@@ -81,7 +83,7 @@ Un calcul sur une propriété ne lit que les nombres, y compris écrits en texte
 
 ### Conditions
 
-Une condition lit une propriété de l'événement (`event`), de sa page (`page` : `path`, `host`, `title`), de sa visite (`session` : `channel`, `referrer`, `utm_source`, `utm_medium`, `utm_campaign`, `device`, `browser`, `os`, `lang`, `country`, `region`, `city`, `entry`, `exit`) ou de la personne (`person`). `cohort` dit si la personne est dans une [cohorte](cohortes.md), dont `key` est le numéro : `in` ou `out`. Celles d'une série (`filters`) s'appliquent toutes ; celles de l'analyse (`where`) se rangent en groupes, réunis par `all` ou `any`. Trente au plus en tout.
+Une condition lit une propriété de l'événement (`event`), de sa page (`page` : `path`, `host`, `title`), de sa visite (`session` : `channel`, `referrer`, `utm_source`, `utm_medium`, `utm_campaign`, `device`, `browser`, `os`, `lang`, `country`, `region`, `city`, `entry`, `exit`) ou de la personne (`person`). `cohort` dit si la personne est dans une [cohorte](cohortes.md), dont `key` est le numéro : `in` ou `out`. `group` lit une propriété d'un [groupe](groupes.md), sous le nom `type:propriété`. Celles d'une série (`filters`) s'appliquent toutes ; celles de l'analyse (`where`) se rangent en groupes, réunis par `all` ou `any`. Trente au plus en tout.
 
 - `is` et `is_not` comparent à l'identique, à une valeur ou à plusieurs ; la valeur vide désigne « non renseigné ». Les autres comparaisons ne regardent pas la casse.
 - Une comparaison négative retient aussi ce qui n'a pas la propriété : « `plan` n'est pas `essai` » garde les événements sans `plan`.
@@ -93,7 +95,7 @@ Une condition lit une propriété de l'événement (`event`), de sa page (`page`
 
 `breakdown` trace une courbe par valeur, pour un à trois critères réunis. La **première série** choisit les valeurs montrées (dix par défaut, cinquante au plus), et les autres séries montrent les mêmes ; le reste est réuni dans une ligne où `rest` vaut `true`.
 
-`bins`, de 2 à 20, range les nombres d'une propriété d'événement ou de personne en tranches, à peu près autant remplies l'une que l'autre : `{"by": [{"on": "event", "key": "montant"}], "bins": 5}`. Leurs bornes sont des nombres ronds, à un huitième de part près, choisis d'après la première série et la période lue ; la période comparée garde les mêmes. Une tranche se nomme `10|20`, de 10 compris à 20 exclu ; `|10` est tout ce qui est en dessous, `20|` tout ce qui suit. Ce qui n'est pas un nombre est sous la valeur vide. Il y en a moins que demandé quand trop peu de nombres diffèrent, ou que l'un d'eux revient très souvent. Un entonnoir et une rétention se répartissent ainsi aussi.
+`bins`, de 2 à 20, range les nombres d'une propriété d'événement, de personne ou de groupe en tranches, à peu près autant remplies l'une que l'autre : `{"by": [{"on": "event", "key": "montant"}], "bins": 5}`. Leurs bornes sont des nombres ronds, à un huitième de part près, choisis d'après la première série et la période lue ; la période comparée garde les mêmes. Une tranche se nomme `10|20`, de 10 compris à 20 exclu ; `|10` est tout ce qui est en dessous, `20|` tout ce qui suit. Ce qui n'est pas un nombre est sous la valeur vide. Il y en a moins que demandé quand trop peu de nombres diffèrent, ou que l'un d'eux revient très souvent. Un entonnoir et une rétention se répartissent ainsi aussi.
 
 ### Heures de la semaine, étendue et répartition des valeurs
 

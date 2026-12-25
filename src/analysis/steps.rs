@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use super::insight::{Breakdown, Series, Target, Where, named, targets_checked};
+use super::insight::{Breakdown, Math, Series, Target, Where, kind_fits, named, targets_checked};
 use super::interval::Interval;
 use super::journey::{MAX_ANY_STEPS, MAX_STEPS, Rules};
 use super::period::{Compare, Period};
@@ -25,6 +25,10 @@ pub struct Funnel {
     pub series: Vec<Series>,
     #[serde(default)]
     pub across: Across,
+    /// Type de groupe, par sa clé : suit alors des groupes de ce type au lieu de personnes (`across` : `visitor`), sur les seuls événements qui
+    /// en ont un.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     #[serde(default)]
     pub order: Order,
     /// Délai pour aller au bout, après la première étape ; 90 jours au plus. Absent : quatorze jours pour des
@@ -217,12 +221,21 @@ impl Funnel {
         named(series.iter_mut().map(|one| &mut one.id).collect(), ('A'..='Z').map(String::from))?;
         let step = |(rank, one): (usize, Series)| {
             let name = format!("Étape {}", rank + 1);
-            one.checked().and_then(Series::step).map_err(|why| renamed(why, &name))
+            one.checked().and_then(Series::ungrouped).and_then(Series::step).map_err(|why| renamed(why, &name))
         };
         let series = series.into_iter().enumerate().map(step).collect::<Result<Vec<_>, _>>()?;
         let rank = |letter: &str| series.iter().position(|one| one.id == letter);
         // Deux étapes, la première avant la seconde.
         let ordered = |from: &str, to: &str| matches!((rank(from), rank(to)), (Some(from), Some(to)) if from < to);
+
+        if let Some(kind) = &self.group {
+            if !kind_fits(kind) || self.across == Across::Visit {
+                return Err("Un entonnoir suit des groupes d'une visite à l'autre : choisissez leur type.".into());
+            }
+            if series.iter().any(|one| one.math == Math::FirstEver) {
+                return Err("La première fois de toujours est celle d'une personne, pas d'un groupe.".into());
+            }
+        }
 
         let window = match (self.window, self.across) {
             (Some(window), _) => window_fits(window).map(|()| Some(window))?,
@@ -247,7 +260,8 @@ impl Funnel {
                 if what.is_everything() {
                     return Err("Exclusion : choisissez un événement, une page ou un objectif.".to_string());
                 }
-                let what = what.checked().and_then(Series::plain).map_err(|why| renamed(why, "Exclusion"))?;
+                let what = what.checked().and_then(Series::ungrouped).and_then(Series::plain);
+                let what = what.map_err(|why| renamed(why, "Exclusion"))?;
                 Ok(Exclusion { what, after, before })
             })
             .collect::<Result<Vec<_>, _>>()?;

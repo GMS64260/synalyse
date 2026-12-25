@@ -18,6 +18,7 @@ use serde_json::Value;
 use crate::error::AppError;
 use crate::exempt;
 use crate::ids::Uuid;
+use crate::meta::groups::TYPES;
 
 pub const PAGEVIEW: &str = "$pageview";
 pub const OUTLINK: &str = "$outlink";
@@ -290,6 +291,8 @@ pub struct EventRow<'a> {
     pub session_id: Option<i64>,
     pub host: Cow<'a, str>,
     pub path: Cow<'a, str>,
+    /// Numéros de ses groupes, à la place de leur type.
+    pub groups: [Option<i64>; TYPES],
     pub props: Option<Cow<'a, Value>>,
 }
 

@@ -11,8 +11,9 @@ use super::Sql;
 use super::behind::Who;
 use super::firsts::earliest;
 use super::goals::Goal;
-use super::journeys::{early, entries};
-use super::trends::{Frame, Scan, ranked};
+use super::journeys::{departs, reads_events};
+use super::trends::{Frame, Scan, files, ranked};
+use super::walks::bounds;
 use crate::analysis::insight::What;
 use crate::analysis::interval::Interval;
 use crate::analysis::retention::{Grid, Retention, Start, Table};
@@ -65,27 +66,32 @@ fn lectures(
     let since = frame.kept.detail_from.max(frame.kept.measured_from).filter(|_| ever && !whole);
     let from = since.map_or(frame.range.from, |since| since.min(frame.range.from));
     let start = day_start(from, scope.tz).ok_or_else(bad)?;
-    let mut scan =
-        Scan::bare(scope, frame).own(&DayRange { from, start, ..frame.range }, departure, goal(0), frame.by)?;
+    let mut scan = Scan::bare(scope, frame).counting(retention.group.as_deref())?.own(
+        &DayRange { from, start, ..frame.range },
+        departure,
+        goal(0),
+        frame.by,
+    )?;
     let (at, step, labels, ties) = (scan.instant(), scan.step(), scan.labels()?, scan.ties()?);
-    let source = scan.source();
 
     let begin = scan.sql.bind(frame.range.start);
     // Un paramètre que rien ne lit est refusé par la base.
-    let common = frame.conditions.groups.iter().flat_map(|group| &group.filters);
-    let bounds = if common.chain(frame.extra).any(early) {
-        let (project, end) = (scan.sql.bind(scope.id), scan.sql.bind(frame.range.events_end()));
-        format!("e.project_id = {project} AND e.ts >= {begin} AND e.ts < {end}")
-    } else {
-        String::new()
-    };
-    let entered = entries(&mut scan, scope, &bounds)?.map(|visits| format!("h.visit IN ({visits})"));
+    let bounds = if reads_events(&scan) { bounds(&mut scan.sql, scope, &frame.range) } else { String::new() };
+    // Ce qu'on demande au groupe qui part se lit avec lui.
+    let mut own = Vec::new();
+    let entered = departs(&mut scan, scope, &bounds, "h.visit", |text| {
+        own.push(text);
+        format!("h.o{}", own.len() - 1)
+    })?;
+    let own: String = own.iter().enumerate().map(|(rank, text)| format!("{text} AS o{rank}, ")).collect();
+    let source = scan.source();
     let within = std::iter::once(format!("h.anchor >= {begin}")).chain(entered).collect::<Vec<_>>().join(" AND ");
     // Du premier de toujours, les conditions de la visite se vérifient après l'avoir trouvé ; des autres, avant.
     let (before, after) = if ever { ("true", within.as_str()) } else { (within.as_str(), "true") };
     let per = if retention.start == Start::Recurring { "h.known, h.who, h.at" } else { "h.known, h.who" };
     let (files, born) = if ever && whole {
-        let files = format!(" LEFT JOIN persons b ON b.project_id = {} AND b.id = h.who", scan.sql.bind(scope.id));
+        let (files, project) = (files(retention.group.as_ref()), scan.sql.bind(scope.id));
+        let files = format!(" LEFT JOIN {files} b ON b.project_id = {project} AND b.id = h.who");
         (files, format!(" AND (NOT h.known OR {})", earliest("b", "h")))
     } else {
         Default::default()
@@ -96,7 +102,7 @@ fn lectures(
     let tied: String = (0..frame.by.len()).map(|rank| format!(", h.t{rank} COLLATE \"C\"")).collect();
     // `hits` : le départ de chacun, sous le nom qu'attend le classement des valeurs.
     let starts = format!(
-        "all_starts AS (SELECT {labels}{ties}s.actor_id AS who, s.identified AS known, s.id AS visit, s.anchor_at AS anchor,
+        "all_starts AS (SELECT {labels}{ties}{own}s.actor_id AS who, s.identified AS known, s.id AS visit, s.anchor_at AS anchor,
                                s.started_at, {step} AS at, {at} AS ts FROM {source}),
          kept_starts AS (SELECT DISTINCT ON ({per}) h.* FROM all_starts h{files} WHERE {before}{born}
                           ORDER BY {per}, h.ts, h.visit{tied}),

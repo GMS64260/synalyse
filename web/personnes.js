@@ -29,6 +29,13 @@ export const personLine = (ctx, person) => h('li', {},
   h('span', { class: 'fig', text: `Vu le ${seenAt.format(new Date(person.last_seen))}` }),
   person.recordings ? h('a', { class: 'fig', href: `#p/${ctx.project.id}/enregistrements?visiteur=${person.id}`, text: count(person.recordings, 'enregistrement', 'enregistrements') }) : null);
 
+/** Un groupe dans une liste serrée. */
+export const groupLine = (ctx, group) => h('li', {},
+  h('a', { href: `#p/${ctx.project.id}/utilisateurs?vue=groupes&g=${group.id}` }, h('strong', { text: group.name }), h('span', { text: traitText(aboutGroup(group)) || (group.name === group.key ? '' : group.key) })),
+  h('span', { class: 'fig', text: `Vu le ${seenAt.format(new Date(group.last_seen))}` }));
+/** Ce qu'on sait d'un groupe, en plus de son nom. */
+export const aboutGroup = ({ traits: { name, ...rest } }) => rest;
+
 const WHOLE = ['', 'Toute la période'];
 const steps = ({ answer }, starts = answer.axis) => starts.map((start) => [start, stepLabel(start, answer.interval).long]);
 
@@ -95,12 +102,17 @@ function pointOf({ id, at, step, end, labels, place, then, day, hour }, values) 
 
 const HOW = 'Une personne se reconnaît quand elle a donné son accord, ou quand elle est connectée.';
 /** Combien elles sont, en une phrase ou deux. */
-export function crowdText({ total, anonymous, detailed_from: from }) {
+export function crowdText({ total, anonymous, groups, detailed_from: from }) {
+  const older = from ? ` Avant le ${dayLabel(from, longYear)}, les visites ne sont plus détaillées : ceux d’alors n’y sont pas.` : '';
+  if (groups) {
+    const nameless = anonymous ? count(anonymous, 'groupe dont la fiche a été supprimée', 'groupes dont la fiche a été supprimée') : '';
+    return `${total ? `${count(total, 'groupe', 'groupes')}${nameless ? `, et ${nameless}` : ''}.` : nameless ? `${nameless}.` : 'Aucun groupe ne compte dans ce nombre.'}${older}`;
+  }
   const others = anonymous ? count(anonymous, 'visiteur anonyme', 'visiteurs anonymes') : '';
   const alone = anonymous > 1 ? 'qui ne se consultent pas un à un' : 'qui ne se consulte pas';
   const said = total ? `${count(total, 'personne reconnue', 'personnes reconnues')}${others ? `, et ${others} ${alone}` : ''}.`
     : others ? `Aucune personne reconnue ; ${others}, ${alone}. ${HOW}` : 'Personne ne compte dans ce nombre.';
-  return `${said}${from ? ` Avant le ${dayLabel(from, longYear)}, les visites ne sont plus détaillées : ceux d’alors n’y sont pas.` : ''}`;
+  return `${said}${older}`;
 }
 
 /**
@@ -129,12 +141,13 @@ export function peopleDialog(ctx, view, query, start = {}, { file = 'analyse', k
       const found = await api(`${url}?limit=${PAGE}${next ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, { method: 'POST', body: body(), signal: mine.signal });
       const from = rows.children.length;
       said.textContent = fr(crowdText(found));
-      rows.append(...found.people.map((person) => personLine(ctx, person)));
+      rows.append(...(found.groups ? found.groups.map((group) => groupLine(ctx, group)) : found.people.map((person) => personLine(ctx, person))));
       cursor = found.next_cursor;
       more.hidden = !cursor;
-      more.textContent = `Afficher ${count(Math.min(PAGE, found.total - rows.children.length), 'personne', 'personnes')} de plus`;
+      more.textContent = `Afficher ${count(Math.min(PAGE, found.total - rows.children.length), ...(found.groups ? ['groupe', 'groupes'] : ['personne', 'personnes']))} de plus`;
+      title.textContent = found.groups ? 'Les groupes derrière ce nombre' : 'Les personnes derrière ce nombre';
       save.hidden = !found.total;
-      if (!next) gather.replaceChildren(...(keep && found.total ? [keeper()] : []));
+      if (!next) gather.replaceChildren(...(keep && found.total && !found.groups ? [keeper()] : []));
       // Le bouton a pu disparaître : le clavier reprend à la première ligne ajoutée.
       if (held) rows.children[from]?.querySelector('a').focus();
     } catch (error) {
@@ -162,14 +175,17 @@ export function peopleDialog(ctx, view, query, start = {}, { file = 'analyse', k
     save.setAttribute('aria-disabled', 'true');
     save.textContent = 'Préparation du fichier…';
     try {
-      const people = []; let next = null; let pages = 0;
+      const people = []; let next = null; let pages = 0; let groups = false;
       const asked = body();
       do {
         const found = await api(`${url}?limit=${FILE_PAGE}${next ? `&cursor=${encodeURIComponent(next)}` : ''}`, { method: 'POST', body: asked });
-        people.push(...found.people); next = found.next_cursor; pages += 1;
+        groups = Boolean(found.groups);
+        people.push(...(found.groups ?? found.people)); next = found.next_cursor; pages += 1;
       } while (next && pages < FILE_PAGES);
       const keys = [...new Set(people.flatMap((person) => Object.keys(person.traits)))].sort();
-      download(`${file}-personnes.csv`, csv([['Identifiant', 'Première visite', 'Dernière visite', 'Visites', 'Enregistrements', ...keys],
+      if (groups) download(`${file}-groupes.csv`, csv([['Clé', 'Nom', 'Vu la première fois', 'Vu la dernière fois', ...keys],
+        ...people.map((group) => [group.key, group.name, group.first_seen, group.last_seen, ...keys.map((key) => group.traits[key] ?? null)])]));
+      else download(`${file}-personnes.csv`, csv([['Identifiant', 'Première visite', 'Dernière visite', 'Visites', 'Enregistrements', ...keys],
         ...people.map((person) => [visitorName(person), person.first_seen, person.last_seen, person.sessions, person.recordings, ...keys.map((key) => person.traits[key] ?? null)])]));
       save.textContent = next ? `Télécharger la liste (les ${nf.format(people.length)} vues le plus récemment)` : 'Télécharger la liste (CSV)';
     } catch (error) { save.textContent = 'Télécharger la liste (CSV)'; said.textContent = error.message; } finally { save.removeAttribute('aria-disabled'); }
@@ -205,6 +221,7 @@ export function peopleDialog(ctx, view, query, start = {}, { file = 'analyse', k
   const settings = h('div', { class: 'crowd-choices' }, list.map(([, label], i) => h('label', { class: 'setting' }, h('span', { text: label }), fields[i])));
   const { box } = dialog('Les personnes derrière ce nombre', [settings, said, rows, h('div', { class: 'crowd-more' }, more, save, gather)]);
   box.classList.add('wide');
+  const title = box.querySelector('h2');
   box.addEventListener('close', () => request?.abort());
   follow();
   load();

@@ -44,7 +44,7 @@ pub struct PersonChange {
 }
 
 impl PersonChange {
-    fn checked(self) -> Result<Change, AppError> {
+    pub(super) fn checked(self) -> Result<Change, AppError> {
         for (name, value) in self.set.iter().chain(&self.set_once) {
             persons::acceptable(name, value)?;
         }
@@ -53,15 +53,15 @@ impl PersonChange {
     }
 }
 
-/// Une erreur passagère de la base (personne qui change au même moment, attente trop longue) se retente.
-fn busy(error: AppError) -> AppError {
+/// Une erreur passagère de la base (fiche qui change au même moment, attente trop longue) se retente.
+pub(super) fn busy(error: AppError) -> AppError {
     use tokio_postgres::error::SqlState;
     match &error {
         AppError::Database { state: Some(state), .. }
             if [SqlState::QUERY_CANCELED, SqlState::T_R_SERIALIZATION_FAILURE, SqlState::T_R_DEADLOCK_DETECTED]
                 .contains(state) =>
         {
-            AppError::Unavailable { message: "Cette personne change en ce moment : réessayez.".into(), retry_after: 5 }
+            AppError::Unavailable { message: "Cette fiche change en ce moment : réessayez.".into(), retry_after: 5 }
         }
         _ => error,
     }

@@ -9,6 +9,7 @@ import { peopleTabs, renderCohorts } from './cohortes.js';
 import { KIND_NAMES } from './definition.js';
 import { menu } from './dialogue.js';
 import { missing, peopleList, personProfile } from './fiche.js';
+import { renderGroups } from './groupes.js';
 import { CHANNELS, DEVICES, FILTER_NAMES, PERIODS, displayLabel, eventLabel } from './labels.js';
 import { siteShares } from './liens.js';
 import { noteBook, noteLinks, readNotes } from './notes.js';
@@ -590,6 +591,13 @@ function shell(project, params, section, { dated = true, filtered = dated, title
     target.replaceChildren(h('div', { class: 'empty', role: 'alert' }, h('p', { text: error.message }),
       error.status >= 500 || !error.status ? h('div', { class: 'row-actions' }, h('button', { class: 'btn quiet', type: 'button', text: 'Réessayer', onclick: render })) : null));
   };
+  // Choisir dans une liste refait l'écran : le clavier reste sur elle, même si elle ne revient qu'avec la réponse.
+  const giveFocus = (field) => {
+    const again = () => { const found = document.querySelector(field); found?.focus({ preventScroll: true }); return found; };
+    if (again()) return;
+    const watch = new MutationObserver(() => { if (stale() || document.activeElement !== document.body || again()) watch.disconnect(); });
+    watch.observe(document.getElementById('contenu'), { childList: true, subtree: true });
+  };
   // Temps réel, rafraîchi toutes les trente secondes tant que l'écran est affiché.
   const refreshLive = () => api(`${root}/stats/realtime`).then((data) => {
     if (stale()) return;
@@ -601,14 +609,13 @@ function shell(project, params, section, { dated = true, filtered = dated, title
   const show = (...nodes) => {
     const title = heading || `${[...SECTIONS, ...ADMIN_SECTIONS].find(([name]) => name === section)?.[1] ?? 'Audience'} : ${project.name}`;
     document.title = `${title} · Synalyse`;
-    // Changer de période refait l'écran : le clavier reste sur le champ qui l'avait.
-    const held = document.activeElement?.closest('.topbar') ? document.activeElement.getAttribute('name') : null;
+    const held = document.activeElement?.matches('.topbar [name], main select[name]') ? document.activeElement.getAttribute('name') : null;
     mount(h('a', { class: 'skip', href: '#contenu', text: 'Aller au contenu', onclick: (e) => { e.preventDefault(); document.getElementById('contenu').focus(); } }),
       topbar, h('main', { id: 'contenu', tabindex: '-1' }, h('h1', { class: 'sr-only', text: title }), nav, support, chips, ...nodes));
     // Sur un écran étroit, la barre des sections défile : la section affichée doit rester visible.
     const current = nav.querySelector('[aria-current]');
     if (current && nav.scrollWidth > nav.clientWidth) nav.scrollLeft = current.offsetLeft - (nav.clientWidth - current.offsetWidth) / 2;
-    if (held) topbar.querySelector(`[name="${CSS.escape(held)}"]`)?.focus({ preventScroll: true });
+    if (held) giveFocus(`.topbar [name="${CSS.escape(held)}"], main select[name="${CSS.escape(held)}"]`);
     refreshLive();
     liveTimer = setInterval(() => document.visibilityState === 'visible' && refreshLive(), 30000);
   };
@@ -916,6 +923,7 @@ async function renderPeople(project, params, focus = '') {
   const selected = /^\d+$/.test(params.get('v') || '') ? params.get('v') : '';
   const canErase = ['owner', 'admin'].includes(project.role);
   if (params.get('vue') === 'cohortes') return renderCohorts(ctx, body, canDefine(project));
+  if (params.get('vue') === 'groupes') return renderGroups(ctx, body, { name: canDefine(project), edit: canShare(project), erase: canErase });
   try {
     if (selected) {
       const [visitor, timeline] = await Promise.all([api(`${ctx.root}/visitors/${selected}`), api(`${ctx.root}/visitors/${selected}/events?limit=100`)]);
@@ -977,7 +985,7 @@ function recordingList(ctx, settings, list, minActive, visitor) {
         : 'Un enregistrement rejoue ce que le visiteur a vu et fait : souris, clics, défilement, navigation. Ce qu\'il saisit n\'est jamais capté : champs masqués, cases à cocher et champs cachés retirés.' }),
       h('p', { text: 'Seuls sont enregistrés les visiteurs qui y ont consenti : votre site appelle synalyse(\'consent\', true) après leur accord, ou synalyse(\'identify\', identifiant) pour un utilisateur connecté.' })), form];
   }
-  const filter = h('select', { class: 'field', 'aria-label': 'Durée d\'activité', onchange: (e) => ctx.update({ actif: e.target.value === '0' ? null : e.target.value }) },
+  const filter = h('select', { class: 'field', name: 'actif', 'aria-label': 'Durée d\'activité', onchange: (e) => ctx.update({ actif: e.target.value === '0' ? null : e.target.value }) },
     [[0, 'Toutes les durées'], [10, 'Au moins 10 s d\'activité'], [60, 'Au moins 1 min d\'activité']].map(([value, label]) => h('option', { value, text: label, selected: value === minActive })));
   const rows = list.recordings.map((rec) => h('li', {}, h('a', { class: 'rec', href: ctx.href({ rec: rec.id }) },
     h('span', { class: 'rec-when', text: fullDate.format(new Date(rec.started_at)) }),
@@ -1336,7 +1344,7 @@ function storagePanel(s) {
 
 const AUDIT_FILTERS = [
   ['', 'Toutes les actions'], ['auth.', 'Connexions'], ['support.', 'Support'], ['token.', 'Jetons d’API'], ['project.', 'Sites'],
-  ['member.', 'Rôles'], ['goal.', 'Objectifs'], ['funnel.', 'Entonnoirs'], ['insight.', 'Analyses'], ['dashboard.', 'Tableaux de bord'], ['annotation.', 'Notes'], ['share.', 'Liens de partage'], ['recording.', 'Enregistrements'], ['person.', 'Personnes'], ['cohort.', 'Cohortes'], ['org.', 'Organisation'],
+  ['member.', 'Rôles'], ['goal.', 'Objectifs'], ['funnel.', 'Entonnoirs'], ['insight.', 'Analyses'], ['dashboard.', 'Tableaux de bord'], ['annotation.', 'Notes'], ['share.', 'Liens de partage'], ['recording.', 'Enregistrements'], ['person.', 'Personnes'], ['cohort.', 'Cohortes'], ['group', 'Groupes'], ['org.', 'Organisation'],
   ['account.', 'Comptes'], ['jobs.', 'Tâches de fond'], ['audit.', 'Purges du journal'],
 ];
 const AUDIT_ACTIONS = {
@@ -1354,6 +1362,7 @@ const AUDIT_ACTIONS = {
   'recording.delete': 'Enregistrement supprimé',
   'person.update': 'Propriétés d’une personne modifiées', 'person.merge': 'Fiches réunies', 'person.export': 'Personne exportée', 'person.erase': 'Personne effacée',
   'cohort.create': 'Cohorte créée', 'cohort.update': 'Cohorte modifiée', 'cohort.delete': 'Cohorte supprimée', 'cohort.people': 'Personnes d’une liste changées',
+  'group.update': 'Propriétés d’un groupe changées', 'group.delete': 'Fiche d’un groupe supprimée', 'group_type.update': 'Type de groupe nommé', 'group_type.delete': 'Type de groupe retiré',
   'support.open': 'Accès du support ouvert', 'support.close': 'Accès du support fermé',
   'support.access': 'Consultation par le support', 'support.denied': 'Action refusée au support',
   'audit.purge': 'Purge du journal', 'jobs.retention': 'Conservation appliquée par commande',
@@ -1379,7 +1388,7 @@ const AUDIT_FIELDS = {
   retention_days: 'Garde du journal (jours)', ip_days: 'Garde des adresses (jours)',
   instant: 'Instant appliqué', archived_days: 'Jours archivés', rows: 'Lignes supprimées',
   account: 'Compte visé', route: 'Adresse consultée',
-  properties: 'Propriétés', from: 'Fiche disparue', 'note.changed': 'Note modifiée', rules: 'Règles', added: 'Personnes ajoutées', removed: 'Personnes retirées',
+  properties: 'Propriétés', from: 'Fiche disparue', 'note.changed': 'Note modifiée', rules: 'Règles', added: 'Personnes ajoutées', removed: 'Personnes retirées', groups: 'Fiches effacées',
   started_at: 'Début', duration_ms: 'Durée', bytes: 'Taille',
 };
 /** Ce qui a coupé un lien de partage, quand ce n'est pas quelqu'un. */
@@ -1406,9 +1415,9 @@ async function renderJournal(project, params) {
 
 function journalView(ctx, { org, base, settings, grants, page, query, action, local }) {
   const names = new Map(me.projects.map((p) => [p.id, p.name]));
-  const filter = h('select', { class: 'field', 'aria-label': 'Actions affichées', onchange: (e) => ctx.update({ action: e.target.value || null }) },
+  const filter = h('select', { class: 'field', name: 'action', 'aria-label': 'Actions affichées', onchange: (e) => ctx.update({ action: e.target.value || null }) },
     AUDIT_FILTERS.map(([key, label]) => h('option', { value: key, text: label, selected: key === action })));
-  const scope = h('select', { class: 'field site', 'aria-label': 'Portée du journal', onchange: (e) => ctx.update({ portee: e.target.value || null }) },
+  const scope = h('select', { class: 'field site', name: 'portee', 'aria-label': 'Portée du journal', onchange: (e) => ctx.update({ portee: e.target.value || null }) },
     h('option', { value: '', text: 'Toute l’organisation', selected: !local }),
     h('option', { value: 'site', text: `${ctx.project.name} seulement`, selected: local }));
   const list = h('ol', { class: 'log' });
@@ -1490,7 +1499,7 @@ function auditEntry(entry, names) {
   const label = (entry.after || entry.before || {}).name;
   const target = {
     token: `Jeton${label ? ` « ${label} »` : ''}`, goal: `Objectif${label ? ` « ${label} »` : ''}`, funnel: `Entonnoir${label ? ` « ${label} »` : ''}`,
-    insight: `Analyse${label ? ` « ${label} »` : ''}`, cohort: label ? `Cohorte « ${label} »` : `Cohorte n° ${entry.target.id}`, recording: 'Un enregistrement', visitor: `Visiteur n° ${entry.target.id}`, erasure: `Effacement n° ${entry.target.id}`, support_grant: `Accès n° ${entry.target.id}`, route: entry.target.id,
+    insight: `Analyse${label ? ` « ${label} »` : ''}`, cohort: label ? `Cohorte « ${label} »` : `Cohorte n° ${entry.target.id}`, group: `Groupe n° ${entry.target.id}`, group_type: `Type de groupe « ${entry.target.id} »`, recording: 'Un enregistrement', visitor: `Visiteur n° ${entry.target.id}`, erasure: `Effacement n° ${entry.target.id}`, support_grant: `Accès n° ${entry.target.id}`, route: entry.target.id,
   }[entry.target.type] || (entry.target.type === 'user' && !entry.action.startsWith('auth.') ? `Compte n° ${entry.target.id}` : null);
   let changes = null;
   if (REFUSED_ACTIONS.includes(entry.action) && entry.action.startsWith('auth.')) {

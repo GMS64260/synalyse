@@ -227,8 +227,29 @@ impl Change {
         }
     }
 
+    /// Les propriétés d'une fiche après ce changement, et les noms de celles qui ont vraiment changé. Refuse d'en garder trop.
+    pub(super) async fn applied(self, tx: &Transaction<'_>, held: Value) -> Result<(Value, Vec<String>), AppError> {
+        let Value::Object(held) = held else {
+            return Err(AppError::Internal("propriétés illisibles".into()));
+        };
+        let mut kept = held.clone();
+        for (name, value) in self.once {
+            kept.entry(name).or_insert(value);
+        }
+        kept.retain(|name, _| !self.unset.contains(name));
+        kept.extend(self.set);
+        let changed: BTreeSet<&String> =
+            held.keys().chain(kept.keys()).filter(|name| held.get(*name) != kept.get(*name)).collect();
+        let changed: Vec<String> = changed.into_iter().cloned().collect();
+        let (held, kept) = (Value::Object(held), Value::Object(kept));
+        if !changed.is_empty() && !fits(&**tx, &held, &kept).await? {
+            return Err(AppError::bad("Trop de propriétés : cent au plus, et huit Kio en tout."));
+        }
+        Ok((kept, changed))
+    }
+
     /// Paramètres de `person_properties` : posées si absentes, retirées, posées.
-    fn columns(&self) -> [Option<Value>; 3] {
+    pub(super) fn columns(&self) -> [Option<Value>; 3] {
         let map = |map: &Map<String, Value>| (!map.is_empty()).then(|| Value::Object(map.clone()));
         let gone = (!self.unset.is_empty()).then(|| self.unset.iter().cloned().map(Value::String).collect());
         [map(&self.once), gone, map(&self.set)]
@@ -580,24 +601,9 @@ pub async fn change(tx: &Transaction<'_>, project: i64, id: i64, change: Change)
         )
         .await?
         .ok_or(AppError::NotFound)?;
-    let Value::Object(held) = row.get::<_, Value>(0) else {
-        return Err(AppError::Internal(format!("propriétés illisibles : personne {id}")));
-    };
-    let mut kept = held.clone();
-    for (name, value) in change.once {
-        kept.entry(name).or_insert(value);
-    }
-    kept.retain(|name, _| !change.unset.contains(name));
-    kept.extend(change.set);
-    let changed: BTreeSet<&String> =
-        held.keys().chain(kept.keys()).filter(|name| held.get(*name) != kept.get(*name)).collect();
-    let changed: Vec<String> = changed.into_iter().cloned().collect();
+    let (kept, changed) = change.applied(tx, row.get(0)).await?;
     if changed.is_empty() {
         return Ok(changed);
-    }
-    let (held, kept) = (Value::Object(held), Value::Object(kept));
-    if !fits(&**tx, &held, &kept).await? {
-        return Err(AppError::bad("Trop de propriétés : cent au plus, et huit Kio en tout."));
     }
     tx.execute(
         "UPDATE persons SET properties = $3, version = version + 1 WHERE project_id = $1 AND id = $2",

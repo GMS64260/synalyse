@@ -51,7 +51,7 @@ export const rangeName = ({ from, to }) => `${from ?? ''}|${to ?? ''}`;
 /** Ce que compte chaque nombre étalé, ou chaque case. */
 const UNITS = { visitors: ['visiteur', 'visiteurs'], sessions: ['visite', 'visites'], per_visitor: ['personne', 'personnes'] };
 const seesPages = ({ what, events = [] }) => what === 'page' || (what === 'event' && events.length > 0 && events.every((event) => event === '$pageview'));
-const unitOf = ({ draft: { series: [one], shape } }) => (one.property && shape !== 'hours' ? ['valeur', 'valeurs'] : UNITS[one.math] ?? (seesPages(one) ? ['page vue', 'pages vues'] : ['événement', 'événements']));
+const unitOf = ({ draft: { series: [one], shape } }) => (one.group && one.math === 'per_visitor' ? ['groupe', 'groupes'] : one.property && shape !== 'hours' ? ['valeur', 'valeurs'] : UNITS[one.math] ?? (seesPages(one) ? ['page vue', 'pages vues'] : ['événement', 'événements']));
 
 /** Comment s'écrivent des nombres dont deux voisins sont séparés de `gap`. `bounds` : des bornes qui se suivent, dont deux ne
  *  doivent pas se lire pareil, quoi qu'on ait choisi. */
@@ -322,7 +322,7 @@ export function formNotes(view, table = true) {
   if (week) {
     const times = new Set(week.lived.flat().filter(Boolean));
     if (times.size > 1 && !week.average) out.push('Certains jours de la semaine reviennent plus souvent que d’autres dans la période : leurs nombres en sont plus grands.');
-    if (!week.adds) out.push('Un visiteur venu à plusieurs heures compte à chacune, et une seule fois dans les totaux.');
+    if (!week.adds) out.push(`Un ${one.group ? 'groupe' : 'visiteur'} venu à plusieurs heures compte à chacune, et une seule fois dans les totaux.`);
   }
   for (const { events } of answer.unread) out.push(`${count(events, 'événement laissé', 'événements laissés')} de côté : « ${one.property} » n’y est pas un nombre.`);
   const unknown = (boxes ?? histogram)?.unknown_visitors;

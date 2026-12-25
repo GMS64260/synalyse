@@ -33,6 +33,9 @@ pub async fn read(
     if scope.exempt {
         return Err(exempt::closed("comparer ceux qui vont au bout aux autres croise ce qu'a fait chacun."));
     }
+    if asked.funnel.group.is_some() {
+        return Err(AppError::bad("Cette comparaison porte sur des visites ou des personnes, pas sur des groupes."));
+    }
     let asked = Reading { trace: MAX_ENTRIES + 1, ..*asked };
     let (_, Outcome { traces, whole, .. }) = journeys::read(client, scope, frame, &asked).await?;
     if traces.len() > MAX_ENTRIES {

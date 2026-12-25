@@ -147,6 +147,14 @@ pub const PREFIX: &str = "/api/v1";
         super::person::export,
         super::person::erase,
         super::person::erasures,
+        super::groups::types,
+        super::groups::rename,
+        super::groups::retire,
+        super::groups::list,
+        super::groups::get,
+        super::groups::update,
+        super::groups::delete,
+        super::groups::events,
         super::recordings::list,
         super::recordings::get,
         super::recordings::delete,
@@ -168,6 +176,7 @@ pub const PREFIX: &str = "/api/v1";
         (name = "partage", description = "Liens qui montrent un tableau ou une analyse sans compte."),
         (name = "analyse produit", description = "Entonnoirs, parcours et rétention."),
         (name = "personnes", description = "Visiteurs reconnus (consentement ou utilisateur identifié)."),
+        (name = "groupes", description = "Entreprises, clubs ou équipes que le site donne à ses visites."),
         (name = "cohortes", description = "Personnes réunies par des règles, ou rangées dans une liste."),
         (name = "enregistrements", description = "Enregistrements de session."),
         (name = "description", description = "Cette description OpenAPI."),
@@ -667,7 +676,7 @@ pub struct MemberRoleSet {
 
 #[derive(ToSchema)]
 pub struct ImportResult {
-    /// Événements écrits.
+    /// Événements écrits, et messages sur une personne ou ses groupes pris en compte.
     accepted: i64,
     /// Événements écartés : date hors bornes, uuid illisible, adresse invalide, ou faits par une personne avant qu'elle ne
     /// demande son effacement, encore en cours.
@@ -901,6 +910,9 @@ pub struct VisitorDetail {
     /// Cohortes dont elle est, par nom.
     #[schema(inline)]
     cohorts: Vec<super::cohorts::CohortName>,
+    /// Groupes où elle a agi depuis quatre-vingt-dix jours, du plus récent au plus ancien, vingt au plus.
+    #[schema(inline)]
+    groups: Vec<super::groups::GroupOfPerson>,
     recent_sessions: Vec<RecentSession>,
 }
 
@@ -961,6 +973,24 @@ pub struct FeedEvent {
     props: Option<Value>,
     /// Visite de l'événement, en texte ; null hors visite.
     session: Option<String>,
+}
+
+/// Fil d'un groupe.
+#[derive(ToSchema)]
+pub struct GroupFeed {
+    events: Vec<GroupFeedEvent>,
+    /// Curseur de la page suivante ; null à la dernière.
+    next_cursor: Option<String>,
+}
+
+#[derive(ToSchema)]
+pub struct GroupFeedEvent {
+    #[serde(flatten)]
+    event: FeedEvent,
+    /// Identifiant interne de la personne, en texte ; null pour un visiteur anonyme.
+    visitor: Option<String>,
+    /// Son identifiant d'utilisateur, si elle est identifiée.
+    user: Option<String>,
 }
 
 // ---------------------------------------------------------------------------------------------

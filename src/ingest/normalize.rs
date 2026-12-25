@@ -34,6 +34,7 @@ use super::{Project, RawEvent, SaltStore, client_ip};
 use crate::error::AppError;
 use crate::exempt;
 use crate::geoip::{Geoip, Place};
+use crate::meta::groups::{self, Group};
 use crate::meta::persons::Change;
 use crate::metrics::{self, Rejection};
 use crate::referrer::{self, Acquisition};
@@ -60,7 +61,7 @@ const MAX_KEY_CHARS: usize = 200;
 const MAX_DEPTH: usize = 5;
 
 /// Propriétés retirées toujours : transport, recalculées, ou recopiées en colonnes (§ 3.2).
-const DROPPED: [&str; 15] = [
+const DROPPED: [&str; 14] = [
     "$ip",
     "token",
     "distinct_id",
@@ -75,10 +76,12 @@ const DROPPED: [&str; 15] = [
     "$config_defaults",
     "$is_identified",
     "$process_person_profile",
-    "$groups",
 ];
 /// Propriétés dont la valeur est une URL : la chaîne de requête et l'ancre en sont ôtées.
 const URLS: [&str; 3] = ["$referrer", "$session_entry_url", "$session_entry_referrer"];
+
+/// Propriétés à poser sur des groupes.
+pub type GroupTraits = Vec<(Group, Map<String, Value>)>;
 
 /// Événement prêt à être écrit, quelle que soit son entrée.
 #[derive(Debug, Clone)]
@@ -100,7 +103,11 @@ pub struct CanonicalEvent {
     pub change: Option<Box<Change>>,
     /// Identifiant du consentement sous lequel ce visiteur était connu avant de se connecter, sous sa forme canonique.
     pub before: Option<Box<str>>,
-    /// Message sur la personne : ni visite, ni événement.
+    /// Groupes dont il fait partie, un par type.
+    pub groups: Arc<[Group]>,
+    /// Propriétés à poser sur ces groupes.
+    pub group_traits: Option<Box<GroupTraits>>,
+    /// Message sur la personne ou sur ses groupes : ni visite, ni événement.
     pub silent: bool,
     /// Nom de l'événement : « $pageview » pour une page vue, « $outlink »… pour le pont Matomo.
     pub name: String,
@@ -228,6 +235,7 @@ pub fn import_context(
     lang: Option<&str>,
     screen_w: Option<i32>,
     place: Option<Place>,
+    groups: (Arc<[Group]>, GroupTraits),
 ) -> VisitorContext {
     let user = user.filter(|_| !project.exempt).map(|u| format!("u:{u}"));
     let identity = ingest::stable_id(user.as_deref()).map(|d| ingest::canonical(&d));
@@ -251,6 +259,8 @@ pub fn import_context(
         user: identity.is_some(),
         change: identity.as_ref().map_or_else(Change::default, |_| person_change(traits, None, None)),
         before: None,
+        groups: groups.0,
+        group_traits: groups.1,
         distinct: identity.map(|(d, _)| d),
         agent,
     }
@@ -288,6 +298,8 @@ pub struct VisitorContext {
     pub distinct: Option<String>,
     pub change: Change,
     pub before: Option<Box<str>>,
+    pub groups: Arc<[Group]>,
+    pub group_traits: GroupTraits,
     pub agent: Agent,
     pub lang: Option<String>,
     pub screen_w: Option<i32>,
@@ -387,12 +399,74 @@ fn clean_map(map: Map<String, Value>, depth: usize) -> Map<String, Value> {
         .collect()
 }
 
+/// Longueur au plus de la clé d'un type de groupe, et de celle d'un groupe, en caractères.
+const MAX_KIND_CHARS: usize = 60;
+const MAX_GROUP_CHARS: usize = 200;
+
+/// Clé d'un type de groupe, nettoyée ; None si elle n'est pas recevable. Le signe « $ » reste au système, et « : » sépare un
+/// type d'une de ses propriétés dans une analyse.
+pub(crate) fn kind_key(raw: &str) -> Option<String> {
+    let key = clip(raw, MAX_KIND_CHARS + 1).replace(':', "_");
+    let fits = !key.is_empty() && key.chars().count() <= MAX_KIND_CHARS;
+    (fits && !key.starts_with('$') && !is_ip(&key)).then_some(key)
+}
+
+/// Clé d'un groupe : un texte, ou un nombre.
+fn group_key(raw: &Value) -> Option<String> {
+    let text = match raw {
+        Value::String(text) => clip(text, MAX_GROUP_CHARS),
+        Value::Number(number) => number.to_string(),
+        _ => return None,
+    };
+    (!text.is_empty() && !is_ip(&text)).then_some(text)
+}
+
+/// Groupes lus au plus dans un envoi : plus qu'un projet n'a de types, pour que le rédacteur compte ceux qui n'ont pas de
+/// place.
+const MAX_NAMED: usize = 2 * groups::TYPES;
+
+/// Groupes qu'un envoi nomme (`{"entreprise": "42"}`), un par type, et les propriétés qu'il leur pose
+/// (`{"entreprise": {"offre": "pro"}}`). Rien en mode sans bandeau.
+pub fn groups(project: &Project, named: Option<Value>, traits: Option<Value>) -> (Arc<[Group]>, GroupTraits) {
+    let Some(Value::Object(named)) = named.filter(|_| !project.exempt) else { return Default::default() };
+    let mut traits = match traits {
+        Some(Value::Object(traits)) => traits,
+        _ => Map::new(),
+    };
+    let (mut kept, mut given) = (Vec::<Group>::new(), GroupTraits::new());
+    for (raw, key) in named {
+        let (Some(kind), Some(key)) = (kind_key(&raw), group_key(&key)) else { continue };
+        if kept.len() == MAX_NAMED || kept.iter().any(|group| group.kind == kind) {
+            continue;
+        }
+        let group = Group { kind, key };
+        let set = clean_traits(traits.remove(&raw));
+        if !set.is_empty() {
+            given.push((group.clone(), set));
+        }
+        kept.push(group);
+    }
+    (kept.into(), given)
+}
+
+/// Groupes d'un événement : ceux de l'envoi, où ceux que l'événement nomme lui-même remplacent ceux du même type.
+fn joined(ctx: &VisitorContext, named: Option<Value>) -> Arc<[Group]> {
+    let (own, _) = groups(&ctx.project, named, None);
+    if own.is_empty() {
+        return ctx.groups.clone();
+    }
+    let rest = ctx.groups.iter().filter(|group| own.iter().all(|one| one.kind != group.kind));
+    own.iter().chain(rest).take(MAX_NAMED).cloned().collect()
+}
+
 /// Propriétés d'un événement et de sa personne, après la politique du § 3.2.
 #[derive(Debug, Default, PartialEq)]
 pub struct Properties {
     pub props: Option<Value>,
     /// `$set`, `$set_once` et `$unset` : propriétés de la personne, pour un événement avec profil seulement.
     pub change: Change,
+    /// Groupes que l'événement nomme lui-même (`$groups`), par type.
+    pub groups: Option<Value>,
     /// Vrai si les propriétés ont été abandonnées au-delà du plafond : à compter par l'appelant
     /// (`rejected{reason="properties"}`) s'il garde l'événement.
     pub dropped: bool,
@@ -408,17 +482,18 @@ pub fn title_bytes(title: Option<&str>) -> usize {
 /// abandonnées.
 pub fn properties(raw: Option<Value>, distinct: Option<&str>, reserved: usize) -> Properties {
     let Some(Value::Object(map)) = raw else { return Properties::default() };
-    let [mut set, mut once, mut unset] = [const { None }; 3];
+    let [mut set, mut once, mut unset, mut groups] = [const { None }; 4];
     let mut kept = Map::new();
     for (key, value) in clean_map(map, 1) {
-        let person = match key.as_str() {
+        let apart = match key.as_str() {
             "$set" => Some(&mut set),
             "$set_once" => Some(&mut once),
             "$unset" => Some(&mut unset),
+            "$groups" => Some(&mut groups),
             _ => None,
         };
-        if let Some(person) = person {
-            *person = Some(value);
+        if let Some(apart) = apart {
+            *apart = Some(value);
             continue;
         }
         if DROPPED.contains(&key.as_str()) {
@@ -435,9 +510,9 @@ pub fn properties(raw: Option<Value>, distinct: Option<&str>, reserved: usize) -
     let props = Value::Object(kept);
     let size = serde_json::to_string(&props).map_or(usize::MAX, |s| s.len());
     if size.saturating_add(reserved) > MAX_PROPS_BYTES {
-        return Properties { props: None, change, dropped: true };
+        return Properties { props: None, change, groups, dropped: true };
     }
-    Properties { props: Some(props), change, dropped: false }
+    Properties { props: Some(props), change, groups, dropped: false }
 }
 
 /// Ce qui s'écrit d'un événement, dans le même ordre pour toutes les entrées : ses propriétés, titre de
@@ -534,12 +609,12 @@ pub fn build_event_uncounted(ctx: &VisitorContext, ts: DateTime<Utc>, raw: RawEv
         "pageview" => None,
         // Le préfixe « $ » est réservé aux événements système.
         "event" => Some(clip_opt(raw.n.as_deref(), 100).filter(|name| !name.starts_with('$'))?),
-        // Propriétés changées ou connexion, sans page vue ni événement : pour une personne reconnue seulement.
-        "person" if ctx.distinct.is_some() => None,
+        // Propriétés changées ou connexion, sans page vue ni événement : pour une personne reconnue, ou pour ses groupes.
+        "person" if ctx.distinct.is_some() || !ctx.groups.is_empty() => None,
         _ => return None,
     };
     let silent = raw.t.as_deref() == Some("person");
-    let (name, Properties { props, change: later, dropped }) =
+    let (name, Properties { props, change: later, groups: named, dropped }) =
         written(&ctx.project, name, raw.ti.as_deref(), raw.p, ctx.distinct.as_deref());
     // Ce que change l'événement suit ce que change l'envoi.
     let mut change = ctx.change.clone();
@@ -555,6 +630,8 @@ pub fn build_event_uncounted(ctx: &VisitorContext, ts: DateTime<Utc>, raw: RawEv
         distinct: ctx.distinct.clone(),
         change: (!change.is_empty()).then(|| Box::new(change)),
         before: ctx.before.clone(),
+        groups: joined(ctx, named),
+        group_traits: (!ctx.group_traits.is_empty()).then(|| Box::new(ctx.group_traits.clone())),
         silent,
         name,
         acquisition: referrer::classify(&url, raw.r.as_deref()),
@@ -627,7 +704,7 @@ mod tests {
             "": 1,
             "profond": {"a": {"b": {"c": {"d": {"e": 1}}}}},
         });
-        let Properties { props, change, dropped } = properties(Some(raw), Some("abcdefgh"), 0);
+        let Properties { props, change, dropped, .. } = properties(Some(raw), Some("abcdefgh"), 0);
         assert_eq!((change, dropped), (Change::default(), false), "aucun $set");
         assert_eq!(
             props,
@@ -729,6 +806,44 @@ mod tests {
         assert!(Value::Object(kept).to_string().len() <= MAX_TRAITS_BYTES);
     }
 
+    #[test]
+    fn groups_are_named_by_type() {
+        let mut site = ctx(&["demo.test"]);
+        let group = |kind: &str, key: &str| Group { kind: kind.into(), key: key.into() };
+        let named = json!({
+            " entreprise ": " 42 ", "école": 7, "$interne": "x", "a:b": "c", "vide": "", "nul": null, "liste": ["a"], "adresse": "203.0.113.7",
+            "entreprise": "en double", "x".repeat(61): "trop long",
+        });
+        let traits =
+            json!({"école": {"ville": "Pau", "nul": null, "ip": "203.0.113.7"}, "inconnu": {"a": 1}, "vide": {"a": 1}});
+        let (kept, given) = groups(&site.project, Some(named), Some(traits));
+        assert_eq!(*kept, [group("entreprise", "42"), group("a_b", "c"), group("école", "7")]);
+        assert_eq!(given, [(group("école", "7"), json!({"ville": "Pau"}).as_object().unwrap().clone())]);
+        assert_eq!(groups(&site.project, Some(json!("entreprise")), None), Default::default(), "pas un objet");
+
+        // L'événement qui nomme ses groupes l'emporte, par type.
+        (site.groups, site.group_traits) = (kept.clone(), given);
+        let event = |site: &VisitorContext, sent: &str| build_event(site, Utc::now(), raw(sent));
+        let own = r#"{"u":"https://demo.test/a","p":{"$groups":{"école":"9","club":"k"},"x":1}}"#;
+        let own = event(&site, own).unwrap();
+        assert_eq!(
+            *own.groups,
+            [group("club", "k"), group("école", "9"), group("entreprise", "42"), group("a_b", "c")]
+        );
+        assert_eq!(own.props, Some(json!({"x": 1})));
+        assert_eq!(own.group_traits.unwrap()[0].0, group("école", "7"));
+        // Un message sur un groupe, sans visite, vaut pour un visiteur anonyme ; sans groupe, pour personne.
+        let message = r#"{"t":"person","u":"https://demo.test/a"}"#;
+        assert!(event(&site, message).unwrap().silent);
+        site.groups = Arc::default();
+        assert!(event(&site, message).is_none());
+        // Rien en mode sans bandeau, d'où que le nom vienne.
+        let quiet = exempt(ctx(&["demo.test"]));
+        assert_eq!(groups(&quiet.project, Some(json!({"entreprise": "42"})), None), Default::default());
+        let sent = event(&quiet, r#"{"u":"https://demo.test/a","p":{"$groups":{"entreprise":"42"}}}"#).unwrap();
+        assert!(sent.groups.is_empty());
+    }
+
     pub(super) fn ctx(domains: &[&str]) -> VisitorContext {
         VisitorContext {
             project: Arc::new(Project {
@@ -746,6 +861,8 @@ mod tests {
             distinct: None,
             change: Change::default(),
             before: None,
+            groups: Arc::default(),
+            group_traits: GroupTraits::new(),
             agent: ua::parse("Mozilla/5.0 (Windows NT 10.0) Chrome/130.0 Safari/537.36"),
             lang: None,
             screen_w: None,
@@ -884,7 +1001,19 @@ mod tests {
             let traits = Some(json!({"offre": "pro"}));
             let (ts, agent) = (ts.parse().unwrap(), ua::parse(""));
             let place = Place::new("fr", None, Some("Pau"));
-            import_context(project.clone(), ts, page, user, "v-1", traits, agent, Some("fr-CA"), Some(390), place)
+            import_context(
+                project.clone(),
+                ts,
+                page,
+                user,
+                "v-1",
+                traits,
+                agent,
+                Some("fr-CA"),
+                Some(390),
+                place,
+                Default::default(),
+            )
         };
         let at = |project: &Arc<Project>, ts: &str, user| on(project, ts, "https://www.demo.test/a", user);
         let (open, closed) = (project(false), project(true));

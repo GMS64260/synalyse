@@ -24,7 +24,9 @@ pub enum List {
     Visitors,
     /// Personnes derrière un nombre d'une analyse, par dernière visite.
     Behind,
-    /// Fil d'une personne, par instant de l'événement.
+    /// Groupes d'un type, par dernière visite.
+    Groups,
+    /// Fil d'une personne ou d'un groupe, par instant de l'événement.
     Feed,
     /// Enregistrements d'un projet, par début.
     Recordings,
@@ -45,6 +47,7 @@ impl List {
         match self {
             Self::Visitors => "v",
             Self::Behind => "b",
+            Self::Groups => "g",
             Self::Feed => "f",
             Self::Recordings => "r",
             Self::Audit => "a",

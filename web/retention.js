@@ -54,7 +54,10 @@ function partOf(row, cohort, column, against) {
 /** Part moyenne de ceux qui reviennent au premier pas après le départ. */
 const after = ({ retention: { whole, from } }) => whole.rates[1 - from];
 
-const followed = ({ retention: { whole }, draft }) => (draft.start === 'recurring' ? count(whole.people, 'départ suivi', 'départs suivis') : count(whole.people, 'personne suivie', 'personnes suivies'));
+const followed = ({ retention: { whole }, draft }) => (draft.start === 'recurring' ? count(whole.people, 'départ suivi', 'départs suivis') : draft.group ? count(whole.people, 'groupe suivi', 'groupes suivis') : count(whole.people, 'personne suivie', 'personnes suivies'));
+
+/** En tête de la colonne des effectifs. */
+const counted = (draft) => (draft.start === 'recurring' ? 'Départs' : draft.group ? 'Groupes' : 'Personnes');
 
 /** « 42 % des personnes reconnues reviennent la semaine suivante. » */
 export function retentionHeadline(view) {
@@ -94,7 +97,7 @@ const rateCells = (values) => values.map((value) => {
 const frame = (name, head, body, more = null) => h('div', { class: 'table-scroll retention', tabindex: '0', role: 'group', 'aria-label': name },
   h('table', {}, h('caption', { class: 'sr-only', text: name }), h('thead', {}, head), body), more);
 
-const heads = (first, view) => h('tr', {}, h('th', { scope: 'col', text: first }), h('th', { scope: 'col', class: 'num', text: view.draft.start === 'recurring' ? 'Départs' : 'Personnes' }),
+const heads = (first, view) => h('tr', {}, h('th', { scope: 'col', text: first }), h('th', { scope: 'col', class: 'num', text: counted(view.draft) }),
   view.steps.map((step) => h('th', { scope: 'col', class: 'step', title: step.long }, h('span', { 'aria-hidden': 'true', text: step.short }), h('span', { class: 'sr-only', text: step.long }))));
 
 /** Une ligne par cohorte, une case par pas. */
@@ -147,7 +150,7 @@ export function retentionCsv(view) {
   const { retention, steps, split, draft, answer } = view;
   const rows = split ? [...retention.values, retention.whole] : [retention.whole];
   const cell = (row, cohort, column) => row.returned[cohort][column] ?? null;
-  return csv([[...(split ? ['Valeur'] : []), 'Départ', draft.start === 'recurring' ? 'Départs' : 'Personnes', ...steps.map((step) => step.long), FINISHED[answer.interval]],
+  return csv([[...(split ? ['Valeur'] : []), 'Départ', counted(draft), ...steps.map((step) => step.long), FINISHED[answer.interval]],
     ...rows.flatMap((row) => [
       ...retention.cohorts.map((start, i) => [...(split ? [row.name] : []), start, row.sizes[i] ?? retention.said(row, i), ...steps.map((_, n) => cell(row, i, retention.from + n)), Math.max(0, retention.done[i] - retention.from)]),
       [...(split ? [row.name] : []), 'Tous les départs (moyenne, en %)', row.people, ...row.rates.map((value) => (known(value) ? Math.round(value * 10) / 10 : null))],
@@ -179,7 +182,7 @@ export function retentionNotes({ retention, answer, draft, look, lines, drawn, s
   if (retention.done.some((done, i) => known(retention.whole.sizes[i]) && done <= Number(draft.steps))) out.push(`${look.chart === 'table' ? 'Les cases sans fond sont en cours : la moyenne ne les compte pas.' : 'La moyenne ne compte pas ce qui est en cours.'}${draft.cumulative ? ' Un cumul attend la fin du dernier pas montré.' : ''}`);
   if (draft.start === 'first_in_period') out.push(`Les habitués comptent aussi, à leur première fois de la période : les premières cohortes en réunissent davantage. « La toute première fois » ne garde que les nouveaux.`);
   if (draft.start === 'first_ever' && !plain && answer.detail_from) out.push(`La toute première fois se cherche dans ce que le site garde encore, depuis le ${dayLabel(answer.detail_from, longYear)}.`);
-  if (draft.start === 'recurring') out.push(`Une personne compte dans la cohorte de chaque ${step} où elle part : les effectifs ne s’additionnent pas en personnes.`);
+  if (draft.start === 'recurring') out.push(`${draft.group ? 'Un groupe' : 'Une personne'} compte dans la cohorte de chaque ${step} où ${draft.group ? 'il' : 'elle'} part : les effectifs ne s’additionnent pas en ${draft.group ? 'groupes' : 'personnes'}.`);
   if (draft.against === 'previous') out.push('À partir du deuxième pas, chaque part se rapporte à ceux qui sont revenus au pas d’avant.');
   if (unknown) out.push(`${count(unknown, 'visiteur anonyme a fait', 'visiteurs anonymes ont fait')} le départ sans pouvoir être suivi${unknown > 1 ? 's' : ''} d’une visite à l’autre : ${unknown > 1 ? 'ils ne sont' : 'il n’est'} pas dans ces nombres.`);
   if (retention.quiet(retention.whole)) out.push('Une cohorte de moins de cinq personnes ne se montre pas.');
@@ -195,5 +198,6 @@ export function retentionSilence({ retention: { whole, quiet, unknown_visitors: 
   const how = 'Une rétention suit les visiteurs qui ont donné leur accord (synalyse(\'consent\', true)) et les utilisateurs connectés (synalyse(\'identify\', identifiant)) ; les autres sont anonymes d’un jour à l’autre.';
   if (unknown) return { brief: 'Aucune personne reconnue au départ.', text: `${count(unknown, 'visiteur a', 'visiteurs ont')} fait le départ, mais aucun n’est reconnu d’une visite à l’autre. ${how}`, actions: ['year'] };
   const filtered = draft.groups.some((group) => group.filters.length) || draft.series.some((one) => one.filters.length);
+  if (draft.group) return { brief: 'Aucun départ sur cette période.', text: `Aucun groupe n’a fait le départ sur cette période${filtered ? ', avec ces conditions' : ''}. Seules comptent les actions faites dans un groupe.`, actions: [...(filtered ? ['unfilter'] : []), 'year'] };
   return { brief: 'Aucun départ sur cette période.', text: `Personne n’a fait le départ sur cette période${filtered ? ', avec ces conditions' : ''}.${filtered ? '' : ` ${how}`}`, actions: [...(filtered ? ['unfilter'] : []), 'year'] };
 }

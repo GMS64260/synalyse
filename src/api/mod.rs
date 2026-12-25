@@ -12,6 +12,7 @@ mod cursor;
 mod dashboards;
 pub mod doc;
 mod goals;
+mod groups;
 mod insights;
 pub mod matomo;
 mod people;
@@ -143,6 +144,14 @@ pub fn router() -> Router<AppState> {
         .route("/projects/{project_id}/funnels/{funnel_id}/report", get(product::funnel_report))
         .route("/projects/{project_id}/paths", get(product::paths))
         .route("/projects/{project_id}/retention", get(people::retention))
+        .route("/projects/{project_id}/groups", get(groups::list))
+        .route("/projects/{project_id}/groups/types", get(groups::types))
+        .route("/projects/{project_id}/groups/types/{type_key}", patch(groups::rename).delete(groups::retire))
+        .route(
+            "/projects/{project_id}/groups/{group_id}",
+            get(groups::get).patch(groups::update).delete(groups::delete),
+        )
+        .route("/projects/{project_id}/groups/{group_id}/events", get(groups::events))
         .route("/projects/{project_id}/visitors", get(people::list))
         .route("/projects/{project_id}/visitors/{visitor_id}", get(people::get).patch(person::update))
         .route("/projects/{project_id}/visitors/{visitor_id}/merge", post(person::merge))

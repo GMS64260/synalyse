@@ -8,6 +8,7 @@ use tokio_postgres::GenericClient;
 
 use crate::error::AppError;
 use crate::exempt;
+use crate::meta::groups::TYPES;
 use crate::store::{DayRange, QueryContext};
 
 /// Nombre de visites détaillées de chaque acteur demandé. Une visite archivée n'est plus comptée.
@@ -203,8 +204,13 @@ pub async fn event_rows(
     after: Option<(DateTime<Utc>, String)>,
     limit: i64,
 ) -> Result<Vec<(DateTime<Utc>, String, Value)>, AppError> {
-    const WHOLE: &str = "to_jsonb(e) - '{project_id,actor_id,session_id}'::text[]
-                         || jsonb_build_object('session', e.session_id::text) AS whole";
+    // Les groupes par leur clé : leur numéro ne dirait rien à qui lit le fichier.
+    const WHOLE: &str = "to_jsonb(e) - '{project_id,actor_id,session_id,group_0,group_1,group_2,group_3,group_4}'::text[]
+                         || jsonb_build_object('session', e.session_id::text, 'groups',
+                                (SELECT jsonb_object_agg(t.key, g.key) FROM group_types t
+                                   JOIN groups g ON g.project_id = t.project_id AND g.type_idx = t.idx
+                                    AND g.id = (ARRAY[e.group_0, e.group_1, e.group_2, e.group_3, e.group_4])[t.idx + 1]
+                                  WHERE t.project_id = e.project_id AND t.key IS NOT NULL AND g.key IS NOT NULL)) AS whole";
     let rows = events_of(client, project, set, after, limit, WHOLE).await?;
     Ok(rows
         .iter()
@@ -218,8 +224,31 @@ pub async fn event_rows(
         .collect())
 }
 
-/// Lignes d'événements d'une personne, pour [`feed`] et [`event_rows`] : uuid en texte, instant, uuid, puis `columns`, lues
-/// sur `events e`.
+/// Événements d'une personne lus pour dire ses groupes.
+const PERSON_SAMPLE: i64 = 5_000;
+
+/// Groupes où une personne a agi depuis `since`, d'après ses derniers événements : leur numéro, et sa dernière fois.
+pub async fn groups_of(
+    client: &impl GenericClient,
+    project: i64,
+    set: &ActorSet,
+    since: DateTime<Utc>,
+) -> Result<HashMap<i64, DateTime<Utc>>, AppError> {
+    const GROUPS: &str = "e.group_0, e.group_1, e.group_2, e.group_3, e.group_4";
+    let rows = events_of(client, project, set, None, PERSON_SAMPLE, GROUPS).await?;
+    let mut last = HashMap::new();
+    // Du plus récent au plus ancien : la première fois lue est la dernière.
+    let recent = rows.iter().map(|row| (row, row.get::<_, DateTime<Utc>>(1))).take_while(|(_, ts)| *ts >= since);
+    for (row, ts) in recent {
+        for group in (0..TYPES).filter_map(|place| row.get::<_, Option<i64>>(3 + place)) {
+            last.entry(group).or_insert(ts);
+        }
+    }
+    Ok(last)
+}
+
+/// Lignes d'événements d'une personne, pour [`feed`], [`event_rows`] et [`groups_of`] : uuid en texte, instant, uuid, puis
+/// `columns`, lues sur `events e`.
 async fn events_of(
     client: &impl GenericClient,
     project: i64,
@@ -285,4 +314,91 @@ pub async fn retention_activity(
         .iter()
         .map(|r| (r.get(0), r.get(1)))
         .collect())
+}
+
+/// Événements d'un groupe lus pour dire ce qu'il a fait dernièrement.
+const GROUP_SAMPLE: i64 = 20_000;
+
+/// Ce que dit l'activité récente d'un groupe : ses événements depuis `since`, les 20 000 derniers au plus.
+pub struct GroupActivity {
+    pub sessions: i64,
+    /// Personnes et visiteurs anonymes.
+    pub visitors: i64,
+    /// Personnes reconnues, avec leur dernier passage dans ce groupe, de la plus récente à la plus ancienne.
+    pub people: Vec<(i64, DateTime<Utc>)>,
+    /// Il en a eu davantage : ces nombres sont des minimums.
+    pub partial: bool,
+}
+
+/// Activité récente d'un groupe, `most` personnes au plus. `place` : celle de son type.
+pub async fn group_activity(
+    client: &impl GenericClient,
+    project: i64,
+    (place, group): (usize, i64),
+    since: DateTime<Utc>,
+    most: i64,
+) -> Result<GroupActivity, AppError> {
+    let row = client
+        .query_one(
+            &format!(
+                "WITH recent AS MATERIALIZED (
+                     SELECT e.session_id, e.ts FROM events e
+                      WHERE e.project_id = $1 AND e.group_{place} = $2 AND e.group_{place} IS NOT NULL AND e.ts >= $3
+                      ORDER BY e.ts DESC LIMIT {GROUP_SAMPLE}),
+                 visits AS MATERIALIZED (
+                     SELECT s.id, s.actor_id, r.last
+                       FROM (SELECT session_id, MAX(ts) AS last FROM recent WHERE session_id IS NOT NULL GROUP BY 1) r
+                       JOIN sessions s ON s.id = r.session_id AND s.project_id = $1 AND s.anchor_at >= $3 - interval '2 days'),
+                 people AS (
+                     SELECT p.id, MAX(v.last) AS last FROM visits v
+                       JOIN persons p ON p.project_id = $1 AND p.id = v.actor_id AND p.deleted_at IS NULL
+                      GROUP BY p.id ORDER BY last DESC, p.id LIMIT $4)
+                 SELECT (SELECT COUNT(*) FROM visits), (SELECT COUNT(DISTINCT actor_id) FROM visits),
+                        (SELECT COUNT(*) FROM recent) = {GROUP_SAMPLE},
+                        ARRAY(SELECT id FROM people ORDER BY last DESC, id),
+                        ARRAY(SELECT last FROM people ORDER BY last DESC, id)"
+            ),
+            &[&project, &group, &since, &most],
+        )
+        .await?;
+    let people = row.get::<_, Vec<i64>>(3).into_iter().zip(row.get::<_, Vec<DateTime<Utc>>>(4)).collect();
+    Ok(GroupActivity { sessions: row.get(0), visitors: row.get(1), partial: row.get(2), people })
+}
+
+/// Fil d'un groupe et qui a fait chaque événement, du plus récent au plus ancien, après `after`.
+pub async fn group_feed(
+    client: &impl GenericClient,
+    project: i64,
+    (place, group): (usize, i64),
+    after: Option<(DateTime<Utc>, String)>,
+    limit: i64,
+) -> Result<Vec<(FeedEvent, Option<i64>)>, AppError> {
+    let (before, last) = after.unzip();
+    let rows = client
+        .query(
+            &format!(
+                "SELECT f.uuid::text, f.ts, f.name, f.path, f.props, f.session_id, s.actor_id FROM (
+                 SELECT e.uuid, e.ts, e.name, e.path, e.props, e.session_id FROM events e
+                  WHERE e.project_id = $1 AND e.group_{place} = $2 AND e.group_{place} IS NOT NULL
+                    AND e.ts <= COALESCE($3::timestamptz, 'infinity'::timestamptz)
+                    AND ($3::timestamptz IS NULL OR e.ts < $3 OR e.uuid < $4::text::uuid)
+                  ORDER BY e.ts DESC, e.uuid DESC LIMIT $5) f
+                 LEFT JOIN sessions s ON s.id = f.session_id AND s.project_id = $1
+                 ORDER BY f.ts DESC, f.uuid DESC"
+            ),
+            &[&project, &group, &before, &last, &limit],
+        )
+        .await?;
+    let event = |row: &tokio_postgres::Row| {
+        let event = FeedEvent {
+            uuid: row.get(0),
+            ts: row.get(1),
+            name: row.get(2),
+            path: row.get(3),
+            props: row.get(4),
+            session_id: row.get(5),
+        };
+        (event, row.get(6))
+    };
+    Ok(rows.iter().map(event).collect())
 }

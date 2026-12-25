@@ -591,3 +591,75 @@ test('le référent choisi par le site remplace celui du navigateur, et une comm
   assert.deepEqual(open(['setReferrerUrl', 'https://demo.test/entree']), ['https://demo.test/entree']);
   assert.deepEqual(open(['setCustomUrl', 'https://'], ['commandeInconnue'], [function () { this.getVisitorId(); }]), ['https://autre.test/x']);
 });
+
+test('les groupes suivent chaque envoi, et ne s\'écrivent que pour un visiteur reconnu', async () => {
+  const page = load('https://stats.test/c.js', { attributes: { 'data-key': 'cle' } });
+  const { synalyse } = page.window;
+  synalyse('event', 'Avant');
+  synalyse('group', 'entreprise', 42, { name: 'Acme', postes: 3, liste: [1] });
+  synalyse('event', 'Après');
+  await settle();
+  assert.deepEqual(page.sent.map(({ body }) => [body.g, body.gs, body.e.map((one) => one.n ?? one.t)]), [
+    [undefined, undefined, ['pageview', 'Avant']], [{ entreprise: '42' }, { entreprise: { name: 'Acme', postes: 3 } }, ['Après']],
+  ], 'ce qui a eu lieu avant reste sans groupe');
+  assert.equal(page.stored.size, 0, 'un anonyme : rien au navigateur');
+
+  synalyse('identify', '7');
+  assert.equal(page.stored.get('synalyse_groups'), '{"entreprise":"42"}', 'le groupe déjà dit suit la connexion');
+  synalyse('group', 'club', 'judo');
+  synalyse('group', 'entreprise', '');
+  synalyse('event', 'Ensuite');
+  await settle();
+  assert.deepEqual(page.sent.at(-1).body.g, { club: 'judo' });
+  synalyse('identify', '8');
+  synalyse('event', 'Un autre');
+  await settle();
+  assert.equal(page.sent.at(-1).body.g, undefined, 'un autre utilisateur n\'hérite de rien');
+  synalyse('group', 'club', 'judo');
+  synalyse('consent', false);
+  assert.equal(page.stored.size, 0, 'l\'accord retiré les efface');
+});
+
+test('deux onglets ouverts sur deux entreprises ne se mélangent pas', async () => {
+  const page = load('https://stats.test/c.js', { attributes: { 'data-key': 'cle' } });
+  const { synalyse, dispatchEvent } = page.window;
+  // Ce que fait un autre onglet du même navigateur.
+  const elsewhere = (key, value) => {
+    if (value === null) page.stored.delete(key); else page.stored.set(key, value);
+    dispatchEvent({ type: 'storage', key, newValue: value });
+  };
+  const seen = async () => { synalyse('event', 'Suite'); await settle(); return page.sent.at(-1).body.g; };
+  synalyse('identify', '7');
+  synalyse('group', 'entreprise', 'acme');
+  elsewhere('synalyse_groups', '{"entreprise":"brio","club":"judo"}');
+  assert.deepEqual(await seen(), { entreprise: 'acme', club: 'judo' }, 'ce que la page a dit reste, le reste suit');
+  synalyse('group', 'club', null);
+  assert.equal(page.stored.get('synalyse_groups'), '{"entreprise":"brio"}', 'elle ne reprend pas ce que l\'autre a dit après elle');
+  elsewhere('synalyse_groups', '{"entreprise":"brio","club":"judo"}');
+  assert.deepEqual(await seen(), { entreprise: 'acme' }, 'un groupe quitté ne revient pas non plus');
+  synalyse('group', 'entreprise', 'acme');
+  assert.equal(JSON.parse(page.stored.get('synalyse_groups')).entreprise, 'acme', 'le dernier qui parle est cru');
+
+  elsewhere('synalyse_groups', null);
+  elsewhere('synalyse_id', 'u:8');
+  assert.equal(await seen(), undefined, 'un autre utilisateur n\'hérite de rien');
+  elsewhere('synalyse_groups', '{"club":"judo"}');
+  assert.deepEqual(await seen(), { club: 'judo' });
+  elsewhere('synalyse_groups', null);
+  elsewhere('synalyse_id', null);
+  assert.equal(await seen(), undefined);
+});
+
+test('des propriétés de groupe seules partent d\'elles-mêmes, et un nom impossible est ignoré', async () => {
+  const page = load('https://stats.test/c.js', { attributes: { 'data-key': 'cle' } });
+  await settle();
+  const { synalyse } = page.window;
+  for (const args of [[], [''], ['$interne', 'x'], ['club'], ['club', null]]) synalyse('group', ...args);
+  await settle();
+  assert.equal(page.sent.length, 1);
+  synalyse('group', '__proto__', 'x', { __proto__: { a: 1 } });
+  synalyse('group', 'club', 'judo', Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`p${i}`, i])));
+  await settle();
+  const said = page.sent.slice(1).map(({ body }) => [body.e.map((one) => one.t), Object.keys(body.gs?.club ?? {}).length]);
+  assert.deepEqual(said.filter(([, n]) => n), [[['person'], 30], [['person'], 10]], 'trente noms par envoi');
+});

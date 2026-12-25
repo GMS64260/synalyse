@@ -2,7 +2,7 @@
 
 Une personne est un visiteur que votre site sait reconnaître d'une visite à l'autre : un utilisateur connecté, que votre site nomme par `identify`, ou un visiteur qui a donné son accord, par `consent`. Les autres restent anonymes : leur empreinte change chaque nuit, et ils n'ont pas de fiche. Un site mesuré [sans bandeau](sans-bandeau.md) ne reconnaît personne : tout ce qui suit y est fermé, sauf l'effacement de ce qu'il gardait avant.
 
-La section **Utilisateurs** liste les personnes, de la plus récemment vue à la plus ancienne, et ouvre la fiche de chacune : ses propriétés, ses identifiants, ses visites, le fil de ses pages vues et de ses actions, ses enregistrements. Un utilisateur se cherche par son identifiant ; un visiteur sans nom, par le numéro que l'écran lui donne. Des [cohortes](cohortes.md) les réunissent d'après ce qu'elles font ou ce que porte leur fiche.
+La section **Utilisateurs** liste les personnes, de la plus récemment vue à la plus ancienne, et ouvre la fiche de chacune : ses propriétés, ses identifiants, ses visites, le fil de ses pages vues et de ses actions, ses enregistrements. Un utilisateur se cherche par son identifiant ; un visiteur sans nom, par le numéro que l'écran lui donne. Des [cohortes](cohortes.md) les réunissent d'après ce qu'elles font ou ce que porte leur fiche, et des [groupes](groupes.md) disent de quelle entreprise ou de quel club elles sont.
 
 ## Depuis votre site
 
@@ -14,7 +14,7 @@ synalyse('unset', 'offre');                   // en retire une, ou plusieurs : [
 synalyse('consent', true);                    // l'accord d'un visiteur ; false le retire
 ```
 
-`set`, `setOnce` et `unset` ne comptent ni page vue ni action, et ne font rien pour un visiteur anonyme. Celles données à `identify` partent une fois : avec la page vue si elle n'est pas encore partie, aussitôt sinon. Tout ce que la page demande dans un même instant part ensemble : le dernier changement d'une propriété l'emporte. Au-delà de vingt actions ou de 54 Ko, le tout part en plusieurs envois, qui peuvent arriver dans le désordre. Un objet qui a une méthode `toJSON` est lu par elle. Une valeur qui ne s'écrit pas en JSON est ignorée, sans les autres ; une action dont le nom commence par `$` aussi. Un texte est coupé à 1 024 caractères ; une action dont les propriétés dépassent encore 2 Kio, titre de la page compris, arrive sans elles.
+`set`, `setOnce` et `unset` ne comptent ni page vue ni action, et ne font rien pour un visiteur anonyme. Celles données à `identify` partent une fois : avec la page vue si elle n'est pas encore partie, aussitôt sinon. Tout ce que la page demande dans un même instant part ensemble : le dernier changement d'une propriété l'emporte. Au-delà de vingt actions ou de 48 Ko, le tout part en plusieurs envois, qui peuvent arriver dans le désordre. Un objet qui a une méthode `toJSON` est lu par elle. Une valeur qui ne s'écrit pas en JSON est ignorée, sans les autres ; une action dont le nom commence par `$` aussi. Un texte est coupé à 1 024 caractères ; une action dont les propriétés dépassent encore 2 Kio, titre de la page compris, arrive sans elles.
 
 Une propriété est un texte (1 024 caractères au plus), un nombre ou oui/non, sous un nom de 60 caractères au plus. Un envoi en porte trente au plus, et une fiche cent, en huit Kio. Au-delà, la fiche prend ce qui tient : d'abord les nouvelles valeurs de ce qu'elle avait déjà, puis les autres, par ordre de nom. Une adresse IP n'est jamais gardée.
 

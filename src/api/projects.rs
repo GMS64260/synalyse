@@ -677,6 +677,15 @@ pub struct ImportEvent<'a> {
     #[serde(default, borrow)]
     #[schema(value_type = Option<Object>)]
     traits: Option<&'a RawValue>,
+    /// Groupes de la personne au moment de l'événement : la clé de chacun, par type (`{"entreprise": "42"}`), cinq types au
+    /// plus par site.
+    #[serde(default, borrow)]
+    #[schema(value_type = Option<Object>)]
+    groups: Option<&'a RawValue>,
+    /// Propriétés à poser sur ces groupes, par type (`{"entreprise": {"offre": "pro"}}`).
+    #[serde(default, borrow)]
+    #[schema(value_type = Option<Object>)]
+    group_traits: Option<&'a RawValue>,
     #[serde(default)]
     ua: Option<String>,
     #[serde(default)]
@@ -998,6 +1007,7 @@ async fn import_inner(
         // le sont.
         let (traits, _) = raw_object(item.traits);
         let (p, props_dropped) = raw_object(item.p);
+        let groups = ingest::normalize::groups(&project, raw_object(item.groups).0, raw_object(item.group_traits).0);
         let ctx = ingest::normalize::import_context(
             project.clone(),
             ts,
@@ -1009,6 +1019,7 @@ async fn import_inner(
             item.lang.as_deref(),
             item.screen_w,
             item.country.as_deref().and_then(|code| Place::new(code, item.region.as_deref(), item.city.as_deref())),
+            groups,
         );
         let raw = RawEvent { t: item.t, n: item.n, u: item.u, r: item.r, ti: item.ti, p, o: item.o };
         let Some((mut event, cleaned_away)) = ingest::normalize::build_event_uncounted(&ctx, ts, raw) else {
@@ -1062,9 +1073,9 @@ async fn import_inner(
     if dropped > 0 {
         metrics::reject(metrics::Rejection::Properties, dropped);
     }
-    let rejected = total - written.events - written.duplicates;
-    Ok(Json(json!({ "accepted": written.events, "rejected": rejected, "duplicates": written.duplicates }))
-        .into_response())
+    let accepted = written.events + written.told;
+    let rejected = total - accepted - written.duplicates;
+    Ok(Json(json!({ "accepted": accepted, "rejected": rejected, "duplicates": written.duplicates })).into_response())
 }
 
 #[cfg(test)]

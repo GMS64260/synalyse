@@ -22,9 +22,9 @@ const UNITS = [['minute', 'minutes'], ['hour', 'heures'], ['day', 'jours']];
 const when = (instant) => seenAt.format(new Date(instant));
 const people = (n) => count(n, 'personne', 'personnes');
 
-/** Les deux vues de la section : les personnes une à une, et ce qui les réunit. */
-export const peopleTabs = (ctx, current) => h('nav', { class: 'tabs board-tabs', 'aria-label': 'Utilisateurs' }, [['personnes', 'Personnes'], ['cohortes', 'Cohortes']].map(([key, text]) => h('a', {
-  href: ctx.href({ vue: key === 'cohortes' ? key : null, c: null, v: null, q: null, edit: null, def: null }), 'aria-current': key === current ? 'page' : null, text,
+/** Les vues de la section : les personnes une à une, ce qui les réunit, et les groupes où elles sont. */
+export const peopleTabs = (ctx, current) => h('nav', { class: 'tabs board-tabs', 'aria-label': 'Utilisateurs' }, [['personnes', 'Personnes'], ['cohortes', 'Cohortes'], ['groupes', 'Groupes']].map(([key, text]) => h('a', {
+  href: ctx.href({ vue: key === 'personnes' ? null : key, c: null, g: null, type: null, v: null, q: null, edit: null, def: null }), 'aria-current': key === current ? 'page' : null, text,
 })));
 
 const at = (ctx, id, more = {}) => ctx.href({ vue: 'cohortes', c: id, q: null, edit: null, def: null, ...more });

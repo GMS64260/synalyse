@@ -7883,7 +7883,7 @@
           "analyses"
         ],
         "summary": "Propriétés connues du site",
-        "description": "Lues sur les 5 000 derniers événements ou les 5 000 dernières personnes : des suggestions, pas une mesure. Les propriétés des personnes demandent la portée `read_personal`. Fermé (403) pour un site mesuré sans bandeau.",
+        "description": "Lues sur les 5 000 derniers événements, personnes ou groupes : des suggestions, pas une mesure. Les propriétés des personnes et des groupes demandent la portée `read_personal`. Fermé (403) pour un site mesuré sans bandeau.",
         "operationId": "insights_properties",
         "parameters": [
           {
@@ -7899,7 +7899,7 @@
           {
             "name": "on",
             "in": "query",
-            "description": "`event` ou `person`.",
+            "description": "`event`, `person` ou `group`.",
             "required": true,
             "schema": {
               "type": "string"
@@ -7909,6 +7909,15 @@
             "name": "event",
             "in": "query",
             "description": "Seulement celles de cet événement.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "group",
+            "in": "query",
+            "description": "Avec `group` : la clé du type de groupe.",
             "required": false,
             "schema": {
               "type": "string"
@@ -8005,7 +8014,7 @@
           "analyses"
         ],
         "summary": "Valeurs connues d'une propriété",
-        "description": "Lues sur les 5 000 derniers événements, visites ou personnes. Les valeurs d'une propriété d'événement ou de personne, et les titres de page, demandent la portée `read_personal`. Fermé (403) pour un site mesuré sans bandeau.",
+        "description": "Lues sur les 5 000 derniers événements, visites, personnes ou groupes. Les valeurs d'une propriété d'événement, de personne ou de groupe, et les titres de page, demandent la portée `read_personal`. Fermé (403) pour un site mesuré sans bandeau.",
         "operationId": "insights_values",
         "parameters": [
           {
@@ -8021,7 +8030,7 @@
           {
             "name": "on",
             "in": "query",
-            "description": "`event`, `page`, `session` ou `person`.",
+            "description": "`event`, `page`, `session`, `person` ou `group`.",
             "required": true,
             "schema": {
               "type": "string"
@@ -8030,7 +8039,7 @@
           {
             "name": "key",
             "in": "query",
-            "description": "Propriété, ou trait de la page ou de la visite.",
+            "description": "Propriété, ou trait de la page ou de la visite. D'un groupe : `type:propriété`.",
             "required": true,
             "schema": {
               "type": "string"
@@ -13412,6 +13421,1006 @@
         ]
       }
     },
+    "/api/v1/projects/{project_id}/groups/types": {
+      "get": {
+        "tags": [
+          "groupes"
+        ],
+        "summary": "Types de groupes d'un site",
+        "description": "Ce que le site a envoyé avec `synalyse('group', type, clé)`, cinq types au plus.",
+        "operationId": "groups_types",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Les types, et combien de groupes chacun réunit.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GroupTypes"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Paramètre ou corps illisible (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "jeton": [
+              "read"
+            ]
+          },
+          {
+            "jeton": [
+              "read_personal"
+            ]
+          },
+          {
+            "jeton": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/groups/types/{type_key}": {
+      "delete": {
+        "tags": [
+          "groupes"
+        ],
+        "summary": "Retirer un type de groupe",
+        "description": "Efface toutes ses fiches et libère sa place, sans retour possible. Les visites restent ; une analyse qui le citait demande alors d'en choisir un autre. Si le site l'envoie encore, il se recrée, vide.",
+        "operationId": "groups_retire",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "type_key",
+            "in": "path",
+            "description": "Clé du type",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Les types qui restent.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GroupTypes"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Paramètre ou corps illisible (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Des visites de ce type s'écrivent au même moment : réessayer (`unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "jeton": [
+              "admin"
+            ]
+          }
+        ]
+      },
+      "patch": {
+        "tags": [
+          "groupes"
+        ],
+        "summary": "Nommer un type de groupe",
+        "description": "Le nom que montre l'interface. La clé, que le site envoie, ne change pas.",
+        "operationId": "groups_rename",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "type_key",
+            "in": "path",
+            "description": "Clé du type",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GroupTypeChanges"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Les types du site.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GroupTypes"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Paramètre ou corps illisible (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Corps reçu trop lentement (`request_timeout`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Corps trop gros (`payload_too_large`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Corps qui n'est pas du JSON (`unsupported_media_type`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Corps JSON de forme inattendue (`invalid_body`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "jeton": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/groups": {
+      "get": {
+        "tags": [
+          "groupes"
+        ],
+        "summary": "Lister les groupes d'un type",
+        "description": "Du plus récemment vu au plus ancien, par pages. Fermé (403) pour un site mesuré sans bandeau.",
+        "operationId": "groups_list",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "type",
+            "in": "query",
+            "description": "Clé du type de groupe.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Groupes par page, de 1 à 200 (50 par défaut).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Curseur rendu par la page précédente (`next_cursor`) ; absent pour la première.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Texte cherché dans la clé et le nom.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Une page de groupes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GroupList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Paramètre manquant ou curseur illisible (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "jeton": [
+              "read_personal"
+            ]
+          },
+          {
+            "jeton": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/groups/{group_id}": {
+      "get": {
+        "tags": [
+          "groupes"
+        ],
+        "summary": "Fiche d'un groupe",
+        "operationId": "groups_get",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "group_id",
+            "in": "path",
+            "description": "Identifiant interne du groupe, en texte",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Le groupe, ses propriétés et qui y est passé dernièrement.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GroupDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Paramètre ou corps illisible (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "jeton": [
+              "read_personal"
+            ]
+          },
+          {
+            "jeton": [
+              "admin"
+            ]
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "groupes"
+        ],
+        "summary": "Supprimer la fiche d'un groupe",
+        "description": "Sa clé et ses propriétés disparaissent, sans retour possible. Les visites restent et le groupe compte toujours dans les analyses, sans nom. Si le site l'envoie encore, une fiche vide se recrée.",
+        "operationId": "groups_delete",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "group_id",
+            "in": "path",
+            "description": "Identifiant interne du groupe, en texte",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Fiche supprimée.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GroupDeleted"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Paramètre ou corps illisible (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "jeton": [
+              "admin"
+            ]
+          }
+        ]
+      },
+      "patch": {
+        "tags": [
+          "groupes"
+        ],
+        "summary": "Corriger les propriétés d'un groupe",
+        "description": "Pose ou retire des propriétés, cent au plus et huit Kio. Le site peut les changer à son tour. Le journal garde les noms des propriétés changées, jamais leurs valeurs.",
+        "operationId": "groups_update",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "group_id",
+            "in": "path",
+            "description": "Identifiant interne du groupe, en texte",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PersonChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "La fiche après le changement.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GroupDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Propriété refusée, ou trop de propriétés (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Corps reçu trop lentement (`request_timeout`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Corps trop gros (`payload_too_large`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Corps qui n'est pas du JSON (`unsupported_media_type`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Corps JSON de forme inattendue (`invalid_body`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "La fiche change au même moment : réessayer (`unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "jeton": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/groups/{group_id}/events": {
+      "get": {
+        "tags": [
+          "groupes"
+        ],
+        "summary": "Fil d'un groupe",
+        "description": "Pages vues et événements faits dans ce groupe, du plus récent au plus ancien, par pages, avec la personne qui les a faits quand elle est reconnue.",
+        "operationId": "groups_events",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "group_id",
+            "in": "path",
+            "description": "Identifiant interne du groupe, en texte",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Événements par page, de 1 à 500 (100 par défaut).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Curseur rendu par la page précédente (`next_cursor`) ; absent pour la première.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Une page du fil.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GroupFeed"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Curseur illisible (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "jeton": [
+              "read_personal"
+            ]
+          },
+          {
+            "jeton": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
     "/api/v1/projects/{project_id}/recordings": {
       "get": {
         "tags": [
@@ -17175,6 +18184,272 @@
         },
         "additionalProperties": false
       },
+      "GroupBody": {
+        "type": "object",
+        "required": [
+          "id",
+          "key",
+          "name",
+          "last_seen",
+          "traits"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Identifiant interne, en texte : il dépasse la précision des nombres JavaScript."
+          },
+          "key": {
+            "type": "string",
+            "description": "Clé que le site lui donne."
+          },
+          "name": {
+            "type": "string",
+            "description": "Sa propriété `name`, ou à défaut sa clé."
+          },
+          "first_seen": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Son premier événement ; null tant que le site n'a fait que parler de lui."
+          },
+          "last_seen": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "traits": {
+            "type": "object",
+            "description": "Propriétés du groupe."
+          }
+        }
+      },
+      "GroupDeleted": {
+        "type": "object",
+        "required": [
+          "deleted"
+        ],
+        "properties": {
+          "deleted": {
+            "type": "string",
+            "description": "Identifiant du groupe supprimé, en texte."
+          }
+        }
+      },
+      "GroupDetail": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/GroupBody"
+          },
+          {
+            "type": "object",
+            "required": [
+              "type",
+              "recent"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "description": "Clé de son type."
+              },
+              "recent": {
+                "$ref": "#/components/schemas/GroupRecent",
+                "description": "Activité des quatre-vingt-dix derniers jours, lue sur ses 20 000 derniers événements au plus."
+              }
+            }
+          }
+        ]
+      },
+      "GroupFeed": {
+        "type": "object",
+        "description": "Fil d'un groupe.",
+        "required": [
+          "events"
+        ],
+        "properties": {
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GroupFeedEvent"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Curseur de la page suivante ; null à la dernière."
+          }
+        }
+      },
+      "GroupFeedEvent": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/FeedEvent"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "visitor": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Identifiant interne de la personne, en texte ; null pour un visiteur anonyme."
+              },
+              "user": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Son identifiant d'utilisateur, si elle est identifiée."
+              }
+            }
+          }
+        ]
+      },
+      "GroupList": {
+        "type": "object",
+        "required": [
+          "groups"
+        ],
+        "properties": {
+          "groups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GroupBody"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Curseur de la page suivante ; null à la dernière."
+          }
+        }
+      },
+      "GroupMember": {
+        "type": "object",
+        "description": "Une personne passée dans ce groupe.",
+        "required": [
+          "id",
+          "last_seen",
+          "traits"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Identifiant interne, en texte."
+          },
+          "user": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Identifiant d'utilisateur donné par le site, pour une personne identifiée."
+          },
+          "last_seen": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Son dernier événement dans ce groupe."
+          },
+          "traits": {
+            "type": "object",
+            "description": "Propriétés de la personne."
+          }
+        }
+      },
+      "GroupRecent": {
+        "type": "object",
+        "required": [
+          "sessions",
+          "visitors",
+          "partial",
+          "people"
+        ],
+        "properties": {
+          "sessions": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "visitors": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Personnes et visiteurs anonymes."
+          },
+          "partial": {
+            "type": "boolean",
+            "description": "Le groupe a eu plus d'événements que ceux qui sont lus : ces nombres sont des minimums."
+          },
+          "people": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GroupMember"
+            },
+            "description": "Cinquante personnes reconnues au plus, de la plus récemment vue à la plus ancienne."
+          }
+        }
+      },
+      "GroupType": {
+        "type": "object",
+        "required": [
+          "key",
+          "name"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "Clé que le site envoie."
+          },
+          "name": {
+            "type": "string",
+            "description": "Nom affiché ; vide : la clé."
+          },
+          "groups": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Combien de groupes de ce type ont une fiche ; null pour un site mesuré sans bandeau."
+          }
+        }
+      },
+      "GroupTypeChanges": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Soixante caractères au plus ; vide : sa clé sert de nom."
+          }
+        },
+        "additionalProperties": false
+      },
+      "GroupTypes": {
+        "type": "object",
+        "required": [
+          "types",
+          "most"
+        ],
+        "properties": {
+          "types": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GroupType"
+            },
+            "description": "Cinq au plus, dans l'ordre où le site les a envoyés."
+          },
+          "most": {
+            "type": "integer",
+            "description": "Combien le site peut en avoir.",
+            "minimum": 0
+          }
+        }
+      },
       "HistogramAnswer": {
         "type": "object",
         "required": [
@@ -17325,6 +18600,20 @@
               "null"
             ]
           },
+          "groups": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Groupes de la personne au moment de l'événement : la clé de chacun, par type (`{\"entreprise\": \"42\"}`), cinq types au\nplus par site."
+          },
+          "group_traits": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Propriétés à poser sur ces groupes, par type (`{\"entreprise\": {\"offre\": \"pro\"}}`)."
+          },
           "ua": {
             "type": [
               "string",
@@ -17432,7 +18721,7 @@
           "accepted": {
             "type": "integer",
             "format": "int64",
-            "description": "Événements écrits."
+            "description": "Événements écrits, et messages sur une personne ou ses groupes pris en compte."
           },
           "rejected": {
             "type": "integer",
@@ -17611,6 +18900,13 @@
           },
           "across": {
             "$ref": "#/components/schemas/FunnelAcross"
+          },
+          "group": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Type de groupe, par sa clé : suit alors des groupes de ce type au lieu de personnes (`across` : `visitor`), sur les seuls événements qui\nen ont un."
           },
           "order": {
             "$ref": "#/components/schemas/FunnelOrder"
@@ -18064,6 +19360,13 @@
           },
           "start": {
             "$ref": "#/components/schemas/RetentionStart"
+          },
+          "group": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Type de groupe, par sa clé : suit alors des groupes de ce type au lieu de personnes, sur les seuls événements qui\nen ont un."
           },
           "cumulative": {
             "type": "boolean",
@@ -19251,17 +20554,27 @@
             "items": {
               "$ref": "#/components/schemas/PersonBehind"
             },
-            "description": "De la plus récemment vue à la plus ancienne."
+            "description": "De la plus récemment vue à la plus ancienne ; vide quand ce nombre compte des groupes."
+          },
+          "groups": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/GroupBody"
+            },
+            "description": "Les groupes que compte ce nombre, du plus récemment vu au plus ancien ; null quand il compte des personnes."
           },
           "total": {
             "type": "integer",
             "format": "int64",
-            "description": "Personnes reconnues, sur toutes les pages."
+            "description": "Personnes reconnues, ou groupes, sur toutes les pages."
           },
           "anonymous": {
             "type": "integer",
             "format": "int64",
-            "description": "Visiteurs anonymes que compte aussi ce nombre, et personnes effacées depuis : ils ne se consultent pas un à un."
+            "description": "Visiteurs anonymes que compte aussi ce nombre, et personnes effacées depuis : ils ne se consultent pas un à un. Pour des\ngroupes : ceux dont la fiche a été supprimée."
           },
           "detailed_from": {
             "type": [
@@ -19770,7 +21083,8 @@
           "page",
           "session",
           "person",
-          "cohort"
+          "cohort",
+          "group"
         ]
       },
       "Realtime": {
@@ -20402,6 +21716,13 @@
                 "type": "null"
               }
             ]
+          },
+          "group": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Type de groupe, par sa clé : compte alors des groupes de ce type au lieu de personnes, sur les seuls événements qui en\nont un. Pour `visitors`, `per_visitor`, `active_7d` et `active_30d`, une assiduité ou un cycle de vie."
           },
           "filters": {
             "type": "array",
@@ -22160,6 +23481,7 @@
               "identifiers_count",
               "recordings",
               "cohorts",
+              "groups",
               "recent_sessions"
             ],
             "properties": {
@@ -22198,6 +23520,44 @@
                   }
                 },
                 "description": "Cohortes dont elle est, par nom."
+              },
+              "groups": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "description": "Un groupe où une personne a agi dernièrement.",
+                  "required": [
+                    "id",
+                    "type",
+                    "type_name",
+                    "name",
+                    "last_seen"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "description": "Identifiant interne, en texte."
+                    },
+                    "type": {
+                      "type": "string",
+                      "description": "Clé de son type."
+                    },
+                    "type_name": {
+                      "type": "string",
+                      "description": "Nom affiché de ce type, ou à défaut sa clé."
+                    },
+                    "name": {
+                      "type": "string",
+                      "description": "Sa propriété `name`, ou à défaut sa clé."
+                    },
+                    "last_seen": {
+                      "type": "string",
+                      "format": "date-time",
+                      "description": "Dernier événement de cette personne dans ce groupe."
+                    }
+                  }
+                },
+                "description": "Groupes où elle a agi depuis quatre-vingt-dix jours, du plus récent au plus ancien, vingt au plus."
               },
               "recent_sessions": {
                 "type": "array",
@@ -22408,6 +23768,10 @@
     {
       "name": "personnes",
       "description": "Visiteurs reconnus (consentement ou utilisateur identifié)."
+    },
+    {
+      "name": "groupes",
+      "description": "Entreprises, clubs ou équipes que le site donne à ses visites."
     },
     {
       "name": "cohortes",

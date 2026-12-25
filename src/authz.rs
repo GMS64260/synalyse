@@ -317,6 +317,8 @@ pub enum Resource<'a> {
     Dashboard(i64),
     Annotation(i64),
     Cohort(i64),
+    /// Groupe (une entreprise, un club…), par son numéro.
+    Group(i64),
     Share(i64),
     Token(i64),
     User(i64),
@@ -336,6 +338,7 @@ impl Resource<'_> {
             Self::Dashboard(id) => Some(("dashboard", id.to_string())),
             Self::Annotation(id) => Some(("annotation", id.to_string())),
             Self::Cohort(id) => Some(("cohort", id.to_string())),
+            Self::Group(id) => Some(("group", id.to_string())),
             Self::Share(id) => Some(("share", id.to_string())),
             Self::Token(id) => Some(("token", id.to_string())),
             Self::User(id) => Some(("user", id.to_string())),

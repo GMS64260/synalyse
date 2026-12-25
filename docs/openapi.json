@@ -4193,6 +4193,1236 @@
         ]
       }
     },
+    "/api/v1/projects/{project_id}/cohorts": {
+      "get": {
+        "tags": [
+          "cohortes"
+        ],
+        "summary": "Lister les cohortes",
+        "operationId": "cohorts_list",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cohortes du site, par nom.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CohortList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Paramètre ou corps illisible (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "jeton": [
+              "read_personal"
+            ]
+          },
+          {
+            "jeton": [
+              "admin"
+            ]
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "cohortes"
+        ],
+        "summary": "Créer une cohorte",
+        "description": "Avec `rules`, ses personnes se calculent en quelques secondes, puis chaque heure. Sans elles, c'est une liste. Demande aussi le droit de voir les personnes ; fermé sur un site mesuré sans bandeau (403).",
+        "operationId": "cohorts_create",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "period",
+            "in": "query",
+            "description": "Période, à la place de celle de la définition.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Preset"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Ou premier jour (AAAA-MM-JJ), dans le fuseau du projet, avec `to`.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Dernier jour, compris ; trois ans au plus après `from`.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "refresh",
+            "in": "query",
+            "description": "`true` : refait le calcul au lieu de rendre une réponse gardée (une minute, ou dix si la période est finie).",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "channel",
+            "in": "query",
+            "description": "Canal : 0 direct, 1 moteur de recherche, 2 réseau social, 3 site référent, 4 campagne, 5 assistant d'IA.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "device",
+            "in": "query",
+            "description": "Appareil : 0 inconnu, 1 ordinateur, 2 téléphone, 3 tablette.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "referrer",
+            "in": "query",
+            "description": "Hôte du site référent.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "utm_source",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "utm_medium",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "utm_campaign",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "browser",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "os",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "lang",
+            "in": "query",
+            "description": "Langue du navigateur.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "country",
+            "in": "query",
+            "description": "Code du pays, à deux lettres (`FR`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "region",
+            "in": "query",
+            "description": "Région, suivie du code de son pays (`Bretagne, FR`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "city",
+            "in": "query",
+            "description": "Ville, suivie du code de son pays (`Pau, FR`).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "entry",
+            "in": "query",
+            "description": "Chemin de la page d'entrée.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "exit",
+            "in": "query",
+            "description": "Chemin de la page de sortie.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "description": "Visites passées par ce chemin de page.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CohortDraft"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "La cohorte créée.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CohortDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Nom vide, règles invalides, ou trop de cohortes (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Corps reçu trop lentement (`request_timeout`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Corps trop gros (`payload_too_large`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Corps qui n'est pas du JSON (`unsupported_media_type`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Corps JSON de forme inattendue (`invalid_body`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Calcul des personnes d'une analyse trop lourd (`too_heavy`) ; trop de calculs à la fois, ou cohorte à copier qui se calcule encore (`unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "jeton": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/cohorts/preview": {
+      "post": {
+        "tags": [
+          "cohortes"
+        ],
+        "summary": "Essayer des règles",
+        "description": "Combien de personnes ces règles réunissent maintenant, et les dernières venues d'entre elles. Rien n'est enregistré.",
+        "operationId": "cohorts_preview",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CohortPreview"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Les dix dernières venues, et combien elles sont en tout.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PeopleBehind"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Règles invalides (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Corps reçu trop lentement (`request_timeout`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Corps trop gros (`payload_too_large`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Corps qui n'est pas du JSON (`unsupported_media_type`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Corps JSON de forme inattendue (`invalid_body`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Calcul trop lourd (`too_heavy`), ou trop de calculs à la fois (`unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "jeton": [
+              "read_personal"
+            ]
+          },
+          {
+            "jeton": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/cohorts/{cohort_id}": {
+      "get": {
+        "tags": [
+          "cohortes"
+        ],
+        "summary": "Lire une cohorte",
+        "description": "Ses personnes se lisent par `GET /projects/{project_id}/visitors?cohort=…`.",
+        "operationId": "cohorts_get",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "cohort_id",
+            "in": "path",
+            "description": "Identifiant de la cohorte",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "La cohorte, et ce qui s'en sert.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CohortDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Paramètre ou corps illisible (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "jeton": [
+              "read_personal"
+            ]
+          },
+          {
+            "jeton": [
+              "admin"
+            ]
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "cohortes"
+        ],
+        "summary": "Supprimer une cohorte",
+        "description": "Ses personnes ne changent pas. Une analyse qui la lisait demande alors d'en choisir une autre.",
+        "operationId": "cohorts_delete",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "cohort_id",
+            "in": "path",
+            "description": "Identifiant de la cohorte",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cohorte supprimée.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Deleted"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Paramètre ou corps illisible (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Une autre cohorte la cite (`conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "jeton": [
+              "admin"
+            ]
+          }
+        ]
+      },
+      "patch": {
+        "tags": [
+          "cohortes"
+        ],
+        "summary": "Modifier une cohorte",
+        "description": "Son nom, sa note ou ses règles. D'autres règles la recalculent ; d'ici là, elle garde ses personnes.",
+        "operationId": "cohorts_update",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "cohort_id",
+            "in": "path",
+            "description": "Identifiant de la cohorte",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CohortChanges"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "La cohorte modifiée.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CohortDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Nom vide ou règles invalides (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Corps reçu trop lentement (`request_timeout`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Règles écrites par une version plus récente de Synalyse (`conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Corps trop gros (`payload_too_large`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Corps qui n'est pas du JSON (`unsupported_media_type`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Corps JSON de forme inattendue (`invalid_body`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "jeton": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/cohorts/{cohort_id}/refresh": {
+      "post": {
+        "tags": [
+          "cohortes"
+        ],
+        "summary": "Recalculer une cohorte",
+        "description": "Le calcul passe devant les autres ; `pending` devient faux quand il a eu lieu.",
+        "operationId": "cohorts_refresh",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "cohort_id",
+            "in": "path",
+            "description": "Identifiant de la cohorte",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "La cohorte, en attente de son calcul.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CohortDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Paramètre ou corps illisible (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "jeton": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/cohorts/{cohort_id}/people": {
+      "post": {
+        "tags": [
+          "cohortes"
+        ],
+        "summary": "Ranger des personnes dans une liste",
+        "description": "Ajoute puis retire. Un identifiant ou un numéro sans fiche est compté dans `unknown`. Refusé pour une cohorte qui suit des règles. Corps d'un Mio au plus : au-delà, envoyez en plusieurs fois.",
+        "operationId": "cohorts_arrange",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Identifiant du projet",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "cohort_id",
+            "in": "path",
+            "description": "Identifiant de la cohorte",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CohortPeople"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Ce qui a changé.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CohortPeopleDone"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Pas une liste, personne à ranger, ou trop de monde (`bad_request`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Ni session ni jeton valide (`unauthorized`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission manquante : rôle ou portée du jeton (`forbidden`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Ressource inconnue ou hors de portée de l'appelant (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Corps reçu trop lentement (`request_timeout`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Corps de plus d'un Mio (`payload_too_large`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Corps qui n'est pas du JSON (`unsupported_media_type`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Corps JSON de forme inattendue (`invalid_body`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erreur interne, journalisée par le serveur (`internal`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "La liste se remplit encore, ou serveur saturé (`unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "jeton": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
     "/api/v1/projects/{project_id}/insights": {
       "get": {
         "tags": [
@@ -11169,6 +12399,16 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "cohort",
+            "in": "query",
+            "description": "Seulement les personnes de cette cohorte du site ; `total` et `users` ne comptent alors qu'elles.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
           }
         ],
         "responses": {
@@ -13535,6 +14775,811 @@
             "description": "Visiteurs revenus, période après période ; la première vaut `size`."
           }
         }
+      },
+      "CohortBody": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "note",
+          "kind",
+          "people",
+          "pending",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "name": {
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`rules` : ses personnes suivent ses règles. `list` : elles n'y entrent et n'en sortent qu'à la main."
+          },
+          "rules": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CohortRules",
+                "description": "Null pour une liste, ou pour des règles écrites par une version plus récente de Synalyse."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "people": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Combien de personnes elle réunissait au dernier calcul."
+          },
+          "computed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Instant de ce calcul ; null tant qu'il n'a pas eu lieu."
+          },
+          "pending": {
+            "type": "boolean",
+            "description": "Un calcul est demandé : il aboutit d'ordinaire en quelques secondes."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pourquoi le dernier calcul n'a pas abouti. Elle garde alors les personnes du précédent."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "CohortChanges": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Absent : inchangé."
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rules": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CohortRules",
+                "description": "Refusées pour une liste."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "CohortDetail": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/CohortBody"
+          },
+          {
+            "type": "object",
+            "required": [
+              "used_by"
+            ],
+            "properties": {
+              "used_by": {
+                "$ref": "#/components/schemas/CohortUses",
+                "description": "Ce qui s'en sert."
+              }
+            }
+          }
+        ]
+      },
+      "CohortDraft": {
+        "type": "object",
+        "description": "Cohorte à créer : des règles, une liste de personnes, ou une copie.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Cent caractères au plus."
+          },
+          "note": {
+            "type": "string",
+            "description": "Cinq cents caractères au plus."
+          },
+          "rules": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CohortRules",
+                "description": "Absent : une liste, qui prend ses personnes de `from`, ou commence vide."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "from": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CohortSource"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "CohortEvery": {
+        "type": "string",
+        "enum": [
+          "day",
+          "week",
+          "month"
+        ]
+      },
+      "CohortList": {
+        "type": "object",
+        "required": [
+          "cohorts"
+        ],
+        "properties": {
+          "cohorts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CohortBody"
+            }
+          }
+        }
+      },
+      "CohortName": {
+        "type": "object",
+        "required": [
+          "id",
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "CohortPeople": {
+        "type": "object",
+        "description": "Personnes à ranger dans une liste ou à en retirer, dix mille au plus en tout.",
+        "properties": {
+          "add": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Numéros de fiches, en texte."
+          },
+          "add_users": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Identifiants que le site donne à ses utilisateurs."
+          },
+          "remove": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Numéros de fiches, en texte."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CohortPeopleDone": {
+        "type": "object",
+        "required": [
+          "added",
+          "removed",
+          "unknown",
+          "people"
+        ],
+        "properties": {
+          "added": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "removed": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "unknown": {
+            "type": "integer",
+            "description": "Identifiants ou numéros sans fiche sur ce site.",
+            "minimum": 0
+          },
+          "people": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Personnes de la liste, désormais."
+          }
+        }
+      },
+      "CohortPreview": {
+        "type": "object",
+        "required": [
+          "rules"
+        ],
+        "properties": {
+          "rules": {
+            "$ref": "#/components/schemas/CohortRules"
+          }
+        },
+        "additionalProperties": false
+      },
+      "CohortRule": {
+        "oneOf": [
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CohortRulePerson"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "person"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CohortRuleMember"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "cohort"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CohortRuleDid"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "did"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CohortRuleFirst"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "first"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CohortRuleStopped"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "stopped"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CohortRuleResumed"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "resumed"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CohortRuleRegular"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "regular"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CohortRuleThen"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "then"
+                    ]
+                  }
+                }
+              }
+            ]
+          }
+        ],
+        "description": "Une règle ; `kind` dit laquelle. `not` la retourne : qui ne la remplit pas. Les jours sont ceux du site, celui du calcul\ncompris. Ce qui a été fait se cherche dans le détail que le site garde encore."
+      },
+      "CohortRuleDid": {
+        "type": "object",
+        "description": "L'avoir fait, un certain nombre de fois.",
+        "required": [
+          "what"
+        ],
+        "properties": {
+          "what": {
+            "$ref": "#/components/schemas/Series",
+            "description": "Des événements, une page ou un objectif, avec leurs conditions. Rien de tout cela : des visites."
+          },
+          "times": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CohortTimes",
+                "description": "Absent : au moins une fois."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "when": {
+            "$ref": "#/components/schemas/CohortWhen"
+          },
+          "not": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "CohortRuleFirst": {
+        "type": "object",
+        "description": "L'avoir fait pour la toute première fois pendant ce temps.",
+        "required": [
+          "what",
+          "when"
+        ],
+        "properties": {
+          "what": {
+            "$ref": "#/components/schemas/Series",
+            "description": "Rien de choisi : la première visite."
+          },
+          "when": {
+            "$ref": "#/components/schemas/CohortWhen"
+          },
+          "not": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "CohortRuleGroup": {
+        "type": "object",
+        "required": [
+          "rules"
+        ],
+        "properties": {
+          "match": {
+            "$ref": "#/components/schemas/Matching"
+          },
+          "rules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CohortRule"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "CohortRuleMember": {
+        "type": "object",
+        "description": "Être dans une autre cohorte du site. Trois cohortes au plus se citent l'une l'autre, sans tourner en rond.",
+        "required": [
+          "cohort"
+        ],
+        "properties": {
+          "cohort": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "not": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "CohortRulePerson": {
+        "type": "object",
+        "description": "Une propriété de la fiche.",
+        "required": [
+          "filter"
+        ],
+        "properties": {
+          "filter": {
+            "$ref": "#/components/schemas/Condition",
+            "description": "Condition sur une propriété de personne (`on` : `person`)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CohortRuleRegular": {
+        "type": "object",
+        "description": "L'avoir fait pendant au moins `least` des `of` derniers jours, semaines ou mois.",
+        "required": [
+          "what",
+          "least",
+          "of",
+          "unit"
+        ],
+        "properties": {
+          "what": {
+            "$ref": "#/components/schemas/Series"
+          },
+          "least": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "of": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "unit": {
+            "$ref": "#/components/schemas/CohortEvery"
+          },
+          "times": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Fois par jour, semaine ou mois pour qu'il compte ; absent : une.",
+            "minimum": 0
+          },
+          "not": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "CohortRuleResumed": {
+        "type": "object",
+        "description": "L'avoir refait dans les `days` derniers jours, après plus de `gap` jours sans.",
+        "required": [
+          "what",
+          "days",
+          "gap"
+        ],
+        "properties": {
+          "what": {
+            "$ref": "#/components/schemas/Series"
+          },
+          "days": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "gap": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "not": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "CohortRuleStopped": {
+        "type": "object",
+        "description": "L'avoir fait, puis plus depuis `days` jours.",
+        "required": [
+          "what",
+          "days"
+        ],
+        "properties": {
+          "what": {
+            "$ref": "#/components/schemas/Series"
+          },
+          "days": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "before": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "L'avoir fait dans les `before` jours d'avant ceux-là. Absent : n'importe quand avant.",
+            "minimum": 0
+          },
+          "not": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "CohortRuleThen": {
+        "type": "object",
+        "description": "Avoir fait l'un, puis l'autre dans le délai.",
+        "required": [
+          "what",
+          "next",
+          "within"
+        ],
+        "properties": {
+          "what": {
+            "$ref": "#/components/schemas/Series"
+          },
+          "next": {
+            "$ref": "#/components/schemas/Series"
+          },
+          "within": {
+            "$ref": "#/components/schemas/FunnelWindow"
+          },
+          "when": {
+            "$ref": "#/components/schemas/CohortWhen"
+          },
+          "not": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "CohortRules": {
+        "type": "object",
+        "description": "Règles d'une cohorte, en groupes : `(a et b) ou (c)`.",
+        "required": [
+          "groups"
+        ],
+        "properties": {
+          "match": {
+            "$ref": "#/components/schemas/Matching"
+          },
+          "groups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CohortRuleGroup"
+            },
+            "description": "Vingt règles au plus, tous groupes réunis."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CohortSource": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Les personnes derrière un nombre d'une analyse, cent mille au plus.",
+            "required": [
+              "insight"
+            ],
+            "properties": {
+              "insight": {
+                "$ref": "#/components/schemas/Behind",
+                "description": "Les personnes derrière un nombre d'une analyse, cent mille au plus."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Celles d'une autre cohorte du site, telles qu'elles sont.",
+            "required": [
+              "cohort"
+            ],
+            "properties": {
+              "cohort": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Celles d'une autre cohorte du site, telles qu'elles sont."
+              }
+            }
+          }
+        ],
+        "description": "D'où une liste prend ses personnes."
+      },
+      "CohortTimes": {
+        "type": "object",
+        "required": [
+          "op",
+          "n"
+        ],
+        "properties": {
+          "op": {
+            "$ref": "#/components/schemas/CohortTimesOp"
+          },
+          "n": {
+            "type": "integer",
+            "format": "int32",
+            "description": "De 1 à 10 000.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "CohortTimesOp": {
+        "type": "string",
+        "enum": [
+          "at_least",
+          "at_most",
+          "exactly"
+        ]
+      },
+      "CohortUses": {
+        "type": "object",
+        "required": [
+          "cohorts",
+          "insights",
+          "dashboards"
+        ],
+        "properties": {
+          "cohorts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CohortName"
+            },
+            "description": "Cohortes dont une règle la cite."
+          },
+          "insights": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Analyses enregistrées du site qui la lisent."
+          },
+          "dashboards": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Tableaux de bord du site dont une condition la lit."
+          }
+        }
+      },
+      "CohortWhen": {
+        "type": "object",
+        "description": "Quand : les `days` derniers jours, ou de `from` à `to` compris. Vide : depuis toujours.",
+        "properties": {
+          "days": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "De 1 à 1096.",
+            "minimum": 0
+          },
+          "from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date"
+          },
+          "to": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date",
+            "description": "Absent : jusqu'à aujourd'hui."
+          }
+        },
+        "additionalProperties": false
       },
       "Compare": {
         "type": "string",
@@ -17724,7 +19769,8 @@
           "event",
           "page",
           "session",
-          "person"
+          "person",
+          "cohort"
         ]
       },
       "Realtime": {
@@ -18869,6 +20915,22 @@
           }
         }
       },
+      "SharedCohort": {
+        "type": "object",
+        "required": [
+          "id",
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
       "SharedGoal": {
         "type": "object",
         "required": [
@@ -18914,6 +20976,7 @@
           "name",
           "query",
           "goals",
+          "cohorts",
           "filtered",
           "partial",
           "skips"
@@ -18939,6 +21002,13 @@
               "$ref": "#/components/schemas/SharedGoal"
             },
             "description": "Objectifs que ses séries comptent."
+          },
+          "cohorts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SharedCohort"
+            },
+            "description": "Cohortes par lesquelles elle se répartit."
           },
           "filtered": {
             "type": "boolean",
@@ -20089,6 +22159,7 @@
               "identifiers",
               "identifiers_count",
               "recordings",
+              "cohorts",
               "recent_sessions"
             ],
             "properties": {
@@ -20107,6 +22178,26 @@
               "recordings": {
                 "type": "integer",
                 "format": "int64"
+              },
+              "cohorts": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "name"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "integer",
+                      "format": "int64"
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "Cohortes dont elle est, par nom."
               },
               "recent_sessions": {
                 "type": "array",
@@ -20317,6 +22408,10 @@
     {
       "name": "personnes",
       "description": "Visiteurs reconnus (consentement ou utilisateur identifié)."
+    },
+    {
+      "name": "cohortes",
+      "description": "Personnes réunies par des règles, ou rangées dans une liste."
     },
     {
       "name": "enregistrements",

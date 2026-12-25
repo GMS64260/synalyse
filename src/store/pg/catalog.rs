@@ -120,7 +120,7 @@ pub async fn properties(
     let from = match on {
         On::Event => recent(&mut sql, scope, event, "e.props AS props", now),
         On::Person => people(&mut sql, scope, "q.properties AS props"),
-        On::Page | On::Session => {
+        On::Page | On::Session | On::Cohort => {
             return Err(AppError::bad("Seuls les événements et les personnes ont des propriétés."));
         }
     };
@@ -161,6 +161,7 @@ pub async fn values(
             let key = sql.bind(property.key.clone());
             people(&mut sql, scope, &format!("q.properties->>{key}::text AS value"))
         }
+        On::Cohort => return Err(AppError::bad("Une personne est dans une cohorte (`in`), ou n'y est pas (`out`).")),
         On::Event => {
             let key = sql.bind(property.key.clone());
             recent(&mut sql, scope, event, &format!("e.props->>{key}::text AS value"), now)

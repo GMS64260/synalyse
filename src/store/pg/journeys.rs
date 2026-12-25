@@ -510,7 +510,7 @@ fn score(funnel: &Funnel, every: i32) -> String {
         // Une page a toujours une adresse, pas toujours un titre.
         On::Page => funnel.attribution == Attribution::First && one.key != "title",
         On::Session => funnel.across == Across::Visit,
-        On::Person => true,
+        On::Person | On::Cohort => true,
     });
     let at = funnel.at.as_ref().and_then(|at| funnel.series.iter().position(|one| one.id == *at));
     let steps = match funnel.attribution {

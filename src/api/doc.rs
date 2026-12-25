@@ -89,6 +89,14 @@ pub const PREFIX: &str = "/api/v1";
         super::goals::report,
         super::goals::update,
         super::goals::delete,
+        super::cohorts::list,
+        super::cohorts::create,
+        super::cohorts::preview,
+        super::cohorts::get,
+        super::cohorts::update,
+        super::cohorts::delete,
+        super::cohorts::refresh,
+        super::cohorts::arrange,
         super::insights::list,
         super::insights::create,
         super::insights::get,
@@ -160,6 +168,7 @@ pub const PREFIX: &str = "/api/v1";
         (name = "partage", description = "Liens qui montrent un tableau ou une analyse sans compte."),
         (name = "analyse produit", description = "Entonnoirs, parcours et rétention."),
         (name = "personnes", description = "Visiteurs reconnus (consentement ou utilisateur identifié)."),
+        (name = "cohortes", description = "Personnes réunies par des règles, ou rangées dans une liste."),
         (name = "enregistrements", description = "Enregistrements de session."),
         (name = "description", description = "Cette description OpenAPI."),
     ),
@@ -889,6 +898,9 @@ pub struct VisitorDetail {
     /// Combien elle en a en tout.
     identifiers_count: i64,
     recordings: i64,
+    /// Cohortes dont elle est, par nom.
+    #[schema(inline)]
+    cohorts: Vec<super::cohorts::CohortName>,
     recent_sessions: Vec<RecentSession>,
 }
 

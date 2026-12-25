@@ -12,7 +12,7 @@ import { FORMS, formPoint, formed, rangeName, spreads } from './formes.js';
 import { contrastDialog } from './contraste.js';
 import { ANY_ORDER, BINS, KIND_NAMES, bareFunnel, binnable, blankStage, fewestSteps, mappable, showsPlaces, stageQuery, LETTERS, NUMBERS, attributionOf, blankCondition, blankSeries, blankStep, canonical, draftOf, marksOf, onProperty, proposed, queryOf, titleOf, usualWindow, wavers } from './definition.js';
 import { entry, menu } from './dialogue.js';
-import { SESSION_KEYS, catalogue, conditionFields, formFields, suggestions } from './fields.js';
+import { SESSION_KEYS, catalogue, conditionFields, formFields, nameCited, suggestions, targetFields as targets } from './fields.js';
 import { saveImage } from './image.js';
 import { FILTER_NAMES, INTERVALS, PERIODS } from './labels.js';
 import { shareDialog } from './liens.js';
@@ -22,7 +22,7 @@ import { noteBook, noteLinks, readNotes } from './notes.js';
 import { nodeDialog, nodePoint, pathsPoint, stepOf, wayTo } from './parcours.js';
 import { peopleDialog } from './personnes.js';
 import { USUAL_STEPS, retentionPoint, returns } from './retention.js';
-import { api, count, cut, dateRange, daysBetween, download, fileName, fr, h, nf, packed, todayIn, typedDates, unpacked } from './ui.js';
+import { api, count, cut, dateRange, daysBetween, download, fileName, fr, h, keepingPlace, nf, packed, todayIn, typedDates, unpacked } from './ui.js';
 
 const KINDS = [['trends', 'Tendances : un chiffre qui évolue'], ['stickiness', 'Assiduité : combien de fois chacun est venu'], ['lifecycle', 'Cycle de vie : qui arrive, qui part'], ['funnel', 'Entonnoir : où l’on s’arrête en chemin'], ['retention', 'Rétention : qui revient après une première fois'], ['paths', 'Parcours : par où l’on passe']];
 const TARGETS = [['site', 'Tout le site'], ['page', 'Une page'], ['event', 'Un événement'], ['goal', 'Un objectif']];
@@ -118,6 +118,8 @@ export async function renderAnalyses(ctx, access, kind = null) {
     try { draft = draftOf(def ? unpacked(def) : saved.query); } catch { draft = null; }
     if (draft) draft = setAside(draft);
     if (!draft || !KIND_NAMES[draft.kind] || (draft.kind !== 'paths' && !draft.series.length)) return body.replaceChildren(blank(ctx, kind, 'Ce lien est incomplet', 'Une partie de l’adresse manque. Demandez-la de nouveau, ou recommencez ici.'));
+    await nameCited(root, draft);
+    if (ctx.stale()) return;
     editor(ctx, body, { draft, saved, goals, access, exempt: project.exempt_mode, words, only: kind });
   } catch (error) {
     if (ctx.stale()) return;
@@ -299,16 +301,7 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
 
   /** Redessine les réglages sans perdre la place du clavier : chaque champ a un nom, et le garde, curseur compris. */
   function redraw(focus = null) {
-    const before = document.activeElement;
-    const held = focus ?? (body.contains(before) ? before.getAttribute('name') : null);
-    const caret = !focus && before.type === 'text' ? [before.selectionStart, before.selectionEnd] : null;
-    drawControls();
-    drawSettings();
-    if (answer) followAnswer(shownView());
-    const after = held ? body.querySelector(`[name="${CSS.escape(held)}"]`) : null;
-    if (!after || after === before) return;
-    after.focus();
-    if (caret && after.type === 'text') after.setSelectionRange(...caret);
+    keepingPlace(body, () => { drawControls(); drawSettings(); if (answer) followAnswer(shownView()); }, focus);
   }
 
   // ——— Calcul ———
@@ -500,7 +493,7 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
       return menu('Parcours', `Parcours autour de l’étape ${rank + 1}`, () => open.map(([side, text]) => h('a', { href: wayLink(steps[rank], side), text })), { name: `parcours.${rank}` });
     };
     /** Les personnes derrière un nombre de cette réponse. */
-    const crowd = seesPeople ? (point) => peopleDialog(ctx, view, queryOf(source).query, point, fileName(name.trim() || titleOf(source, goals)) || 'analyse') : null;
+    const crowd = seesPeople ? (point) => peopleDialog(ctx, view, queryOf(source).query, point, { file: fileName(name.trim() || titleOf(source, goals)) || 'analyse', keep: canWrite }) : null;
     /** Ce qui distingue ceux qui vont au bout de cet entonnoir. */
     const contrast = view.funnel && !exempt && view.funnel.whole.reached[0] ? () => contrastDialog(ctx, queryOf(source).query, { unit: view.funnel.unit, people: seesPeople, events: known.events, split: (one) => { draft.by = [one]; draft.limit ||= 5; open = true; touched('par.0', { shape: true, focus: 'par.0' }); } }) : null;
     /** Le nombre que montre ce point du graphique. */
@@ -669,24 +662,13 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
   const conditionCount = () => [...draft.groups, ...draft.series, ...draft.exclude].reduce((n, one) => n + one.filters.length, 0);
   const matching = (field, owner, about) => pick(field, 'Retenir', [['all', 'toutes ces conditions'], ['any', 'au moins une de ces conditions']], owner.match, (value) => { owner.match = value; }, { about });
 
-  /** Ce que vise une série, une étape ou une exclusion : son type, puis la page, les événements ou l'objectif. */
-  function targetFields(one, at, about, targets, label = 'Que mesurer') {
-    const goalChoices = [['', goals.length ? 'Choisir…' : 'Aucun objectif sur ce site'], ...goals.map((goal) => [goal.id, goal.name])];
-    if (one.goal && !goals.some((goal) => String(goal.id) === one.goal)) goalChoices.push([one.goal, 'Objectif supprimé']);
-    return [
-      pick(`${at}.quoi`, label, targets, one.what, (value) => {
-        // Un événement se compte d'abord par fois ; passer dessus sans s'y arrêter ne change pas ce qu'on comptait.
-        if (value === 'event' && one.math === 'sessions') Object.assign(one, { math: 'total', lent: true });
-        else if (one.lent) Object.assign(one, { math: 'sessions', lent: false });
-        one.what = value;
-      }, { about }),
-      one.what === 'page' ? type(`${at}.page`, 'Page', one.page, (value) => { one.page = value.trim(); }, { about, placeholder: '/contact…', list: suggest('pages', known.pages), inputmode: 'url', maxlength: 1024 }) : null,
-      one.what === 'event' ? h('div', { class: 'setting' }, h('span', { text: 'Événement' }), several(`${at}.evenement`, one.events, (name_, value, set) => type(name_, 'Événement', value, set, {
-        about, bare: true, placeholder: 'Nom de l’événement…', maxlength: 200, list: suggest('events', known.events, (event) => (event === '$pageview' ? 'Page vue' : null)),
-      }), { about, most: exempt ? 1 : LIMITS.values })) : null,
-      one.what === 'goal' ? pick(`${at}.objectif`, 'Objectif', goalChoices, one.goal, (value) => { one.goal = value; }, { about }) : null,
-    ];
-  }
+  /** Ce que vise une série, une étape ou une exclusion. */
+  const targetFields = (one, at, about, choices, label = 'Que mesurer') => targets(form, { known, suggest, goals }, one, { at, about, targets: choices, label, most: exempt ? 1 : LIMITS.values, choose: (value) => {
+    // Un événement se compte d'abord par fois ; passer dessus sans s'y arrêter ne change pas ce qu'on comptait.
+    if (value === 'event' && one.math === 'sessions') Object.assign(one, { math: 'total', lent: true });
+    else if (one.lent) Object.assign(one, { math: 'sessions', lent: false });
+    one.what = value;
+  } });
 
   function seriesBlock(one, i) {
     const about = draft.series.length > 1 && !formed(draft) ? `, série ${one.id}` : '';
@@ -1164,7 +1146,7 @@ function editor(ctx, body, { draft, saved, goals, access, exempt, words, only = 
     if (held) (actions.querySelector(`[name="${held}"]`) ?? actions.querySelector('[name="modifier"]')).focus();
   }
 
-  const loaded = Promise.all(['event', 'person'].map((on) => known.properties(on).then((list) => { properties[on] = list; }))).then(() => {
+  const loaded = Promise.all(['event', 'person', 'cohort'].map((on) => known.properties(on).then((list) => { properties[on] = list; }))).then(() => {
     if (!ctx.stale() && open && !exempt) redraw();
   });
   drawControls();

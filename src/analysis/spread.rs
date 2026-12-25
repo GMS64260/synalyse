@@ -79,7 +79,7 @@ impl Spread {
     }
 
     pub fn average(&self) -> Option<f64> {
-        (self.count > 0).then(|| self.sum / self.count as f64)
+        (self.count > 0).then_some(self.sum / self.count as f64)
     }
 
     /// Les durées, de la plus courte à la plus longue, et combien de fois chacune.

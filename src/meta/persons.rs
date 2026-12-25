@@ -437,17 +437,27 @@ pub struct Search {
     pub number: Option<String>,
 }
 
+/// Ce que garde la liste.
+#[derive(Debug, Clone, Default)]
+pub struct Only {
+    /// Seulement les utilisateurs identifiés.
+    pub users: bool,
+    pub search: Option<Search>,
+    /// Seulement les personnes de cette cohorte.
+    pub cohort: Option<i64>,
+}
+
 /// Personnes du projet, de la plus récemment vue à la plus ancienne, après `after` (dernière vue
 /// et identifiant de la dernière ligne de la page précédente) s'il est donné.
 pub async fn list(
     client: &impl GenericClient,
     project: i64,
     after: Option<(DateTime<Utc>, i64)>,
-    users_only: bool,
-    search: Option<&Search>,
+    only: &Only,
     limit: i64,
 ) -> Result<Vec<Person>, AppError> {
     let (at, id) = after.unzip();
+    let search = only.search.as_ref();
     let user = search.map(|search| search.user.as_str());
     let number = search.and_then(|search| search.number.as_deref()).map(|digits| format!("%{digits}"));
     Ok(client
@@ -460,9 +470,11 @@ pub async fn list(
                     AND ($4::text IS NULL OR p.id::text LIKE $7::text OR (p.is_identified AND EXISTS (
                          SELECT 1 FROM person_distinct_ids m WHERE m.project_id = p.project_id AND m.person_id = p.id
                             AND m.distinct_id ILIKE $4)))
+                    AND ($8::int8 IS NULL OR EXISTS (
+                         SELECT 1 FROM cohort_people c WHERE c.cohort_id = $8 AND c.person_id = p.id))
                   ORDER BY p.last_seen DESC, p.id LIMIT $5"
             ),
-            &[&project, &at, &users_only, &user, &limit, &id, &number],
+            &[&project, &at, &only.users, &user, &limit, &id, &number, &only.cohort],
         )
         .await?
         .iter()
@@ -470,13 +482,28 @@ pub async fn list(
         .collect())
 }
 
-/// Nombre de personnes et de personnes identifiées du projet.
-pub async fn totals(client: &impl GenericClient, project: i64) -> Result<(i64, i64), AppError> {
+/// Numéros des fiches qui existent parmi celles-ci.
+pub async fn present(client: &impl GenericClient, project: i64, ids: &[i64]) -> Result<Vec<i64>, AppError> {
+    let text = "SELECT id FROM persons WHERE project_id = $1 AND id = ANY($2) AND deleted_at IS NULL";
+    Ok(client.query(text, &[&project, &ids]).await?.iter().map(|row| row.get(0)).collect())
+}
+
+/// Numéros des fiches de ces utilisateurs, un par identifiant connu ; deux identifiants peuvent mener à la même.
+pub async fn users(client: &impl GenericClient, project: i64, distinct: &[String]) -> Result<Vec<i64>, AppError> {
+    let text = "SELECT m.person_id FROM person_distinct_ids m
+                  JOIN persons p ON p.project_id = m.project_id AND p.id = m.person_id AND p.deleted_at IS NULL
+                 WHERE m.project_id = $1 AND m.distinct_id = ANY($2) AND NOT m.joined";
+    Ok(client.query(text, &[&project, &distinct]).await?.iter().map(|row| row.get(0)).collect())
+}
+
+/// Nombre de personnes et de personnes identifiées du projet, ou d'une de ses cohortes.
+pub async fn totals(client: &impl GenericClient, project: i64, cohort: Option<i64>) -> Result<(i64, i64), AppError> {
     let row = client
         .query_one(
-            "SELECT COUNT(*), COUNT(*) FILTER (WHERE is_identified) FROM persons
-              WHERE project_id = $1 AND deleted_at IS NULL",
-            &[&project],
+            "SELECT COUNT(*), COUNT(*) FILTER (WHERE p.is_identified) FROM persons p
+              WHERE p.project_id = $1 AND p.deleted_at IS NULL
+                AND ($2::int8 IS NULL OR p.id IN (SELECT c.person_id FROM cohort_people c WHERE c.cohort_id = $2))",
+            &[&project, &cohort],
         )
         .await?;
     Ok((row.get(0), row.get(1)))

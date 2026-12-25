@@ -1,10 +1,10 @@
 // Ce qui distingue ceux qui vont au bout d'un entonnoir de ceux qui s'arrêtent en chemin : la fenêtre qui le dit
 // (docs/analyses.md). Le serveur ne rend que les écarts que le hasard ne donnerait pas ; ici, on les met en phrases.
 
-import { propertyName } from './answer.js';
+import { propertyName, propertyWord } from './answer.js';
 import { placesFrom } from './carte.js';
 import { dialog } from './dialogue.js';
-import { displayLabel, eventLabel } from './labels.js';
+import { eventLabel, valueLabel } from './labels.js';
 import { api, count, fr, h, nf, share } from './ui.js';
 
 /** Écarts montrés d'un coup. */
@@ -18,7 +18,7 @@ const COMPARED = { actions: ['page ou événement comparé', 'pages et événeme
 export function traitName({ on, key, value }) {
   if (on === 'page') return `Ont vu ${value}`;
   if (on === 'event') return `Ont fait « ${eventLabel(value)} »`;
-  return `${propertyName({ on, key })} : ${displayLabel(on === 'session' ? key : '', value)}`;
+  return `${propertyName({ on, key })} : ${valueLabel({ on, key }, value)}`;
 }
 
 /** « 62 % de ceux qui vont au bout, 13 % des autres. » */
@@ -77,7 +77,7 @@ export function contrastDialog(ctx, query, { unit, people, events, split }) {
       h('div', { class: 'contrast-bars', 'aria-hidden': 'true' }, bar(line.done / answer.done, true), bar(line.lost / answer.lost, false)),
       h('div', { class: 'contrast-acts' },
         line.on === 'event' && people ? h('button', { class: 'link', type: 'button', text: 'Ses propriétés', 'aria-label': fr(`Comparer les propriétés de « ${eventLabel(line.value)} »`), onclick: () => detail(line) }) : null,
-        ['session', 'person'].includes(line.on) ? h('button', { class: 'link', type: 'button', text: 'Répartir l’entonnoir', 'aria-label': fr(`Répartir l’entonnoir par ${propertyName(line).toLowerCase()}`), onclick: () => {
+        ['session', 'person'].includes(line.on) ? h('button', { class: 'link', type: 'button', text: 'Répartir l’entonnoir', 'aria-label': fr(`Répartir l’entonnoir par ${propertyWord(line)}`), onclick: () => {
           // La fenêtre rend d'abord le clavier ; la répartition le pose ensuite sur son réglage.
           box.addEventListener('close', () => split({ on: line.on, key: line.key }), { once: true });
           box.close();

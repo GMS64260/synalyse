@@ -6,7 +6,7 @@
 //! réponse.
 
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Timelike, Utc};
 use serde::Serialize;
@@ -28,6 +28,7 @@ use crate::analysis::steps::{Across, Attribution, Funnel, FunnelChart, Order, Wi
 use crate::analysis::walk::{self, Walk};
 use crate::error::AppError;
 use crate::exempt;
+use crate::meta;
 use crate::report;
 use crate::store::pg::behind::{self, Crowd, Who};
 use crate::store::pg::cohorts::{self, Cohorts};
@@ -52,6 +53,8 @@ pub struct Plan {
     query: Query,
     /// Objectif de chaque série, puis de chaque exclusion, tel qu'il est au moment de la demande.
     goals: Vec<Option<Goal>>,
+    /// Cohortes qu'elle lit, et l'édition de leurs personnes.
+    cohorts: Vec<meta::cohorts::Content>,
     filters: Filters,
     extra: Vec<Condition>,
     interval: Interval,
@@ -661,6 +664,15 @@ impl Plan {
                 _ => None,
             });
         }
+        let wanted: BTreeSet<i64> =
+            query.cohorts().into_iter().chain(extra.iter().filter_map(Condition::cohort)).collect();
+        let wanted: Vec<i64> = wanted.into_iter().collect();
+        let cohorts =
+            if wanted.is_empty() { Vec::new() } else { meta::cohorts::contents(client, scope.id, &wanted).await? };
+        // Un tableau peut montrer plusieurs sites : la cohorte de ses conditions n'est que de l'un d'eux.
+        if cohorts.len() < wanted.len() {
+            return Err(AppError::bad("Cette cohorte n'existe pas, ou plus, sur le site de cette analyse."));
+        }
         let asked = interval.or(query.interval().filter(|_| period.is_none()));
         let period = period.unwrap_or(query.period());
         let today = now.with_timezone(&scope.tz).date_naive();
@@ -683,7 +695,9 @@ impl Plan {
         } else {
             now
         };
-        let plan = Self { scope, query, goals, filters, extra, interval, span, reference, now: until, asked: now };
+        let now = (until, now);
+        let plan =
+            Self { scope, query, goals, cohorts, filters, extra, interval, span, reference, now: now.0, asked: now.1 };
         plan.bounded()?;
         Ok(plan)
     }
@@ -775,10 +789,11 @@ impl Plan {
 
     /// Empreinte de tout ce dont la réponse dépend, hors instant du calcul.
     pub fn key(&self) -> report::Key {
+        let cohorts: Vec<_> = self.cohorts.iter().map(|one| (one.id, one.version)).collect();
         report::key(&(
             (self.scope.id, self.scope.tz.name(), self.scope.exempt),
             (self.span, self.reference, self.interval),
-            (&self.query, &self.goals, format!("{:?}", self.filters), &self.extra),
+            (&self.query, &self.goals, format!("{:?}", self.filters), &self.extra, cohorts),
         ))
     }
 
@@ -819,6 +834,7 @@ impl Plan {
     }
 
     pub async fn compute(&self, client: &impl GenericClient) -> Result<Answer, AppError> {
+        meta::cohorts::known(&self.cohorts)?;
         let kept = trends::kept(client, &self.scope).await?;
         match &self.query {
             Query::Trends(one) => match one.shape {
@@ -1102,6 +1118,14 @@ impl Plan {
 }
 
 impl Plan {
+    /// Numéros des fiches des personnes que compte ce nombre de la réponse, `most` au plus.
+    pub async fn actors(&self, client: &impl GenericClient, point: &Point, most: i64) -> Result<Vec<i64>, AppError> {
+        meta::cohorts::known(&self.cohorts)?;
+        let kept = trends::kept(client, &self.scope).await?;
+        let (who, _) = self.who(client, point, kept).await?;
+        behind::ids(client, self.scope.id, who, most).await
+    }
+
     /// Les personnes que compte ce nombre de la réponse, de la plus récemment vue à la plus ancienne, après `after`.
     pub async fn people(
         &self,
@@ -1114,6 +1138,7 @@ impl Plan {
         if self.scope.exempt {
             return Err(exempt::closed("les personnes n'y sont pas suivies."));
         }
+        meta::cohorts::known(&self.cohorts)?;
         let kept = trends::kept(client, &self.scope).await?;
         let (who, from) = self.who(client, point, kept).await?;
         let found = behind::read(client, self.scope.id, who, after, limit).await?;
@@ -1292,6 +1317,7 @@ impl Plan {
     /// Où vont ceux qui s'arrêtent à l'étape de ce rang ; null si la définition n'est pas un entonnoir.
     pub async fn next(&self, client: &impl GenericClient, rank: usize) -> Result<Option<Next>, AppError> {
         let Query::Funnel(funnel) = &self.query else { return Ok(None) };
+        meta::cohorts::known(&self.cohorts)?;
         let kept = trends::kept(client, &self.scope).await?;
         // Sans sa répartition : la question porte sur l'ensemble.
         let frame = Frame { by: &[], ..self.frame(self.range(self.span)?, self.buckets(self.span), kept) };
@@ -1307,6 +1333,7 @@ impl Plan {
         event: &str,
     ) -> Result<Option<Contrast>, AppError> {
         let Query::Funnel(funnel) = &self.query else { return Ok(None) };
+        meta::cohorts::known(&self.cohorts)?;
         let kept = trends::kept(client, &self.scope).await?;
         let frame = Frame { by: &[], ..self.frame(self.range(self.span)?, self.buckets(self.span), kept) };
         contrasts::read(client, &self.scope, &frame, &self.reading(funnel), (among, event)).await.map(Some)
@@ -1508,7 +1535,7 @@ impl Rank {
 /// Part de ceux qui vont au bout, en pour cent, d'après les nombres montrés.
 fn rate(reached: &[u64]) -> Option<f64> {
     let (entered, converted) = (*reached.first()?, *reached.last()?);
-    (entered > 0).then(|| converted as f64 * 100.0 / entered as f64)
+    (entered > 0).then_some(converted as f64 * 100.0 / entered as f64)
 }
 
 /// Le taux de chaque pas ; sur moins de cinq entrées, il ne veut rien dire.

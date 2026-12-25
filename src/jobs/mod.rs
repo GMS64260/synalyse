@@ -2,8 +2,8 @@
 //! par projet pour `retention` : plusieurs serveurs peuvent les lancer, aucune n'est exécutée deux
 //! fois en même temps.
 //!
-//! - Une tâche à étapes courtes (`retention`, `salts_purge`, `recordings_purge`, `projects_purge`)
-//!   prend sa ligne par `FOR UPDATE SKIP LOCKED` dans la transaction même de chaque étape : le
+//! - Une tâche à étapes courtes (`retention`, `salts_purge`, `recordings_purge`, `people_purge`, `cohorts`,
+//!   `projects_purge`) prend sa ligne par `FOR UPDATE SKIP LOCKED` dans la transaction même de chaque étape : le
 //!   travail, le prochain passage et le verrou sont validés ensemble.
 //! - La tâche `partitions` ne tient pas dans une transaction (`DETACH … CONCURRENTLY`) : elle prend
 //!   un bail (`holder`, `lease_until`) avec un numéro de génération, le renouvelle avant chaque
@@ -19,6 +19,7 @@
 //! Le serveur de rôle `worker` fait tourner chaque tâche dans sa propre boucle : un long passage de
 //! `retention` ne retarde ni la purge du sel ni un mois demandé par un import.
 
+pub mod cohorts;
 pub mod partitions;
 pub mod people;
 pub mod projects;
@@ -51,6 +52,8 @@ pub enum Task {
     RecordingsPurge,
     /// Personnes effacées à la demande : leurs visites, leurs événements et leurs enregistrements, par étapes.
     PeoplePurge,
+    /// Personnes de chaque cohorte, recalculées chaque heure ou à la demande.
+    Cohorts,
     /// Sites supprimés : toutes leurs données, par étapes.
     ProjectsPurge,
     /// Journal d'audit : entrées et adresses IP expirées (§ 8.1), par la connexion propriétaire.
@@ -60,12 +63,13 @@ pub enum Task {
 impl Task {
     /// Ordre d'un passage de `synalyse jobs run` : les partitions, puis le sel (une seule
     /// requête), avant les tâches longues.
-    pub const ALL: [Task; 7] = [
+    pub const ALL: [Task; 8] = [
         Task::Partitions,
         Task::SaltsPurge,
         Task::Retention,
         Task::RecordingsPurge,
         Task::PeoplePurge,
+        Task::Cohorts,
         Task::ProjectsPurge,
         Task::AuditPurge,
     ];
@@ -77,6 +81,7 @@ impl Task {
             Self::SaltsPurge => "salts_purge",
             Self::RecordingsPurge => "recordings_purge",
             Self::PeoplePurge => "people_purge",
+            Self::Cohorts => "cohorts",
             Self::ProjectsPurge => "projects_purge",
             Self::AuditPurge => "audit_purge",
         }
@@ -202,6 +207,8 @@ pub struct Report {
 /// Étapes successives d'une même ligne dans un passage : au-delà, elle laisse la place aux
 /// autres et revient une minute plus tard.
 const STEPS_PER_PASS: usize = 7;
+/// Une cohorte par étape, le plus souvent en un instant.
+const COHORTS_PER_PASS: usize = 200;
 /// Lignes supprimées par une même ligne dans un passage : au-delà, elle revient une minute plus
 /// tard. Un rattrapage (conservation raccourcie, historique importé) n'écrit donc pas sans
 /// répit. Une journée n'est jamais coupée : elle est agrégée et purgée dans la même transaction.
@@ -331,7 +338,8 @@ impl Runner {
                     let (count, deleted) = steps.entry(id).or_default();
                     *count += 1;
                     *deleted += step.rows;
-                    let within = *count < STEPS_PER_PASS && *deleted < ROWS_PER_PASS;
+                    let most = if task == Task::Cohorts { COHORTS_PER_PASS } else { STEPS_PER_PASS };
+                    let within = *count < most && *deleted < ROWS_PER_PASS;
                     let (delay, again) = match step.next {
                         Next::Continue if within => (chrono::Duration::zero(), true),
                         Next::Continue => (YIELD_DELAY, false),
@@ -459,6 +467,7 @@ impl Runner {
                 Ok(Step { files, ..Step::new(Next::Interval, line) })
             }
             Task::PeoplePurge => people::step(tx, &self.data_dir).await,
+            Task::Cohorts => cohorts::step(tx, now).await,
             Task::ProjectsPurge => projects::step(tx, &self.data_dir).await,
             Task::AuditPurge => audit::purge(&**tx, now).await,
             Task::Partitions => Err(AppError::Internal("la tâche « partitions » prend un bail".into())),
@@ -696,7 +705,7 @@ impl Lease {
     }
 }
 
-/// Boucles du rôle `worker` : une par tâche, qui regarde toutes les dix secondes si elle est
+/// Boucles du rôle `worker` : une par tâche, qui regarde toutes les dix secondes au plus si elle est
 /// due. L'exclusivité ne dépend pas des boucles : elle est tenue par `job_state`.
 pub async fn run_periodically(runner: Runner) {
     const ROWS: Duration = Duration::from_secs(300);
@@ -717,9 +726,10 @@ pub async fn run_periodically(runner: Runner) {
 }
 
 async fn run_task_periodically(runner: Runner, task: Task) {
-    const POLL: Duration = Duration::from_secs(10);
     let request = Request { tasks: vec![task], quiet: true, ..Request::default() };
-    let mut tick = tokio::time::interval(POLL);
+    // Quelqu'un attend devant l'écran que sa cohorte se calcule.
+    let every = if task == Task::Cohorts { 2 } else { 10 };
+    let mut tick = tokio::time::interval(Duration::from_secs(every));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tick.tick().await;

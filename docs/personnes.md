@@ -2,7 +2,7 @@
 
 Une personne est un visiteur que votre site sait reconnaître d'une visite à l'autre : un utilisateur connecté, que votre site nomme par `identify`, ou un visiteur qui a donné son accord, par `consent`. Les autres restent anonymes : leur empreinte change chaque nuit, et ils n'ont pas de fiche. Un site mesuré [sans bandeau](sans-bandeau.md) ne reconnaît personne : tout ce qui suit y est fermé, sauf l'effacement de ce qu'il gardait avant.
 
-La section **Utilisateurs** liste les personnes, de la plus récemment vue à la plus ancienne, et ouvre la fiche de chacune : ses propriétés, ses identifiants, ses visites, le fil de ses pages vues et de ses actions, ses enregistrements. Un utilisateur se cherche par son identifiant ; un visiteur sans nom, par le numéro que l'écran lui donne.
+La section **Utilisateurs** liste les personnes, de la plus récemment vue à la plus ancienne, et ouvre la fiche de chacune : ses propriétés, ses identifiants, ses visites, le fil de ses pages vues et de ses actions, ses enregistrements. Un utilisateur se cherche par son identifiant ; un visiteur sans nom, par le numéro que l'écran lui donne. Des [cohortes](cohortes.md) les réunissent d'après ce qu'elles font ou ce que porte leur fiche.
 
 ## Depuis votre site
 

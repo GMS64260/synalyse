@@ -12,12 +12,13 @@
 //! Rien ici ne touche à la base : [`Query::checked`] borne et normalise, et `store::pg::trends` en fait du
 //! SQL, où toute valeur est un paramètre lié.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+use super::cohort::{IN, OUT};
 use super::formula::Formula;
 use super::interval::Interval;
 use super::paths::{Around, Paths};
@@ -256,6 +257,8 @@ pub enum On {
     Session,
     /// Propriété de la personne.
     Person,
+    /// Une cohorte du site, par son numéro : `in` si la personne en est, `out` sinon. Un visiteur anonyme n'est d'aucune.
+    Cohort,
 }
 
 /// Comparaison. `is` et `is_not` comparent à l'identique ; les autres ne regardent pas la casse. Une
@@ -493,12 +496,17 @@ pub(super) fn bounded(text: Option<&String>, max: usize) -> Option<String> {
 }
 
 /// Vrai si une valeur lue là est un texte que le site a choisi : propriété d'une personne ou d'un événement, titre
-/// d'une page. Elle peut nommer quelqu'un.
+/// d'une page. Elle peut nommer quelqu'un. Une cohorte aussi : elle peut n'en réunir qu'un.
 pub fn names_people(on: On, key: &str) -> bool {
-    matches!(on, On::Event | On::Person) || (on == On::Page && key == "title")
+    matches!(on, On::Event | On::Person | On::Cohort) || (on == On::Page && key == "title")
 }
 
 impl Property {
+    /// Numéro de la cohorte qu'elle désigne.
+    pub fn cohort(&self) -> Option<i64> {
+        cohort_of(self.on, &self.key)
+    }
+
     /// Trait d'une visite que son éditeur montre d'ordinaire, et qui ne nomme personne : il sort par un lien de
     /// partage sans autre accord.
     pub fn common(&self) -> bool {
@@ -507,7 +515,7 @@ impl Property {
                 matches!(self.key.as_str(), "channel" | "device" | "browser" | "os" | "lang" | "referrer" | "country")
             }
             On::Page => self.key == "host",
-            On::Event | On::Person => false,
+            On::Event | On::Person | On::Cohort => false,
         }
     }
 
@@ -517,6 +525,7 @@ impl Property {
         let known = match self.on {
             On::Session => SESSION_KEYS.contains(&key),
             On::Page => PAGE_KEYS.contains(&key),
+            On::Cohort => self.cohort().is_some(),
             // Le nom d'une propriété est celui que le site a envoyé : il se compare tel quel.
             On::Event | On::Person => !key.is_empty() && !key.contains('\0') && key.chars().count() <= MAX_NAME_CHARS,
         };
@@ -525,6 +534,12 @@ impl Property {
         }
         Err(format!("« {} » n'est pas une propriété connue.", key.chars().take(40).collect::<String>()))
     }
+}
+
+/// Numéro de la cohorte, écrit d'une seule façon.
+fn cohort_of(on: On, key: &str) -> Option<i64> {
+    let id = key.parse::<i64>().ok().filter(|id| on == On::Cohort && *id > 0)?;
+    (id.to_string() == key).then_some(id)
 }
 
 /// Une propriété telle que l'écran la nomme.
@@ -547,6 +562,7 @@ fn spoken(on: On, key: &str) -> &str {
         (On::Session, "city") => "Ville",
         (On::Session, "entry") => "Page d'entrée",
         (On::Session, "exit") => "Page de sortie",
+        (On::Cohort, _) => "Cohorte",
         _ => key,
     }
 }
@@ -564,6 +580,11 @@ impl Op {
 }
 
 impl Condition {
+    /// Numéro de la cohorte qu'elle demande.
+    pub fn cohort(&self) -> Option<i64> {
+        cohort_of(self.on, &self.key)
+    }
+
     pub(super) fn checked(self) -> Result<Self, String> {
         let Property { on, key } = Property { on: self.on, key: self.key }.checked()?;
         let named = |why: &str| format!("Condition sur « {} » : {why}.", spoken(on, &key));
@@ -607,6 +628,18 @@ impl Condition {
             {
                 return Err(named("valeur inconnue"));
             }
+        }
+        // Dedans ou dehors, écrit d'une seule façon.
+        if on == On::Cohort {
+            let inside = match (self.op, first) {
+                (Op::Is, IN) | (Op::IsNot, OUT) => true,
+                (Op::Is, OUT) | (Op::IsNot, IN) => false,
+                _ => return Err(named("dites si la personne en est, ou n'en est pas")),
+            };
+            if self.values.len() > 1 {
+                return Err(named("une valeur est attendue"));
+            }
+            return Ok(Self { on, key, op: Op::Is, values: vec![if inside { IN } else { OUT }.into()] });
         }
         // Un pays est un code de deux lettres, toujours en capitales.
         let country = (on, key.as_str()) == (On::Session, "country");
@@ -670,7 +703,7 @@ impl Series {
     pub fn adds(&self, by: &[Property]) -> bool {
         match self.math {
             Math::Total | Math::Sum | Math::FirstEver => true,
-            Math::Sessions => by.iter().all(|one| matches!(one.on, On::Session | On::Person)),
+            Math::Sessions => by.iter().all(|one| matches!(one.on, On::Session | On::Person | On::Cohort)),
             _ => false,
         }
     }
@@ -1048,6 +1081,12 @@ impl Query {
     /// Vrai si elle se répartit par pays, région ou ville.
     pub fn shows_places(&self) -> bool {
         self.split().0.iter().any(|by| by.on == On::Session && PLACE_KEYS.contains(&by.key.as_str()))
+    }
+
+    /// Cohortes qu'elle lit, dans une condition ou dans sa répartition.
+    pub fn cohorts(&self) -> BTreeSet<i64> {
+        let split = self.split().0.iter().filter_map(Property::cohort);
+        split.chain(self.conditions().filter_map(Condition::cohort)).collect()
     }
 
     /// Tranches demandées à la répartition.

@@ -184,8 +184,16 @@ impl Window {
     }
 }
 
+/// Refuse un délai nul ou trop long.
+pub(super) fn window_fits(window: Window) -> Result<(), String> {
+    if (1..=MAX_WINDOW_DAYS * 86_400_000).contains(&window.millis()) {
+        return Ok(());
+    }
+    Err(format!("Un délai va d'une minute à {MAX_WINDOW_DAYS} jours."))
+}
+
 /// Étapes et exclusions portent leur nom à l'écran : une étape a un numéro, une exclusion non.
-fn renamed(why: String, name: &str) -> String {
+pub(super) fn renamed(why: String, name: &str) -> String {
     match why.split_once(" : ") {
         Some((_, why)) => format!("{name} : {why}"),
         None => why,
@@ -217,11 +225,9 @@ impl Funnel {
         let ordered = |from: &str, to: &str| matches!((rank(from), rank(to)), (Some(from), Some(to)) if from < to);
 
         let window = match (self.window, self.across) {
-            (Some(window), _) if !(1..=MAX_WINDOW_DAYS * 86_400_000).contains(&window.millis()) => {
-                return Err(format!("Un délai va d'une minute à {MAX_WINDOW_DAYS} jours."));
-            }
+            (Some(window), _) => window_fits(window).map(|()| Some(window))?,
             (None, Across::Visitor) => Some(DEFAULT_WINDOW),
-            (window, _) => window,
+            (None, Across::Visit) => None,
         };
         if !self.exclude.is_empty() && self.order != Order::Loose {
             return Err("Une exclusion demande des étapes dans l'ordre, avec autre chose permis entre elles.".into());

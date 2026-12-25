@@ -1,10 +1,11 @@
 // Tableaux de bord (docs/tableaux.md) : la liste et les modèles. Un tableau ouvert est dans tableau.js.
 
 import { urlOf } from './ajout.js';
+import { nameCited, nameShown } from './fields.js';
 import { savedList, signature } from './liste.js';
 import { modelsOf } from './modeles.js';
 import { board } from './tableau.js';
-import { api, count, fr, h } from './ui.js';
+import { api, count, fr, h, unpacked } from './ui.js';
 
 /**
  * Écran des tableaux de bord. `ctx` : le cadre de app.js ; `access` : { canWrite, sites, writes(site), org }, soit le
@@ -17,6 +18,7 @@ export async function renderDashboards(ctx, access) {
   if (!id) return listScreen(ctx, body, access);
   try {
     const saved = await api(`${ctx.root}/dashboards/${encodeURIComponent(id)}`);
+    await Promise.all([nameShown(saved.insights), nameCited(ctx.root, saved.content.settings, unpacked(ctx.params.get('vue') ?? ''))]);
     if (!ctx.stale()) board(ctx, body, saved, access);
   } catch (error) {
     if (ctx.stale()) return;

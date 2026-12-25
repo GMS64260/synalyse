@@ -474,7 +474,7 @@ impl Walker {
             }
             let (near, far) = (rank(step, near), rank(step + 1, far));
             let average =
-                (flow.timed > 0 && !self.rules.exempt).then(|| flow.millis as f64 / flow.timed as f64 / 1000.0);
+                (flow.timed > 0 && !self.rules.exempt).then_some(flow.millis as f64 / flow.timed as f64 / 1000.0);
             links.push(if self.rules.backward {
                 // La visite commence à la première étape : ce passage n'a pas d'étape d'avant à montrer.
                 let level = last.checked_sub(step + 1);

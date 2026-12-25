@@ -24,6 +24,7 @@ use super::firsts;
 use super::goals::{self, Goal};
 use super::{Sql, journeys, session_where};
 use crate::analysis::bins::{self, Mark, Mass};
+use crate::analysis::cohort::{IN, OUT};
 use crate::analysis::insight::{self, Condition, Matching, Math, On, Op, Property, Series, What, Where};
 use crate::analysis::interval::{Buckets, Interval};
 use crate::analysis::pattern;
@@ -349,10 +350,24 @@ impl<'a> Scan<'a> {
                 let text = format!("q.properties->>{}::text", self.sql.bind(key.to_string()));
                 format!("COALESCE({}, '')", kept(&mut self.person, "p", text))
             }
+            On::Cohort => format!("CASE WHEN {} THEN '{IN}' ELSE '{OUT}' END", self.member(key)?),
         })
     }
 
+    /// Vrai si la personne de la visite est de cette cohorte.
+    fn member(&mut self, cohort: &str) -> Result<String, AppError> {
+        let id = cohort.parse::<i64>().map_err(|_| AppError::bad("Cohorte inconnue."))?;
+        let id = self.sql.bind(id);
+        Ok(format!("EXISTS (SELECT 1 FROM cohort_people c WHERE c.cohort_id = {id} AND c.person_id = s.actor_id)"))
+    }
+
     pub(super) fn condition(&mut self, condition: &Condition, at: At) -> Result<String, AppError> {
+        // Écrite telle quelle, PostgreSQL peut en faire une jointure.
+        if condition.on == On::Cohort {
+            let member = self.member(&condition.key)?;
+            let inside = condition.values.first().is_some_and(|value| value == IN);
+            return Ok(if inside { member } else { format!("NOT {member}") });
+        }
         let text = self.text(condition.on, &condition.key, at)?;
         let values = &condition.values;
         let value = |rank: usize| values.get(rank).cloned().unwrap_or_default();
@@ -489,7 +504,7 @@ pub(super) fn columns(list: &[String]) -> String {
 
 /// Vrai si une propriété se lit sans les événements.
 pub(super) fn alone(on: On) -> bool {
-    matches!(on, On::Session | On::Person)
+    matches!(on, On::Session | On::Person | On::Cohort)
 }
 
 /// Vrai si les conditions d'une série et la répartition `by` se lisent sans les événements.

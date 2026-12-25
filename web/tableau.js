@@ -6,7 +6,7 @@ import { LIMITS, boardPicker, fresh, tilesOf, urlOf } from './ajout.js';
 import { placesFrom } from './carte.js';
 import { blankCondition, citesGoal, conditionOf, conditionText, conditions, fitsExempt, showsPlaces } from './definition.js';
 import { dialog, entry, menu } from './dialogue.js';
-import { catalogue, conditionFields, formFields, suggestions } from './fields.js';
+import { catalogue, conditionFields, formFields, nameShown, suggestions } from './fields.js';
 import { saveImage } from './image.js';
 import { INTERVALS, PERIODS } from './labels.js';
 import { shareDialog } from './liens.js';
@@ -348,6 +348,7 @@ export function board(ctx, body, saved, access, { editing = ctx.params.has('modi
       content = done.content;
       // Celles des tuiles retirées restent connues : « Annuler » les ramène.
       for (const tile of tilesOf(content)) insights.delete(tile.insight);
+      await nameShown(done.insights);
       for (const one of done.insights) insights.set(one.id, one);
       if (ctx.stale()) return;
       setStatus('Enregistré');
@@ -524,7 +525,7 @@ export function board(ctx, body, saved, access, { editing = ctx.params.has('modi
         list.length < LIMITS.filters ? form.act('si.ajouter', 'Ajouter une condition', () => list.push(blankCondition()), `si.${list.length}.quoi`) : '');
       if (focus) box.querySelector(`[name="${CSS.escape(focus)}"]`)?.focus();
     }
-    Promise.all(['event', 'person'].map((on) => known.properties(on).then((found) => { properties[on] = found; }))).then(() => { if (box.isConnected) redraw(document.activeElement?.getAttribute('name')); });
+    Promise.all(['event', 'person', 'cohort'].map((on) => known.properties(on).then((found) => { properties[on] = found; }))).then(() => { if (box.isConnected) redraw(document.activeElement?.getAttribute('name')); });
     redraw();
     return { box, add: () => { list.push(blankCondition()); redraw(); }, read: () => {
       const ready = list.map(conditionOf);

@@ -5,6 +5,7 @@ import { goalAnalysis, renderAnalyses } from './analyses.js';
 import { periodText, propertyName } from './answer.js';
 import { placesFrom, worldMap } from './carte.js';
 import { giveBack, timeChart } from './chart.js';
+import { peopleTabs, renderCohorts } from './cohortes.js';
 import { KIND_NAMES } from './definition.js';
 import { menu } from './dialogue.js';
 import { missing, peopleList, personProfile } from './fiche.js';
@@ -914,10 +915,11 @@ async function renderPeople(project, params, focus = '') {
   ctx.show(body);
   const selected = /^\d+$/.test(params.get('v') || '') ? params.get('v') : '';
   const canErase = ['owner', 'admin'].includes(project.role);
+  if (params.get('vue') === 'cohortes') return renderCohorts(ctx, body, canDefine(project));
   try {
     if (selected) {
       const [visitor, timeline] = await Promise.all([api(`${ctx.root}/visitors/${selected}`), api(`${ctx.root}/visitors/${selected}/events?limit=100`)]);
-      const rights = { edit: canShare(project), erase: canErase };
+      const rights = { edit: canShare(project), erase: canErase, gather: canDefine(project) };
       if (!ctx.stale()) body.replaceChildren(...personProfile(ctx, visitor, timeline, rights, (name) => { if (!ctx.stale()) renderPeople(project, params, name); }).filter(Boolean));
       if (focus && !ctx.stale()) body.querySelector(`[name="${focus}"]`)?.focus({ preventScroll: true });
       return;
@@ -928,7 +930,7 @@ async function renderPeople(project, params, focus = '') {
       canErase ? api(`${ctx.root}/erasures`).then((answer) => answer.erasures) : null,
     ]);
     if (ctx.stale()) return;
-    body.replaceChildren(...peopleList(ctx, list, q, erasures).filter(Boolean));
+    body.replaceChildren(peopleTabs(ctx, 'personnes'), ...peopleList(ctx, list, q, erasures).filter(Boolean));
     body.querySelector('[data-news]')?.focus();
   } catch (error) {
     if (selected && error.status === 404 && !ctx.stale()) body.replaceChildren(missing(ctx)); else ctx.fail(body)(error);
@@ -1099,6 +1101,7 @@ const TASKS = {
   retention: ['Conservation des visites', 'Agrège puis supprime les visites détaillées au-delà du délai de chaque site.'],
   recordings_purge: ['Purge des enregistrements', 'Supprime les enregistrements expirés ou au-delà du plafond de stockage.'],
   people_purge: ['Effacement des personnes', 'Efface par étapes les visites et les enregistrements d’une personne effacée.'],
+  cohorts: ['Calcul des cohortes', 'Recalcule chaque heure les personnes que réunissent les règles de chaque cohorte.'],
   projects_purge: ['Effacement des sites supprimés', 'Efface par étapes toutes les données d’un site supprimé.'],
   audit_purge: ['Purge du journal', 'Applique les durées de garde du journal d’audit et de ses adresses IP.'],
 };
@@ -1333,7 +1336,7 @@ function storagePanel(s) {
 
 const AUDIT_FILTERS = [
   ['', 'Toutes les actions'], ['auth.', 'Connexions'], ['support.', 'Support'], ['token.', 'Jetons d’API'], ['project.', 'Sites'],
-  ['member.', 'Rôles'], ['goal.', 'Objectifs'], ['funnel.', 'Entonnoirs'], ['insight.', 'Analyses'], ['dashboard.', 'Tableaux de bord'], ['annotation.', 'Notes'], ['share.', 'Liens de partage'], ['recording.', 'Enregistrements'], ['person.', 'Personnes'], ['org.', 'Organisation'],
+  ['member.', 'Rôles'], ['goal.', 'Objectifs'], ['funnel.', 'Entonnoirs'], ['insight.', 'Analyses'], ['dashboard.', 'Tableaux de bord'], ['annotation.', 'Notes'], ['share.', 'Liens de partage'], ['recording.', 'Enregistrements'], ['person.', 'Personnes'], ['cohort.', 'Cohortes'], ['org.', 'Organisation'],
   ['account.', 'Comptes'], ['jobs.', 'Tâches de fond'], ['audit.', 'Purges du journal'],
 ];
 const AUDIT_ACTIONS = {
@@ -1350,6 +1353,7 @@ const AUDIT_ACTIONS = {
   'insight.create': 'Analyse créée', 'insight.update': 'Analyse modifiée', 'insight.delete': 'Analyse supprimée',
   'recording.delete': 'Enregistrement supprimé',
   'person.update': 'Propriétés d’une personne modifiées', 'person.merge': 'Fiches réunies', 'person.export': 'Personne exportée', 'person.erase': 'Personne effacée',
+  'cohort.create': 'Cohorte créée', 'cohort.update': 'Cohorte modifiée', 'cohort.delete': 'Cohorte supprimée', 'cohort.people': 'Personnes d’une liste changées',
   'support.open': 'Accès du support ouvert', 'support.close': 'Accès du support fermé',
   'support.access': 'Consultation par le support', 'support.denied': 'Action refusée au support',
   'audit.purge': 'Purge du journal', 'jobs.retention': 'Conservation appliquée par commande',
@@ -1375,7 +1379,7 @@ const AUDIT_FIELDS = {
   retention_days: 'Garde du journal (jours)', ip_days: 'Garde des adresses (jours)',
   instant: 'Instant appliqué', archived_days: 'Jours archivés', rows: 'Lignes supprimées',
   account: 'Compte visé', route: 'Adresse consultée',
-  properties: 'Propriétés', from: 'Fiche disparue',
+  properties: 'Propriétés', from: 'Fiche disparue', 'note.changed': 'Note modifiée', rules: 'Règles', added: 'Personnes ajoutées', removed: 'Personnes retirées',
   started_at: 'Début', duration_ms: 'Durée', bytes: 'Taille',
 };
 /** Ce qui a coupé un lien de partage, quand ce n'est pas quelqu'un. */
@@ -1453,7 +1457,8 @@ function auditValue(key, value, names) {
   if (key === 'role' || key === 'project_role') return ROLE_NAMES[value] || value;
   if (key === 'scope') return TOKEN_SCOPES[value] || value;
   if (key === 'audit.ip') return (IP_MODES.find(([mode]) => mode === value) || [, value])[1].toLowerCase();
-  if (key === 'kind') return GOAL_RULES[value]?.[0] ?? KIND_NAMES[value] ?? value;
+  if (key === 'kind') return GOAL_RULES[value]?.[0] ?? KIND_NAMES[value] ?? { rules: 'selon ses règles', list: 'liste tenue à la main' }[value] ?? value;
+  if (key === 'rules') return count(value.length, 'règle', 'règles');
   if (key === 'duration_ms') return duration(value / 1000);
   if (key === 'bytes') return megabytes(value);
   if (key === 'reason' && CUTS[value]) return CUTS[value];
@@ -1485,7 +1490,7 @@ function auditEntry(entry, names) {
   const label = (entry.after || entry.before || {}).name;
   const target = {
     token: `Jeton${label ? ` « ${label} »` : ''}`, goal: `Objectif${label ? ` « ${label} »` : ''}`, funnel: `Entonnoir${label ? ` « ${label} »` : ''}`,
-    insight: `Analyse${label ? ` « ${label} »` : ''}`, recording: 'Un enregistrement', visitor: `Visiteur n° ${entry.target.id}`, erasure: `Effacement n° ${entry.target.id}`, support_grant: `Accès n° ${entry.target.id}`, route: entry.target.id,
+    insight: `Analyse${label ? ` « ${label} »` : ''}`, cohort: label ? `Cohorte « ${label} »` : `Cohorte n° ${entry.target.id}`, recording: 'Un enregistrement', visitor: `Visiteur n° ${entry.target.id}`, erasure: `Effacement n° ${entry.target.id}`, support_grant: `Accès n° ${entry.target.id}`, route: entry.target.id,
   }[entry.target.type] || (entry.target.type === 'user' && !entry.action.startsWith('auth.') ? `Compte n° ${entry.target.id}` : null);
   let changes = null;
   if (REFUSED_ACTIONS.includes(entry.action) && entry.action.startsWith('auth.')) {

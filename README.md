@@ -24,7 +24,7 @@ PostHog répond au besoin, mais son auto-hébergement demande 16 Go de RAM, Clic
 | 1 | Mesure d'audience et interface web | Fait |
 | 1 bis | Collecte et rapports compatibles Matomo, import des visites brutes et objectifs | Fait |
 | 2 | Entonnoirs et parcours des visiteurs | Fait |
-| 3 | Utilisateurs identifiés, fiches, rétention | Fait (cohortes enregistrées à venir) |
+| 3 | Utilisateurs identifiés, fiches, rétention | Fait, [cohortes](docs/cohortes.md) comprises |
 | 4 | Enregistrements de session : consentement, masquage, lecteur | Fait |
 | 4 bis | Analyses : tendances, heures de la semaine, étendue et répartition des valeurs, formules, répartitions, conditions, comparaison, assiduité, cycle de vie, fichier CSV | Fait |
 | 5 | Heatmaps | À venir |
@@ -103,6 +103,7 @@ La migration 11 est légère aussi : rôles par projet, accès du support, journ
 | `retention` | chaque heure, projet par projet | archive les journées expirées, purge leur détail, y compris les événements hors visite, puis les personnes inactives |
 | `recordings_purge` | chaque heure | efface les enregistrements de session expirés et leurs fichiers, et les fichiers sans ligne depuis un jour |
 | `people_purge` | dès une demande, puis un jour plus tard | efface les visites, les actions et les enregistrements des personnes effacées ([docs/personnes.md](docs/personnes.md#effacer)) |
+| `cohorts` | dès qu'une cohorte change, puis chaque heure | cherche les personnes de chaque [cohorte](docs/cohortes.md), une à la fois |
 | `projects_purge` | chaque heure | efface les sites supprimés, par étapes : enregistrements, visites, personnes, archives, puis le site lui-même. Un site de trois millions d'événements demande une heure environ |
 | `audit_purge` | toutes les six heures | applique les durées de garde du journal d'audit et de ses adresses IP, organisation par organisation, et inscrit chaque purge au journal. Elle passe par la connexion propriétaire, seule à pouvoir effacer dans le journal |
 
@@ -247,7 +248,7 @@ synalyse('identify', '42', { offre: 'pro' }); // utilisateur connecté de votre 
 synalyse('consent', true);                     // visiteur d'un site public qui a donné son accord
 ```
 
-La visite déjà commencée lui est rattachée, et un visiteur qui avait donné son accord garde son passé en se connectant. Il apparaît alors dans la section Utilisateurs (ses visites, son fil de pages vues et d'actions), où sa fiche se corrige, se réunit à une autre, s'exporte et s'efface : voir [Personnes](docs/personnes.md). Il compte aussi dans le tableau de rétention, qui montre quelle part des nouveaux visiteurs revient, jour après jour, semaine après semaine ou mois après mois.
+La visite déjà commencée lui est rattachée, et un visiteur qui avait donné son accord garde son passé en se connectant. Il apparaît alors dans la section Utilisateurs (ses visites, son fil de pages vues et d'actions), où sa fiche se corrige, se réunit à une autre, s'exporte et s'efface : voir [Personnes](docs/personnes.md). Des [cohortes](docs/cohortes.md) réunissent ces visiteurs d'après ce qu'ils font, pour les suivre dans une analyse. Il compte aussi dans le tableau de rétention, qui montre quelle part des nouveaux visiteurs revient, jour après jour, semaine après semaine ou mois après mois.
 
 ## Enregistrements de session
 

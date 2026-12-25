@@ -4,13 +4,29 @@
 
 import { propertyName } from './answer.js';
 import { DATE_OPS, NUMBER_OPS, PRESENCE_OPS, TEXT_OPS, kindOf, listing, plainNumber } from './definition.js';
-import { CHANNELS, DEVICES, countries } from './labels.js';
+import { CHANNELS, DEVICES, countries, nameCohorts } from './labels.js';
 import { api, h } from './ui.js';
 
 /** Valeurs d'une comparaison, au plus. */
 const MOST_VALUES = 20;
 const PAGE_KEYS = ['path', 'host', 'title'];
+/** Qui en est, et les autres. */
+const MEMBERS = [['in', 'en font partie'], ['out', 'n’en font pas partie']];
 export const SESSION_KEYS = ['channel', 'referrer', 'utm_source', 'utm_medium', 'utm_campaign', 'device', 'browser', 'os', 'lang', 'country', 'region', 'city', 'entry', 'exit'];
+
+/** Les cohortes du site ; leurs noms servent ensuite partout où une définition en cite une. */
+export const cohortsOf = (root) => api(`${root}/cohorts`).then(({ cohorts }) => { nameCohorts(cohorts); return cohorts; });
+/** Lit les noms des cohortes que citent ces définitions, s'il y en a : l'écran les montre par leur nom. */
+export async function nameCited(root, ...definitions) {
+  if (JSON.stringify(definitions).includes('"on":"cohort"')) await cohortsOf(root).catch(() => {});
+}
+
+/** De même pour les analyses d'un tableau, qui peuvent venir de plusieurs sites. */
+export function nameShown(insights) {
+  const sites = new Map();
+  for (const one of insights) if (one.query) sites.set(one.project_id, [...(sites.get(one.project_id) ?? []), one.query]);
+  return Promise.all([...sites].map(([site, queries]) => nameCited(`/api/v1/projects/${site}`, ...queries)));
+}
 
 /** Ce que le site a envoyé, demandé une fois et au besoin. Une liste qui échoue est vide : la saisie reste libre. */
 export function catalogue({ root, project }) {
@@ -19,11 +35,13 @@ export function catalogue({ root, project }) {
     if (!kept.has(path)) kept.set(path, api(`${root}/${path}`).then(read).catch(() => []));
     return kept.get(path);
   };
+  let gathered = null;
+  const cohorts = () => { gathered ??= cohortsOf(root).then((list) => list.map(({ id, name }) => ({ key: String(id), name }))).catch(() => []); return gathered; };
   const recent = { to: new Date().toISOString().slice(0, 10), from: new Date(Date.now() - 90 * 86_400_000).toISOString().slice(0, 10) };
   return {
     pages: once(`stats/breakdown?dim=page&limit=100&from=${recent.from}&to=${recent.to}`, (data) => data.rows.map((row) => row.label)),
     events: once('insights/catalog/events', (data) => data.events.map((event) => event.name)),
-    properties: (on) => (project.exempt_mode ? Promise.resolve([]) : once(`insights/catalog/properties?on=${on}`, (data) => data.properties)()),
+    properties: (on) => (project.exempt_mode ? Promise.resolve([]) : on === 'cohort' ? cohorts() : once(`insights/catalog/properties?on=${on}`, (data) => data.properties)()),
     values: (on, key) => once(`insights/catalog/values?on=${on}&key=${encodeURIComponent(key)}`, (data) => data.values.map((one) => one.value).filter(Boolean))(),
   };
 }
@@ -105,9 +123,25 @@ export function formFields(touched) {
   return { touched, pick, type, amount, act, remove, several };
 }
 
+/** Ce que vise une série, une étape ou une règle : son type, puis la page, les événements ou l'objectif. `targets` : les types
+ *  offerts ; `choose(type)` : ce que change un autre ; `most` : événements au plus. */
+export function targetFields({ pick, type, several }, { known, suggest, goals }, one, { at, about, targets, label, most = MOST_VALUES, choose = (value) => { one.what = value; } }) {
+  const goalChoices = [['', goals.length ? 'Choisir…' : 'Aucun objectif sur ce site'], ...goals.map((goal) => [goal.id, goal.name])];
+  if (one.goal && !goals.some((goal) => String(goal.id) === one.goal)) goalChoices.push([one.goal, 'Objectif supprimé']);
+  return [
+    pick(`${at}.quoi`, label, targets, one.what, choose, { about }),
+    one.what === 'page' ? type(`${at}.page`, 'Page', one.page, (value) => { one.page = value.trim(); }, { about, placeholder: '/contact…', list: suggest('pages', known.pages), inputmode: 'url', maxlength: 1024 }) : null,
+    one.what === 'event' ? h('div', { class: 'setting' }, h('span', { text: 'Événement' }), several(`${at}.evenement`, one.events, (field, value, set) => type(field, 'Événement', value, set, {
+      about, bare: true, placeholder: 'Nom de l’événement…', maxlength: 200, list: suggest('events', known.events, (event) => (event === '$pageview' ? 'Page vue' : null)),
+    }), { about, most })) : null,
+    one.what === 'goal' ? pick(`${at}.objectif`, 'Objectif', goalChoices, one.goal, (value) => { one.goal = value; }, { about }) : null,
+  ];
+}
+
 /** Conditions sur une propriété. `known` : le catalogue du site ; `suggest` : ses listes ([`suggestions`]) ;
- *  `properties` : propriétés connues des événements et des personnes, remplies quand le catalogue arrive. */
-export function conditionFields({ touched, pick, type, amount, remove, several }, { known, suggest, properties }) {
+ *  `properties` : propriétés connues des événements et des personnes, et cohortes, remplies quand le catalogue arrive ;
+ *  `only` : ce sur quoi elles peuvent porter. */
+export function conditionFields({ touched, pick, type, amount, remove, several }, { known, suggest, properties, only = ['session', 'page', 'event', 'person', 'cohort'] }) {
   function propertyChoices(current) {
     const encode = (on, key) => `${on}:${key}`;
     const group = (on, keys) => keys.map((key) => [encode(on, key), propertyName({ on, key })]);
@@ -116,7 +150,15 @@ export function conditionFields({ touched, pick, type, amount, remove, several }
       if (current?.on === on && current.key && !keys.includes(current.key)) keys.unshift(current.key);
       return [...group(on, keys), [encode(on, ''), on === 'event' ? 'Autre propriété d’événement…' : 'Autre propriété de personne…']];
     };
-    return [['Visite', group('session', SESSION_KEYS)], ['Page', group('page', PAGE_KEYS)], ['Événement', own('event')], ['Personne', own('person')]];
+    const gathered = () => {
+      const list = (properties.cohort ?? []).map((one) => [encode('cohort', one.key), one.name]);
+      // Supprimée, ou d'un site que l'on ne voit pas : elle garde sa place, et l'analyse dit pourquoi elle ne répond pas.
+      if (current?.on === 'cohort' && !list.some(([key]) => key === encode('cohort', current.key))) list.unshift([encode('cohort', current.key), properties.cohort ? 'Cohorte supprimée' : propertyName(current)]);
+      return list;
+    };
+    const groups = { session: ['Visite', group('session', SESSION_KEYS)], page: ['Page', group('page', PAGE_KEYS)], event: ['Événement', own('event')], person: ['Personne', own('person')], cohort: ['Cohorte', gathered()] };
+    const choices = only.map((on) => groups[on]).filter(([, list]) => list.length);
+    return choices.length > 1 ? choices : choices[0][1];
   }
   /** Change la propriété ou la comparaison d'une condition. Chaque flèche du clavier choisit : traverser la liste ne
    *  doit rien effacer, et revenir sur ses pas rend ce qui était saisi. */
@@ -139,6 +181,7 @@ export function conditionFields({ touched, pick, type, amount, remove, several }
     // Un nombre écrit pour « est » vaut aussi pour « est plus grand que ».
     const same = now === subject && kindOf(one.op) === 'number' && plainNumber(one.values[0] ?? '') !== null ? [one.values[0]] : [''];
     [one.values, one.unset] = [kept?.values ?? same, kept?.unset];
+    if (one.on === 'cohort') Object.assign(one, { op: 'is', values: [one.values[0] === 'out' ? 'out' : 'in'], unset: false });
     while (one.values.length < (one.op === 'between' ? 2 : 1)) one.values.push('');
   }
 
@@ -151,6 +194,7 @@ export function conditionFields({ touched, pick, type, amount, remove, several }
     ];
   }
 
+  /** `back` : le champ où va le clavier quand on la retire ; null, elle ne se retire pas. */
   function condition(field, list, i, about, back) {
     const one = list[i];
     const which = `, condition ${i + 1}${about}`;
@@ -166,7 +210,9 @@ export function conditionFields({ touched, pick, type, amount, remove, several }
     const values = `${field}.${i}.valeur`;
     const [subject, named] = property(`${field}.${i}.quoi`, 'Propriété', one, which);
     const unset = one.unset ? h('div', { class: 'one' }, h('span', { text: 'ou (non renseigné)' }), remove(`${values}.vide.retirer`, `« non renseigné »${which}`, () => { one.unset = false; }, `${values}.0`)) : null;
-    return h('li', { class: 'condition' }, subject, remove(`${field}.${i}.retirer`, `la condition ${i + 1}${about}`, () => list.splice(i, 1), back), named,
+    const drop = back === null ? null : remove(`${field}.${i}.retirer`, `la condition ${i + 1}${about}`, () => list.splice(i, 1), back);
+    if (one.on === 'cohort') return h('li', { class: 'condition' }, subject, drop, pick(values, 'Les personnes qui', MEMBERS, one.values[0], (next) => { one.values = [next]; }, { about: which, bare: true }));
+    return h('li', { class: 'condition' }, subject, drop, named,
       pick(`${field}.${i}.op`, 'Comparaison', ops.length > 1 ? ops : ops[0][1], one.op, (op) => turn(one, () => { one.op = op; }), { about: which, bare: true }),
       kind === 'none' ? null : listing(one.op) ? several(values, one.values, value, { about: which, extra: unset })
         : h('div', { class: 'several' }, one.values.slice(0, one.op === 'between' ? 2 : 1).flatMap((current, n) => [n ? h('span', { text: 'et' }) : null, value(`${values}.${n}`, current, (next) => { one.values[n] = next; })])));

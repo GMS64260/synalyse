@@ -171,6 +171,10 @@ async function admis(key, diff, ctx) {
     && diff.before === undefined && diff.after === null) {
     return 'champ ajouté : le lieu de la visite';
   }
+  // 8. Ses cohortes : une base d'avant elles n'en a aucune.
+  if (key.includes(' visitor ') && path.length === 1 && last === 'cohorts' && diff.before === undefined && diff.after.length === 0) {
+    return 'champ ajouté : les cohortes de la personne';
+  }
   return null;
 }
 

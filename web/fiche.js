@@ -1,6 +1,7 @@
 // Les personnes que le site reconnaît : leur liste, la fiche de l'une d'elles, et ce qu'on y fait (docs/personnes.md).
 
 import { placesFrom } from './carte.js';
+import { listsDialog } from './cohortes.js';
 import { plainNumber } from './definition.js';
 import { dialog, entry, menu } from './dialogue.js';
 import { CHANNELS, DEVICES, displayLabel, eventLabel } from './labels.js';
@@ -24,7 +25,7 @@ export const missing = (ctx) => h('section', { class: 'slab blank' }, h('h2', { 
   h('p', {}, h('a', { class: 'btn quiet', href: ctx.href({ v: null }), text: 'Tous les utilisateurs' })));
 
 /** Suite d'une liste, à la demande : le bouton disparaît avec la dernière page. */
-function following(cursor, text, load) {
+export function following(cursor, text, load) {
   const failure = h('p', { class: 'problem', role: 'alert' });
   let busy = false;
   // Occupé sans être désactivé : un bouton désactivé perdrait le clavier, qui repartirait du haut de la page.
@@ -44,7 +45,7 @@ function following(cursor, text, load) {
   return box;
 }
 /** Ajoute des lignes à une liste, et pose le clavier sur la première : la suite se lit d'où elle commence. */
-function append(list, rows) {
+export function append(list, rows) {
   list.append(...rows);
   const first = rows[0]?.querySelector('a') ?? rows[0];
   if (!first) return;
@@ -53,6 +54,14 @@ function append(list, rows) {
 }
 
 // ——— Liste ———
+
+/** Une personne dans une liste de personnes. */
+export const personRow = (ctx, visitor) => h('li', {}, h('a', { class: 'rec person', href: ctx.href({ v: visitor.id, q: null, vue: null, c: null }) },
+  h('span', { class: 'rec-when', text: visitorName(visitor) }),
+  h('span', { class: 'rec-page', text: traitText(visitor.traits) || (visitor.user ? '' : 'A donné son accord') }),
+  h('span', { class: 'rec-fig' }, h('strong', { text: nf.format(visitor.sessions) }), visitor.sessions > 1 ? ' visites' : ' visite'),
+  h('span', { class: 'rec-fig', text: `Vu le ${briefly(visitor.last_seen)}` }),
+  h('span', { class: 'rec-place', text: `Arrivé le ${when(visitor.first_seen, dayOnly)}` })));
 
 /** La personne qu'on vient d'effacer, et son site : la liste le dit une fois. */
 let justErased = null;
@@ -71,12 +80,7 @@ export function peopleList(ctx, list, q, erasures) {
     input, h('button', { class: 'btn quiet', type: 'submit', text: 'Rechercher' }),
     q ? h('a', { class: 'btn quiet', href: ctx.href({ q: null }), text: 'Tout afficher' }) : null,
     h('span', { class: 'hint inline', text: `${count(list.total, 'visiteur reconnu', 'visiteurs reconnus')}, dont ${count(list.users, 'utilisateur identifié', 'utilisateurs identifiés')}` }));
-  const row = (visitor) => h('li', {}, h('a', { class: 'rec person', href: ctx.href({ v: visitor.id, q: null }) },
-    h('span', { class: 'rec-when', text: visitorName(visitor) }),
-    h('span', { class: 'rec-page', text: traitText(visitor.traits) || (visitor.user ? '' : 'A donné son accord') }),
-    h('span', { class: 'rec-fig' }, h('strong', { text: nf.format(visitor.sessions) }), visitor.sessions > 1 ? ' visites' : ' visite'),
-    h('span', { class: 'rec-fig', text: `Vu le ${briefly(visitor.last_seen)}` }),
-    h('span', { class: 'rec-place', text: `Arrivé le ${when(visitor.first_seen, dayOnly)}` })));
+  const row = (visitor) => personRow(ctx, visitor);
   const rows = h('ul', { class: 'recs' }, list.visitors.map(row));
   return [news, search,
     h('section', { class: 'slab' }, list.visitors.length ? rows : h('p', { class: 'empty', text: fr(`Aucun utilisateur ne correspond à « ${q} ».`) })),
@@ -104,7 +108,7 @@ function erased(erasures) {
 /** Lieu d'une visite, du plus précis connu : « Pau (France) ». */
 const visitPlace = ({ country, region, city }) => (country ? displayLabel(city || region ? 'city' : 'country', city || region ? `${city || region}, ${country}` : country) : null);
 
-/** `rights` : { edit, erase } ; `reload(nom)` relit la fiche après un changement, et rend le clavier à ce bouton-là. */
+/** `rights` : { edit, erase, gather } ; `reload(nom)` relit la fiche après un changement, et rend le clavier à ce bouton-là. */
 export function personProfile(ctx, visitor, timeline, rights, reload) {
   const traits = Object.entries(visitor.traits).sort(([a], [b]) => a.localeCompare(b, 'fr'));
   const others = visitor.identifiers.filter((id) => id !== visitor.user);
@@ -132,6 +136,7 @@ export function personProfile(ctx, visitor, timeline, rights, reload) {
       visitor.recordings ? h('a', { class: 'btn quiet', href: `#p/${ctx.project.id}/enregistrements?visiteur=${visitor.id}`, text: count(visitor.recordings, 'enregistrement', 'enregistrements') }) : null,
       menu('Plus', 'Autres actions pour cette personne', () => [
         entry('Télécharger tout ce qui est gardé', () => copy(ctx, visitor, told, refused)),
+        rights.gather ? entry('Ranger dans des listes…', () => listsDialog(ctx, visitor, reload)) : null,
         rights.edit ? entry('Réunir avec une autre fiche…', () => uniteDialog(ctx, visitor, reload)) : null,
         rights.erase ? entry('Effacer cette personne…', () => eraseDialog(ctx, visitor), { class: 'danger' }) : null,
       ], { name: 'plus' })), told, refused,
@@ -142,6 +147,7 @@ export function personProfile(ctx, visitor, timeline, rights, reload) {
         fact('Connu depuis le', when(visitor.first_seen)),
         fact('Vu pour la dernière fois le', when(visitor.last_seen)),
         fact('Visites', nf.format(visitor.sessions)),
+        visitor.cohorts.length ? fact(visitor.cohorts.length > 1 ? 'Dans les cohortes' : 'Dans la cohorte', ...visitor.cohorts.map((one) => h('a', { class: 'known-as', href: ctx.href({ vue: 'cohortes', c: one.id, v: null, q: null }), text: one.name }))) : null,
         visitor.user && others.length ? fact(others.length > 1 ? 'Connu aussi sous' : 'Connu aussi comme', ...others.map((id) => h('span', { class: 'known-as', text: id })),
           unseen > 0 ? h('span', { class: 'known-as sub', text: `et ${count(unseen, 'autre', 'autres')}, dans le fichier à télécharger` }) : null) : null)),
     h('div', { class: 'part-head' }, h('h2', { class: 'part-title', text: 'Propriétés' }),

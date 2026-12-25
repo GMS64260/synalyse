@@ -137,10 +137,10 @@ pub struct PropertyCatalog {
 #[serde(deny_unknown_fields)]
 pub struct Behind {
     /// Définition de l'analyse.
-    query: insight::Query,
+    pub(super) query: insight::Query,
     /// Le nombre dont on veut les personnes.
     #[serde(default)]
-    point: Point,
+    pub(super) point: Point,
 }
 
 /// Entonnoir dont on veut savoir ce qui distingue ceux qui vont au bout.
@@ -437,7 +437,7 @@ async fn answered(
 }
 
 /// Calcul prêt à faire d'une définition, sur la période et avec les filtres que donne l'adresse. `client` est rendu.
-async fn planned(
+pub(super) async fn planned(
     client: Client,
     access: Access,
     query: insight::Query,
@@ -485,7 +485,8 @@ impl Wanted {
 }
 
 /// Lecture du catalogue, à faire quand sa place est libre.
-type Work<T> = Box<dyn for<'a> FnOnce(&'a tokio_postgres::Client) -> BoxFuture<'a, Result<T, AppError>> + Send>;
+pub(super) type Work<T> =
+    Box<dyn for<'a> FnOnce(&'a tokio_postgres::Client) -> BoxFuture<'a, Result<T, AppError>> + Send>;
 
 /// Rend une page du catalogue, gardée une minute.
 async fn suggested<T: Serialize>(

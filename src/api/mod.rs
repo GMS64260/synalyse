@@ -7,6 +7,7 @@
 mod account;
 mod admin;
 mod annotations;
+mod cohorts;
 mod cursor;
 mod dashboards;
 pub mod doc;
@@ -94,6 +95,13 @@ pub fn router() -> Router<AppState> {
         .route("/projects/{project_id}/goals", get(goals::list).post(goals::create))
         .route("/projects/{project_id}/goals/report", get(goals::report))
         .route("/projects/{project_id}/goals/{goal_id}", put(goals::update).delete(goals::delete))
+        .route("/projects/{project_id}/cohorts", get(cohorts::list).post(cohorts::create))
+        .route("/projects/{project_id}/cohorts/preview", post(cohorts::preview))
+        .route(
+            "/projects/{project_id}/cohorts/{cohort_id}",
+            get(cohorts::get).patch(cohorts::update).delete(cohorts::delete),
+        )
+        .route("/projects/{project_id}/cohorts/{cohort_id}/refresh", post(cohorts::refresh))
         .route("/projects/{project_id}/insights", get(insights::list).post(insights::create))
         .route("/projects/{project_id}/insights/preview", post(insights::preview))
         .route("/projects/{project_id}/insights/next", post(insights::next))
@@ -147,6 +155,11 @@ pub fn router() -> Router<AppState> {
         .route("/openapi.json", get(doc::openapi))
         // Corps de 64 Kio au plus, lus avant le gestionnaire : un 413 arrive au client.
         .layer(axum::middleware::from_fn(crate::body::api))
+        // Dix mille personnes se rangent en une demande : un Mio.
+        .route(
+            "/projects/{project_id}/cohorts/{cohort_id}/people",
+            post(cohorts::arrange).layer(axum::middleware::from_fn(crate::body::people)),
+        )
         // L'import lit son corps lui-même (8 Mio), après la vérification de la permission.
         .route("/projects/{project_id}/import", post(projects::import))
         .layer(axum::middleware::from_fn(normalize_errors))

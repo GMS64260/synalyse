@@ -100,6 +100,11 @@ impl Preset {
     }
 }
 
+/// Vrai loin des bords du calendrier.
+pub(super) fn plausible(day: NaiveDate) -> bool {
+    (1970..=9000).contains(&day.year())
+}
+
 impl Period {
     /// Refuse deux dates à l'envers, trop éloignées, ou au bord du calendrier.
     pub fn checked(self) -> Result<Self, String> {
@@ -108,7 +113,7 @@ impl Period {
             "La période commence après sa fin."
         } else if span.days() > MAX_DAYS {
             "Cette période dépasse trois ans. Choisissez des dates plus proches."
-        } else if span.from.year() < 1970 || span.to.year() > 9000 {
+        } else if !plausible(span.from) || !plausible(span.to) {
             "Cette période est hors du calendrier."
         } else {
             return Ok(self);

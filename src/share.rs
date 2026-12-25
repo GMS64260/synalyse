@@ -11,12 +11,14 @@ use serde_json::{Value, json};
 use tokio_postgres::GenericClient;
 
 use crate::analysis::board::{self, Content, Group, Height, Settings, Tile};
+use crate::analysis::cohort::Rules;
 use crate::analysis::insight::{Condition, Query};
 use crate::audit;
 use crate::auth::Principal;
 use crate::authz::{self, Access, Rights, Shown};
 use crate::error::AppError;
 use crate::ids;
+use crate::meta::cohorts;
 
 /// Tuile d'une analyse partagée seule.
 pub const ONLY: &str = "t1";
@@ -26,6 +28,16 @@ pub struct Board {
     pub name: String,
     pub content: Content,
     pub cited: BTreeMap<i64, Cited>,
+    /// Cohortes de leurs sites, si l'une d'elles y est lue.
+    pub cohorts: BTreeMap<i64, Gathered>,
+}
+
+/// Ce qui réunit une cohorte.
+pub struct Gathered {
+    /// Ses règles, et celle de chaque objectif qu'elles comptent ; null pour une liste.
+    pub rules: Value,
+    /// Cohortes qu'elle cite.
+    pub cites: BTreeSet<i64>,
 }
 
 /// Analyse montrée.
@@ -92,7 +104,19 @@ impl Board {
         let counted = |one: &Cited| -> Vec<i64> {
             one.query.iter().flat_map(Query::counted).filter_map(|series| series.goal).collect()
         };
-        let goals: Vec<i64> = cited.values().flat_map(counted).collect();
+        let filters = content.settings.filters.iter().chain(content.tiles().flat_map(|tile| &tile.own.filters));
+        let mut gathers = filters.map(Condition::cohort).any(|one| one.is_some());
+        gathers |= cited.values().filter_map(|one| one.query.as_ref()).any(|query| !query.cohorts().is_empty());
+        let mut rules: BTreeMap<i64, Option<Rules>> = BTreeMap::new();
+        if gathers {
+            let sites: BTreeSet<i64> = cited.values().map(|one| one.project).collect();
+            for site in sites {
+                rules.append(&mut cohorts::rules(client, site).await?);
+            }
+        }
+        let gathered = rules.values().flatten().flat_map(Rules::goals);
+        let goals: Vec<i64> = cited.values().flat_map(counted).chain(gathered).collect();
+        let mut known: Vec<Rule> = Vec::new();
         if !goals.is_empty() {
             let text =
                 "SELECT id, kind, value, project_id FROM goals WHERE id = ANY($1) AND deleted_at IS NULL ORDER BY id";
@@ -102,8 +126,15 @@ impl Board {
                 let its = rows.iter().filter(|row| row.get::<_, i64>(3) == one.project && its.contains(&row.get(0)));
                 one.goals = its.map(|row| (row.get(0), row.get(1), row.get(2))).collect();
             }
+            known = rows.iter().map(|row| (row.get(0), row.get(1), row.get(2))).collect();
         }
-        Ok(Self { name, cited, content })
+        let gathered = |rules: Option<Rules>| {
+            let (goals, cites) = rules.iter().map(|rules| (rules.goals(), rules.cohorts())).next().unwrap_or_default();
+            let goals: Vec<&Rule> = known.iter().filter(|(id, ..)| goals.contains(id)).collect();
+            Gathered { rules: rules.map_or(Value::Null, |rules| json!([rules, goals])), cites }
+        };
+        let cohorts = rules.into_iter().map(|(id, rules)| (id, gathered(rules))).collect();
+        Ok(Self { name, cited, content, cohorts })
     }
 
     pub fn cited(&self, tile: &Tile) -> Option<&Cited> {
@@ -129,8 +160,23 @@ impl Board {
         if !query.sensitive() && !board::personal(&filters) {
             return State::Open;
         }
-        let seal = seal(cited, query, &filters);
+        let seal = seal(cited, query, &filters, &self.gathered(query, &filters));
         if approved.contains(&seal) { State::Approved(seal) } else { State::Sensitive(seal) }
+    }
+
+    /// Les cohortes que lisent une analyse et les conditions de sa tuile, avec celles qu'elles citent.
+    fn gathered(&self, query: &Query, filters: &[Condition]) -> BTreeMap<i64, &Value> {
+        let mut left: Vec<i64> =
+            query.cohorts().into_iter().chain(filters.iter().filter_map(Condition::cohort)).collect();
+        let mut out = BTreeMap::new();
+        while let Some(id) = left.pop() {
+            if let Some(one) = self.cohorts.get(&id)
+                && out.insert(id, &one.rules).is_none()
+            {
+                left.extend(&one.cites);
+            }
+        }
+        out
     }
 
     /// Parmi les empreintes acceptées, celles qui valent encore, quel que soit le site : une analyse modifiée ou
@@ -177,7 +223,8 @@ const SHOWN: &str = "FROM shares s
               WHERE o.dashboard_id = s.dashboard_id AND o.insight_id = i.id AND d.deleted_at IS NULL))
    WHERE s.revoked_at IS NULL AND (s.until IS NULL OR s.until >= (now() AT TIME ZONE p.timezone)::date)";
 
-/// Vrai si un lien vivant montre une analyse qui compte cet objectif : son nom et sa règle s'y lisent.
+/// Vrai si un lien vivant montre une analyse qui compte cet objectif, ou qui lit une cohorte dont une règle le compte : le
+/// changer change ce que le lien montre.
 pub async fn counts(client: &impl GenericClient, project: i64, goal: i64) -> Result<bool, AppError> {
     let text = format!(
         "SELECT EXISTS (SELECT 1 {SHOWN} AND i.project_id = $1
@@ -188,7 +235,53 @@ pub async fn counts(client: &impl GenericClient, project: i64, goal: i64) -> Res
               OR i.query #> '{{funnel,of,exclude}}' @> jsonb_build_array(
                      jsonb_build_object('what', jsonb_build_object('goal', $2::bigint)))))"
     );
-    Ok(client.query_one(&text, &[&project, &goal]).await?.get(0))
+    if client.query_one(&text, &[&project, &goal]).await?.get(0) {
+        return Ok(true);
+    }
+    let rules = cohorts::rules(client, project).await?;
+    let counting = |one: &Option<Rules>| one.as_ref().is_some_and(|rules| rules.goals().contains(&goal));
+    let these = rules.iter().filter(|(_, one)| counting(one)).map(|(id, _)| *id).collect();
+    reads(client, project, &rules, these).await
+}
+
+/// Vrai si un lien vivant montre une analyse ou un tableau qui lit cette cohorte, elle-même ou par une autre qui la cite.
+pub async fn gathers(client: &impl GenericClient, project: i64, cohort: i64) -> Result<bool, AppError> {
+    let rules = cohorts::rules(client, project).await?;
+    reads(client, project, &rules, BTreeSet::from([cohort])).await
+}
+
+/// La même question pour l'une de ces cohortes ; `rules` : les règles de toutes celles du site.
+async fn reads(
+    client: &impl GenericClient,
+    project: i64,
+    rules: &BTreeMap<i64, Option<Rules>>,
+    mut reach: BTreeSet<i64>,
+) -> Result<bool, AppError> {
+    if reach.is_empty() {
+        return Ok(false);
+    }
+    loop {
+        let cites = |rules: &Option<Rules>| rules.as_ref().is_some_and(|rules| !rules.cohorts().is_disjoint(&reach));
+        let more: Vec<i64> =
+            rules.iter().filter(|(id, one)| !reach.contains(id) && cites(one)).map(|(id, _)| *id).collect();
+        if more.is_empty() {
+            break;
+        }
+        reach.extend(more);
+    }
+    let keys: Vec<String> = reach.iter().map(i64::to_string).collect();
+    let read = |column: &str| {
+        format!(
+            "jsonb_path_exists({column}, '$.** ? (@.on == \"cohort\" && @.key == $keys[*])', jsonb_build_object('keys', $2::text[]))"
+        )
+    };
+    let text = format!(
+        "SELECT EXISTS (SELECT 1 {SHOWN} AND i.project_id = $1 AND ({} OR EXISTS (
+             SELECT 1 FROM dashboards d WHERE d.id = s.dashboard_id AND {})))",
+        read("i.query"),
+        read("d.content")
+    );
+    Ok(client.query_one(&text, &[&project, &keys]).await?.get(0))
 }
 
 /// Vrai si un lien vivant montre une analyse de ce site : son nom et ses journées s'y lisent.
@@ -300,19 +393,21 @@ pub fn password_hash(typed: &str) -> [u8; 32] {
     ids::sha256(&[b"synalyse:partage:mot-de-passe", text.as_bytes()])
 }
 
-/// Empreinte de ce qu'une analyse lit : son site, ses séries, la règle de leurs objectifs, sa répartition et toutes ses
-/// conditions. La période, le pas, la comparaison et l'affichage n'y changent rien.
-fn seal(cited: &Cited, query: &Query, filters: &[Condition]) -> String {
+/// Empreinte de ce qu'une analyse lit : son site, ses séries, la règle de leurs objectifs, sa répartition, toutes ses
+/// conditions, et les règles des cohortes qu'elles citent. La période, le pas, la comparaison et l'affichage n'y changent
+/// rien ; les personnes d'une liste non plus.
+fn seal(cited: &Cited, query: &Query, filters: &[Condition], cohorts: &BTreeMap<i64, &Value>) -> String {
     let mut read = json!(query);
     if let Value::Object(fields) = &mut read {
         for free in ["period", "interval", "compare", "look"] {
             fields.remove(free);
         }
     }
-    ids::hex(&ids::sha256(&[
-        b"synalyse:partage",
-        json!([cited.project, read, cited.goals, filters]).to_string().as_bytes(),
-    ]))
+    let mut parts = vec![json!(cited.project), read, json!(cited.goals), json!(filters)];
+    if !cohorts.is_empty() {
+        parts.push(cohorts.iter().map(|(id, rules)| json!([id, rules])).collect());
+    }
+    ids::hex(&ids::sha256(&[b"synalyse:partage", json!(parts).to_string().as_bytes()]))
 }
 
 #[cfg(test)]
@@ -332,6 +427,7 @@ mod tests {
             name: "Essai".into(),
             content: serde_json::from_value(content).unwrap(),
             cited: BTreeMap::from([(7, cited)]),
+            cohorts: BTreeMap::new(),
         }
     }
 

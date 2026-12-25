@@ -1,10 +1,10 @@
 // Définition d'une analyse (docs/analyses.md) : ce que l'API reçoit, et le brouillon qu'un éditeur en tient. Rien ici
 // ne touche à la page.
 
-import { STEP_NAMES, propertyName, seriesName } from './answer.js';
+import { STEP_NAMES, propertyName, propertyWord, seriesName } from './answer.js';
 import { conditionsOf } from './entonnoir.js';
 import { formed, spreads } from './formes.js';
-import { displayLabel } from './labels.js';
+import { valueLabel } from './labels.js';
 import { endsOf } from './parcours.js';
 import { USUAL_STEPS, returns } from './retention.js';
 import { count, cut, dayLabel, longYear, validDay } from './ui.js';
@@ -51,11 +51,13 @@ export const conditions = (filters = []) => filters.map(({ on, key, op, values =
 const OP_NAMES = Object.fromEntries([...TEXT_OPS, ...NUMBER_OPS, ...DATE_OPS, ...PRESENCE_OPS]);
 /** Une condition, en quelques mots. */
 export function conditionText({ on, key, op, values = [] }) {
-  const said = kindOf(op) === 'date' ? values.map((day) => dayLabel(day, longYear)) : values.map((value) => displayLabel(on === 'session' ? key : '', value));
+  if (on === 'cohort') return `${values[0] === 'out' ? 'hors de' : 'dans'} la cohorte ${propertyName({ on, key })}`;
+  const said = kindOf(op) === 'date' ? values.map((day) => dayLabel(day, longYear)) : values.map((value) => valueLabel({ on, key }, value));
   return [propertyName({ on, key }), OP_NAMES[op] ?? op, said.join(op === 'between' ? ' et ' : ' ou ')].filter(Boolean).join(' ');
 }
 
-const seriesOf = (one, id) => ({
+/** Une série de l'API, telle qu'un éditeur la tient. */
+export const seriesOf = (one, id) => ({
   id: one.id || id, what: one.events ? 'event' : one.page !== undefined ? 'page' : one.goal ? 'goal' : 'site', page: one.page ?? '', events: [...(one.events ?? [''])],
   goal: String(one.goal ?? ''), math: one.math ?? 'total', property: one.property?.key ?? '', filters: conditions(one.filters), label: one.label ?? '',
 });
@@ -337,20 +339,20 @@ export function titleOf(draft, goals) {
     const { side } = draft.funnel ?? {};
     return cut(side === 'stopped' ? `Après l’abandon à « ${start} »` : start && end ? `De ${start} à ${end}` : end ? `Ce qui mène à ${end}` : start ? `Après ${start}` : { pages: 'Pages, depuis l’arrivée', events: 'Événements, l’un après l’autre', all: 'Pages et événements, depuis l’arrivée' }[draft.through], 100);
   }
-  if (draft.kind === 'funnel') return cut(`${[draft.series[0], draft.series.at(-1)].map((one) => seriesName(one, goals, 'funnel')).join(' → ')}${draft.by.length ? `, par ${draft.by.map((one) => propertyName(one).toLowerCase()).join(' et ')}` : ''}`, 100);
+  if (draft.kind === 'funnel') return cut(`${[draft.series[0], draft.series.at(-1)].map((one) => seriesName(one, goals, 'funnel')).join(' → ')}${draft.by.length ? `, par ${draft.by.map(propertyWord).join(' et ')}` : ''}`, 100);
   if (draft.kind === 'retention') {
     const [start, back] = draft.series.map((one) => (one.what !== 'site' ? seriesName(one, goals, 'funnel') : one.filters.length ? `Visite${conditionsOf(one)}` : ''));
     const what = start && back ? (start === back ? `${start}, encore` : `${start} → ${back}`) : start ? `après « ${start} »` : back ? `retour par « ${back} »` : '';
-    return cut(`Rétention par ${STEP_NAMES[draft.interval][0]}${what ? ` : ${what}` : ''}${draft.by.length ? `, par ${draft.by.map((one) => propertyName(one).toLowerCase()).join(' et ')}` : ''}`, 100);
+    return cut(`Rétention par ${STEP_NAMES[draft.interval][0]}${what ? ` : ${what}` : ''}${draft.by.length ? `, par ${draft.by.map(propertyWord).join(' et ')}` : ''}`, 100);
   }
   if (formed(draft)) {
     const name = seriesName(draft.series[0], goals, spreads(draft) ? 'spread' : 'trends');
-    const by = draft.shape === 'box' && draft.by.length ? `, par ${draft.by.map((one) => propertyName(one).toLowerCase()).join(' et ')}` : '';
+    const by = draft.shape === 'box' && draft.by.length ? `, par ${draft.by.map(propertyWord).join(' et ')}` : '';
     return cut({ hours: `${name}, selon l’heure et le jour`, box: `${name} : étendue${by}`, histogram: `${name} : répartition` }[draft.shape], 100);
   }
   const names = draft.formulas.length ? draft.formulas.map((one) => one.label || one.expr) : draft.series.map((one) => seriesName(one, goals, draft.kind));
   const what = names.length > 2 ? `${names[0]} et ${count(names.length - 1, 'autre série', 'autres séries')}` : names.join(' et ');
-  const by = draft.kind === 'trends' && draft.by.length ? `, par ${draft.by.map((one) => propertyName(one).toLowerCase()).join(' et ')}` : '';
+  const by = draft.kind === 'trends' && draft.by.length ? `, par ${draft.by.map(propertyWord).join(' et ')}` : '';
   const step = draft.interval ? ` par ${STEP_NAMES[draft.interval][0]}` : '';
   if (draft.kind === 'trends') return cut(`${what}${step}${by}`, 100);
   const all = draft.series.every((one) => one.what === 'site' && !one.label);

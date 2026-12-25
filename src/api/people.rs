@@ -21,7 +21,8 @@ use crate::auth::Principal;
 use crate::authz::{self, On, Permission, Resource};
 use crate::error::{AppError, ErrorBody};
 use crate::ids;
-use crate::meta::persons::{self, Person, Search};
+use crate::meta::cohorts;
+use crate::meta::persons::{self, Only, Person, Search};
 use crate::store::pg::people;
 
 /// Fiche telle que l'API la présente. `sessions` compte les visites détaillées : une visite
@@ -57,6 +58,9 @@ pub struct ListQuery {
     /// `users` : seulement les utilisateurs identifiés par le site.
     #[serde(default)]
     kind: Option<String>,
+    /// Seulement les personnes de cette cohorte du site ; `total` et `users` ne comptent alors qu'elles.
+    #[serde(default)]
+    cohort: Option<i64>,
 }
 
 /// Échappe les caractères spéciaux de LIKE : la recherche est littérale.
@@ -110,12 +114,15 @@ pub async fn list(
         None => None,
     };
     let search = query.q.as_deref().map(str::trim).filter(|q| !q.is_empty()).map(searched);
-    let users_only = query.kind.as_deref() == Some("users");
-    let rows = persons::list(&**client, project_id, after, users_only, search.as_ref(), limit + 1).await?;
+    if let Some(cohort) = query.cohort {
+        cohorts::get(&**client, project_id, cohort).await?;
+    }
+    let only = Only { users: query.kind.as_deref() == Some("users"), search, cohort: query.cohort };
+    let rows = persons::list(&**client, project_id, after, &only, limit + 1).await?;
     // Totaux sur la première page seulement : les recompter à chaque page rendrait la lecture de
     // toute la liste quadratique en nombre de personnes.
     let (total, users) = match after {
-        None => persons::totals(&**client, project_id).await.map(|(t, u)| (Some(t), Some(u)))?,
+        None => persons::totals(&**client, project_id, query.cohort).await.map(|(t, u)| (Some(t), Some(u)))?,
         Some(_) => (None, None),
     };
     let shown: Vec<&Person> = rows.iter().take(limit as usize).collect();
@@ -175,6 +182,9 @@ pub(super) async fn detail(client: &impl GenericClient, project_id: i64, visitor
     body["identifiers"] = json!(persons::identifiers(client, project_id, visitor, IDENTIFIERS).await?);
     body["identifiers_count"] = json!(persons::identifiers_count(client, project_id, visitor).await?);
     body["recordings"] = json!(recordings);
+    let named = |(id, name): (i64, String)| json!({ "id": id, "name": name });
+    let cohorts = cohorts::of_person(client, project_id, visitor).await?;
+    body["cohorts"] = cohorts.into_iter().map(named).collect();
     body["recent_sessions"] = sessions
         .iter()
         .map(|s| {

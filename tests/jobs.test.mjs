@@ -212,7 +212,7 @@ test('job_state : une ligne par tâche et par projet ; arguments de jobs run', {
   const listed = await cli(['jobs', 'run', '--project', String(project.id), 'retention', 'recordings_purge']);
   assert.equal(listed.code, 0, listed.stderr);
   assert.equal(await sql(`SELECT count(*) FROM job_state WHERE task = 'retention' AND project_id = ${project.id}`), '1');
-  assert.equal(await sql("SELECT string_agg(task, ',' ORDER BY task) FROM job_state WHERE project_id = 0"), 'audit_purge,partitions,people_purge,projects_purge,recordings_purge,salts_purge');
+  assert.equal(await sql("SELECT string_agg(task, ',' ORDER BY task) FROM job_state WHERE project_id = 0"), 'audit_purge,cohorts,partitions,people_purge,projects_purge,recordings_purge,salts_purge');
   assert.equal(await sql("SELECT count(*) FROM job_state j WHERE task = 'retention' AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.id = j.project_id)"), '0');
   const forced = await cli(['jobs', 'run', '--now', '--project', String(project.id), 'retention']);
   assert.equal(forced.code, 0, forced.stderr);

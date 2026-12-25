@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use deadpool_postgres::{Pool, Transaction};
 use serde_json::Value;
 
-use super::{erasures, persons};
+use super::{cohorts, erasures, persons};
 use crate::error::AppError;
 use crate::ids;
 use crate::ingest::stable_visitor;
@@ -182,6 +182,9 @@ async fn unite(tx: &Transaction<'_>, project: i64, from: i64, into: i64) -> Resu
         &both,
     )
     .await?;
+    // Une cohorte se range : les places que ce paquet donne à celle qui part se voient ensuite, et passent à l'autre.
+    tx.execute("SELECT 1 FROM persons WHERE project_id = $1 AND id = $2 FOR UPDATE", &[&project, &from]).await?;
+    cohorts::hand_over(&**tx, project, from, into).await?;
     tx.execute("DELETE FROM persons WHERE project_id = $1 AND id = $2", &[&project, &from]).await?;
     follow(tx, project, from, into).await
 }

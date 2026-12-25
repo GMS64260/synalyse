@@ -38,6 +38,11 @@ function placeName(label) {
   return at < 1 ? label : `${label.slice(0, at)} (${countryName(label.slice(at + 2))})`;
 }
 
+/** Noms des cohortes, par numéro, à mesure que l'écran les lit. */
+const cohorts = new Map();
+export const nameCohorts = (list) => { for (const { id, name } of list) cohorts.set(String(id), name); };
+export const cohortName = (id) => cohorts.get(String(id)) ?? `n° ${id}`;
+
 /** Valeur d'une dimension : un canal et un appareil sont des numéros, et une valeur vide se dit. */
 export function displayLabel(dim, label) {
   if (dim === 'channel') return CHANNELS[label] ?? label;
@@ -50,4 +55,10 @@ export function displayLabel(dim, label) {
   if (dim === 'city') return 'Ville inconnue';
   if (label === '') return dim === 'referrer' ? 'Aucun site référent' : dim === 'utm_campaign' ? 'Hors campagne' : '(non renseigné)';
   return label;
+}
+
+/** Valeur d'une propriété, telle qu'elle se lit : en faire partie ou non, pour une cohorte. */
+export function valueLabel({ on, key }, value) {
+  if (on === 'cohort') return `${value === 'in' ? 'Dans' : 'Hors de'} « ${cohortName(key)} »`;
+  return displayLabel(on === 'session' ? key : '', value);
 }

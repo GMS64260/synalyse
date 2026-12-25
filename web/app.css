@@ -559,6 +559,8 @@ div.rec:hover { background: none; }
 .part-head .part-title { margin: 0; }
 .part-head .btn { min-height: 36px; padding: 6px 14px; }
 .known-as { display: block; font-weight: 400; }
+a.known-as, .gather a { color: var(--encre); text-decoration-color: var(--terre); text-underline-offset: 3px; }
+a.known-as:hover, .gather a:hover { color: var(--terre); }
 .known-as + .known-as { margin-top: 2px; }
 .following { margin: 12px 2px 0; }
 .following .problem, .problem.alone { color: var(--prune); font-size: 14px; margin: 8px 2px 0; overflow-wrap: anywhere; }
@@ -580,7 +582,47 @@ div.rec:hover { background: none; }
   .trait.fresh .trait-value { grid-row: 3; }
   .trait.fresh select:not(.trait-value select) { grid-column: 1 / -1; grid-row: 2; }
   .rec.person { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .with-act .rec.person { grid-template-columns: minmax(0, 1fr); }
   .tl { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* ——— Cohortes : leurs règles, et leur nombre à mesure qu'elles s'écrivent ——— */
+.lines strong .sub { margin-top: 2px; }
+.recs li.with-act { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+.recs li.with-act + li { border-top: 1px solid var(--schiste); }
+.recs li.with-act .rec { box-shadow: none; }
+.recs li.with-act > .link { padding-inline: 14px; }
+.rules { margin: 0 0 14px; padding-left: 20px; }
+.rules li { margin: 4px 0; font-weight: 600; overflow-wrap: anywhere; }
+h2.insight-name { display: flex; align-items: center; }
+.rules-or { margin: 0 0 14px; color: var(--granit); font-weight: 700; }
+.funnel .hint:has(+ .rules) { margin-bottom: 4px; }
+.rule-side { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.rule-side .todo { padding: 0 2px; }
+.rule-note { padding: 0 2px; }
+.rule-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 12px; align-items: end; }
+.rule-head .link { padding-block: 9px; }
+.rule-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 140px), 1fr)); gap: 10px 12px; }
+/* L'un ou l'autre de plusieurs événements : toute la largeur, pour lire leurs noms. */
+.rule-fields > .setting:has(.one + .one) { grid-column: 1 / -1; }
+.rule-editor .rule + .rule { border-top-style: solid; padding-top: 14px; }
+.joint { margin: 0; font-weight: 700; color: var(--terre); }
+.rule .conditions { padding-left: 14px; border-left: 2px solid var(--schiste); }
+/* Assez de place pour lire une condition d'une traite : la propriété, la comparaison, la valeur. */
+.rule .condition { display: flex; flex-wrap: wrap; align-items: flex-start; }
+.rule .condition > * { flex: 1 1 156px; }
+.rule .condition > .link { flex: none; order: 1; padding-block: 9px; }
+.cohort-live { padding: 18px 18px 14px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; position: sticky; top: 14px; }
+.cohort-total { margin: 0; overflow-wrap: anywhere; }
+.cohort-total b { display: block; font-size: 32px; line-height: 1.15; letter-spacing: -0.03em; }
+.cohort-live.waiting .cohort-total { color: var(--granit); }
+.latest summary { cursor: pointer; color: var(--granit); font-size: 14px; font-weight: 600; padding-block: 4px; }
+.latest .crowd li { display: flex; flex-wrap: wrap; }
+.latest .crowd li > a:first-child { flex: 1 1 100%; }
+@media (max-width: 860px) {
+  .cohort-live { position: static; order: -1; padding: 14px 16px 10px; gap: 6px; }
+  .cohort-total b { display: inline; font-size: 20px; }
+  .latest summary, .rule-head .link { min-height: 44px; align-content: center; }
 }
 
 /* ——— Administration : état du service et journal d'audit ——— */
@@ -717,7 +759,7 @@ div.rec:hover { background: none; }
 }
 
 /* ——— Analyses : la réponse d'abord, ses réglages à côté ——— */
-.back { display: inline-block; margin: 0 2px 6px; padding: 4px 0; color: var(--granit); font-size: 14px; text-underline-offset: 3px; }
+.back { display: inline-block; max-width: 100%; overflow-wrap: anywhere; margin: 0 2px 6px; padding: 4px 0; color: var(--granit); font-size: 14px; text-underline-offset: 3px; }
 .back:hover { color: var(--encre); }
 /* Le nom garde de quoi se lire : les boutons passent dessous quand ils sont nombreux. */
 .insight-head { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-bottom: 14px; }

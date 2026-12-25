@@ -3,6 +3,7 @@
 
 import { placed } from './answer.js';
 import { placesFrom } from './carte.js';
+import { nameCohorts } from './labels.js';
 import { readNotes } from './notes.js';
 import { lane, tileCard } from './tuile.js';
 import { api, fr, h } from './ui.js';
@@ -117,6 +118,7 @@ function board(content) {
       href: () => null,
     });
     const { insight } = tile;
+    if (insight) nameCohorts(insight.cohorts);
     const shown = tile.closed ? { name: 'Analyse non partagée', state: 'unshared' } : insight ? { ...insight, project: insight.site, state: 'open' } : null;
     card.set({ id: tile.id, width: tile.width, height: tile.height, own: {}, ...(shown ? { insight: tile.id } : {}), ...(tile.text !== null ? { text: tile.text } : {}), ...(tile.link ? { link: tile.link } : {}) }, shown, { several, common: {} });
     return [tile.id, card];

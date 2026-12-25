@@ -10,6 +10,7 @@ pub mod erase;
 pub mod firsts;
 pub mod goals;
 pub mod journeys;
+pub mod members;
 pub mod partitions;
 pub mod people;
 pub mod product;

@@ -6,7 +6,7 @@ import { PARTLY, axisNumber, shareChart, slopeChart, timeChart } from './chart.j
 import { mappable } from './definition.js';
 import { datedColumns, durationsChart, funnelCsv, funnelNotes, funnelOf, funnelSentence, funnelSilence, rulesText, stepName, stepsChart, stepsTable } from './entonnoir.js';
 import { boxDetail, formChart, formCsv, formEmpty, formHeadline, formHushed, formNotes, formOf, formRules, formSentence, formTable, formed, rangeOf, rangeText, spreads } from './formes.js';
-import { FILTER_NAMES, displayLabel, eventLabel } from './labels.js';
+import { FILTER_NAMES, cohortName, eventLabel, valueLabel } from './labels.js';
 import { pathsCsv, pathsHeadline, pathsNotes, pathsOf, pathsRules, pathsSentence, pathsSilence, pathsTable, flowChart } from './parcours.js';
 import { retentionCsv, retentionHeadline, retentionNotes, retentionOf, retentionRules, retentionSentence, retentionSilence, retentionTable, returnTime, returns, stepsAfter } from './retention.js';
 import { change, count, csv, dayLabel, duration, fr, h, longYear, nf, share, stepLabel, undrawn } from './ui.js';
@@ -32,7 +32,10 @@ const PAGE_NAMES = { path: 'Page', host: 'Domaine', title: 'Titre de la page' };
 const SESSION_NAMES = { ...FILTER_NAMES, entry: "Page d'entrée", exit: 'Page de sortie' };
 
 /** Nom d'une propriété, tel que l'écran l'écrit. */
-export const propertyName = ({ on, key }) => (on === 'page' ? PAGE_NAMES[key] : on === 'session' ? SESSION_NAMES[key] : null) ?? key;
+export const propertyName = ({ on, key }) => (on === 'page' ? PAGE_NAMES[key] : on === 'session' ? SESSION_NAMES[key] : on === 'cohort' ? `« ${cohortName(key)} »` : null) ?? key;
+
+/** Le même au milieu d'une phrase. Un nom donné par le site ou par quelqu'un garde ses majuscules. */
+export const propertyWord = (one) => (['page', 'session'].includes(one.on) ? propertyName(one).toLowerCase() : propertyName(one));
 
 /** Nom d'une série : celui qu'on lui a donné, sinon ce qu'elle compte. `kind` : le type de l'analyse, ou « spread » quand
  *  elle étale ses valeurs (formes.js). */
@@ -61,7 +64,7 @@ export function seriesName(one, goals = [], kind = 'trends') {
 
 /** Une valeur d'une répartition, telle qu'elle se lit. */
 export const valueName = (labels, draft) => (draft.bins ? (rangeOf(labels[0]) ? rangeText(rangeOf(labels[0])) : 'Pas un nombre') : labelsText(labels, draft));
-const labelsText = (labels, draft) => labels.map((text, i) => displayLabel(draft.by[i].on === 'session' ? draft.by[i].key : '', text)).join(' · ');
+const labelsText = (labels, draft) => labels.map((text, i) => valueLabel(draft.by[i], text)).join(' · ');
 
 const sumOf = (values) => values.reduce((sum, value) => sum + (value ?? 0), 0);
 const known = (value) => value !== null && value !== undefined;

@@ -22,6 +22,13 @@ const exact = new Intl.NumberFormat('fr-FR', { maximumFractionDigits: 20, useGro
 export const traitValue = (value) => (typeof value === 'boolean' ? (value ? 'oui' : 'non') : typeof value === 'number' ? exact.format(value) : value || '(vide)');
 export const traitText = (traits) => Object.entries(traits).map(([key, value]) => `${key} : ${traitValue(value)}`).join(', ');
 
+/** Une personne dans une liste serrée : qui elle est, ce qu'on en sait, et où la retrouver. */
+export const personLine = (ctx, person) => h('li', {},
+  h('a', { href: `#p/${ctx.project.id}/utilisateurs?v=${person.id}` }, h('strong', { text: visitorName(person) }), h('span', { text: traitText(person.traits) || (person.user ? '' : 'A donné son accord') })),
+  h('span', { class: 'fig', text: count(person.sessions, 'visite', 'visites') }),
+  h('span', { class: 'fig', text: `Vu le ${seenAt.format(new Date(person.last_seen))}` }),
+  person.recordings ? h('a', { class: 'fig', href: `#p/${ctx.project.id}/enregistrements?visiteur=${person.id}`, text: count(person.recordings, 'enregistrement', 'enregistrements') }) : null);
+
 const WHOLE = ['', 'Toute la période'];
 const steps = ({ answer }, starts = answer.axis) => starts.map((start) => [start, stepLabel(start, answer.interval).long]);
 
@@ -98,9 +105,10 @@ export function crowdText({ total, anonymous, detailed_from: from }) {
 
 /**
  * Ouvre la liste des personnes. `ctx` : le cadre de app.js ; `view` : la réponse à l'écran ; `query` : sa définition ;
- * `start` : le nombre d'où l'on vient, tel que le serveur le lit ; `file` : le nom du fichier pour un tableur.
+ * `start` : le nombre d'où l'on vient, tel que le serveur le lit ; `file` : le nom du fichier pour un tableur ; `keep` : on
+ * peut garder ces personnes en liste.
  */
-export function peopleDialog(ctx, view, query, start = {}, file = 'analyse') {
+export function peopleDialog(ctx, view, query, start = {}, { file = 'analyse', keep = false } = {}) {
   const { list, values, following } = choices(view, start);
   const url = `${ctx.root}/insights/people`;
   const body = () => ({ query, point: pointOf(Object.fromEntries(fields.map((field) => [field.name, field.disabled ? '' : field.value])), values) });
@@ -110,12 +118,6 @@ export function peopleDialog(ctx, view, query, start = {}, file = 'analyse') {
   const rows = h('ul', { class: 'crowd' });
   const more = h('button', { class: 'link', type: 'button', hidden: true, onclick: () => load(true) });
   const save = h('button', { class: 'link', type: 'button', hidden: true, text: 'Télécharger la liste (CSV)', onclick: () => toFile() });
-
-  const row = (person) => h('li', {},
-    h('a', { href: `#p/${ctx.project.id}/utilisateurs?v=${person.id}` }, h('strong', { text: visitorName(person) }), h('span', { text: traitText(person.traits) || (person.user ? '' : 'A donné son accord') })),
-    h('span', { class: 'fig', text: count(person.sessions, 'visite', 'visites') }),
-    h('span', { class: 'fig', text: `Vu le ${seenAt.format(new Date(person.last_seen))}` }),
-    person.recordings ? h('a', { class: 'fig', href: `#p/${ctx.project.id}/enregistrements?visiteur=${person.id}`, text: count(person.recordings, 'enregistrement', 'enregistrements') }) : null);
 
   async function load(next = false) {
     request?.abort();
@@ -127,11 +129,12 @@ export function peopleDialog(ctx, view, query, start = {}, file = 'analyse') {
       const found = await api(`${url}?limit=${PAGE}${next ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, { method: 'POST', body: body(), signal: mine.signal });
       const from = rows.children.length;
       said.textContent = fr(crowdText(found));
-      rows.append(...found.people.map(row));
+      rows.append(...found.people.map((person) => personLine(ctx, person)));
       cursor = found.next_cursor;
       more.hidden = !cursor;
       more.textContent = `Afficher ${count(Math.min(PAGE, found.total - rows.children.length), 'personne', 'personnes')} de plus`;
       save.hidden = !found.total;
+      if (!next) gather.replaceChildren(...(keep && found.total ? [keeper()] : []));
       // Le bouton a pu disparaître : le clavier reprend à la première ligne ajoutée.
       if (held) rows.children[from]?.querySelector('a').focus();
     } catch (error) {
@@ -139,6 +142,19 @@ export function peopleDialog(ctx, view, query, start = {}, file = 'analyse') {
       said.textContent = error.message;
     } finally { if (request === mine) { request = null; said.classList.remove('waiting'); } }
   }
+
+  /** Garde ces personnes en liste, sous un nom : une cohorte qui ne change plus qu'à la main. */
+  const gather = h('span', { class: 'gather' });
+  const keeper = () => h('button', { class: 'link', type: 'button', text: 'Garder en liste…', onclick: () => {
+    const asked = body();
+    const name = h('input', { class: 'field', name: 'nom', maxlength: 100, autocomplete: 'off' });
+    dialog('Garder ces personnes en liste', [h('p', { class: 'hint', text: 'La liste garde celles d’aujourd’hui. Elle se range dans Utilisateurs, avec les cohortes, et sert dans vos analyses.' }), h('label', {}, 'Nom de la liste', name)], { submit: 'Créer la liste', run: async () => {
+      if (!name.value.trim()) { name.focus(); throw new Error('Donnez-lui un nom.'); }
+      const done = await api(`${ctx.root}/cohorts`, { method: 'POST', body: { name: name.value.trim(), from: { insight: asked } } });
+      return () => { const link = h('a', { href: `#p/${ctx.project.id}/utilisateurs?vue=cohortes&c=${done.id}`, text: fr(`Ouvrir la liste « ${done.name} »`) }); gather.replaceChildren(link); link.focus(); };
+    } });
+    name.focus();
+  } });
 
   /** Toute la liste, page après page. */
   async function toFile() {
@@ -187,7 +203,7 @@ export function peopleDialog(ctx, view, query, start = {}, file = 'analyse') {
   const optionsOf = (options, value) => options.map(([key, text]) => (Array.isArray(text) ? h('optgroup', { label: key }, optionsOf(text, value)) : h('option', { value: key, selected: key === value, text })));
   const fields = list.map(([name, , options, value]) => h('select', { class: 'field', name, onchange: () => { follow(name); load(); } }, optionsOf(options, value)));
   const settings = h('div', { class: 'crowd-choices' }, list.map(([, label], i) => h('label', { class: 'setting' }, h('span', { text: label }), fields[i])));
-  const { box } = dialog('Les personnes derrière ce nombre', [settings, said, rows, h('div', { class: 'crowd-more' }, more, save)]);
+  const { box } = dialog('Les personnes derrière ce nombre', [settings, said, rows, h('div', { class: 'crowd-more' }, more, save, gather)]);
   box.classList.add('wide');
   box.addEventListener('close', () => request?.abort());
   follow();

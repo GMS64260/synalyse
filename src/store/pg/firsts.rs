@@ -10,12 +10,12 @@ use crate::error::AppError;
 use crate::store::{DayRange, QueryContext, day_start};
 
 /// Vrai si la première fois est la première visite.
-fn whole(series: &Series) -> bool {
+pub(super) fn whole(series: &Series) -> bool {
     series.what() == What::Everything && series.filters.is_empty()
 }
 
 /// Les jours à lire pour savoir que rien n'a eu lieu avant : tout ce que le site garde, jusqu'à la fin de `range`.
-fn since(scope: &QueryContext, frame: &Frame<'_>, range: DayRange) -> Result<DayRange, AppError> {
+pub(super) fn since(scope: &QueryContext, frame: &Frame<'_>, range: DayRange) -> Result<DayRange, AppError> {
     let first = frame.kept.detail_from.max(frame.kept.measured_from);
     let from = first.map_or(range.from, |first| first.min(range.from));
     let start = day_start(from, scope.tz).ok_or_else(|| AppError::bad("Date invalide."))?;

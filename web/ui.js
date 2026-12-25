@@ -60,12 +60,27 @@ export async function api(path, { method = 'GET', body, signal, headers = {} } =
     // Sans réponse du tout, le navigateur donne sa propre phrase, en anglais.
     throw error.name === 'AbortError' ? error : new ApiError(0, 'Le serveur est injoignable. Vérifiez votre connexion, puis réessayez.');
   });
-  const data = await res.json().catch(() => null);
+  // Abandonnée pendant que sa réponse arrive, elle reste abandonnée : elle n'est pas vide.
+  const data = await res.json().catch((error) => { if (error.name === 'AbortError') throw error; return null; });
   if (!res.ok) {
     throw new ApiError(res.status, data?.error?.message || 'Le serveur ne répond pas. Réessayez dans un instant.',
       data?.error?.code, Number(res.headers.get('retry-after')) || 0);
   }
   return data;
+}
+
+/** Refait un morceau de l'écran sans perdre la place du clavier : un champ se retrouve par son nom, curseur compris, un lien
+ *  par son adresse. `focus` : le nom d'un autre champ, où aller ensuite. */
+export function keepingPlace(root, draw, focus = null) {
+  const before = document.activeElement;
+  const mark = (el) => ['name', 'href'].filter((key) => el.getAttribute(key)).map((key) => `[${key}="${CSS.escape(el.getAttribute(key))}"]`)[0];
+  const held = focus ? `[name="${CSS.escape(focus)}"]` : root.contains(before) ? mark(before) : null;
+  const caret = !focus && ['text', 'search'].includes(before.type) ? [before.selectionStart, before.selectionEnd] : null;
+  draw();
+  const after = held ? root.querySelector(held) : null;
+  if (!after || after === document.activeElement) return;
+  after.focus();
+  if (caret && after.type === before.type) after.setSelectionRange(...caret);
 }
 
 // ——— Écarts ———
@@ -117,10 +132,49 @@ export function csv(rows) {
   return `\ufeff${rows.map((row) => row.map(cell).join(';')).join('\r\n')}\r\n`;
 }
 
-/** Nom de fichier tiré d'un nom libre : des lettres, des chiffres et des tirets. */
+/** Texte d'un fichier. Un tableur de Windows n'écrit pas toujours en UTF-8 : ses accents se lisent quand même. */
+export function decoded(bytes) {
+  const [first, second] = new Uint8Array(bytes);
+  if (first === 0xff && second === 0xfe) return new TextDecoder('utf-16le').decode(bytes);
+  if (first === 0xfe && second === 0xff) return new TextDecoder('utf-16be').decode(bytes);
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { return new TextDecoder('windows-1252').decode(bytes); }
+}
+
+const once = (all) => [...new Set(all.map((one) => one.trim()).filter(Boolean))];
+const linesOf = (text) => text.replace(/^\ufeff/, '').split(/\r\n|\r|\n/);
+
+/** Noms écrits ou collés : un par ligne, tel quel. Collées d'un tableur, seule la première case de chaque ligne compte. */
+export const typedNames = (text) => once(linesOf(text).map((line) => line.split('\t', 1)[0]));
+
+/** Première colonne d'un fichier de tableur, sans doublon. Le séparateur se lit sur la première ligne écrite. */
+export function firstColumn(text) {
+  const lines = linesOf(text);
+  const head = (lines.find((line) => line.trim()) ?? '').replace(/"(?:[^"]|"")*"/g, '');
+  const mark = ['\t', ';', ','].find((one) => head.includes(one));
+  return once(lines.map((line) => {
+    const quoted = /^\s*"((?:[^"]|"")*)"/.exec(line);
+    return quoted ? quoted[1].replaceAll('""', '"') : mark ? line.split(mark, 1)[0] : line;
+  }));
+}
+
+/** Une longue liste de textes en autant d'envois qu'il faut : `most` textes et `bytes` octets de JSON au plus dans chacun. */
+export function parcels(all, most, bytes) {
+  const text = new TextEncoder();
+  const out = [[]];
+  let held = 0;
+  for (const one of all) {
+    const weight = text.encode(JSON.stringify(one)).length + 1;
+    if (out.at(-1).length === most || (held && held + weight > bytes)) { out.push([]); held = 0; }
+    out.at(-1).push(one);
+    held += weight;
+  }
+  return out;
+}
+
 /** Le début d'un texte, sans jamais couper un emoji en deux : sa moitié seule fait échouer un envoi ou une image. */
 export const cut = (text, most) => text.slice(0, most).replace(/[\uD800-\uDBFF]$/, '');
 
+/** Nom de fichier tiré d'un nom libre : des lettres, des chiffres et des tirets. */
 export const fileName = (text) => text.normalize('NFKD').replace(/\p{M}/gu, '').replace(/\W+/g, '-').replace(/^-+|-+$/g, '').toLowerCase();
 
 export const download = (name, text, type = 'text/csv') => save(name, new Blob([text], { type: `${type};charset=utf-8` }));

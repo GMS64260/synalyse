@@ -66,7 +66,8 @@ toolchain() {
 
 cmd="${1:-}"; shift || true
 case "$cmd" in
-  cargo) toolchain cargo "$@" ;;
+  # Mettre en forme ne compile rien : ni verrou, ni réserve de mémoire.
+  cargo) [ "${1:-}" != fmt ] || SYNALYSE_DEV_LOCKED=1; toolchain cargo "$@" ;;
   sh)    toolchain sh -c "$*" ;;
   check) toolchain cargo check "$@" ;;
   build) toolchain cargo build "$@" ;;

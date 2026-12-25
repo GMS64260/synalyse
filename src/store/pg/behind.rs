@@ -49,6 +49,18 @@ pub struct Seen {
     pub recordings: i64,
 }
 
+/// Numéros des fiches de ces acteurs, `most` au plus.
+pub async fn ids(client: &impl GenericClient, project: i64, who: Who, most: i64) -> Result<Vec<i64>, AppError> {
+    let Who { mut sql, with, text } = who;
+    let (own, most) = (sql.bind(project), sql.bind(most));
+    let with = if with.is_empty() { with } else { format!("WITH {with} ") };
+    sql.text = format!(
+        "{with}SELECT p.id FROM (SELECT DISTINCT who FROM ({text}) counted) w
+           JOIN persons p ON p.project_id = {own} AND p.id = w.who AND p.deleted_at IS NULL LIMIT {most}"
+    );
+    Ok(client.query(&sql.text, &sql.refs()).await?.iter().map(|row| row.get(0)).collect())
+}
+
 /// Lit les fiches de ces acteurs, de la plus récemment vue à la plus ancienne, après `after`.
 pub async fn read(
     client: &impl GenericClient,

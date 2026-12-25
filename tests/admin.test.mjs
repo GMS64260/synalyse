@@ -454,6 +454,27 @@ test('un site passé sans bandeau ne montre pas au support ce que son accès ne 
   assert.deepEqual(await read(), [200, null, true], 'fermé pour tous, et d\'abord pour qui n\'y avait pas droit');
 });
 
+test('le support sans accès aux personnes ne supprime pas une cohorte', { skip }, async () => {
+  const o = await owner('cohorte');
+  const p = await project(o.cookie, o.org, 'Cohortes');
+  const path = `/api/v1/projects/${p.id}/cohorts`;
+  const { body: { id } } = await call('POST', path, { cookie: o.cookie, body: { name: 'Suivis' } });
+  const email = unique('support');
+  assert.equal((await cli(['admin', 'create', '--email', email, '--support'], { SYNALYSE_ADMIN_PASSWORD: PASSWORD })).code, 0);
+  const s = await login(email);
+  const open = (personal_data) => call('POST', `/api/v1/orgs/${o.org}/support`, { cookie: o.cookie, body: { project_id: p.id, hours: 1, write: true, personal_data } });
+  assert.equal((await open(false)).status, 200);
+  assert.equal((await call('DELETE', `${path}/${id}`, { cookie: s })).status, 403);
+  assert.equal((await call('GET', `${path}/${id}`, { cookie: o.cookie })).status, 200, 'elle est toujours là');
+  assert.equal((await open(true)).status, 200);
+  assert.equal((await call('DELETE', `${path}/${id}`, { cookie: s })).status, 200);
+  // Un site passé sans bandeau ferme les cohortes ; qui les gérait peut encore les retirer.
+  const last = (await call('POST', path, { cookie: o.cookie, body: { name: 'Dernière' } })).body.id;
+  assert.equal((await call('PATCH', `/api/v1/projects/${p.id}`, { cookie: o.cookie, body: { exempt_mode: true } })).status, 200);
+  assert.equal((await call('GET', `${path}/${last}`, { cookie: o.cookie })).status, 403);
+  assert.equal((await call('DELETE', `${path}/${last}`, { cookie: o.cookie })).status, 200);
+});
+
 test('le support ne voit une organisation que par un accès ouvert, borné, journalisé', { skip }, async () => {
   const o = await owner('client');
   const p = await project(o.cookie, o.org, 'Boutique');
@@ -581,7 +602,7 @@ test('l\'état du service se lit par l\'API des administrateurs et par « synaly
     assert.ok('queue' in srv.stats && 'lost' in srv.stats && 'bytes_in_flight' in srv.stats, JSON.stringify(srv.stats));
     assert.ok(!('written' in srv.stats) && !('imported' in srv.stats) && !('rejected' in srv.stats), JSON.stringify(srv.stats));
   }
-  assert.deepEqual(s.tasks.map((t) => t.task), ['partitions', 'salts_purge', 'retention', 'recordings_purge', 'people_purge', 'projects_purge', 'audit_purge']);
+  assert.deepEqual(s.tasks.map((t) => t.task), ['partitions', 'salts_purge', 'retention', 'recordings_purge', 'people_purge', 'cohorts', 'projects_purge', 'audit_purge']);
   assert.ok(s.tasks.every((t) => t.holder === null));
   assert.deepEqual(s.partitions.map((x) => x.present), [true, true]);
   assert.equal(s.retention.projects, 1, 'les seuls projets de l\'organisation');

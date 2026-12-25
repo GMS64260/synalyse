@@ -7,7 +7,8 @@
 //! remet plus à `DefaultBodyLimit`, qui répondait avant d'avoir lu et coupait la connexion.
 //!
 //! Plafonds du palier S : 64 Kio pour les envois publics (`/i`, `/matomo.php`, `/index.php`) et
-//! pour l'API, 8 Mio pour l'import de l'API, 2 Mio pour un morceau d'enregistrement (`/r`).
+//! pour l'API, 8 Mio pour l'import de l'API, un Mio pour les personnes d'une liste, 2 Mio pour un
+//! morceau d'enregistrement (`/r`).
 
 use std::time::Duration;
 
@@ -44,6 +45,9 @@ impl Limits {
         drain_time: Duration::from_secs(10),
         read_time: Duration::from_secs(60),
     };
+    /// Personnes rangées dans une liste : dix mille identifiants.
+    pub const PEOPLE: Self =
+        Self { keep: 1 << 20, drain: 8 << 20, drain_time: Duration::from_secs(5), read_time: Duration::from_secs(30) };
     /// Morceau d'enregistrement de session, compressé ou non.
     pub const RECORDING: Self =
         Self { keep: 2 << 20, drain: 8 << 20, drain_time: Duration::from_secs(5), read_time: Duration::from_secs(30) };
@@ -218,13 +222,13 @@ pub async fn discard(announced: Option<u64>, body: Body, limits: Limits) {
 }
 
 /// Lit le corps d'une requête dans ses bornes et le remet en mémoire : l'extracteur du
-/// gestionnaire le relit sans nouvelle limite. `budget` : réservé dans le budget d'admission au
-/// fil de la lecture, et gardé jusqu'à la fin du gestionnaire.
-async fn bounded(request: Request, next: Next, limits: Limits, budget: bool) -> Result<Response, AppError> {
+/// gestionnaire le relit sans nouvelle limite. `class` : réservé à ce titre dans le budget
+/// d'admission au fil de la lecture, et gardé jusqu'à la fin du gestionnaire.
+async fn bounded(request: Request, next: Next, limits: Limits, class: Option<Class>) -> Result<Response, AppError> {
     let (parts, body) = request.into_parts();
     let size = announced(&body);
     // Une requête sans corps (GET de /matomo.php) ne compte que son adresse.
-    let mut admitted = match budget.then(|| admit(size, limits, parts.uri.to_string().len(), Class::Public)) {
+    let mut admitted = match class.map(|class| admit(size, limits, parts.uri.to_string().len(), class)) {
         Some(Err(error)) => {
             discard(size, body, limits).await;
             return Err(error);
@@ -242,7 +246,7 @@ async fn bounded(request: Request, next: Next, limits: Limits, budget: bool) -> 
 /// Couche des envois publics de collecte : budget d'admission, 64 Kio au plus. Les refus portent
 /// `Access-Control-Allow-Origin` : un navigateur peut les lire.
 pub async fn public(request: Request, next: Next) -> Response {
-    match bounded(request, next, Limits::SMALL, true).await {
+    match bounded(request, next, Limits::SMALL, Some(Class::Public)).await {
         Ok(response) => response,
         Err(error) => {
             let mut response = error.into_response();
@@ -257,7 +261,12 @@ pub async fn public(request: Request, next: Next) -> Response {
 
 /// Couche de l'API JSON : 64 Kio au plus, sans budget d'admission.
 pub async fn api(request: Request, next: Next) -> Response {
-    bounded(request, next, Limits::SMALL, false).await.unwrap_or_else(IntoResponse::into_response)
+    bounded(request, next, Limits::SMALL, None).await.unwrap_or_else(IntoResponse::into_response)
+}
+
+/// Couche des personnes d'une liste : un Mio au plus, pris sur le budget des envois en gros.
+pub async fn people(request: Request, next: Next) -> Response {
+    bounded(request, next, Limits::PEOPLE, Some(Class::Bulk)).await.unwrap_or_else(IntoResponse::into_response)
 }
 
 #[cfg(test)]

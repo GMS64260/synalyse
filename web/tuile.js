@@ -58,7 +58,7 @@ function scope({ query, filtered, ...insight }, filters, view) {
   if (!all.length) return '';
   // Au-delà de deux, ou quand l'une suffit, la phrase ne serait plus juste : les propriétés se nomment.
   const plain = all.length <= 2 && !groups.some((group) => group.match === 'any' && group.filters.length > 1) && query.where?.match !== 'any';
-  return `Une partie des visites seulement (${plain ? all.map(conditionText).join(' ; ') : [...new Set(all.map(propertyName))].join(', ').toLowerCase()}).`;
+  return `Une partie des visites seulement (${plain ? all.map(conditionText).join(' ; ') : [...new Set(all.map(propertyWord))].join(', ')}).`;
 }
 
 const visible = new WeakMap();

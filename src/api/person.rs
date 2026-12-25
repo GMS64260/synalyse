@@ -18,6 +18,7 @@ use crate::AppState;
 use crate::auth::Principal;
 use crate::authz::{self, On, Permission, Resource};
 use crate::error::{AppError, ErrorBody};
+use crate::meta::cohorts;
 use crate::meta::erasures::{self, Erasure};
 use crate::meta::merges;
 use crate::meta::persons::{self, Change};
@@ -276,6 +277,8 @@ pub async fn export(
     let person = persons::get(&**client, project_id, visitor).await?.ok_or(AppError::NotFound)?;
     let set = persons::actor_set(&**client, project_id, visitor).await?;
     let identifiers = persons::identifiers(&**client, project_id, visitor, i64::MAX).await?;
+    let cohorts = cohorts::of_person(&**client, project_id, visitor).await?;
+    let cohorts: Vec<String> = cohorts.into_iter().map(|(_, name)| name).collect();
     audit::record(&**client, access.audit("person.export").target("visitor", visitor)).await?;
     drop(client);
     let first = json!({
@@ -286,6 +289,7 @@ pub async fn export(
         "first_seen": person.first_seen,
         "last_seen": person.last_seen,
         "properties": person.properties,
+        "cohorts": cohorts,
     });
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(2);
     let pool = state.pool.clone();

@@ -81,7 +81,7 @@ Un calcul sur une propriété ne lit que les nombres, y compris écrits en texte
 
 ### Conditions
 
-Une condition lit une propriété de l'événement (`event`), de sa page (`page` : `path`, `host`, `title`), de sa visite (`session` : `channel`, `referrer`, `utm_source`, `utm_medium`, `utm_campaign`, `device`, `browser`, `os`, `lang`, `country`, `region`, `city`, `entry`, `exit`) ou de la personne (`person`). Celles d'une série (`filters`) s'appliquent toutes ; celles de l'analyse (`where`) se rangent en groupes, réunis par `all` ou `any`. Trente au plus en tout.
+Une condition lit une propriété de l'événement (`event`), de sa page (`page` : `path`, `host`, `title`), de sa visite (`session` : `channel`, `referrer`, `utm_source`, `utm_medium`, `utm_campaign`, `device`, `browser`, `os`, `lang`, `country`, `region`, `city`, `entry`, `exit`) ou de la personne (`person`). `cohort` dit si la personne est dans une [cohorte](cohortes.md), dont `key` est le numéro : `in` ou `out`. Celles d'une série (`filters`) s'appliquent toutes ; celles de l'analyse (`where`) se rangent en groupes, réunis par `all` ou `any`. Trente au plus en tout.
 
 - `is` et `is_not` comparent à l'identique, à une valeur ou à plusieurs ; la valeur vide désigne « non renseigné ». Les autres comparaisons ne regardent pas la casse.
 - Une comparaison négative retient aussi ce qui n'a pas la propriété : « `plan` n'est pas `essai` » garde les événements sans `plan`.

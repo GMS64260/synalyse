@@ -87,6 +87,8 @@ pub struct SharedInsight {
     query: insight::Query,
     /// Objectifs que ses séries comptent.
     goals: Vec<SharedGoal>,
+    /// Cohortes par lesquelles elle se répartit.
+    cohorts: Vec<SharedCohort>,
     /// Elle ne compte qu'une partie des visites : des conditions s'y appliquent, qui ne sont pas données.
     filtered: bool,
     /// Lettres des séries qui portent leurs propres conditions.
@@ -97,6 +99,12 @@ pub struct SharedInsight {
 
 #[derive(Serialize, ToSchema)]
 pub struct SharedGoal {
+    id: i64,
+    name: String,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct SharedCohort {
     id: i64,
     name: String,
 }
@@ -187,10 +195,19 @@ async fn disclosed(
         let rows = client.query(text, &[&cited.project, &goals]).await?;
         rows.iter().map(|row| SharedGoal { id: row.get(0), name: row.get(1) }).collect()
     };
+    let cohorts: Vec<i64> = query.split().0.iter().filter_map(insight::Property::cohort).collect();
+    let cohorts = if cohorts.is_empty() {
+        Vec::new()
+    } else {
+        let text = "SELECT id, name FROM cohorts WHERE project_id = $1 AND id = ANY($2) ORDER BY id";
+        let rows = client.query(text, &[&cited.project, &cohorts]).await?;
+        rows.iter().map(|row| SharedCohort { id: row.get(0), name: row.get(1) }).collect()
+    };
     out.insight = Some(SharedInsight {
         name: cited.name.clone(),
         site: (board.sites().len() > 1).then(|| cited.site.clone()),
         goals,
+        cohorts,
         filtered: !query.common().is_empty() || query.excludes() || !board.settings(tile).filters.is_empty(),
         partial: query.partial(),
         skips: query.skips(),
